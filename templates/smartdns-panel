@@ -6622,6 +6622,11 @@ class API(http.server.BaseHTTPRequestHandler):
             "seller_stopped": seller_stopped(self.store, seller_of(user)),
             # Devices: how many addresses at once, and an extra one to buy.
             "ips": [r["ip"] for r in ips],
+            # The same addresses with when each was added and when its DNS
+            # last reached a relay, for the list of connected addresses.
+            "ip_list": [{"ip": r["ip"], "added_at": r["added_at"],
+                         "dns_seen_at": r["dns_seen_at"] if "dns_seen_at" in r.keys() else None}
+                        for r in ips],
             "devices": user["max_ips"] or 1,
             "device_offer": device_offer(self.store, user),
             # The wallet: whether it can be topped up, and its last moves.

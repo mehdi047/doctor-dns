@@ -4,6 +4,9 @@ panel.env
 sync.env
 sites/
 build/
+# SSH keys - never in the repo, they live in ~/.ssh.
+*.pem
+*.key
 
 __pycache__/
 *.pyc

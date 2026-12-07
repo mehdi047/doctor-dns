@@ -11303,6 +11303,11 @@ exit 0
 #            "seller_stopped": seller_stopped(self.store, seller_of(user)),
 #            # Devices: how many addresses at once, and an extra one to buy.
 #            "ips": [r["ip"] for r in ips],
+#            # The same addresses with when each was added and when its DNS
+#            # last reached a relay, for the list of connected addresses.
+#            "ip_list": [{"ip": r["ip"], "added_at": r["added_at"],
+#                         "dns_seen_at": r["dns_seen_at"] if "dns_seen_at" in r.keys() else None}
+#                        for r in ips],
 #            "devices": user["max_ips"] or 1,
 #            "device_offer": device_offer(self.store, user),
 #            # The wallet: whether it can be topped up, and its last moves.
@@ -16436,22 +16441,33 @@ exit 0
 ## be left dark in one of them. Until the customer picks, their browser's own
 ## setting decides; the button in the corner overrides it for that browser.
 #DARK = """color-scheme:dark;
-# --bg:#0f1115;--card:#171a21;--line:#262b36;--line2:#30363d;--row:#1c2029;
-# --track:#0f1115;--fg:#e6e8eb;--head:#c9d1d9;--muted:#8b949e;--dim:#9aa4b2;
-# --faint:#6e7681;--accent:#7dd3a0;--accent2:#58a6ff;--btn:#238636;
-# --btn-hover:#2ea043;--on-btn:#ffffff;--danger:#6e2c2c;--warn:#e3b341;
-# --bad:#f85149;--good-bg:#12261a;--err-bg:#2b1416;--warn-bg:#2b2411;
+# --bg:#040706;--card:#0a0f0d;--line:#16211c;--line2:#223129;--row:#101814;
+# --track:#0c1310;--fg:#ecfbf3;--head:#ffffff;--muted:#7b9488;--dim:#a6bcb1;
+# --faint:#53665d;--accent:#2ff5a8;--accent2:#8b5cf6;--btn:#14cf8c;
+# --btn-hover:#2ee8a4;--on-btn:#03140c;--danger:#6e2c2c;--warn:#fbbf24;
+# --bad:#ff5a5f;--good-bg:#07241a;--err-bg:#2a1013;--warn-bg:#271f08;
 # --warn-line:#6e5a2c;--sun:inline;--moon:none;
-# --shadow:0 1px 2px rgba(0,0,0,.35);--pop:0 10px 30px rgba(0,0,0,.45)"""
+# --btn-grad:linear-gradient(180deg,#2bef9f,#0fb87d);
+# --btn-grad-h:linear-gradient(180deg,#5dfbbb,#14cf8c);
+# --glow:rgba(47,245,168,.42);--glow-bg:rgba(20,207,140,.16);
+# --violet-bg:rgba(139,92,246,.13);--grid:rgba(255,255,255,.028);
+# --sheen:rgba(255,255,255,.035);
+# --shadow:inset 0 1px 0 rgba(255,255,255,.04),0 24px 48px -28px rgba(0,0,0,.9);
+# --pop:0 24px 60px -12px rgba(0,0,0,.75)"""
 #LIGHT = """color-scheme:light;
-# --bg:#f6f8fa;--card:#ffffff;--line:#d0d7de;--line2:#afb8c1;--row:#eaeef2;
-# --track:#eaeef2;--fg:#1f2328;--head:#24292f;--muted:#59636e;--dim:#57606a;
-# --faint:#6e7781;--accent:#1a7f37;--accent2:#0969da;--btn:#1f883d;
-# --btn-hover:#1a7f37;--on-btn:#ffffff;--danger:#cf222e;--warn:#9a6700;
-# --bad:#cf222e;--good-bg:#dafbe1;--err-bg:#ffebe9;--warn-bg:#fff8c5;
+# --bg:#f3faf6;--card:#ffffff;--line:#d6eadf;--line2:#b6d8c5;--row:#e8f5ee;
+# --track:#e0efe7;--fg:#0d2219;--head:#06170f;--muted:#537062;--dim:#47604f;
+# --faint:#7c9487;--accent:#059669;--accent2:#7c3aed;--btn:#10b981;
+# --btn-hover:#059669;--on-btn:#ffffff;--danger:#cf222e;--warn:#b45309;
+# --bad:#dc2626;--good-bg:#d1fae5;--err-bg:#fee2e2;--warn-bg:#fef3c7;
 # --warn-line:#d4a72c;--sun:none;--moon:inline;
-# --shadow:0 1px 2px rgba(31,35,40,.04),0 4px 14px rgba(31,35,40,.05);
-# --pop:0 10px 30px rgba(31,35,40,.15)"""
+# --btn-grad:linear-gradient(180deg,#14c98b,#059669);
+# --btn-grad-h:linear-gradient(180deg,#27dc9c,#068a60);
+# --glow:rgba(16,185,129,.30);--glow-bg:rgba(16,185,129,.12);
+# --violet-bg:rgba(124,58,237,.07);--grid:rgba(6,95,70,.05);
+# --sheen:rgba(255,255,255,0);
+# --shadow:0 1px 2px rgba(10,60,40,.05),0 10px 28px -14px rgba(10,60,40,.18);
+# --pop:0 20px 50px -12px rgba(10,60,40,.25)"""
 #THEME_CSS = (":root{%s}\n"
 #             "@media (prefers-color-scheme: light){:root:not([data-theme=dark]){%s}}\n"
 #             ":root[data-theme=light]{%s}\n" % (DARK, LIGHT, LIGHT))
@@ -16472,6 +16488,515 @@ exit 0
 #    "(document.documentElement.lang=='en'?'fa':'en')+"
 #    "'; path=/; max-age=31536000; samesite=lax';location.reload()\">"
 #    "<span class='fa-only'>EN</span><span class='en-only'>فا</span></button>")
+#
+## Look and feel on top of the rules above: soft, rounded controls with a green
+## glow, and something visible every time a form is sent - the button spins, a
+## thin bar runs along the top, and the answer that comes back pops in (a tick
+## for done, a shake for refused). Nothing here changes what a page does; with
+## "reduce motion" on in the system, the movement is switched off.
+#FX_CSS = """
+#html{scroll-behavior:smooth}
+#body{background:radial-gradient(900px 520px at 85% -140px,var(--glow-bg),transparent 70%),
+# radial-gradient(760px 460px at 0% 110%,var(--glow-bg),transparent 70%),var(--bg);
+# background-attachment:fixed}
+#::selection{background:color-mix(in srgb,var(--accent) 35%,transparent)}
+#*{scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
+#::-webkit-scrollbar{width:10px;height:10px}
+#::-webkit-scrollbar-thumb{background:var(--line2);border-radius:99px;
+# border:3px solid transparent;background-clip:padding-box}
+#::-webkit-scrollbar-thumb:hover{background:var(--accent);background-clip:padding-box}
+#a{transition:color .2s}
+#button,a.btn,a.dl{position:relative;overflow:hidden;border-radius:12px;--spin:#fff;
+# -webkit-tap-highlight-color:transparent;
+# transition:transform .2s cubic-bezier(.2,.8,.2,1),box-shadow .25s,background .25s,
+# color .2s,border-color .2s}
+#button:hover,a.btn:hover,a.dl:hover{transform:translateY(-1px);
+# box-shadow:0 10px 24px -8px var(--glow),inset 0 1px 0 rgba(255,255,255,.18)}
+#button:active,a.btn:active,a.dl:active{transform:translateY(0) scale(.96);
+# transition-duration:.07s}
+#button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--accent);
+# outline-offset:2px}
+#button.ghost,button.del,button.danger,a.btn.ghost,.pick button,.gtools button{
+# box-shadow:none;--spin:var(--accent)}
+#button.ghost:hover,a.btn.ghost:hover{border-color:var(--accent);color:var(--accent);
+# background:color-mix(in srgb,var(--accent) 8%,transparent)}
+#button.danger:hover,button.del:hover{box-shadow:0 10px 24px -10px rgba(248,81,73,.55)}
+#button.theme{box-shadow:none;transition:transform .35s cubic-bezier(.2,.8,.2,1),background .2s,
+# border-color .2s}
+#button.theme:hover{transform:rotate(18deg) scale(1.06);border-color:var(--accent)}
+#button.theme.lang:hover{transform:scale(1.06)}
+#button[disabled]{opacity:.55;cursor:not-allowed;transform:none;box-shadow:none}
+#.rip{position:absolute;border-radius:50%;pointer-events:none;background:currentColor;
+# opacity:.3;transform:scale(0);animation:fx-rip .6s ease-out forwards}
+#button.busy{color:transparent!important;pointer-events:none}
+#button.busy::after{content:'';position:absolute;inset:0;margin:auto;width:16px;height:16px;
+# border-radius:50%;border:2px solid color-mix(in srgb,var(--spin) 30%,transparent);
+# border-top-color:var(--spin);animation:fx-spin .7s linear infinite}
+#html.fx-loading body::before{content:'';position:fixed;top:0;left:0;right:0;height:3px;
+# z-index:9999;background:linear-gradient(90deg,transparent,var(--accent),var(--accent2),
+# transparent) no-repeat;background-size:45% 100%;animation:fx-load 1.1s ease-in-out infinite;
+# box-shadow:0 0 12px var(--glow)}
+#input,select,textarea{border-radius:12px;transition:border-color .2s,box-shadow .2s,background .2s}
+#input:hover,select:hover,textarea:hover{
+# border-color:color-mix(in srgb,var(--accent) 45%,var(--line2))}
+#input:focus,select:focus,textarea:focus{outline:0;border-color:var(--accent);
+# box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 18%,transparent)}
+#input[type=checkbox],input[type=radio]{accent-color:var(--btn)}
+#.card{border-radius:18px;animation:fx-rise .5s cubic-bezier(.2,.8,.2,1) both}
+#.card+.card{animation-delay:.05s}.card+.card+.card{animation-delay:.1s}
+#.card+.card+.card+.card{animation-delay:.15s}
+#header{position:sticky;top:10px;z-index:40;border-radius:18px;
+# background:color-mix(in srgb,var(--card) 82%,transparent);
+# -webkit-backdrop-filter:blur(14px) saturate(140%);backdrop-filter:blur(14px) saturate(140%);
+# animation:fx-rise .4s cubic-bezier(.2,.8,.2,1) both}
+#nav a{border-radius:10px;transition:background .2s,color .2s,box-shadow .2s}
+#nav a.on{background:var(--btn-grad);color:#fff;box-shadow:0 6px 16px -6px var(--glow)}
+#.login .card,.shell>.card{box-shadow:var(--pop),
+# 0 0 0 1px color-mix(in srgb,var(--accent) 10%,transparent)}
+#.stat,.tile,.receipt,a.tk,.ping{transition:transform .25s cubic-bezier(.2,.8,.2,1),
+# border-color .25s,box-shadow .25s}
+#.stat:hover,.tile:hover,a.tk:hover{transform:translateY(-2px);
+# border-color:color-mix(in srgb,var(--accent) 45%,var(--line));
+# box-shadow:0 12px 26px -16px var(--glow)}
+#.stat,.tile{border-radius:14px}
+#.bar,.svc .track{border-radius:99px}
+#.bar i,.svc .track i{border-radius:99px;transform-origin:right;
+# animation:fx-grow .9s cubic-bezier(.2,.8,.2,1) both}
+#.bar i{background:linear-gradient(270deg,var(--btn),var(--accent))}
+#html[dir=ltr] .bar i,html[dir=ltr] .svc .track i{transform-origin:left}
+#tr:hover>td{background:color-mix(in srgb,var(--accent) 5%,transparent)}
+#label.plan,details.svc,details.pw{transition:border-color .2s,background .2s,box-shadow .2s}
+#label.plan:hover,details.svc:hover{border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
+#label.plan:has(input:checked){background:var(--good-bg);
+# box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 16%,transparent)}
+#.pill.ok{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}
+#.dot.on{animation:fx-pulse 2s ease-in-out infinite}
+#.msg{border-radius:14px;animation:fx-pop .5s cubic-bezier(.2,.9,.3,1.3) both}
+#.msg.good{border-color:color-mix(in srgb,var(--accent) 55%,transparent);
+# animation:fx-pop .5s cubic-bezier(.2,.9,.3,1.3) both,fx-glow 1.4s .35s ease-out}
+#.msg.err{animation:fx-pop .3s ease both,fx-shake .45s .25s ease}
+#.ic{display:inline-block;width:1.15em;height:1.15em;vertical-align:-.22em;flex:none;
+# margin-inline-end:.2em}
+#h2 .ic,h3 .ic{color:var(--accent);width:1.2em;height:1.2em}
+#.ic-live{color:var(--accent);filter:drop-shadow(0 0 4px var(--glow))}
+#.ic-alert,.ic-shield-alert{color:var(--warn)}.ic-ban,.ic-x{color:var(--bad)}
+#.ic-check,.ic-check-circle{color:var(--accent)}
+#.theme .ic{width:18px;height:18px;margin:0;vertical-align:middle}
+#.brand .mark{color:var(--accent);filter:drop-shadow(0 0 10px var(--glow))}
+#.brand .mark .ic{width:1em;height:1em;margin:0}
+#.icon{color:var(--accent)}.icon .ic{width:1em;height:1em;margin:0}
+#button .ic,a.btn .ic,a.dl .ic{margin-inline-end:.4em}
+#.msg.good::before,.msg.err::before{content:'';display:inline-block;flex:none;width:20px;height:20px;
+# border-radius:50%;margin-inline-end:9px;vertical-align:-5px;
+# animation:fx-check .5s .15s cubic-bezier(.2,.9,.3,1.5) both}
+#.msg.good::before{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center/12px no-repeat,var(--btn-grad)}
+#.msg.err::before{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.4' stroke-linecap='round'%3E%3Cpath d='M18 6 6 18M6 6l12 12'/%3E%3C/svg%3E") center/10px no-repeat,var(--bad)}
+#button,a.btn,a.dl{min-height:40px;padding-inline:20px;font-weight:600;letter-spacing:.1px;
+# display:inline-flex;align-items:center;justify-content:center;gap:2px;line-height:1.4}
+#td button,.pick button,.gtools button,.copy button,button.small,form.codebox button{min-height:32px;
+# padding-inline:14px;border-radius:10px}
+#button.theme{min-height:0;padding:0}
+#button.ghost,a.btn.ghost{background:color-mix(in srgb,var(--row) 75%,transparent);
+# border:1px solid var(--line2);color:var(--fg);font-weight:500}
+#button.ghost.go{border-color:color-mix(in srgb,var(--accent) 55%,transparent);color:var(--accent)}
+#button.ghost.go:hover{background:var(--btn-grad);border-color:transparent;color:#fff}
+#button.danger,button.del{background:color-mix(in srgb,var(--bad) 12%,transparent);
+# border:1px solid color-mix(in srgb,var(--bad) 40%,transparent);color:var(--bad);font-weight:500}
+#button.danger:hover,button.del:hover{background:var(--bad);border-color:var(--bad);color:#fff}
+#td input,td select,form.reserve input,.resetdays input{border-radius:10px;padding:6px 10px}
+#input,select,textarea{border-radius:12px}
+#select{cursor:pointer}
+#html body input[type=checkbox]{-webkit-appearance:none;appearance:none;width:38px;min-width:38px;
+# height:22px;padding:0;margin:0 0 0 2px;border:0;border-radius:99px;background:var(--line2);
+# position:relative;cursor:pointer;vertical-align:middle;flex:none;
+# box-shadow:inset 0 1px 3px rgba(0,0,0,.35);transition:background .25s,box-shadow .25s}
+#html body input[type=checkbox]::before{content:'';position:absolute;top:3px;right:3px;width:16px;
+# height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.4);
+# transition:transform .28s cubic-bezier(.3,1.4,.5,1)}
+#html body input[type=checkbox]:checked{background:var(--btn-grad);
+# box-shadow:0 0 12px -2px var(--glow),inset 0 1px 2px rgba(0,0,0,.2)}
+#html body input[type=checkbox]:checked::before{transform:translateX(-16px)}
+#html[dir=ltr] body input[type=checkbox]::before{right:auto;left:3px}
+#html[dir=ltr] body input[type=checkbox]:checked::before{transform:translateX(16px)}
+#html body input[type=checkbox]:hover{border:0}
+#html body input[type=checkbox]:focus{box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 22%,transparent)}
+#html body input[type=checkbox]:disabled{opacity:.45;cursor:not-allowed}
+#html body input[type=radio]{width:18px;height:18px;accent-color:var(--btn);cursor:pointer}
+#body{background:radial-gradient(900px 460px at 50% -160px,var(--glow-bg),transparent 70%),
+# radial-gradient(700px 480px at 100% 100%,var(--violet-bg),transparent 70%),
+# linear-gradient(var(--grid) 1px,transparent 1px) 0 0/44px 44px,
+# linear-gradient(90deg,var(--grid) 1px,transparent 1px) 0 0/44px 44px,var(--bg);
+# background-attachment:fixed}
+#.card{border-radius:20px;border-color:var(--line);box-shadow:var(--shadow);
+# background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
+#.card h2{font-size:15.5px;font-weight:800;letter-spacing:-.1px;display:flex;align-items:center;gap:8px}
+#.card h2 .ic{margin:0}
+#.stat,.tile{border-radius:16px;background:linear-gradient(180deg,var(--sheen),transparent),var(--bg);
+# position:relative;overflow:hidden}
+#.stat .n,.tile .v{font-weight:800;letter-spacing:-.4px;font-variant-numeric:tabular-nums}
+#.stat .n{font-size:25px}
+#.bar{height:9px;border-radius:3px;background:repeating-linear-gradient(270deg,var(--line) 0 9px,
+# transparent 9px 12px)}
+#.bar i{border-radius:2px;-webkit-mask:repeating-linear-gradient(270deg,#000 0 9px,transparent 9px 12px);
+# mask:repeating-linear-gradient(270deg,#000 0 9px,transparent 9px 12px);
+# box-shadow:0 0 12px var(--glow)}
+#html[dir=ltr] .bar{background:repeating-linear-gradient(90deg,var(--line) 0 9px,transparent 9px 12px)}
+#html[dir=ltr] .bar i{-webkit-mask:repeating-linear-gradient(90deg,#000 0 9px,transparent 9px 12px);
+# mask:repeating-linear-gradient(90deg,#000 0 9px,transparent 9px 12px)}
+#.brand .name{background:none;-webkit-text-fill-color:currentColor;color:var(--head);
+# letter-spacing:1px;text-shadow:0 0 28px var(--glow)}
+#.brand .mark{color:var(--accent)}
+#.chip{display:inline-flex;align-items:center;gap:6px;font:500 11.5px/1 ui-monospace,'Cascadia Code',
+# Consolas,monospace;padding:6px 11px;border-radius:99px;border:1px solid var(--line2);
+# color:var(--accent);background:color-mix(in srgb,var(--accent) 7%,transparent);direction:ltr}
+#.chip::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--accent);
+# box-shadow:0 0 8px var(--accent)}
+#code{font-family:ui-monospace,'Cascadia Code',Consolas,monospace}
+#button,a.btn,a.dl{--spin:var(--on-btn);border-radius:14px}
+#button:hover,a.btn:hover,a.dl:hover{box-shadow:0 10px 28px -8px var(--glow),
+# inset 0 1px 0 rgba(255,255,255,.25)}
+#button.ghost,a.btn.ghost{background:var(--row);border:1px solid var(--line2)}
+#button.ghost:hover,a.btn.ghost:hover{background:color-mix(in srgb,var(--accent) 10%,var(--row))}
+#button.ghost.go:hover{color:var(--on-btn)}
+#.msg.good::before{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2303140c' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center/12px no-repeat,var(--btn-grad)}
+#.msg{border-radius:16px;border-width:1px}
+#.msg.good{background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 12%,transparent),transparent),var(--good-bg)}
+#.app{display:grid;grid-template-columns:250px minmax(0,1fr);gap:22px;max-width:1560px;
+# margin:0 auto;padding:18px;align-items:start}
+#.app>.wrap{max-width:none;margin:0;padding:0;min-width:0}
+#.side{position:sticky;top:18px;height:calc(100vh - 36px);display:flex;flex-direction:column;
+# gap:8px;padding:16px 12px 12px;border:1px solid var(--line);border-radius:24px;
+# background:linear-gradient(180deg,var(--sheen),transparent 160px),
+# color-mix(in srgb,var(--card) 86%,transparent);
+# -webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);box-shadow:var(--shadow);
+# animation:fx-rise .45s cubic-bezier(.2,.8,.2,1) both}
+#.side .brand{margin:2px 0 12px;padding:0 6px 14px;border-bottom:1px solid var(--line);
+# display:flex;align-items:center;justify-content:center;gap:2px}
+#.side .brand .mark{font-size:24px;margin:0 6px 0 0;line-height:1}
+#.side .brand .name{font-size:22px;letter-spacing:.6px}
+#.side nav{display:flex;flex-direction:column;flex-wrap:nowrap;gap:2px;flex:1;overflow-y:auto;margin:0 -6px;
+# padding:0 6px;scrollbar-width:none}
+#.side nav::-webkit-scrollbar{display:none}
+#.side nav a{position:relative;display:flex;align-items:center;gap:11px;
+# padding:9px 12px;border-radius:12px;color:var(--dim);font-size:13.5px;white-space:nowrap;
+# transition:background .2s,color .2s,box-shadow .2s}
+#.side nav a .ic{width:18px;height:18px;margin:0;opacity:.75;
+# transition:opacity .2s,transform .2s}
+#.side nav a:hover{background:var(--row);color:var(--fg)}
+#.side nav a:hover .ic{opacity:1;transform:scale(1.08)}
+#.side nav a.on{background:color-mix(in srgb,var(--accent) 11%,transparent);color:var(--accent);
+# font-weight:700;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 22%,transparent)}
+#.side nav a.on .ic{opacity:1;filter:drop-shadow(0 0 6px var(--glow))}
+#.side nav a.on::before{content:'';position:absolute;inset-inline-start:-6px;top:9px;bottom:9px;
+# width:3px;border-radius:3px;background:var(--accent);box-shadow:0 0 10px var(--accent)}
+#html .side nav a.out{margin:auto 0 0;color:var(--muted)}
+#html .side nav a.out:hover{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad)}
+#.top-tools{display:flex;gap:8px;margin-inline-start:auto}
+#.top-tools button.theme{position:static;width:38px;height:38px;border-radius:12px;
+# background:var(--row)}
+#.topbar{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:8px 4px 18px}
+#.topbar h1{font-size:23px;font-weight:800;letter-spacing:-.3px;color:var(--head);margin:0}
+#.app footer{padding:30px 0 10px}
+#@media (max-width:900px){
+# .app{grid-template-columns:minmax(0,1fr);padding:10px;gap:14px}
+# .side{top:8px;z-index:50;height:auto;flex-direction:row;align-items:center;gap:6px;
+#  padding:6px;border-radius:18px}
+# .side .brand{display:none}
+# .side nav{flex-direction:row;overflow-x:auto;margin:0;padding:0}
+# .side nav a{padding:8px 11px}
+# .side nav a.on::before{display:none}
+# html .side nav a.out{margin:0}
+# .top-tools button.theme{width:34px;height:34px}
+# .topbar h1{font-size:19px}
+#}
+#/* Phones. Nothing may push the page sideways - a wide table scrolls inside
+#   its own card instead - and a tap must not leave a hover look stuck on. */
+#body{overflow-x:hidden}
+#.app,.app>.wrap,.side,.side nav,.card{min-width:0;max-width:100%}
+#.card{overflow-x:auto;-webkit-overflow-scrolling:touch}
+#@media (max-width:900px){
+# .side nav{-webkit-mask:linear-gradient(90deg,transparent,#000 22px,#000 calc(100% - 22px),transparent);
+#  mask:linear-gradient(90deg,transparent,#000 22px,#000 calc(100% - 22px),transparent);
+#  padding:0 14px;scroll-padding:0 40px}
+# .topbar{margin:4px 2px 14px}
+# .top-tools{gap:6px}
+# .card{padding:14px;border-radius:16px}
+# .card h2{font-size:14.5px}
+# .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+# .stat{padding:12px}
+# .stat .n{font-size:21px}
+# .msg{font-size:13px;padding:11px 12px;display:flex;align-items:center;gap:0}
+# table{font-size:12.5px}
+# td.acts{white-space:nowrap}
+#}
+#@media (max-width:340px){.grid{grid-template-columns:minmax(0,1fr)}}
+#@media (max-width:900px){td:first-child{white-space:nowrap}}
+#@media (hover:none){
+# button:hover,a.btn:hover,a.dl:hover,.stat:hover,.tile:hover,a.tk:hover{transform:none}
+# button.theme:hover,button.theme.lang:hover{transform:none;border-color:var(--line2)}
+# .top-tools button.theme:hover{background:var(--row)}
+# input:hover,select:hover,textarea:hover{border-color:var(--line2)}
+# .side nav a:hover .ic{transform:none}
+#}
+#/* The account page: a frosted card over slow, soft colour behind it, so the
+#   blur has something to blur. */
+#.shell::before{content:'';position:fixed;inset:-10%;z-index:-1;pointer-events:none;
+# background:radial-gradient(36vmax 36vmax at 20% 22%,color-mix(in srgb,var(--accent) 24%,transparent),transparent 65%),
+# radial-gradient(32vmax 32vmax at 84% 30%,color-mix(in srgb,var(--accent2) 26%,transparent),transparent 65%),
+# radial-gradient(40vmax 28vmax at 55% 96%,color-mix(in srgb,var(--btn) 18%,transparent),transparent 65%);
+# filter:blur(40px);animation:fx-drift 20s ease-in-out infinite alternate}
+#@keyframes fx-drift{to{transform:translate3d(3%,-3%,0) scale(1.08)}}
+#.shell>.card{background:color-mix(in srgb,var(--card) 55%,transparent);
+# -webkit-backdrop-filter:blur(24px) saturate(160%);backdrop-filter:blur(24px) saturate(160%);
+# border-color:color-mix(in srgb,var(--fg) 10%,transparent)}
+#.shell>.card .dns,.shell>.card .tile,.shell>.card details.pw,.shell>.card .ipbox,
+#.shell>.card .big,.shell>.card .ping,.shell>.card input,.shell>.card textarea{
+# background:color-mix(in srgb,var(--bg) 45%,transparent)}
+#.ipbox{margin:16px 0 4px;padding:12px 14px;border:1px solid var(--line);border-radius:16px}
+#.ipbox-h{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;
+# font-weight:700;margin-bottom:4px}
+#.ipbox-h .count{font-size:11.5px;font-weight:500;color:var(--muted)}
+#.iprow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 0;
+# border-top:1px solid var(--row);font-size:13px}
+#.ipbox-h+.iprow{border-top:0}
+#.iprow code{direction:ltr;font-size:13.5px;background:none;padding:0}
+#.iprow .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--faint);
+# flex:none;margin:0}
+#.iprow .dot.on{background:var(--accent);box-shadow:0 0 0 3px var(--good-bg),0 0 10px var(--accent);
+# animation:fx-pulse 2s ease-in-out infinite}
+#.iprow .me{font-size:11px;padding:2px 9px;border-radius:99px;
+# background:color-mix(in srgb,var(--accent2) 20%,transparent);
+# color:color-mix(in srgb,var(--accent2) 55%,var(--fg))}
+#.iprow small{margin-inline-start:auto;color:var(--muted);font-size:11.5px}
+#.iprow.live small{color:var(--accent)}
+##live-rows,#live-ips{border-radius:14px}
+#.fx-flash{animation:fx-flash 1.2s ease-out}
+#@keyframes fx-flash{from{box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 45%,transparent),
+# 0 0 24px -4px var(--glow)}to{box-shadow:0 0 0 0 transparent}}
+#/* Number boxes with - and + beside them, the same height as everything
+#   else in a row; and the sign-in cards, with a slow light running round
+#   their edge. */
+#.step{display:inline-flex;align-items:stretch;height:36px;border:1px solid var(--line2);
+# border-radius:12px;background:var(--bg);overflow:hidden;vertical-align:middle;
+# transition:border-color .2s,box-shadow .2s}
+#.step:hover{border-color:color-mix(in srgb,var(--accent) 40%,var(--line2))}
+#.step:focus-within{border-color:var(--accent);
+# box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 16%,transparent)}
+#.step input,td .step input{width:52px;min-width:0;height:100%;border:0;border-radius:0;
+# background:transparent;text-align:center;padding:0 2px;font-weight:700;
+# font-variant-numeric:tabular-nums;box-shadow:none}
+#.step input:focus,.step input:hover{box-shadow:none;border:0}
+#.step input[name=days]{width:58px}
+#.step input[name=devices]{width:36px}
+#.step .st,td .step .st{width:30px;min-width:30px;min-height:0;height:auto;padding:0;margin:0;
+# border:0;border-radius:0;background:transparent;color:var(--muted);font-size:17px;
+# font-weight:600;line-height:1;box-shadow:none;transform:none}
+#.step .st:hover{background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent);
+# transform:none;box-shadow:none}
+#.step .st:active{background:color-mix(in srgb,var(--accent) 26%,transparent);transform:none}
+#.step .st[data-d='-1']{border-inline-end:1px solid var(--line)}
+#.step .st[data-d='1']{border-inline-start:1px solid var(--line)}
+#.step.bump input{animation:fx-bump .25s ease}
+#@keyframes fx-bump{50%{transform:scale(1.18);color:var(--accent)}}
+#table.users td{vertical-align:middle}
+#table.users select,td select{height:36px;padding:0 12px;border-radius:12px;min-width:96px}
+#table.users details>summary{height:36px;padding:0 14px;border-radius:12px}
+#table.users td.acts button,table.users td.acts details.more>summary{height:36px;min-height:36px}
+#table.users td.acts details.more>summary{width:40px;justify-content:center;padding:0}
+#table.users td.who code{font-size:13px}
+#button.copy-sub{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;width:auto;min-height:0;height:24px;
+# margin:4px 0 2px;padding:0 9px;border-radius:99px;font-size:11px;font-weight:500;
+# background:color-mix(in srgb,var(--accent2) 14%,transparent);
+# color:color-mix(in srgb,var(--accent2) 55%,var(--fg));
+# border:1px solid color-mix(in srgb,var(--accent2) 30%,transparent);box-shadow:none}
+#button.copy-sub .ic{width:12px;height:12px;margin:0}
+#button.copy-sub:hover{background:color-mix(in srgb,var(--accent2) 24%,transparent);
+# transform:none;box-shadow:0 4px 14px -6px var(--accent2)}
+#button.copy-sub.copied{background:var(--good-bg);color:var(--accent);
+# border-color:color-mix(in srgb,var(--accent) 45%,transparent)}
+#button.copy-sub.copied span{font-size:0}
+#button.copy-sub.copied span::after{content:'\\2713  کپی شد';font-size:11px}
+#.copy button.copied,[data-copy].copied{color:var(--accent)}
+#.login .card,.shell>.card:has(>form input[type=password]){position:relative;isolation:isolate;
+# overflow:hidden;background:transparent;border-color:transparent;
+# animation:fx-auth .7s cubic-bezier(.2,.8,.2,1) both}
+#.login .card::before,.shell>.card:has(>form input[type=password])::before{content:'';
+# position:absolute;inset:-60%;z-index:-2;background:conic-gradient(from 0deg,
+# transparent 0 62%,var(--accent) 78%,var(--accent2) 90%,transparent 100%);
+# animation:fx-spin 5s linear infinite}
+#.login .card::after,.shell>.card:has(>form input[type=password])::after{content:'';
+# position:absolute;inset:1.5px;z-index:-1;border-radius:inherit;
+# background:color-mix(in srgb,var(--card) 90%,transparent);
+# -webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px)}
+#.login{position:relative}
+#.login::before{content:'';position:fixed;inset:-10%;z-index:-1;pointer-events:none;
+# background:radial-gradient(34vmax 34vmax at 25% 30%,color-mix(in srgb,var(--accent) 22%,transparent),transparent 65%),
+# radial-gradient(30vmax 30vmax at 78% 65%,color-mix(in srgb,var(--accent2) 24%,transparent),transparent 65%);
+# filter:blur(40px);animation:fx-drift 18s ease-in-out infinite alternate}
+#.login .card input,.shell>.card:has(>form input[type=password]) input{height:46px}
+#.login .card button[type=submit],.shell>.card:has(>form input[type=password]) form>button{
+# height:48px;font-size:15px}
+#html.fx-loading .login .card,html.fx-loading .shell>.card:has(>form input[type=password]){
+# transform:scale(.985);filter:saturate(1.3);transition:transform .4s,filter .4s}
+#html.fx-loading .login .card::before,
+#html.fx-loading .shell>.card:has(>form input[type=password])::before{animation-duration:1.1s}
+#@keyframes fx-auth{from{opacity:0;transform:translateY(16px) scale(.97);filter:blur(6px)}
+# to{opacity:1;transform:none;filter:none}}
+#@keyframes fx-drift{to{transform:translate3d(3%,-3%,0) scale(1.08)}}
+#@keyframes fx-rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+#@keyframes fx-pop{from{opacity:0;transform:translateY(-8px) scale(.98)}to{opacity:1;transform:none}}
+#@keyframes fx-glow{from{box-shadow:0 0 0 0 var(--glow)}to{box-shadow:0 0 0 16px transparent}}
+#@keyframes fx-check{from{transform:scale(0) rotate(-60deg)}to{transform:none}}
+#@keyframes fx-shake{0%,100%{transform:none}20%{transform:translateX(-6px)}
+# 40%{transform:translateX(5px)}60%{transform:translateX(-3px)}80%{transform:translateX(2px)}}
+#@keyframes fx-rip{to{transform:scale(1);opacity:0}}
+#@keyframes fx-spin{to{transform:rotate(360deg)}}
+#@keyframes fx-load{from{background-position:-60% 0}to{background-position:160% 0}}
+#@keyframes fx-grow{from{transform:scaleX(0)}to{transform:none}}
+#@keyframes fx-pulse{50%{box-shadow:0 0 0 6px color-mix(in srgb,var(--accent) 12%,transparent)}}
+#@media (max-width:700px){header{top:6px}}
+#@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;
+# animation-iteration-count:1!important;transition-duration:.01ms!important;
+# scroll-behavior:auto!important}}
+#"""
+## The other half: a ripple where a button is pressed, and the busy state once
+## a form really goes (after any confirm() has said yes). The button is only
+## marked, never disabled - a disabled button's name and value would be left
+## out of what the form sends. Coming back with the browser's Back button, or a
+## form that answers with a download and never leaves the page, clears it.
+#FX_JS = """<script>(function(){var d=document,h=d.documentElement;
+#function clear(){h.classList.remove('fx-loading');
+#[].forEach.call(d.querySelectorAll('button.busy'),function(b){b.classList.remove('busy')})}
+#d.addEventListener('pointerdown',function(e){var b=e.target.closest&&
+#e.target.closest('button,a.btn,a.dl');if(!b||b.classList.contains('theme'))return;
+#var r=b.getBoundingClientRect(),s=Math.max(r.width,r.height)*2.2,i=d.createElement('span');
+#i.className='rip';i.style.width=i.style.height=s+'px';
+#i.style.left=(e.clientX-r.left-s/2)+'px';i.style.top=(e.clientY-r.top-s/2)+'px';
+#b.appendChild(i);setTimeout(function(){i.remove()},650)},{passive:true});
+#d.addEventListener('submit',function(e){if(e.defaultPrevented)return;var f=e.target;
+#if(f.target&&f.target!='_self')return;var b=e.submitter||f.querySelector('button:not([type=button])');
+#h.classList.add('fx-loading');if(b&&b.tagName=='BUTTON')b.classList.add('busy');
+#setTimeout(clear,8000)});
+#d.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('.step .st');
+#if(b){var s=b.parentNode,i=s.querySelector('input');if(!i)return;
+#var v=parseFloat((i.value||'0').replace(/[\u06f0-\u06f9]/g,function(c){return c.charCodeAt(0)-1776})
+#.replace(/[\u0660-\u0669]/g,function(c){return c.charCodeAt(0)-1632}))||0,
+#st=parseFloat(s.dataset.step)||1,lo=parseFloat(s.dataset.min),hi=parseFloat(s.dataset.max);
+#v=Math.round((v+st*(+b.dataset.d))*100)/100;if(!isNaN(lo))v=Math.max(lo,v);
+#if(!isNaN(hi))v=Math.min(hi,v);i.value=v;i.dispatchEvent(new Event('input',{bubbles:true}));
+#i.dispatchEvent(new Event('change',{bubbles:true}));s.classList.remove('bump');
+#void s.offsetWidth;s.classList.add('bump');return}
+#var c=e.target.closest&&e.target.closest('[data-copy]');if(!c)return;e.preventDefault();
+#var t=c.getAttribute('data-copy');function ok(){c.classList.add('copied');
+#setTimeout(function(){c.classList.remove('copied')},1600)}
+#if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(ok,old)}
+#else old();function old(){var a=d.createElement('textarea');a.value=t;
+#a.style.position='fixed';a.style.opacity='0';d.body.appendChild(a);a.select();
+#try{d.execCommand('copy');ok()}catch(x){prompt('',t)}a.remove()}});
+#addEventListener('pageshow',clear);
+#var on=d.querySelector('.side nav a.on');if(on&&innerWidth<=900){var n=on.parentNode;
+#n.scrollLeft+=on.getBoundingClientRect().left-n.getBoundingClientRect().left
+#-(n.clientWidth-on.offsetWidth)/2}})()</script>"""
+#THEME_BUTTON += FX_JS
+#
+## Icons in place of emoji. Pages are written with emoji all through them, and
+## an emoji looks different on every phone and every desktop; a line icon in
+## the panel's own colour looks the same everywhere. So rather than touch every
+## string, a finished page has each known emoji swapped for its icon on the way
+## out - only in the text of the page, never inside a tag, a script, a style or
+## a textarea, where markup would break something. In an <option> or the
+## <title>, where markup cannot go, the emoji is simply dropped.
+## The same pass writes Persian digits in the page's text as English ones.
+#ICON_PATHS = {
+#    "check": "<path d='M20 6 9 17l-5-5'/>",
+#    "x": "<path d='M18 6 6 18M6 6l12 12'/>",
+#    "check-circle": "<circle cx='12' cy='12' r='10'/><path d='m8.5 12 2.5 2.5 4.5-5'/>",
+#    "ban": "<circle cx='12' cy='12' r='10'/><path d='m4.9 4.9 14.2 14.2'/>",
+#    "database": "<ellipse cx='12' cy='5' rx='9' ry='3'/><path d='M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5'/>"
+#                "<path d='M3 12c0 1.7 4 3 9 3s9-1.3 9-3'/>",
+#    "globe": "<circle cx='12' cy='12' r='10'/><path d='M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 "
+#             "10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z'/>",
+#    "live": "<circle cx='12' cy='12' r='5' fill='currentColor' stroke='none'/>"
+#            "<circle cx='12' cy='12' r='9' opacity='.35'/>",
+#    "alert": "<path d='M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z'/>"
+#             "<path d='M12 9v4M12 17h.01'/>",
+#    "sun": "<circle cx='12' cy='12' r='4'/><path d='M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 "
+#           "1.4M2 12h2M20 12h2M6.3 17.7l-1.4 1.4M19.1 4.9l-1.4 1.4'/>",
+#    "moon": "<path d='M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z'/>",
+#    "stethoscope": "<path d='M5 2H4a2 2 0 0 0-2 2v5a6 6 0 0 0 12 0V4a2 2 0 0 0-2-2h-1'/>"
+#                   "<path d='M8 15v1a6 6 0 0 0 12 0v-4'/><circle cx='20' cy='10' r='2'/>",
+#    "phone": "<rect x='5' y='2' width='14' height='20' rx='3'/><path d='M11 18h2'/>",
+#    "shield": "<path d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/>",
+#    "shield-alert": "<path d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/><path d='M12 8v4M12 16h.01'/>",
+#    "tag": "<path d='M12.6 2.6A2 2 0 0 0 11.2 2H4a2 2 0 0 0-2 2v7.2a2 2 0 0 0 .6 1.4l8.7 8.7a2.4 2.4 "
+#           "0 0 0 3.4 0l6.6-6.6a2.4 2.4 0 0 0 0-3.4z'/><circle cx='7.5' cy='7.5' r='1.2' "
+#           "fill='currentColor'/>",
+#    "sparkles": "<path d='M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z'/>"
+#                "<path d='M19 3v4M17 5h4M5 17v4M3 19h4'/>",
+#    "wallet": "<path d='M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 "
+#              "4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1'/><path d='M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 "
+#              "1-1v-4'/>",
+#    "gift": "<rect x='3' y='8' width='18' height='4' rx='1'/><path d='M12 8v13M19 12v7a2 2 0 0 1-2 "
+#            "2H7a2 2 0 0 1-2-2v-7'/><path d='M7.5 8a2.5 2.5 0 0 1 0-5C10 3 12 8 12 8s2-5 4.5-5a2.5 "
+#            "2.5 0 0 1 0 5'/>",
+#    "image": "<rect x='3' y='3' width='18' height='18' rx='3'/><circle cx='9' cy='9' r='2'/>"
+#             "<path d='m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21'/>",
+#    "film": "<rect x='2' y='2' width='20' height='20' rx='3'/><path d='M7 2v20M17 2v20M2 12h20M2 "
+#            "7h5M2 17h5M17 17h5M17 7h5'/>",
+#    "megaphone": "<path d='m3 11 18-5v12L3 14v-3z'/><path d='M11.6 16.8a3 3 0 1 1-5.8-1.6'/>",
+#    "eye": "<path d='M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z'/><circle cx='12' cy='12' r='3'/>",
+#    "card": "<rect x='2' y='5' width='20' height='14' rx='3'/><path d='M2 10h20M6 15h4'/>",
+#    "link": "<path d='M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7'/><path d='M14 11a5 5 0 0 "
+#            "0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7'/>",
+#    "key": "<circle cx='7.5' cy='15.5' r='5.5'/><path d='m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3'/>",
+#    "mail": "<rect x='2' y='4' width='20' height='16' rx='3'/><path d='m22 7-10 6L2 7'/>",
+#    "pin": "<path d='M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0z'/><circle cx='12' cy='10' r='3'/>",
+#    "search": "<circle cx='11' cy='11' r='8'/><path d='m21 21-4.3-4.3'/>",
+#    "lock": "<rect x='3' y='11' width='18' height='11' rx='3'/><path d='M7 11V7a5 5 0 0 1 10 0v4'/>",
+#    "download": "<path d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3'/>",
+#    "help": "<circle cx='12' cy='12' r='10'/><path d='M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01'/>",
+#    "chart": "<path d='M3 3v18h18'/><path d='M18 17V9M13 17V5M8 17v-3'/>",
+#    "hourglass": "<path d='M5 22h14M5 2h14M17 22v-4.2a2 2 0 0 0-.6-1.4L12 12l-4.4 4.4a2 2 0 0 "
+#                 "0-.6 1.4V22M7 2v4.2a2 2 0 0 0 .6 1.4L12 12l4.4-4.4a2 2 0 0 0 .6-1.4V2'/>",
+#}
+#EMOJI_ICONS = {
+#    "✓": "check", "✗": "x", "✅": "check-circle", "⛔": "ban", "🚫": "ban",
+#    "🗄": "database", "🌍": "globe", "🌐": "globe", "🟢": "live", "⚠": "alert",
+#    "☀": "sun", "🌙": "moon", "🩺": "stethoscope", "📱": "phone", "🛡": "shield",
+#    "🔞": "shield-alert", "🏷": "tag", "🎉": "sparkles", "🆕": "sparkles", "💰": "wallet",
+#    "🎁": "gift", "🖼": "image", "🎬": "film", "📣": "megaphone", "📢": "megaphone",
+#    "👁": "eye", "💳": "card", "🔗": "link", "🔑": "key", "✉": "mail", "📍": "pin",
+#    "🔎": "search", "🔒": "lock", "📥": "download", "❔": "help", "📊": "chart",
+#    "⏳": "hourglass",
+#}
+#
+#
+#def svg_icon(name):
+#    return ("<svg class='ic ic-%s' viewBox='0 0 24 24' aria-hidden='true' fill='none' "
+#            "stroke='currentColor' stroke-width='2' stroke-linecap='round' "
+#            "stroke-linejoin='round'>%s</svg>" % (name, ICON_PATHS[name]))
+#
+#
+#_EMOJI_RE = re.compile("(%s)️?" % "|".join(
+#    re.escape(e) for e in sorted(EMOJI_ICONS, key=len, reverse=True)))
+#_RAW_RE = re.compile(r"(<script\b.*?</script>|<style\b.*?</style>|<textarea\b.*?</textarea>"
+#                     r"|<title\b.*?</title>|<option\b.*?</option>|<!--.*?-->|<[^>]*>)",
+#                     re.S | re.I)
+#EN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫٬", "01234567890123456789.,")
+#
+#
+#def polish_html(page):
+#    """Icons for emoji and English digits, in the page's own text only."""
+#    parts = _RAW_RE.split(page)
+#    for i, part in enumerate(parts):
+#        if not part:
+#            continue
+#        if i % 2 == 0:
+#            parts[i] = _EMOJI_RE.sub(lambda m: svg_icon(EMOJI_ICONS[m.group(1)]),
+#                                     part.translate(EN_DIGITS))
+#        elif part[:7].lower() in ("<option", "<title>") or part[:6].lower() == "<title":
+#            parts[i] = re.sub(r"\s{2,}", " ", _EMOJI_RE.sub("", part.translate(EN_DIGITS)))
+#    return "".join(parts)
 #
 ## Vazirmatn, served by this panel: every font host worth using is blocked or
 ## slow from Iran. swap: the page is readable in the system font at once, on a
@@ -16517,8 +17042,9 @@ exit 0
 #.bar i.hot{background:var(--bad)}
 #button,a.btn{display:block;width:100%;margin-top:18px;padding:13px;font:inherit;
 # font-weight:600;text-align:center;text-decoration:none;
-# background:var(--btn);color:var(--on-btn);border:0;border-radius:10px;cursor:pointer}
-#button:hover,a.btn:hover{background:var(--btn-hover)}
+# background:var(--btn-grad);color:var(--on-btn);border:0;border-radius:14px;cursor:pointer;
+# box-shadow:0 6px 18px -6px var(--glow),inset 0 1px 0 rgba(255,255,255,.18)}
+#button:hover,a.btn:hover{background:var(--btn-grad-h)}
 #button.ghost,a.btn.ghost{background:transparent;border:1px solid var(--line2);
 # color:var(--dim);font-weight:400}
 #button.ghost:hover,a.btn.ghost:hover{background:var(--row)}
@@ -16650,7 +17176,7 @@ exit 0
 #.theme .sun{display:var(--sun)}.theme .moon{display:var(--moon)}
 #.theme.lang{left:auto;right:14px;font-size:12px;font-weight:700;letter-spacing:.5px}
 #html[lang=en] .fa-only,html:not([lang=en]) .en-only{display:none}
-#"""
+#""" + FX_CSS
 #
 ## Where the installer writes the version it installed. Read per page rather
 ## than once, so it can never disagree with what is on disk.
@@ -17460,6 +17986,69 @@ exit 0
 #    if seconds < 86400:
 #        return "%d ساعت پیش" % (seconds // 3600)
 #    return "%d روز پیش" % (seconds // 86400)
+#
+#
+## The account page keeps itself current: every LIVE_SECONDS it fetches
+## itself again - the same real figures the panel sends, rendered the same way
+## - and swaps in the parts with a live- id, so usage, what is left and which
+## addresses are connected move without a reload, and nothing the customer is
+## typing elsewhere on the page is touched. A hidden tab does not ask; it asks
+## once when it is looked at again. The relays report every half minute, so
+## asking more often than this would only fetch the same numbers.
+#LIVE_SECONDS = 20
+#LIVE_JS = """<script>(function(){var ids=['live-rows','live-ips'],busy=false;
+#function pull(){if(busy||document.hidden)return;busy=true;
+#fetch('/',{credentials:'same-origin',cache:'no-store'}).then(function(r){
+#return r.ok&&!r.redirected?r.text():null}).then(function(t){busy=false;if(!t)return;
+#var doc=new DOMParser().parseFromString(t,'text/html');ids.forEach(function(id){
+#var a=document.getElementById(id),b=doc.getElementById(id);
+#if(a&&b&&a.innerHTML!==b.innerHTML){a.innerHTML=b.innerHTML;a.classList.remove('fx-flash');
+#void a.offsetWidth;a.classList.add('fx-flash')}})}).catch(function(){busy=false})}
+#setInterval(pull,%d000);
+#document.addEventListener('visibilitychange',function(){if(!document.hidden)pull()})})()</script>
+#""" % LIVE_SECONDS
+#
+## An address counts as connected now while its DNS reached a relay within
+## this long - a phone left alone still looks something up every few minutes.
+#IP_LIVE_SECONDS = 600
+#
+#
+#def connected_ips(info):
+#    """The account's addresses as [{ip, dns_seen_at}]: the panel's list with
+#    times when it sends one, the bare addresses from an older panel."""
+#    items = info.get("ip_list")
+#    if items is None:
+#        items = [{"ip": x} for x in (info.get("ips") or [info.get("ip")])]
+#    return [i for i in items if i.get("ip")]
+#
+#
+#def connected_ips_box(info, here):
+#    """Every address on the account, which of them is in use now, and which
+#    one this browser is on."""
+#    items = connected_ips(info)
+#    if not items:
+#        return ""
+#    live_count = 0
+#    rows = []
+#    for item in items:
+#        secs = seconds_since(item.get("dns_seen_at"))
+#        live = secs is not None and secs < IP_LIVE_SECONDS
+#        live_count += live
+#        if live:
+#            when = "وصل · " + ago(secs)
+#        elif secs is not None:
+#            when = "آخرین استفاده " + ago(secs)
+#        else:
+#            when = "هنوز استفاده‌ای دیده نشده"
+#        mine = "<span class='me'>این دستگاه</span>" if item["ip"] == here else ""
+#        rows.append("<div class='iprow%s'><span class='dot%s'></span><code>%s</code>%s"
+#                    "<small>%s</small></div>"
+#                    % (" live" if live else "", " on" if live else "",
+#                       html.escape(item["ip"]), mine, when))
+#    return ("<div class='ipbox'><div class='ipbox-h'><span>آی‌پی‌های متصل</span>"
+#            "<span class='count'>%d وصل · %d از %d</span></div>%s</div>"
+#            % (live_count, len(items), max(len(items), info.get("devices") or 1),
+#               "".join(rows)))
 #
 #
 ## How the report says where a name went, and why.
@@ -18376,7 +18965,7 @@ exit 0
 #        return self.client_address[0]
 #
 #    def send_html(self, body, code=200, headers=None):
-#        page = user_page(body)
+#        page = polish_html(user_page(body))
 #        if wants_english(getattr(self, "headers", None)):
 #            page = english_page(page)
 #        blob = page.encode("utf-8")
@@ -19138,13 +19727,10 @@ exit 0
 #        if info.get("reserved"):
 #            rows.append(("پلن رزرو", "%s <small>— بعد از تمام شدن پلن فعلی خودکار فعال "
 #                         "می‌شود</small>" % html.escape("، ".join(info["reserved"]))))
-#        rows += [("قالب", html.escape(info.get("plan") or "-")),
-#                ("آی‌پی ثبت‌شده", " ".join("<code>%s</code>" % html.escape(x)
-#                                           for x in (info.get("ips") or [info["ip"]])
-#                                           if x) or "<code>ثبت نشده</code>")]
-#        if (info.get("devices") or 1) > 1:
-#            rows.append(("دستگاه", "%d از %d" % (len(info.get("ips") or []),
-#                                                 info["devices"])))
+#        rows.append(("قالب", html.escape(info.get("plan") or "-")))
+#        # The addresses themselves get a list of their own below the rows.
+#        if not connected_ips(info):
+#            rows.append(("آی‌پی ثبت‌شده", "<code>ثبت نشده</code>"))
 #        rows += [
 #                ("مصرف", human_fa(used))]
 #        if quota:
@@ -19180,10 +19766,14 @@ exit 0
 #        body = ["<h1>%s</h1>" % html.escape(info.get("name") or "حساب شما"),
 #                "<div class='sub'>%s</div>" % html.escape(brand()),
 #                banner, account_notice(info)]
+#        # The parts that change while the page is open carry an id, and the
+#        # script at the foot fetches this same page again and swaps them in.
+#        body.append("<div id='live-rows'>")
 #        for k, v in rows:
 #            body.append("<div class='row'><span class='k'>%s</span>"
 #                        "<span class='v'>%s</span></div>" % (k, v))
-#        body.append(gauge)
+#        body.append(gauge + "</div>")
+#        body.append("<div id='live-ips'>%s</div>" % connected_ips_box(info, seen))
 #        body.append("<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>")
 #        body.append(dns_box(info))
 #        body.append(qlog_box(info))
@@ -19232,6 +19822,7 @@ exit 0
 #            "<p class='note'>اگر جای دیگری وارد حسابتان باشید، با تغییر رمز "
 #            "از آنجا خارج می‌شوید.</p></details>")
 #        body.append("<p class='alt'><a href='/logout'>خروج از حساب</a></p>")
+#        body.append(LIVE_JS)
 #        return self.send_html("".join(body))
 #
 #
@@ -23514,6 +24105,27 @@ exit 0
 #    return sorted(out, key=lambda x: x["down_bps"] + x["up_bps"], reverse=True)
 #
 #
+## The home page keeps itself current: every HOME_LIVE_SECONDS it fetches
+## itself again and swaps in the summary, the customers online and the
+## servers' health - the same queries, rendered the same way. A card with an
+## open drawer or the focus in it is left as it is until the admin is done
+## with it, and a hidden tab does not ask until it is looked at again.
+#HOME_LIVE_SECONDS = 20
+#HOME_LIVE_JS = """<script>(function(){var ids=['live-sum','online','live-servers'],busy=false;
+#function pull(){if(busy||document.hidden)return;busy=true;
+#fetch(location.pathname,{credentials:'same-origin',cache:'no-store'}).then(function(r){
+#return r.ok&&!r.redirected?r.text():null}).then(function(t){busy=false;if(!t)return;
+#var doc=new DOMParser().parseFromString(t,'text/html');ids.forEach(function(id){
+#var a=document.getElementById(id),b=doc.getElementById(id);
+#if(!a||!b||a.innerHTML===b.innerHTML||a.querySelector('details[open]')||
+#a.contains(document.activeElement))return;
+#a.innerHTML=b.innerHTML;a.classList.remove('fx-flash');void a.offsetWidth;
+#a.classList.add('fx-flash')})}).catch(function(){busy=false})}
+#setInterval(pull,%d000);
+#document.addEventListener('visibilitychange',function(){if(!document.hidden)pull()})})()</script>
+#""" % HOME_LIVE_SECONDS
+#
+#
 #def online_card(p, rows, show_seller=False, most=100):
 #    """The home page's customers online now."""
 #    out = ["<div class='card' id='online'><h2>🟢 آنلاین الان (%d)</h2>" % len(rows)]
@@ -24255,22 +24867,33 @@ exit 0
 ## somebody picks, the browser's own setting decides; the button in the corner
 ## overrides it, and the choice is kept in that browser.
 #DARK = """color-scheme:dark;
-# --bg:#0f1115;--card:#171a21;--line:#262b36;--line2:#30363d;--row:#1c2029;
-# --track:#0f1115;--fg:#e6e8eb;--head:#c9d1d9;--muted:#8b949e;--dim:#9aa4b2;
-# --faint:#6e7681;--accent:#7dd3a0;--accent2:#58a6ff;--btn:#238636;
-# --btn-hover:#2ea043;--on-btn:#ffffff;--danger:#6e2c2c;--warn:#e3b341;
-# --bad:#f85149;--good-bg:#12261a;--err-bg:#2b1416;--warn-bg:#2b2411;
+# --bg:#040706;--card:#0a0f0d;--line:#16211c;--line2:#223129;--row:#101814;
+# --track:#0c1310;--fg:#ecfbf3;--head:#ffffff;--muted:#7b9488;--dim:#a6bcb1;
+# --faint:#53665d;--accent:#2ff5a8;--accent2:#8b5cf6;--btn:#14cf8c;
+# --btn-hover:#2ee8a4;--on-btn:#03140c;--danger:#6e2c2c;--warn:#fbbf24;
+# --bad:#ff5a5f;--good-bg:#07241a;--err-bg:#2a1013;--warn-bg:#271f08;
 # --warn-line:#6e5a2c;--sun:inline;--moon:none;
-# --shadow:0 1px 2px rgba(0,0,0,.35);--pop:0 10px 30px rgba(0,0,0,.45)"""
+# --btn-grad:linear-gradient(180deg,#2bef9f,#0fb87d);
+# --btn-grad-h:linear-gradient(180deg,#5dfbbb,#14cf8c);
+# --glow:rgba(47,245,168,.42);--glow-bg:rgba(20,207,140,.16);
+# --violet-bg:rgba(139,92,246,.13);--grid:rgba(255,255,255,.028);
+# --sheen:rgba(255,255,255,.035);
+# --shadow:inset 0 1px 0 rgba(255,255,255,.04),0 24px 48px -28px rgba(0,0,0,.9);
+# --pop:0 24px 60px -12px rgba(0,0,0,.75)"""
 #LIGHT = """color-scheme:light;
-# --bg:#f6f8fa;--card:#ffffff;--line:#d0d7de;--line2:#afb8c1;--row:#eaeef2;
-# --track:#eaeef2;--fg:#1f2328;--head:#24292f;--muted:#59636e;--dim:#57606a;
-# --faint:#6e7781;--accent:#1a7f37;--accent2:#0969da;--btn:#1f883d;
-# --btn-hover:#1a7f37;--on-btn:#ffffff;--danger:#cf222e;--warn:#9a6700;
-# --bad:#cf222e;--good-bg:#dafbe1;--err-bg:#ffebe9;--warn-bg:#fff8c5;
+# --bg:#f3faf6;--card:#ffffff;--line:#d6eadf;--line2:#b6d8c5;--row:#e8f5ee;
+# --track:#e0efe7;--fg:#0d2219;--head:#06170f;--muted:#537062;--dim:#47604f;
+# --faint:#7c9487;--accent:#059669;--accent2:#7c3aed;--btn:#10b981;
+# --btn-hover:#059669;--on-btn:#ffffff;--danger:#cf222e;--warn:#b45309;
+# --bad:#dc2626;--good-bg:#d1fae5;--err-bg:#fee2e2;--warn-bg:#fef3c7;
 # --warn-line:#d4a72c;--sun:none;--moon:inline;
-# --shadow:0 1px 2px rgba(31,35,40,.04),0 4px 14px rgba(31,35,40,.05);
-# --pop:0 10px 30px rgba(31,35,40,.15)"""
+# --btn-grad:linear-gradient(180deg,#14c98b,#059669);
+# --btn-grad-h:linear-gradient(180deg,#27dc9c,#068a60);
+# --glow:rgba(16,185,129,.30);--glow-bg:rgba(16,185,129,.12);
+# --violet-bg:rgba(124,58,237,.07);--grid:rgba(6,95,70,.05);
+# --sheen:rgba(255,255,255,0);
+# --shadow:0 1px 2px rgba(10,60,40,.05),0 10px 28px -14px rgba(10,60,40,.18);
+# --pop:0 20px 50px -12px rgba(10,60,40,.25)"""
 #THEME_CSS = (":root{%s}\n"
 #             "@media (prefers-color-scheme: light){:root:not([data-theme=dark]){%s}}\n"
 #             ":root[data-theme=light]{%s}\n" % (DARK, LIGHT, LIGHT))
@@ -24291,6 +24914,556 @@ exit 0
 #    "(document.documentElement.lang=='en'?'fa':'en')+"
 #    "'; path=/; max-age=31536000; samesite=lax';location.reload()\">"
 #    "<span class='fa-only'>EN</span><span class='en-only'>فا</span></button>")
+#
+## Look and feel on top of the rules above: soft, rounded controls with a green
+## glow, and something visible every time a form is sent - the button spins, a
+## thin bar runs along the top, and the answer that comes back pops in (a tick
+## for done, a shake for refused). Nothing here changes what a page does; with
+## "reduce motion" on in the system, the movement is switched off.
+#FX_CSS = """
+#html{scroll-behavior:smooth}
+#body{background:radial-gradient(900px 520px at 85% -140px,var(--glow-bg),transparent 70%),
+# radial-gradient(760px 460px at 0% 110%,var(--glow-bg),transparent 70%),var(--bg);
+# background-attachment:fixed}
+#::selection{background:color-mix(in srgb,var(--accent) 35%,transparent)}
+#*{scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
+#::-webkit-scrollbar{width:10px;height:10px}
+#::-webkit-scrollbar-thumb{background:var(--line2);border-radius:99px;
+# border:3px solid transparent;background-clip:padding-box}
+#::-webkit-scrollbar-thumb:hover{background:var(--accent);background-clip:padding-box}
+#a{transition:color .2s}
+#button,a.btn,a.dl{position:relative;overflow:hidden;border-radius:12px;--spin:#fff;
+# -webkit-tap-highlight-color:transparent;
+# transition:transform .2s cubic-bezier(.2,.8,.2,1),box-shadow .25s,background .25s,
+# color .2s,border-color .2s}
+#button:hover,a.btn:hover,a.dl:hover{transform:translateY(-1px);
+# box-shadow:0 10px 24px -8px var(--glow),inset 0 1px 0 rgba(255,255,255,.18)}
+#button:active,a.btn:active,a.dl:active{transform:translateY(0) scale(.96);
+# transition-duration:.07s}
+#button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--accent);
+# outline-offset:2px}
+#button.ghost,button.del,button.danger,a.btn.ghost,.pick button,.gtools button{
+# box-shadow:none;--spin:var(--accent)}
+#button.ghost:hover,a.btn.ghost:hover{border-color:var(--accent);color:var(--accent);
+# background:color-mix(in srgb,var(--accent) 8%,transparent)}
+#button.danger:hover,button.del:hover{box-shadow:0 10px 24px -10px rgba(248,81,73,.55)}
+#button.theme{box-shadow:none;transition:transform .35s cubic-bezier(.2,.8,.2,1),background .2s,
+# border-color .2s}
+#button.theme:hover{transform:rotate(18deg) scale(1.06);border-color:var(--accent)}
+#button.theme.lang:hover{transform:scale(1.06)}
+#button[disabled]{opacity:.55;cursor:not-allowed;transform:none;box-shadow:none}
+#.rip{position:absolute;border-radius:50%;pointer-events:none;background:currentColor;
+# opacity:.3;transform:scale(0);animation:fx-rip .6s ease-out forwards}
+#button.busy{color:transparent!important;pointer-events:none}
+#button.busy::after{content:'';position:absolute;inset:0;margin:auto;width:16px;height:16px;
+# border-radius:50%;border:2px solid color-mix(in srgb,var(--spin) 30%,transparent);
+# border-top-color:var(--spin);animation:fx-spin .7s linear infinite}
+#html.fx-loading body::before{content:'';position:fixed;top:0;left:0;right:0;height:3px;
+# z-index:9999;background:linear-gradient(90deg,transparent,var(--accent),var(--accent2),
+# transparent) no-repeat;background-size:45% 100%;animation:fx-load 1.1s ease-in-out infinite;
+# box-shadow:0 0 12px var(--glow)}
+#input,select,textarea{border-radius:12px;transition:border-color .2s,box-shadow .2s,background .2s}
+#input:hover,select:hover,textarea:hover{
+# border-color:color-mix(in srgb,var(--accent) 45%,var(--line2))}
+#input:focus,select:focus,textarea:focus{outline:0;border-color:var(--accent);
+# box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 18%,transparent)}
+#input[type=checkbox],input[type=radio]{accent-color:var(--btn)}
+#.card{border-radius:18px;animation:fx-rise .5s cubic-bezier(.2,.8,.2,1) both}
+#.card+.card{animation-delay:.05s}.card+.card+.card{animation-delay:.1s}
+#.card+.card+.card+.card{animation-delay:.15s}
+#header{position:sticky;top:10px;z-index:40;border-radius:18px;
+# background:color-mix(in srgb,var(--card) 82%,transparent);
+# -webkit-backdrop-filter:blur(14px) saturate(140%);backdrop-filter:blur(14px) saturate(140%);
+# animation:fx-rise .4s cubic-bezier(.2,.8,.2,1) both}
+#nav a{border-radius:10px;transition:background .2s,color .2s,box-shadow .2s}
+#nav a.on{background:var(--btn-grad);color:#fff;box-shadow:0 6px 16px -6px var(--glow)}
+#.login .card,.shell>.card{box-shadow:var(--pop),
+# 0 0 0 1px color-mix(in srgb,var(--accent) 10%,transparent)}
+#.stat,.tile,.receipt,a.tk,.ping{transition:transform .25s cubic-bezier(.2,.8,.2,1),
+# border-color .25s,box-shadow .25s}
+#.stat:hover,.tile:hover,a.tk:hover{transform:translateY(-2px);
+# border-color:color-mix(in srgb,var(--accent) 45%,var(--line));
+# box-shadow:0 12px 26px -16px var(--glow)}
+#.stat,.tile{border-radius:14px}
+#.bar,.svc .track{border-radius:99px}
+#.bar i,.svc .track i{border-radius:99px;transform-origin:right;
+# animation:fx-grow .9s cubic-bezier(.2,.8,.2,1) both}
+#.bar i{background:linear-gradient(270deg,var(--btn),var(--accent))}
+#html[dir=ltr] .bar i,html[dir=ltr] .svc .track i{transform-origin:left}
+#tr:hover>td{background:color-mix(in srgb,var(--accent) 5%,transparent)}
+#label.plan,details.svc,details.pw{transition:border-color .2s,background .2s,box-shadow .2s}
+#label.plan:hover,details.svc:hover{border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
+#label.plan:has(input:checked){background:var(--good-bg);
+# box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 16%,transparent)}
+#.pill.ok{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}
+#.dot.on{animation:fx-pulse 2s ease-in-out infinite}
+#.msg{border-radius:14px;animation:fx-pop .5s cubic-bezier(.2,.9,.3,1.3) both}
+#.msg.good{border-color:color-mix(in srgb,var(--accent) 55%,transparent);
+# animation:fx-pop .5s cubic-bezier(.2,.9,.3,1.3) both,fx-glow 1.4s .35s ease-out}
+#.msg.err{animation:fx-pop .3s ease both,fx-shake .45s .25s ease}
+#.ic{display:inline-block;width:1.15em;height:1.15em;vertical-align:-.22em;flex:none;
+# margin-inline-end:.2em}
+#h2 .ic,h3 .ic{color:var(--accent);width:1.2em;height:1.2em}
+#.ic-live{color:var(--accent);filter:drop-shadow(0 0 4px var(--glow))}
+#.ic-alert,.ic-shield-alert{color:var(--warn)}.ic-ban,.ic-x{color:var(--bad)}
+#.ic-check,.ic-check-circle{color:var(--accent)}
+#.theme .ic{width:18px;height:18px;margin:0;vertical-align:middle}
+#.brand .mark{color:var(--accent);filter:drop-shadow(0 0 10px var(--glow))}
+#.brand .mark .ic{width:1em;height:1em;margin:0}
+#.icon{color:var(--accent)}.icon .ic{width:1em;height:1em;margin:0}
+#button .ic,a.btn .ic,a.dl .ic{margin-inline-end:.4em}
+#.msg.good::before,.msg.err::before{content:'';display:inline-block;flex:none;width:20px;height:20px;
+# border-radius:50%;margin-inline-end:9px;vertical-align:-5px;
+# animation:fx-check .5s .15s cubic-bezier(.2,.9,.3,1.5) both}
+#.msg.good::before{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center/12px no-repeat,var(--btn-grad)}
+#.msg.err::before{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.4' stroke-linecap='round'%3E%3Cpath d='M18 6 6 18M6 6l12 12'/%3E%3C/svg%3E") center/10px no-repeat,var(--bad)}
+#button,a.btn,a.dl{min-height:40px;padding-inline:20px;font-weight:600;letter-spacing:.1px;
+# display:inline-flex;align-items:center;justify-content:center;gap:2px;line-height:1.4}
+#td button,.pick button,.gtools button,.copy button,button.small,form.codebox button{min-height:32px;
+# padding-inline:14px;border-radius:10px}
+#button.theme{min-height:0;padding:0}
+#button.ghost,a.btn.ghost{background:color-mix(in srgb,var(--row) 75%,transparent);
+# border:1px solid var(--line2);color:var(--fg);font-weight:500}
+#button.ghost.go{border-color:color-mix(in srgb,var(--accent) 55%,transparent);color:var(--accent)}
+#button.ghost.go:hover{background:var(--btn-grad);border-color:transparent;color:#fff}
+#button.danger,button.del{background:color-mix(in srgb,var(--bad) 12%,transparent);
+# border:1px solid color-mix(in srgb,var(--bad) 40%,transparent);color:var(--bad);font-weight:500}
+#button.danger:hover,button.del:hover{background:var(--bad);border-color:var(--bad);color:#fff}
+#td input,td select,form.reserve input,.resetdays input{border-radius:10px;padding:6px 10px}
+#input,select,textarea{border-radius:12px}
+#select{cursor:pointer}
+#html body input[type=checkbox]{-webkit-appearance:none;appearance:none;width:38px;min-width:38px;
+# height:22px;padding:0;margin:0 0 0 2px;border:0;border-radius:99px;background:var(--line2);
+# position:relative;cursor:pointer;vertical-align:middle;flex:none;
+# box-shadow:inset 0 1px 3px rgba(0,0,0,.35);transition:background .25s,box-shadow .25s}
+#html body input[type=checkbox]::before{content:'';position:absolute;top:3px;right:3px;width:16px;
+# height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.4);
+# transition:transform .28s cubic-bezier(.3,1.4,.5,1)}
+#html body input[type=checkbox]:checked{background:var(--btn-grad);
+# box-shadow:0 0 12px -2px var(--glow),inset 0 1px 2px rgba(0,0,0,.2)}
+#html body input[type=checkbox]:checked::before{transform:translateX(-16px)}
+#html[dir=ltr] body input[type=checkbox]::before{right:auto;left:3px}
+#html[dir=ltr] body input[type=checkbox]:checked::before{transform:translateX(16px)}
+#html body input[type=checkbox]:hover{border:0}
+#html body input[type=checkbox]:focus{box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 22%,transparent)}
+#html body input[type=checkbox]:disabled{opacity:.45;cursor:not-allowed}
+#html body input[type=radio]{width:18px;height:18px;accent-color:var(--btn);cursor:pointer}
+#body{background:radial-gradient(900px 460px at 50% -160px,var(--glow-bg),transparent 70%),
+# radial-gradient(700px 480px at 100% 100%,var(--violet-bg),transparent 70%),
+# linear-gradient(var(--grid) 1px,transparent 1px) 0 0/44px 44px,
+# linear-gradient(90deg,var(--grid) 1px,transparent 1px) 0 0/44px 44px,var(--bg);
+# background-attachment:fixed}
+#.card{border-radius:20px;border-color:var(--line);box-shadow:var(--shadow);
+# background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
+#.card h2{font-size:15.5px;font-weight:800;letter-spacing:-.1px;display:flex;align-items:center;gap:8px}
+#.card h2 .ic{margin:0}
+#.stat,.tile{border-radius:16px;background:linear-gradient(180deg,var(--sheen),transparent),var(--bg);
+# position:relative;overflow:hidden}
+#.stat .n,.tile .v{font-weight:800;letter-spacing:-.4px;font-variant-numeric:tabular-nums}
+#.stat .n{font-size:25px}
+#.bar{height:9px;border-radius:3px;background:repeating-linear-gradient(270deg,var(--line) 0 9px,
+# transparent 9px 12px)}
+#.bar i{border-radius:2px;-webkit-mask:repeating-linear-gradient(270deg,#000 0 9px,transparent 9px 12px);
+# mask:repeating-linear-gradient(270deg,#000 0 9px,transparent 9px 12px);
+# box-shadow:0 0 12px var(--glow)}
+#html[dir=ltr] .bar{background:repeating-linear-gradient(90deg,var(--line) 0 9px,transparent 9px 12px)}
+#html[dir=ltr] .bar i{-webkit-mask:repeating-linear-gradient(90deg,#000 0 9px,transparent 9px 12px);
+# mask:repeating-linear-gradient(90deg,#000 0 9px,transparent 9px 12px)}
+#.brand .name{background:none;-webkit-text-fill-color:currentColor;color:var(--head);
+# letter-spacing:1px;text-shadow:0 0 28px var(--glow)}
+#.brand .mark{color:var(--accent)}
+#.chip{display:inline-flex;align-items:center;gap:6px;font:500 11.5px/1 ui-monospace,'Cascadia Code',
+# Consolas,monospace;padding:6px 11px;border-radius:99px;border:1px solid var(--line2);
+# color:var(--accent);background:color-mix(in srgb,var(--accent) 7%,transparent);direction:ltr}
+#.chip::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--accent);
+# box-shadow:0 0 8px var(--accent)}
+#code{font-family:ui-monospace,'Cascadia Code',Consolas,monospace}
+#button,a.btn,a.dl{--spin:var(--on-btn);border-radius:14px}
+#button:hover,a.btn:hover,a.dl:hover{box-shadow:0 10px 28px -8px var(--glow),
+# inset 0 1px 0 rgba(255,255,255,.25)}
+#button.ghost,a.btn.ghost{background:var(--row);border:1px solid var(--line2)}
+#button.ghost:hover,a.btn.ghost:hover{background:color-mix(in srgb,var(--accent) 10%,var(--row))}
+#button.ghost.go:hover{color:var(--on-btn)}
+#.msg.good::before{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2303140c' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center/12px no-repeat,var(--btn-grad)}
+#.msg{border-radius:16px;border-width:1px}
+#.msg.good{background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 12%,transparent),transparent),var(--good-bg)}
+#.app{display:grid;grid-template-columns:250px minmax(0,1fr);gap:22px;max-width:1560px;
+# margin:0 auto;padding:18px;align-items:start}
+#.app>.wrap{max-width:none;margin:0;padding:0;min-width:0}
+#.side{position:sticky;top:18px;height:calc(100vh - 36px);display:flex;flex-direction:column;
+# gap:8px;padding:16px 12px 12px;border:1px solid var(--line);border-radius:24px;
+# background:linear-gradient(180deg,var(--sheen),transparent 160px),
+# color-mix(in srgb,var(--card) 86%,transparent);
+# -webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);box-shadow:var(--shadow);
+# animation:fx-rise .45s cubic-bezier(.2,.8,.2,1) both}
+#.side .brand{margin:2px 0 12px;padding:0 6px 14px;border-bottom:1px solid var(--line);
+# display:flex;align-items:center;justify-content:center;gap:2px}
+#.side .brand .mark{font-size:24px;margin:0 6px 0 0;line-height:1}
+#.side .brand .name{font-size:22px;letter-spacing:.6px}
+#.side nav{display:flex;flex-direction:column;flex-wrap:nowrap;gap:2px;flex:1;overflow-y:auto;margin:0 -6px;
+# padding:0 6px;scrollbar-width:none}
+#.side nav::-webkit-scrollbar{display:none}
+#.side nav a{position:relative;display:flex;align-items:center;gap:11px;
+# padding:9px 12px;border-radius:12px;color:var(--dim);font-size:13.5px;white-space:nowrap;
+# transition:background .2s,color .2s,box-shadow .2s}
+#.side nav a .ic{width:18px;height:18px;margin:0;opacity:.75;
+# transition:opacity .2s,transform .2s}
+#.side nav a:hover{background:var(--row);color:var(--fg)}
+#.side nav a:hover .ic{opacity:1;transform:scale(1.08)}
+#.side nav a.on{background:color-mix(in srgb,var(--accent) 11%,transparent);color:var(--accent);
+# font-weight:700;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 22%,transparent)}
+#.side nav a.on .ic{opacity:1;filter:drop-shadow(0 0 6px var(--glow))}
+#.side nav a.on::before{content:'';position:absolute;inset-inline-start:-6px;top:9px;bottom:9px;
+# width:3px;border-radius:3px;background:var(--accent);box-shadow:0 0 10px var(--accent)}
+#html .side nav a.out{margin:auto 0 0;color:var(--muted)}
+#html .side nav a.out:hover{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad)}
+#.top-tools{display:flex;gap:8px;margin-inline-start:auto}
+#.top-tools button.theme{position:static;width:38px;height:38px;border-radius:12px;
+# background:var(--row)}
+#.topbar{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:8px 4px 18px}
+#.topbar h1{font-size:23px;font-weight:800;letter-spacing:-.3px;color:var(--head);margin:0}
+#.app footer{padding:30px 0 10px}
+#@media (max-width:900px){
+# .app{grid-template-columns:minmax(0,1fr);padding:10px;gap:14px}
+# .side{top:8px;z-index:50;height:auto;flex-direction:row;align-items:center;gap:6px;
+#  padding:6px;border-radius:18px}
+# .side .brand{display:none}
+# .side nav{flex-direction:row;overflow-x:auto;margin:0;padding:0}
+# .side nav a{padding:8px 11px}
+# .side nav a.on::before{display:none}
+# html .side nav a.out{margin:0}
+# .top-tools button.theme{width:34px;height:34px}
+# .topbar h1{font-size:19px}
+#}
+#/* Phones. Nothing may push the page sideways - a wide table scrolls inside
+#   its own card instead - and a tap must not leave a hover look stuck on. */
+#body{overflow-x:hidden}
+#.app,.app>.wrap,.side,.side nav,.card{min-width:0;max-width:100%}
+#.card{overflow-x:auto;-webkit-overflow-scrolling:touch}
+#@media (max-width:900px){
+# .side nav{-webkit-mask:linear-gradient(90deg,transparent,#000 22px,#000 calc(100% - 22px),transparent);
+#  mask:linear-gradient(90deg,transparent,#000 22px,#000 calc(100% - 22px),transparent);
+#  padding:0 14px;scroll-padding:0 40px}
+# .topbar{margin:4px 2px 14px}
+# .top-tools{gap:6px}
+# .card{padding:14px;border-radius:16px}
+# .card h2{font-size:14.5px}
+# .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+# .stat{padding:12px}
+# .stat .n{font-size:21px}
+# .msg{font-size:13px;padding:11px 12px;display:flex;align-items:center;gap:0}
+# table{font-size:12.5px}
+# td.acts{white-space:nowrap}
+#}
+#@media (max-width:340px){.grid{grid-template-columns:minmax(0,1fr)}}
+#@media (max-width:900px){td:first-child{white-space:nowrap}}
+#@media (hover:none){
+# button:hover,a.btn:hover,a.dl:hover,.stat:hover,.tile:hover,a.tk:hover{transform:none}
+# button.theme:hover,button.theme.lang:hover{transform:none;border-color:var(--line2)}
+# .top-tools button.theme:hover{background:var(--row)}
+# input:hover,select:hover,textarea:hover{border-color:var(--line2)}
+# .side nav a:hover .ic{transform:none}
+#}
+#.fx-flash{animation:fx-flash 1.2s ease-out}
+#@keyframes fx-flash{from{box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 45%,transparent),
+# 0 0 24px -4px var(--glow)}to{box-shadow:var(--shadow)}}
+#/* Number boxes with - and + beside them, the same height as everything
+#   else in a row; and the sign-in cards, with a slow light running round
+#   their edge. */
+#.step{display:inline-flex;align-items:stretch;height:36px;border:1px solid var(--line2);
+# border-radius:12px;background:var(--bg);overflow:hidden;vertical-align:middle;
+# transition:border-color .2s,box-shadow .2s}
+#.step:hover{border-color:color-mix(in srgb,var(--accent) 40%,var(--line2))}
+#.step:focus-within{border-color:var(--accent);
+# box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 16%,transparent)}
+#.step input,td .step input{width:52px;min-width:0;height:100%;border:0;border-radius:0;
+# background:transparent;text-align:center;padding:0 2px;font-weight:700;
+# font-variant-numeric:tabular-nums;box-shadow:none}
+#.step input:focus,.step input:hover{box-shadow:none;border:0}
+#.step input[name=days]{width:58px}
+#.step input[name=devices]{width:36px}
+#.step .st,td .step .st{width:30px;min-width:30px;min-height:0;height:auto;padding:0;margin:0;
+# border:0;border-radius:0;background:transparent;color:var(--muted);font-size:17px;
+# font-weight:600;line-height:1;box-shadow:none;transform:none}
+#.step .st:hover{background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent);
+# transform:none;box-shadow:none}
+#.step .st:active{background:color-mix(in srgb,var(--accent) 26%,transparent);transform:none}
+#.step .st[data-d='-1']{border-inline-end:1px solid var(--line)}
+#.step .st[data-d='1']{border-inline-start:1px solid var(--line)}
+#.step.bump input{animation:fx-bump .25s ease}
+#@keyframes fx-bump{50%{transform:scale(1.18);color:var(--accent)}}
+#table.users td{vertical-align:middle}
+#table.users select,td select{height:36px;padding:0 12px;border-radius:12px;min-width:96px}
+#table.users details>summary{height:36px;padding:0 14px;border-radius:12px}
+#table.users td.acts button,table.users td.acts details.more>summary{height:36px;min-height:36px}
+#table.users td.acts details.more>summary{width:40px;justify-content:center;padding:0}
+#table.users td.who code{font-size:13px}
+#button.copy-sub{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;width:auto;min-height:0;height:24px;
+# margin:4px 0 2px;padding:0 9px;border-radius:99px;font-size:11px;font-weight:500;
+# background:color-mix(in srgb,var(--accent2) 14%,transparent);
+# color:color-mix(in srgb,var(--accent2) 55%,var(--fg));
+# border:1px solid color-mix(in srgb,var(--accent2) 30%,transparent);box-shadow:none}
+#button.copy-sub .ic{width:12px;height:12px;margin:0}
+#button.copy-sub:hover{background:color-mix(in srgb,var(--accent2) 24%,transparent);
+# transform:none;box-shadow:0 4px 14px -6px var(--accent2)}
+#button.copy-sub.copied{background:var(--good-bg);color:var(--accent);
+# border-color:color-mix(in srgb,var(--accent) 45%,transparent)}
+#button.copy-sub.copied span{font-size:0}
+#button.copy-sub.copied span::after{content:'\\2713  کپی شد';font-size:11px}
+#.copy button.copied,[data-copy].copied{color:var(--accent)}
+#.login .card,.shell>.card:has(>form input[type=password]){position:relative;isolation:isolate;
+# overflow:hidden;background:transparent;border-color:transparent;
+# animation:fx-auth .7s cubic-bezier(.2,.8,.2,1) both}
+#.login .card::before,.shell>.card:has(>form input[type=password])::before{content:'';
+# position:absolute;inset:-60%;z-index:-2;background:conic-gradient(from 0deg,
+# transparent 0 62%,var(--accent) 78%,var(--accent2) 90%,transparent 100%);
+# animation:fx-spin 5s linear infinite}
+#.login .card::after,.shell>.card:has(>form input[type=password])::after{content:'';
+# position:absolute;inset:1.5px;z-index:-1;border-radius:inherit;
+# background:color-mix(in srgb,var(--card) 90%,transparent);
+# -webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px)}
+#.login{position:relative}
+#.login::before{content:'';position:fixed;inset:-10%;z-index:-1;pointer-events:none;
+# background:radial-gradient(34vmax 34vmax at 25% 30%,color-mix(in srgb,var(--accent) 22%,transparent),transparent 65%),
+# radial-gradient(30vmax 30vmax at 78% 65%,color-mix(in srgb,var(--accent2) 24%,transparent),transparent 65%);
+# filter:blur(40px);animation:fx-drift 18s ease-in-out infinite alternate}
+#.login .card input,.shell>.card:has(>form input[type=password]) input{height:46px}
+#.login .card button[type=submit],.shell>.card:has(>form input[type=password]) form>button{
+# height:48px;font-size:15px}
+#html.fx-loading .login .card,html.fx-loading .shell>.card:has(>form input[type=password]){
+# transform:scale(.985);filter:saturate(1.3);transition:transform .4s,filter .4s}
+#html.fx-loading .login .card::before,
+#html.fx-loading .shell>.card:has(>form input[type=password])::before{animation-duration:1.1s}
+#@keyframes fx-auth{from{opacity:0;transform:translateY(16px) scale(.97);filter:blur(6px)}
+# to{opacity:1;transform:none;filter:none}}
+#@keyframes fx-drift{to{transform:translate3d(3%,-3%,0) scale(1.08)}}
+#@keyframes fx-rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+#@keyframes fx-pop{from{opacity:0;transform:translateY(-8px) scale(.98)}to{opacity:1;transform:none}}
+#@keyframes fx-glow{from{box-shadow:0 0 0 0 var(--glow)}to{box-shadow:0 0 0 16px transparent}}
+#@keyframes fx-check{from{transform:scale(0) rotate(-60deg)}to{transform:none}}
+#@keyframes fx-shake{0%,100%{transform:none}20%{transform:translateX(-6px)}
+# 40%{transform:translateX(5px)}60%{transform:translateX(-3px)}80%{transform:translateX(2px)}}
+#@keyframes fx-rip{to{transform:scale(1);opacity:0}}
+#@keyframes fx-spin{to{transform:rotate(360deg)}}
+#@keyframes fx-load{from{background-position:-60% 0}to{background-position:160% 0}}
+#@keyframes fx-grow{from{transform:scaleX(0)}to{transform:none}}
+#@keyframes fx-pulse{50%{box-shadow:0 0 0 6px color-mix(in srgb,var(--accent) 12%,transparent)}}
+#@media (max-width:700px){header{top:6px}}
+#@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;
+# animation-iteration-count:1!important;transition-duration:.01ms!important;
+# scroll-behavior:auto!important}}
+#"""
+## The other half: a ripple where a button is pressed, and the busy state once
+## a form really goes (after any confirm() has said yes). The button is only
+## marked, never disabled - a disabled button's name and value would be left
+## out of what the form sends. Coming back with the browser's Back button, or a
+## form that answers with a download and never leaves the page, clears it.
+#FX_JS = """<script>(function(){var d=document,h=d.documentElement;
+#function clear(){h.classList.remove('fx-loading');
+#[].forEach.call(d.querySelectorAll('button.busy'),function(b){b.classList.remove('busy')})}
+#d.addEventListener('pointerdown',function(e){var b=e.target.closest&&
+#e.target.closest('button,a.btn,a.dl');if(!b||b.classList.contains('theme'))return;
+#var r=b.getBoundingClientRect(),s=Math.max(r.width,r.height)*2.2,i=d.createElement('span');
+#i.className='rip';i.style.width=i.style.height=s+'px';
+#i.style.left=(e.clientX-r.left-s/2)+'px';i.style.top=(e.clientY-r.top-s/2)+'px';
+#b.appendChild(i);setTimeout(function(){i.remove()},650)},{passive:true});
+#d.addEventListener('submit',function(e){if(e.defaultPrevented)return;var f=e.target;
+#if(f.target&&f.target!='_self')return;var b=e.submitter||f.querySelector('button:not([type=button])');
+#h.classList.add('fx-loading');if(b&&b.tagName=='BUTTON')b.classList.add('busy');
+#setTimeout(clear,8000)});
+#d.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('.step .st');
+#if(b){var s=b.parentNode,i=s.querySelector('input');if(!i)return;
+#var v=parseFloat((i.value||'0').replace(/[\u06f0-\u06f9]/g,function(c){return c.charCodeAt(0)-1776})
+#.replace(/[\u0660-\u0669]/g,function(c){return c.charCodeAt(0)-1632}))||0,
+#st=parseFloat(s.dataset.step)||1,lo=parseFloat(s.dataset.min),hi=parseFloat(s.dataset.max);
+#v=Math.round((v+st*(+b.dataset.d))*100)/100;if(!isNaN(lo))v=Math.max(lo,v);
+#if(!isNaN(hi))v=Math.min(hi,v);i.value=v;i.dispatchEvent(new Event('input',{bubbles:true}));
+#i.dispatchEvent(new Event('change',{bubbles:true}));s.classList.remove('bump');
+#void s.offsetWidth;s.classList.add('bump');return}
+#var c=e.target.closest&&e.target.closest('[data-copy]');if(!c)return;e.preventDefault();
+#var t=c.getAttribute('data-copy');function ok(){c.classList.add('copied');
+#setTimeout(function(){c.classList.remove('copied')},1600)}
+#if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(ok,old)}
+#else old();function old(){var a=d.createElement('textarea');a.value=t;
+#a.style.position='fixed';a.style.opacity='0';d.body.appendChild(a);a.select();
+#try{d.execCommand('copy');ok()}catch(x){prompt('',t)}a.remove()}});
+#addEventListener('pageshow',clear);
+#var on=d.querySelector('.side nav a.on');if(on&&innerWidth<=900){var n=on.parentNode;
+#n.scrollLeft+=on.getBoundingClientRect().left-n.getBoundingClientRect().left
+#-(n.clientWidth-on.offsetWidth)/2}})()</script>"""
+#THEME_BUTTON += FX_JS
+#
+## Icons in place of emoji. Pages are written with emoji all through them, and
+## an emoji looks different on every phone and every desktop; a line icon in
+## the panel's own colour looks the same everywhere. So rather than touch every
+## string, a finished page has each known emoji swapped for its icon on the way
+## out - only in the text of the page, never inside a tag, a script, a style or
+## a textarea, where markup would break something. In an <option> or the
+## <title>, where markup cannot go, the emoji is simply dropped.
+## The same pass writes Persian digits in the page's text as English ones.
+#ICON_PATHS = {
+#    "check": "<path d='M20 6 9 17l-5-5'/>",
+#    "x": "<path d='M18 6 6 18M6 6l12 12'/>",
+#    "check-circle": "<circle cx='12' cy='12' r='10'/><path d='m8.5 12 2.5 2.5 4.5-5'/>",
+#    "ban": "<circle cx='12' cy='12' r='10'/><path d='m4.9 4.9 14.2 14.2'/>",
+#    "database": "<ellipse cx='12' cy='5' rx='9' ry='3'/><path d='M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5'/>"
+#                "<path d='M3 12c0 1.7 4 3 9 3s9-1.3 9-3'/>",
+#    "globe": "<circle cx='12' cy='12' r='10'/><path d='M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 "
+#             "10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z'/>",
+#    "live": "<circle cx='12' cy='12' r='5' fill='currentColor' stroke='none'/>"
+#            "<circle cx='12' cy='12' r='9' opacity='.35'/>",
+#    "alert": "<path d='M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z'/>"
+#             "<path d='M12 9v4M12 17h.01'/>",
+#    "sun": "<circle cx='12' cy='12' r='4'/><path d='M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 "
+#           "1.4M2 12h2M20 12h2M6.3 17.7l-1.4 1.4M19.1 4.9l-1.4 1.4'/>",
+#    "moon": "<path d='M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z'/>",
+#    "stethoscope": "<path d='M5 2H4a2 2 0 0 0-2 2v5a6 6 0 0 0 12 0V4a2 2 0 0 0-2-2h-1'/>"
+#                   "<path d='M8 15v1a6 6 0 0 0 12 0v-4'/><circle cx='20' cy='10' r='2'/>",
+#    "phone": "<rect x='5' y='2' width='14' height='20' rx='3'/><path d='M11 18h2'/>",
+#    "shield": "<path d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/>",
+#    "shield-alert": "<path d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/><path d='M12 8v4M12 16h.01'/>",
+#    "tag": "<path d='M12.6 2.6A2 2 0 0 0 11.2 2H4a2 2 0 0 0-2 2v7.2a2 2 0 0 0 .6 1.4l8.7 8.7a2.4 2.4 "
+#           "0 0 0 3.4 0l6.6-6.6a2.4 2.4 0 0 0 0-3.4z'/><circle cx='7.5' cy='7.5' r='1.2' "
+#           "fill='currentColor'/>",
+#    "sparkles": "<path d='M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z'/>"
+#                "<path d='M19 3v4M17 5h4M5 17v4M3 19h4'/>",
+#    "wallet": "<path d='M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 "
+#              "4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1'/><path d='M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 "
+#              "1-1v-4'/>",
+#    "gift": "<rect x='3' y='8' width='18' height='4' rx='1'/><path d='M12 8v13M19 12v7a2 2 0 0 1-2 "
+#            "2H7a2 2 0 0 1-2-2v-7'/><path d='M7.5 8a2.5 2.5 0 0 1 0-5C10 3 12 8 12 8s2-5 4.5-5a2.5 "
+#            "2.5 0 0 1 0 5'/>",
+#    "image": "<rect x='3' y='3' width='18' height='18' rx='3'/><circle cx='9' cy='9' r='2'/>"
+#             "<path d='m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21'/>",
+#    "film": "<rect x='2' y='2' width='20' height='20' rx='3'/><path d='M7 2v20M17 2v20M2 12h20M2 "
+#            "7h5M2 17h5M17 17h5M17 7h5'/>",
+#    "megaphone": "<path d='m3 11 18-5v12L3 14v-3z'/><path d='M11.6 16.8a3 3 0 1 1-5.8-1.6'/>",
+#    "eye": "<path d='M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z'/><circle cx='12' cy='12' r='3'/>",
+#    "card": "<rect x='2' y='5' width='20' height='14' rx='3'/><path d='M2 10h20M6 15h4'/>",
+#    "link": "<path d='M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7'/><path d='M14 11a5 5 0 0 "
+#            "0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7'/>",
+#    "key": "<circle cx='7.5' cy='15.5' r='5.5'/><path d='m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3'/>",
+#    "mail": "<rect x='2' y='4' width='20' height='16' rx='3'/><path d='m22 7-10 6L2 7'/>",
+#    "pin": "<path d='M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0z'/><circle cx='12' cy='10' r='3'/>",
+#    "search": "<circle cx='11' cy='11' r='8'/><path d='m21 21-4.3-4.3'/>",
+#    "lock": "<rect x='3' y='11' width='18' height='11' rx='3'/><path d='M7 11V7a5 5 0 0 1 10 0v4'/>",
+#    "download": "<path d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3'/>",
+#    "help": "<circle cx='12' cy='12' r='10'/><path d='M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01'/>",
+#    "chart": "<path d='M3 3v18h18'/><path d='M18 17V9M13 17V5M8 17v-3'/>",
+#    "hourglass": "<path d='M5 22h14M5 2h14M17 22v-4.2a2 2 0 0 0-.6-1.4L12 12l-4.4 4.4a2 2 0 0 "
+#                 "0-.6 1.4V22M7 2v4.2a2 2 0 0 0 .6 1.4L12 12l4.4-4.4a2 2 0 0 0 .6-1.4V2'/>",
+#}
+#EMOJI_ICONS = {
+#    "✓": "check", "✗": "x", "✅": "check-circle", "⛔": "ban", "🚫": "ban",
+#    "🗄": "database", "🌍": "globe", "🌐": "globe", "🟢": "live", "⚠": "alert",
+#    "☀": "sun", "🌙": "moon", "🩺": "stethoscope", "📱": "phone", "🛡": "shield",
+#    "🔞": "shield-alert", "🏷": "tag", "🎉": "sparkles", "🆕": "sparkles", "💰": "wallet",
+#    "🎁": "gift", "🖼": "image", "🎬": "film", "📣": "megaphone", "📢": "megaphone",
+#    "👁": "eye", "💳": "card", "🔗": "link", "🔑": "key", "✉": "mail", "📍": "pin",
+#    "🔎": "search", "🔒": "lock", "📥": "download", "❔": "help", "📊": "chart",
+#    "⏳": "hourglass",
+#}
+#
+#
+#def svg_icon(name):
+#    return ("<svg class='ic ic-%s' viewBox='0 0 24 24' aria-hidden='true' fill='none' "
+#            "stroke='currentColor' stroke-width='2' stroke-linecap='round' "
+#            "stroke-linejoin='round'>%s</svg>" % (name, ICON_PATHS[name]))
+#
+#
+#_EMOJI_RE = re.compile("(%s)️?" % "|".join(
+#    re.escape(e) for e in sorted(EMOJI_ICONS, key=len, reverse=True)))
+#_RAW_RE = re.compile(r"(<script\b.*?</script>|<style\b.*?</style>|<textarea\b.*?</textarea>"
+#                     r"|<title\b.*?</title>|<option\b.*?</option>|<!--.*?-->|<[^>]*>)",
+#                     re.S | re.I)
+#EN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫٬", "01234567890123456789.,")
+#
+#
+#ICON_PATHS.update({
+#    "home": "<path d='M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z'/>",
+#    "users": "<path d='M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/><circle cx='9' cy='7' r='4'/>"
+#             "<path d='M22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8'/>",
+#    "receipt": "<path d='M4 2v20l2.5-1.5L9 22l3-1.5 3 1.5 2.5-1.5L20 22V2l-2.5 1.5L15 2l-3 1.5L9 2 "
+#               "6.5 3.5z'/><path d='M8 8h8M8 12h8M8 16h5'/>",
+#    "ticket": "<path d='M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'/>"
+#              "<path d='M8 9h8M8 13h5'/>",
+#    "layers": "<path d='m12 2 10 5-10 5L2 7z'/><path d='m2 17 10 5 10-5M2 12l10 5 10-5'/>",
+#    "file": "<path d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/>"
+#            "<path d='M14 2v6h6M8 13h8M8 17h6'/>",
+#    "bot": "<rect x='3' y='8' width='18' height='12' rx='3'/><path d='M12 8V4M8 4h8'/>"
+#           "<path d='M9 13v2M15 13v2'/>",
+#    "code": "<path d='m16 18 6-6-6-6M8 6l-6 6 6 6'/>",
+#    "server": "<rect x='2' y='3' width='20' height='8' rx='2'/><rect x='2' y='13' width='20' "
+#              "height='8' rx='2'/><path d='M6 7h.01M6 17h.01'/>",
+#    "settings": "<circle cx='12' cy='12' r='3'/><path d='M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 "
+#                "1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 "
+#                "0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 "
+#                "1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 "
+#                "1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 "
+#                "1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 "
+#                "2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 "
+#                "1.7 0 0 0-1.5 1z'/>",
+#    "list": "<path d='M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01'/>",
+#    "activity": "<path d='M22 12h-4l-3 9L9 3l-3 9H2'/>",
+#    "user-cog": "<circle cx='9' cy='7' r='4'/><path d='M3 21v-2a4 4 0 0 1 4-4h4'/>"
+#                "<circle cx='18' cy='17' r='3'/><path d='M18 12.5v1.5M18 20v1.5M22.5 17H21M15 17h-1.5'/>",
+#    "user": "<circle cx='12' cy='8' r='4'/><path d='M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1'/>",
+#    "logout": "<path d='M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9'/>",
+#    "dot": "<circle cx='12' cy='12' r='3' fill='currentColor'/>",
+#})
+## One icon for each section in the side menu.
+#NAV_ICONS = {"": "home", "users": "users", "receipts": "receipt", "tickets": "ticket",
+#             "plans": "layers", "pay": "card", "templates": "file", "domains": "globe",
+#             "bot": "bot", "api": "code", "nodes": "server", "wireguard": "shield",
+#             "settings": "settings", "logs": "list", "diagnose": "activity",
+#             "admins": "user-cog", "me": "user"}
+#
+#
+#ICON_PATHS["copy"] = ("<rect x='9' y='9' width='13' height='13' rx='2'/>"
+#                      "<path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/>")
+#
+#
+#def stepper(field, step=1, low=0, high=None):
+#    """A number box with − and + on either side, for the fields an admin
+#    nudges rather than types. The buttons only change the number in the box;
+#    nothing is sent until the form's own button is pressed. Typing still
+#    works as before."""
+#    return ("<span class='step' dir='ltr' data-step='%g' data-min='%g'%s>"
+#            "<button type='button' class='st' data-d='-1' tabindex='-1' aria-label='-'>−</button>"
+#            "%s<button type='button' class='st' data-d='1' tabindex='-1' aria-label='+'>+</button>"
+#            "</span>" % (step, low, " data-max='%g'" % high if high is not None else "", field))
+#
+#
+#def sub_link(user):
+#    """The customer's own link - their DNS-over-HTTPS address, which opened
+#    in a browser shows the addresses and a profile to install them. Empty
+#    until the account has a token and a relay has DoH on a name."""
+#    token = user["doh_token"] if "doh_token" in user.keys() else None
+#    host = setting("doh_host")
+#    return "https://%s/dns-query/%s" % (host, token) if token and host else ""
+#
+#
+#def sub_copy_button(user):
+#    link = sub_link(user)
+#    if not link:
+#        return ""
+#    safe = html.escape(link, quote=True)
+#    return ("<button type='button' class='copy-sub' data-copy='%s' title='%s'>%s"
+#            "<span>لینک ساب</span></button>" % (safe, safe, svg_icon("copy")))
+#
+#
+#def polish_html(page):
+#    """Icons for emoji and English digits, in the page's own text only."""
+#    parts = _RAW_RE.split(page)
+#    for i, part in enumerate(parts):
+#        if not part:
+#            continue
+#        if i % 2 == 0:
+#            parts[i] = _EMOJI_RE.sub(lambda m: svg_icon(EMOJI_ICONS[m.group(1)]),
+#                                     part.translate(EN_DIGITS))
+#        elif part[:7].lower() in ("<option", "<title>") or part[:6].lower() == "<title":
+#            parts[i] = re.sub(r"\s{2,}", " ", _EMOJI_RE.sub("", part.translate(EN_DIGITS)))
+#    return "".join(parts)
 #
 #CSS = THEME_CSS + """
 #*{box-sizing:border-box}
@@ -24335,9 +25508,9 @@ exit 0
 # border:1px solid var(--line2);border-radius:8px;padding:8px 10px}
 #input:focus,select:focus,textarea:focus{outline:0;border-color:var(--accent2);
 # box-shadow:0 0 0 3px color-mix(in srgb,var(--accent2) 22%,transparent)}
-#button{background:var(--btn);border-color:var(--btn);color:var(--on-btn);cursor:pointer;font-weight:600;
-# transition:background .12s,border-color .12s}
-#button:hover{background:var(--btn-hover)}
+#button{background:var(--btn-grad);border-color:transparent;color:var(--on-btn);cursor:pointer;font-weight:600;
+# box-shadow:0 4px 14px -4px var(--glow),inset 0 1px 0 rgba(255,255,255,.18)}
+#button:hover{background:var(--btn-grad-h)}
 #button.danger{background:var(--err-bg);border-color:color-mix(in srgb,var(--bad) 55%,transparent);
 # color:var(--bad)}
 #button.danger:hover{background:var(--bad);border-color:var(--bad);color:var(--on-btn)}
@@ -24439,9 +25612,10 @@ exit 0
 #table.users input[name=days]{width:66px}
 #table.users select{max-width:120px}
 #table.users td.num{white-space:nowrap;direction:ltr;text-align:right}
-#a.dl{display:inline-block;background:var(--btn);color:var(--on-btn);font-weight:600;
-# padding:9px 16px;border-radius:7px;text-decoration:none}
-#a.dl:hover{background:var(--btn-hover)}
+#a.dl{display:inline-block;background:var(--btn-grad);color:var(--on-btn);font-weight:600;
+# padding:9px 18px;border-radius:12px;text-decoration:none;
+# box-shadow:0 4px 14px -4px var(--glow),inset 0 1px 0 rgba(255,255,255,.18)}
+#a.dl:hover{background:var(--btn-grad-h)}
 #.svc{display:inline-block;margin:0 0 8px 14px}
 #.svc label{display:inline;color:var(--fg);font-size:13px}
 #details.svc{display:block;margin:0 0 6px;border:1px solid var(--line);border-radius:9px;
@@ -24537,7 +25711,7 @@ exit 0
 # .grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
 # .stat .n{font-size:18px}
 #}
-#"""
+#""" + FX_CSS
 #
 ## Where the installer writes the version it installed. Read per page rather
 ## than once, so it can never disagree with what is on disk.
@@ -26300,15 +27474,17 @@ exit 0
 #    quota = plan.get("quota_bytes")
 #    unlimited = plan and not quota
 #    kbps = plan.get("speed_kbps") or 0
-#    return (
+#    return ((
 #        "<td><input form='%s' name='name' value='%s' size='12' required"
 #        " maxlength='60' placeholder='مثلاً گیمینگ ماهانه'></td>"
 #        "<td><select form='%s' name='template_id'>%s</select></td>"
-#        "<td><input form='%s' name='days' value='%s' size='3' required"
-#        " inputmode='numeric' placeholder='۳۰'></td>"
-#        "<td><input form='%s' name='quota_gb' value='%s' size='4'"
-#        " inputmode='decimal' placeholder='گیگ'>"
-#        "<label style='display:inline;margin-right:6px'>"
+#        "<td>"
+#        + stepper("<input form='%s' name='days' value='%s' size='3' required"
+#                  " inputmode='numeric' placeholder='۳۰'>", 1)
+#        + "</td><td>"
+#        + stepper("<input form='%s' name='quota_gb' value='%s' size='4'"
+#                  " inputmode='decimal' placeholder='گیگ'>", 5)
+#        + "<label style='display:inline;margin-right:6px'>"
 #        "<input form='%s' type='checkbox' name='unlimited' value='1'%s>"
 #        " نامحدود</label></td>"
 #        "<td><input form='%s' name='price' value='%s' size='7'"
@@ -26316,12 +27492,15 @@ exit 0
 #        "<label style='display:block;margin-top:4px' title='رایگان، با یک کلیک، هر "
 #        "تلگرام و هر حساب یک بار'><input form='%s' type='checkbox' name='trial' value='1'%s>"
 #        " 🎁 تست رایگان</label></td>"
-#        "<td><input form='%s' name='speed_mb' value='%s' size='3'"
-#        " inputmode='decimal' title='مگابیت بر ثانیه؛ خالی یا ۰ یعنی بی‌حد'></td>"
-#        "<td><input form='%s' name='devices' value='%s' size='2' inputmode='numeric'"
-#        " title='چند آی‌پی هم‌زمان، ۱ تا ۵'></td>"
+#        "<td>"
+#        + stepper("<input form='%s' name='speed_mb' value='%s' size='3'"
+#                  " inputmode='decimal' title='مگابیت بر ثانیه؛ خالی یا ۰ یعنی بی‌حد'>", 1)
+#        + "</td><td>"
+#        + stepper("<input form='%s' name='devices' value='%s' size='2' inputmode='numeric'"
+#                  " title='چند آی‌پی هم‌زمان، ۱ تا ۵'>", 1, 1, 5)
+#        + "</td>"
 #        "<td><input form='%s' name='note' value='%s' size='14' maxlength='120'"
-#        " placeholder='اختیاری'></td>%s"
+#        " placeholder='اختیاری'></td>%s")
 #        % (form, html.escape(plan.get("name") or "", quote=True),
 #           form, sel,
 #           form, plan.get("days") or "",
@@ -27420,7 +28599,8 @@ exit 0
 #        if not page_allowed(path) or (path == "me" and is_owner()):
 #            continue
 #        cls = " class='on'" if active == path else ""
-#        nav += "<a href='/%s/%s'%s>%s</a>" % (cfg["ADMIN_PATH"], path, cls, label)
+#        nav += "<a href='/%s/%s'%s>%s<span>%s</span></a>" % (
+#            cfg["ADMIN_PATH"], path, cls, svg_icon(NAV_ICONS.get(path, "dot")), label)
 #    banner = ""
 #    if msg:
 #        banner = "<div class='msg %s'>%s</div>" % (msg_kind, html.escape(msg))
@@ -27432,16 +28612,21 @@ exit 0
 #                  % (html.escape(viewing["username"]), cfg["ADMIN_PATH"])) + banner
 #    if one_server():
 #        body, banner = one_server_words(body), one_server_words(banner)
+#    # The sections down the side rather than across the top: there are up
+#    # to seventeen of them, and in a row they wrapped onto two lines on any
+#    # screen narrower than a wide monitor. On a phone the side becomes a bar
+#    # along the top again, scrolled sideways.
 #    return ("""<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
 #<meta name="viewport" content="width=device-width,initial-scale=1">
 #<link rel="icon" href="data:,">
-#<title>%s</title>%s<style>%s</style></head><body>%s<div class="wrap">%s
-#<header><h1>%s</h1><nav>%s<a class='out' href='/%s/logout'>خروج</a></nav></header>
-#%s%s%s</div></body></html>""" % (html.escape(title), THEME_HEAD,
-#                                 font_face("/" + cfg["ADMIN_PATH"]) + CSS,
-#                                 THEME_BUTTON, brand_html(),
-#                                 html.escape(title), nav, cfg["ADMIN_PATH"],
-#                                 banner, body, footer_html()))
+#<title>%s</title>%s<style>%s</style></head><body class="has-side"><div class="app">
+#<aside class="side">%s<nav>%s<a class='out' href='/%s/logout'>%s<span>خروج</span></a></nav></aside>
+#<main class="wrap"><div class="topbar"><h1>%s</h1><div class="top-tools">%s</div></div>
+#%s%s%s</main></div></body></html>""" % (html.escape(title), THEME_HEAD,
+#                                        font_face("/" + cfg["ADMIN_PATH"]) + CSS,
+#                                        brand_html(), nav, cfg["ADMIN_PATH"],
+#                                        svg_icon("logout"), html.escape(title),
+#                                        THEME_BUTTON, banner, body, footer_html()))
 #
 #
 #def login_page(cfg, error=None):
@@ -27814,6 +28999,8 @@ exit 0
 #
 #    # -- plumbing ---------------------------------------------------------
 #    def send(self, body, code=200, headers=None):
+#        if isinstance(body, str) and "html" in (headers or {}).get("Content-Type", "text/html"):
+#            body = polish_html(body)
 #        if isinstance(body, str) and wants_english(getattr(self, "headers", None)):
 #            body = english_page(body)
 #        blob = body.encode("utf-8") if isinstance(body, str) else body
@@ -28487,6 +29674,9 @@ exit 0
 #        return admins_card(p)
 #
 #    def home(self):
+#        return self.home_cards() + HOME_LIVE_JS
+#
+#    def home_cards(self):
 #        extra, args = mine()
 #        u = STORE.one("SELECT count(*) c, COALESCE(sum(used_bytes),0) b FROM users u"
 #                      " WHERE 1 = 1" + extra, args)
@@ -28494,7 +29684,7 @@ exit 0
 #        ips = STORE.one("SELECT count(*) c FROM ips i JOIN users u ON u.id = i.user_id"
 #                        " WHERE i.wg = 0" + extra, args)
 #        online = online_rows(extra, args) if may("users") else None
-#        out = ["<div class='card'><h2>خلاصه</h2><div class='grid'>"]
+#        out = ["<div class='card' id='live-sum'><h2>خلاصه</h2><div class='grid'>"]
 #        stats = [(u["c"], "کاربر"), (act["c"], "فعال")]
 #        if online is not None:
 #            stats.append((len(online), "آنلاین"))
@@ -28541,7 +29731,7 @@ exit 0
 #                                   " FROM metrics GROUP BY host) l"
 #                                   " ON l.host = m.host AND l.at = m.at ORDER BY m.host")
 #                if r["host"] in hosts]
-#        out.append("<div class='card'><h2>سرورها</h2>")
+#        out.append("<div class='card' id='live-servers'><h2>سرورها</h2>")
 #        if not rows:
 #            out.append("<p class='muted'>هنوز آماری نرسیده.</p>")
 #        else:
@@ -28763,18 +29953,21 @@ exit 0
 #                    % (p, html.escape(json.dumps(
 #                        "برای «%s» رمز تازه ساخته شود؟ از همهٔ دستگاه‌ها بیرون "
 #                        "می‌آید." % who, ensure_ascii=False), quote=True), r["id"]))
-#            out.append(
-#                "<tr id='r%d'><td class='who' title='%s'>%s<code>%s</code><small>%s</small>"
+#            out.append((
+#                "<tr id='r%d'><td class='who' title='%s'>%s<code>%s</code>%s<small>%s</small>"
 #                "<small class='seen'>%s</small><small class='seen'>%s</small></td>"
 #                "<td><code>%s</code>%s</td><td class='num'>%s</td><td class='num'>%s</td>"
 #                "<td><form id='u%d' method='post' action='/%s/user-save'></form>"
 #                "<input form='u%d' type='hidden' name='id' value='%d'>"
-#                "<input form='u%d' name='quota_gb' value='%s' size='3'"
-#                " title='گیگابایت، ۰=نامحدود'></td>"
-#                "<td><input form='u%d' name='speed_mb' value='%s' size='3'"
-#                " title='مگابیت بر ثانیه، ۰=بی‌حد'></td>"
-#                "<td><input form='u%d' name='days' size='5' placeholder='%s'"
-#                " title='از امروز چند روز دیگر'></td>"
+#                + stepper("<input form='u%d' name='quota_gb' value='%s' size='3'"
+#                          " inputmode='decimal' title='گیگابایت، ۰=نامحدود'>", 5)
+#                + "</td><td>"
+#                + stepper("<input form='u%d' name='speed_mb' value='%s' size='3'"
+#                          " inputmode='decimal' title='مگابیت بر ثانیه، ۰=بی‌حد'>", 1)
+#                + "</td><td>"
+#                + stepper("<input form='u%d' name='days' size='5' placeholder='%s'"
+#                          " inputmode='numeric' title='از امروز چند روز دیگر'>", 1)
+#                + "</td>"
 #                "<td><form method='post' action='/%s/user-template'>"
 #                "<input type='hidden' name='id' value='%d'>"
 #                "<select name='template_id' onchange='this.form.submit()'>%s</select>"
@@ -28795,14 +29988,14 @@ exit 0
 #                " onsubmit='return confirm(%s)'>"
 #                "<input type='hidden' name='id' value='%d'>"
 #                "<button class='del' title='حذف همیشگی این کاربر'>حذف کاربر</button></form>"
-#                "</div></details></td></tr>"
+#                "</div></details></td></tr>")
 #                # What a customer signs in with. Accounts opened before this
 #                # was a username have a phone number instead, and the ones
 #                # that came through the bot have neither - so the column shows
 #                # whichever this account actually has.
 #                % (r["id"], html.escape(who, quote=True),
 #                   "<span class='dot on' title='آنلاین'></span>" if is_online(r) else "",
-#                   html.escape(who),
+#                   html.escape(who), sub_copy_button(r),
 #                   html.escape(r["first_name"] or ""),
 #                   *[html.escape(x) for x in joined_and_seen(r).split(" · ", 1)
 #                     + ([""] if " · " not in joined_and_seen(r) else [])],
