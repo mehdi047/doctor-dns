@@ -16770,6 +16770,45 @@ exit 0
 #.iprow small{margin-inline-start:auto;color:var(--muted);font-size:11.5px}
 #.iprow.live small{color:var(--accent)}
 ##live-rows,#live-ips{border-radius:14px}
+#/* The account page's summary - a ring of what is left beside four numbers -
+#   and the ping box, one row per service with its time and a bar. */
+#.hero{display:flex;align-items:center;gap:16px;margin:6px 0 14px;padding:14px;
+# border:1px solid var(--line);border-radius:18px;
+# background:linear-gradient(135deg,color-mix(in srgb,var(--accent) 8%,transparent),
+# color-mix(in srgb,var(--accent2) 8%,transparent)),color-mix(in srgb,var(--bg) 45%,transparent)}
+#.ring{--c:var(--accent);flex:none;width:112px;height:112px;border-radius:50%;display:grid;
+# place-items:center;background:conic-gradient(var(--c) calc(var(--p)*1%),var(--track) 0);
+# box-shadow:0 0 28px -8px var(--glow);animation:ring-in 1s cubic-bezier(.2,.8,.2,1) both}
+#.ring.mid{--c:var(--warn)}.ring.low{--c:var(--bad)}
+#.ring>div{width:88px;height:88px;border-radius:50%;background:var(--card);display:flex;
+# flex-direction:column;align-items:center;justify-content:center;line-height:1.2}
+#.ring b{font-size:22px;font-weight:800;color:var(--head);font-variant-numeric:tabular-nums}
+#.ring small{font-size:11px;color:var(--muted)}
+#@keyframes ring-in{from{transform:rotate(-90deg) scale(.85);opacity:0}}
+#.hero-tiles{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:8px;min-width:0}
+#.ht{padding:8px 10px;border-radius:12px;background:color-mix(in srgb,var(--bg) 55%,transparent);
+# border:1px solid var(--line);min-width:0}
+#.ht small{display:block;font-size:11px;color:var(--muted)}
+#.ht b{display:block;font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;
+# text-overflow:ellipsis}
+#@media (max-width:420px){.hero{flex-direction:column}.hero-tiles{width:100%}}
+#.pingbox .ipbox-h button{width:auto;margin:0;min-height:30px;padding:0 12px;font-size:12px}
+#.pgs{display:flex;flex-direction:column;gap:2px}
+#.pg{display:grid;grid-template-columns:minmax(90px,1fr) auto;grid-template-rows:auto auto;
+# column-gap:10px;padding:8px 0;border-top:1px solid var(--row);font-size:13px}
+#.pg:first-child{border-top:0}
+#.pg-v{font-weight:700;font-variant-numeric:tabular-nums;direction:ltr;color:var(--muted)}
+#.pg-bar{grid-column:1/3;height:4px;margin-top:6px;border-radius:99px;background:var(--track);
+# overflow:hidden}
+#.pg-bar b{display:block;height:100%;width:0;border-radius:99px;background:var(--muted);
+# transition:width .6s cubic-bezier(.2,.8,.2,1)}
+#.pg.ok .pg-v{color:var(--accent)}.pg.ok .pg-bar b{background:var(--accent)}
+#.pg.fine .pg-v{color:color-mix(in srgb,var(--accent) 55%,var(--warn))}
+#.pg.fine .pg-bar b{background:color-mix(in srgb,var(--accent) 55%,var(--warn))}
+#.pg.slow .pg-v{color:var(--warn)}.pg.slow .pg-bar b{background:var(--warn)}
+#.pg.bad .pg-v{color:var(--bad)}.pg.bad .pg-bar b{background:var(--bad);opacity:.5}
+#.pg.run .pg-v{animation:pg-blink 1s ease-in-out infinite}
+#@keyframes pg-blink{50%{opacity:.3}}
 #.fx-flash{animation:fx-flash 1.2s ease-out}
 #@keyframes fx-flash{from{box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 45%,transparent),
 # 0 0 24px -4px var(--glow)}to{box-shadow:0 0 0 0 transparent}}
@@ -18115,6 +18154,82 @@ exit 0
 #setInterval(pull,%d000);
 #document.addEventListener('visibilitychange',function(){if(!document.hidden)pull()})})()</script>
 #""" % LIVE_SECONDS
+#
+#def summary_tiles(info):
+#    """The top of the account page: what is left of the allowance as a ring,
+#    and beside it the four numbers a customer looks for first."""
+#    used, quota = info.get("used") or 0, info.get("quota") or 0
+#    if quota:
+#        left = max(0, quota - used)
+#        pct = int(round(100.0 * left / quota))
+#        cls = " low" if pct <= 10 else " mid" if pct <= 25 else ""
+#        ring = ("<div class='ring%s' style='--p:%d'><div><b>%d%%</b><small>باقی‌مانده</small>"
+#                "</div></div>" % (cls, pct, pct))
+#        left_txt = human_fa(left)
+#    else:
+#        ring = ("<div class='ring' style='--p:100'><div><b>∞</b><small>نامحدود</small>"
+#                "</div></div>")
+#        left_txt = "نامحدود"
+#    kbps = info.get("speed_kbps") or 0
+#    tiles = (("حجم باقی‌مانده", left_txt), ("مصرف شده", human_fa(used)),
+#             ("زمان باقی‌مانده", time_left_fa(info.get("expires_at")))
+#             if time_left_fa(info.get("expires_at")) else ("مدت", "بدون پایان"),
+#             ("سرعت", ("%g مگابیت" % (kbps / 1000.0)) if kbps else "بدون محدودیت"))
+#    return ("<div class='hero'>%s<div class='hero-tiles'>%s</div></div>"
+#            % (ring, "".join("<div class='ht'><small>%s</small><b>%s</b></div>" % t
+#                             for t in tiles)))
+#
+#
+## What the ping box measures, from the customer's own browser: this server,
+## and the services people use it for. A browser cannot send a real ping, so
+## each is the time of a small request once the connection is open - the
+## same path their traffic takes, through this service where it routes it.
+#PING_TARGETS = (
+#    ("سرور سرویس", "/ping"),
+#    ("گوگل", "https://www.google.com/generate_204"),
+#    ("یوتیوب", "https://www.youtube.com/generate_204"),
+#    ("اینستاگرام", "https://www.instagram.com/favicon.ico"),
+#    ("تلگرام", "https://telegram.org/favicon.ico"),
+#    ("دیسکورد", "https://discord.com/favicon.ico"),
+#    ("پلی‌استیشن", "https://www.playstation.com/favicon.ico"),
+#    ("ایکس‌باکس", "https://www.xbox.com/favicon.ico"),
+#    ("استیم", "https://store.steampowered.com/favicon.ico"),
+#    ("اپیک گیمز", "https://www.epicgames.com/favicon.ico"),
+#    ("رایت (ولورانت)", "https://www.riotgames.com/favicon.ico"),
+#    ("کلادفلر", "https://www.cloudflare.com/favicon.ico"),
+#)
+#PING_JS = """<script>(function(){var box=document.getElementById('pings');if(!box)return;
+#function one(u){var c=window.AbortController?new AbortController():null,
+#t=setTimeout(function(){if(c)c.abort()},5000),s=performance.now(),own=u.charAt(0)=='/',
+#o={cache:'no-store',referrerPolicy:'no-referrer'};if(c)o.signal=c.signal;if(!own)o.mode='no-cors';
+#return fetch(u+(u.indexOf('?')<0?'?':'&')+'_='+Math.random().toString(36).slice(2),o)
+#.then(function(){clearTimeout(t);return performance.now()-s},function(){clearTimeout(t);return null})}
+#function show(el,ms){var v=el.querySelector('.pg-v'),b=el.querySelector('.pg-bar b');
+#if(ms==null){el.className='pg bad';v.textContent='در دسترس نیست';b.style.width='100%';return}
+#ms=Math.round(ms);el.className='pg '+(ms<80?'ok':ms<160?'fine':ms<300?'slow':'bad');
+#v.textContent=ms+' ms';b.style.width=Math.max(8,Math.min(100,100-ms/5))+'%'}
+#function test(el){el.className='pg run';el.querySelector('.pg-v').textContent='…';
+#el.querySelector('.pg-bar b').style.width='0';var u=el.getAttribute('data-u');
+#return one(u).then(function(w){if(w==null)return null;return one(u).then(function(a){
+#return one(u).then(function(b){return a==null?b:b==null?a:Math.min(a,b)})})})
+#.then(function(ms){show(el,ms)})}
+#var busy=false;function run(){if(busy)return;busy=true;var els=[].slice.call(box.querySelectorAll('.pg')),
+#i=0,left=3;function nx(){var el=els[i++];if(!el){if(--left==0)busy=false;return}test(el).then(nx)}
+#nx();nx();nx()}var go=document.getElementById('pings-go');if(go)go.onclick=run;run()})()</script>"""
+#
+#
+#def ping_box():
+#    rows = "".join(
+#        "<div class='pg' data-u='%s'><span class='pg-n'>%s</span><span class='pg-v'>…</span>"
+#        "<i class='pg-bar'><b></b></i></div>" % (html.escape(u, quote=True), html.escape(n))
+#        for n, u in PING_TARGETS)
+#    return ("<div class='ipbox pingbox'><div class='ipbox-h'><span>پینگ</span>"
+#            "<button type='button' class='small ghost' id='pings-go'>دوباره</button></div>"
+#            "<div class='pgs' id='pings'>%s</div>"
+#            "<p class='note'>از همین مرورگر و همین اینترنت اندازه گرفته می‌شود، با همان "
+#            "مسیری که ترافیک شما می‌رود. «در دسترس نیست» یعنی در ۵ ثانیه جوابی نیامد."
+#            "</p></div>%s" % (rows, PING_JS))
+#
 #
 ## An address counts as connected now while its DNS reached a relay within
 ## this long - a phone left alone still looks something up every few minutes.
@@ -19839,21 +19954,11 @@ exit 0
 #        # The addresses themselves get a list of their own below the rows.
 #        if not connected_ips(info):
 #            rows.append(("آی‌پی ثبت‌شده", "<code>ثبت نشده</code>"))
-#        rows += [
-#                ("مصرف", human_fa(used))]
-#        if quota:
-#            rows.append(("سهمیه", human_fa(quota)))
-#            rows.append(("باقی‌مانده", human_fa(max(0, quota - used))))
-#        else:
-#            rows.append(("سهمیه", "نامحدود"))
-#        kbps = info.get("speed_kbps") or 0
-#        rows.append(("سرعت", ("%g مگابیت بر ثانیه" % (kbps / 1000.0)) if kbps
-#                     else "بدون محدودیت"))
+#        # What is used and left, the speed and the days left are in the
+#        # summary above the rows; the rows keep the rest.
+#        rows.append(("سهمیه", human_fa(quota) if quota else "نامحدود"))
 #        if info.get("expires"):
 #            rows.append(("پایان دوره", info["expires"]))
-#            left = time_left_fa(info.get("expires_at"))
-#            if left:
-#                rows.append(("زمان باقی‌مانده", left))
 #        elif info.get("renews"):
 #            rows.append(("تمدید", info["renews"]))
 #        rows.append(("کیف پول", "%s تومان" % format(info.get("wallet") or 0, ",")))
@@ -19876,12 +19981,13 @@ exit 0
 #                banner, account_notice(info)]
 #        # The parts that change while the page is open carry an id, and the
 #        # script at the foot fetches this same page again and swaps them in.
-#        body.append("<div id='live-rows'>")
+#        body.append("<div id='live-rows'>" + summary_tiles(info))
 #        for k, v in rows:
 #            body.append("<div class='row'><span class='k'>%s</span>"
 #                        "<span class='v'>%s</span></div>" % (k, v))
 #        body.append(gauge + "</div>")
 #        body.append("<div id='live-ips'>%s</div>" % connected_ips_box(info, seen))
+#        body.append(ping_box())
 #        body.append("<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>")
 #        body.append(dns_box(info))
 #        body.append(qlog_box(info))
