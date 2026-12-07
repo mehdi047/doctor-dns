@@ -29,6 +29,8 @@ Set-Location $root
 $sshDir = Join-Path $HOME ".ssh"
 New-Item -ItemType Directory -Force $sshDir | Out-Null
 $keyCopy = Join-Path $sshDir "doctor-dns-$Name.pem"
+# A copy from an earlier run is read-only; make it writable to replace it.
+if (Test-Path $keyCopy) { icacls $keyCopy /grant:r "$($env:USERNAME):(F)" | Out-Null }
 Copy-Item -LiteralPath $Key -Destination $keyCopy -Force
 icacls $keyCopy /inheritance:r /grant:r "$($env:USERNAME):(R)" | Out-Null
 $keyUnix = $keyCopy -replace '\\', '/'
@@ -49,7 +51,10 @@ echo "server ready: `$(git --version)"
 "@ -replace "`r", ""
 
 Write-Host "== preparing $target"
-$script | & ssh -i $keyCopy -o StrictHostKeyChecking=accept-new $target "tr -d '\r' | bash -s"
+# Windows PowerShell would start the stream with a byte-order mark, which
+# bash reads as part of the first command.
+$OutputEncoding = New-Object System.Text.UTF8Encoding $false
+$script | & ssh -i $keyCopy -o StrictHostKeyChecking=accept-new $target "tr -d '\r' | sed '1s/^\xEF\xBB\xBF//' | bash -s"
 if ($LASTEXITCODE -ne 0) { throw "could not prepare the server" }
 
 # This repo: a remote for the server, and its key among the ones git offers.
