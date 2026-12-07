@@ -16843,6 +16843,77 @@ exit 0
 #@keyframes fx-auth{from{opacity:0;transform:translateY(16px) scale(.97);filter:blur(6px)}
 # to{opacity:1;transform:none;filter:none}}
 #@keyframes fx-drift{to{transform:translate3d(3%,-3%,0) scale(1.08)}}
+#/* The page's own dropdowns, settings drawn as rows, choices as segmented
+#   buttons and chips, and code and configs in a box of their own. */
+#.csel{position:relative;display:inline-flex;vertical-align:middle;max-width:100%;min-width:110px}
+#.csel>select{position:absolute;inset:0;width:100%;height:100%;opacity:0;pointer-events:none}
+#html button.csel-btn{display:inline-flex;align-items:center;justify-content:space-between;gap:12px;
+# width:100%;min-height:38px;height:auto;margin:0;padding:0 12px;background:var(--bg);
+# color:var(--fg);border:1px solid var(--line2);border-radius:12px;font-weight:500;font-size:13px;
+# box-shadow:none;text-align:start;line-height:1.3;transform:none}
+#html button.csel-btn:hover{background:var(--bg);border-color:color-mix(in srgb,var(--accent) 45%,var(--line2));
+# box-shadow:none;transform:none}
+#html button.csel-btn.open,html button.csel-btn:focus-visible{border-color:var(--accent);outline:0;
+# box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 16%,transparent)}
+#html button.csel-btn:disabled{opacity:.5;cursor:not-allowed}
+#.csel-t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#.csel-ch{flex:none;width:7px;height:7px;border-right:2px solid var(--muted);
+# border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(45deg);transition:transform .2s}
+#.csel-btn.open .csel-ch{transform:translateY(2px) rotate(-135deg);border-color:var(--accent)}
+#td .csel-btn{min-height:36px}
+#.csel-list{position:fixed;z-index:1000;max-height:320px;max-width:min(380px,92vw);overflow:auto;
+# padding:6px;font-size:13px;background:color-mix(in srgb,var(--card) 94%,transparent);
+# -webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border:1px solid var(--line2);
+# border-radius:14px;box-shadow:var(--pop),0 0 0 1px color-mix(in srgb,var(--accent) 6%,transparent);
+# animation:csel-in .16s cubic-bezier(.2,.8,.2,1);scrollbar-width:thin}
+#.csel-o{position:relative;padding:9px 12px;padding-inline-end:34px;border-radius:10px;cursor:pointer;
+# color:var(--fg);white-space:nowrap;outline:0;transition:background .12s,color .12s}
+#.csel-o:hover,.csel-o:focus{background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent)}
+#.csel-o.on{color:var(--accent);font-weight:700}
+#.csel-o.on::after{content:'';position:absolute;inset-inline-end:13px;top:50%;width:9px;height:5px;
+# border-left:2px solid currentColor;border-bottom:2px solid currentColor;
+# transform:translateY(-70%) rotate(-45deg)}
+#.csel-o.off{opacity:.4;cursor:not-allowed}
+#.csel-g{padding:9px 12px 4px;font-size:11px;font-weight:700;color:var(--muted)}
+#@keyframes csel-in{from{opacity:0;transform:translateY(-4px) scale(.98)}}
+#form.settings{display:flex;flex-direction:column;gap:14px}
+#.set-group{border:1px solid var(--line);border-radius:16px;padding:4px 16px;
+# background:color-mix(in srgb,var(--bg) 55%,transparent)}
+#.set-group h3{font-size:12px;font-weight:700;color:var(--muted);margin:12px 0 4px}
+#.set-row{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:0;
+# padding:12px 0;border-top:1px solid var(--row);color:var(--fg);font-size:13.5px;cursor:pointer}
+#.set-group h3+.set-row{border-top:0}
+#.set-row>span{display:flex;flex-direction:column;gap:2px}
+#.set-row small{color:var(--muted);font-size:11.5px;font-weight:400}
+#.set-row input:not([type=checkbox]):not([type=radio]){width:150px;text-align:center}
+#.set-list{display:flex;flex-wrap:wrap;gap:8px;padding:6px 0 14px}
+#label.tick{display:inline-flex;align-items:center;gap:10px;margin:0;padding:8px 12px;
+# border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--fg);
+# font-size:12.5px;cursor:pointer;transition:border-color .2s,background .2s}
+#label.tick:has(input:checked){border-color:color-mix(in srgb,var(--accent) 45%,transparent);
+# background:color-mix(in srgb,var(--accent) 8%,var(--card))}
+#.seg{display:inline-flex;flex-wrap:wrap;gap:3px;padding:3px;margin:6px 0;border:1px solid var(--line2);
+# border-radius:12px;background:var(--bg)}
+#.seg label{position:relative;display:inline-flex;align-items:center;margin:0;padding:7px 14px;border-radius:9px;
+# color:var(--dim);font-size:12.5px;cursor:pointer;transition:background .2s,color .2s,box-shadow .2s}
+#html body .seg input{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}
+#.seg label:has(input:checked){background:var(--btn-grad);color:var(--on-btn);font-weight:700;
+# box-shadow:0 4px 12px -4px var(--glow)}
+#.seg label:has(input:focus-visible){outline:2px solid var(--accent);outline-offset:2px}
+#.set-save{display:flex;justify-content:flex-end}
+#details.help{margin-top:14px}
+#details.help>summary{cursor:pointer;color:var(--accent);font-size:13px;font-weight:600}
+#textarea.conf{width:100%;font:12.5px/1.65 ui-monospace,'Cascadia Code',Consolas,monospace;
+# color:var(--dim);background:var(--bg);border-radius:14px;padding:12px 14px;resize:vertical}
+#.conf-acts{margin-top:10px;gap:8px}
+#.card pre{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:12px 14px;
+# font:12px/1.65 ui-monospace,'Cascadia Code',Consolas,monospace;color:var(--dim);overflow:auto;
+# direction:ltr;text-align:left}
+#@media (max-width:640px){
+# .set-row{flex-wrap:wrap}
+# .set-row input:not([type=checkbox]):not([type=radio]){width:100%}
+# .set-group{padding:4px 12px}
+#}
 #@keyframes fx-rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
 #@keyframes fx-pop{from{opacity:0;transform:translateY(-8px) scale(.98)}to{opacity:1;transform:none}}
 #@keyframes fx-glow{from{box-shadow:0 0 0 0 var(--glow)}to{box-shadow:0 0 0 16px transparent}}
@@ -16893,6 +16964,43 @@ exit 0
 #else old();function old(){var a=d.createElement('textarea');a.value=t;
 #a.style.position='fixed';a.style.opacity='0';d.body.appendChild(a);a.select();
 #try{d.execCommand('copy');ok()}catch(x){prompt('',t)}a.remove()}});
+#var cur=null;function cclose(){if(cur){cur.l.remove();cur.b.classList.remove('open');cur=null}}
+#function copen(sel,b){if(cur&&cur.b===b){cclose();return}cclose();var l=d.createElement('div'),items=[];
+#l.className='csel-list';l.setAttribute('role','listbox');
+#function add(o){var it=d.createElement('div');it.className='csel-o'+(o.selected?' on':'')+(o.disabled?' off':'');
+#it.textContent=o.text;it.tabIndex=-1;it.setAttribute('role','option');it.addEventListener('click',function(){
+#if(o.disabled)return;var ch=sel.selectedIndex!==o.index;sel.selectedIndex=o.index;cclose();b.focus();
+#if(ch)sel.dispatchEvent(new Event('change',{bubbles:true}))});l.appendChild(it);items.push(it)}
+#[].forEach.call(sel.children,function(n){if(n.tagName=='OPTGROUP'){var g=d.createElement('div');
+#g.className='csel-g';g.textContent=n.label;l.appendChild(g);[].forEach.call(n.children,add)}else add(n)});
+#d.body.appendChild(l);var r=b.getBoundingClientRect(),vw=d.documentElement.clientWidth;
+#l.style.minWidth=r.width+'px';var hh=Math.min(l.scrollHeight,320),below=innerHeight-r.bottom;
+#l.style.top=((below<hh+12&&r.top>below)?Math.max(6,r.top-hh-6):r.bottom+6)+'px';
+#if(h.dir=='rtl')l.style.right=Math.max(6,vw-r.right)+'px';else l.style.left=Math.max(6,r.left)+'px';
+#b.classList.add('open');cur={l:l,b:b};var on=l.querySelector('.csel-o.on')||items[0];
+#if(on){on.scrollIntoView({block:'nearest'});on.focus({preventScroll:true})}
+#l.addEventListener('keydown',function(e){var i=items.indexOf(d.activeElement);
+#if(e.key=='ArrowDown'){e.preventDefault();(items[i+1]||items[0]).focus()}
+#else if(e.key=='ArrowUp'){e.preventDefault();(items[i-1]||items[items.length-1]).focus()}
+#else if(e.key=='Enter'||e.key==' '){e.preventDefault();if(i>=0)items[i].click()}
+#else if(e.key=='Escape'||e.key=='Tab'){e.preventDefault();cclose();b.focus()}})}
+#function csel(sel){if(sel.dataset.csel||sel.multiple||sel.size>1)return;sel.dataset.csel='1';
+#var w=d.createElement('span'),b=d.createElement('button'),t=d.createElement('span'),c=d.createElement('i');
+#w.className='csel';b.type='button';b.className='csel-btn';b.setAttribute('aria-haspopup','listbox');
+#t.className='csel-t';c.className='csel-ch';b.appendChild(t);b.appendChild(c);
+#if(sel.style.width)w.style.width=sel.style.width;sel.parentNode.insertBefore(w,sel);w.appendChild(b);
+#w.appendChild(sel);sel.tabIndex=-1;function sync(){var o=sel.options[sel.selectedIndex];
+#t.textContent=o?o.text:'';b.disabled=sel.disabled}sync();sel.addEventListener('change',sync);
+#b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();copen(sel,b)});
+#b.addEventListener('keydown',function(e){if(e.key=='ArrowDown'||e.key=='ArrowUp'){e.preventDefault();
+#copen(sel,b)}})}
+#function cselAll(n){[].forEach.call((n||d).querySelectorAll('select'),csel)}
+#if(d.readyState=='loading')d.addEventListener('DOMContentLoaded',function(){cselAll()});else cselAll();
+#new MutationObserver(function(ms){ms.forEach(function(m){[].forEach.call(m.addedNodes,function(n){
+#if(n.nodeType!=1)return;if(n.tagName=='SELECT')csel(n);else if(n.querySelector)cselAll(n)})})})
+#.observe(h,{childList:true,subtree:true});
+#d.addEventListener('click',function(e){if(cur&&!cur.l.contains(e.target))cclose()});
+#addEventListener('resize',cclose);addEventListener('scroll',function(e){if(cur&&!cur.l.contains(e.target))cclose()},true);
 #addEventListener('pageshow',clear);
 #var on=d.querySelector('.side nav a.on');if(on&&innerWidth<=900){var n=on.parentNode;
 #n.scrollLeft+=on.getBoundingClientRect().left-n.getBoundingClientRect().left
@@ -25237,6 +25345,77 @@ exit 0
 #@keyframes fx-auth{from{opacity:0;transform:translateY(16px) scale(.97);filter:blur(6px)}
 # to{opacity:1;transform:none;filter:none}}
 #@keyframes fx-drift{to{transform:translate3d(3%,-3%,0) scale(1.08)}}
+#/* The page's own dropdowns, settings drawn as rows, choices as segmented
+#   buttons and chips, and code and configs in a box of their own. */
+#.csel{position:relative;display:inline-flex;vertical-align:middle;max-width:100%;min-width:110px}
+#.csel>select{position:absolute;inset:0;width:100%;height:100%;opacity:0;pointer-events:none}
+#html button.csel-btn{display:inline-flex;align-items:center;justify-content:space-between;gap:12px;
+# width:100%;min-height:38px;height:auto;margin:0;padding:0 12px;background:var(--bg);
+# color:var(--fg);border:1px solid var(--line2);border-radius:12px;font-weight:500;font-size:13px;
+# box-shadow:none;text-align:start;line-height:1.3;transform:none}
+#html button.csel-btn:hover{background:var(--bg);border-color:color-mix(in srgb,var(--accent) 45%,var(--line2));
+# box-shadow:none;transform:none}
+#html button.csel-btn.open,html button.csel-btn:focus-visible{border-color:var(--accent);outline:0;
+# box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 16%,transparent)}
+#html button.csel-btn:disabled{opacity:.5;cursor:not-allowed}
+#.csel-t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#.csel-ch{flex:none;width:7px;height:7px;border-right:2px solid var(--muted);
+# border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(45deg);transition:transform .2s}
+#.csel-btn.open .csel-ch{transform:translateY(2px) rotate(-135deg);border-color:var(--accent)}
+#td .csel-btn{min-height:36px}
+#.csel-list{position:fixed;z-index:1000;max-height:320px;max-width:min(380px,92vw);overflow:auto;
+# padding:6px;font-size:13px;background:color-mix(in srgb,var(--card) 94%,transparent);
+# -webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border:1px solid var(--line2);
+# border-radius:14px;box-shadow:var(--pop),0 0 0 1px color-mix(in srgb,var(--accent) 6%,transparent);
+# animation:csel-in .16s cubic-bezier(.2,.8,.2,1);scrollbar-width:thin}
+#.csel-o{position:relative;padding:9px 12px;padding-inline-end:34px;border-radius:10px;cursor:pointer;
+# color:var(--fg);white-space:nowrap;outline:0;transition:background .12s,color .12s}
+#.csel-o:hover,.csel-o:focus{background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent)}
+#.csel-o.on{color:var(--accent);font-weight:700}
+#.csel-o.on::after{content:'';position:absolute;inset-inline-end:13px;top:50%;width:9px;height:5px;
+# border-left:2px solid currentColor;border-bottom:2px solid currentColor;
+# transform:translateY(-70%) rotate(-45deg)}
+#.csel-o.off{opacity:.4;cursor:not-allowed}
+#.csel-g{padding:9px 12px 4px;font-size:11px;font-weight:700;color:var(--muted)}
+#@keyframes csel-in{from{opacity:0;transform:translateY(-4px) scale(.98)}}
+#form.settings{display:flex;flex-direction:column;gap:14px}
+#.set-group{border:1px solid var(--line);border-radius:16px;padding:4px 16px;
+# background:color-mix(in srgb,var(--bg) 55%,transparent)}
+#.set-group h3{font-size:12px;font-weight:700;color:var(--muted);margin:12px 0 4px}
+#.set-row{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:0;
+# padding:12px 0;border-top:1px solid var(--row);color:var(--fg);font-size:13.5px;cursor:pointer}
+#.set-group h3+.set-row{border-top:0}
+#.set-row>span{display:flex;flex-direction:column;gap:2px}
+#.set-row small{color:var(--muted);font-size:11.5px;font-weight:400}
+#.set-row input:not([type=checkbox]):not([type=radio]){width:150px;text-align:center}
+#.set-list{display:flex;flex-wrap:wrap;gap:8px;padding:6px 0 14px}
+#label.tick{display:inline-flex;align-items:center;gap:10px;margin:0;padding:8px 12px;
+# border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--fg);
+# font-size:12.5px;cursor:pointer;transition:border-color .2s,background .2s}
+#label.tick:has(input:checked){border-color:color-mix(in srgb,var(--accent) 45%,transparent);
+# background:color-mix(in srgb,var(--accent) 8%,var(--card))}
+#.seg{display:inline-flex;flex-wrap:wrap;gap:3px;padding:3px;margin:6px 0;border:1px solid var(--line2);
+# border-radius:12px;background:var(--bg)}
+#.seg label{position:relative;display:inline-flex;align-items:center;margin:0;padding:7px 14px;border-radius:9px;
+# color:var(--dim);font-size:12.5px;cursor:pointer;transition:background .2s,color .2s,box-shadow .2s}
+#html body .seg input{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}
+#.seg label:has(input:checked){background:var(--btn-grad);color:var(--on-btn);font-weight:700;
+# box-shadow:0 4px 12px -4px var(--glow)}
+#.seg label:has(input:focus-visible){outline:2px solid var(--accent);outline-offset:2px}
+#.set-save{display:flex;justify-content:flex-end}
+#details.help{margin-top:14px}
+#details.help>summary{cursor:pointer;color:var(--accent);font-size:13px;font-weight:600}
+#textarea.conf{width:100%;font:12.5px/1.65 ui-monospace,'Cascadia Code',Consolas,monospace;
+# color:var(--dim);background:var(--bg);border-radius:14px;padding:12px 14px;resize:vertical}
+#.conf-acts{margin-top:10px;gap:8px}
+#.card pre{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:12px 14px;
+# font:12px/1.65 ui-monospace,'Cascadia Code',Consolas,monospace;color:var(--dim);overflow:auto;
+# direction:ltr;text-align:left}
+#@media (max-width:640px){
+# .set-row{flex-wrap:wrap}
+# .set-row input:not([type=checkbox]):not([type=radio]){width:100%}
+# .set-group{padding:4px 12px}
+#}
 #@keyframes fx-rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
 #@keyframes fx-pop{from{opacity:0;transform:translateY(-8px) scale(.98)}to{opacity:1;transform:none}}
 #@keyframes fx-glow{from{box-shadow:0 0 0 0 var(--glow)}to{box-shadow:0 0 0 16px transparent}}
@@ -25287,6 +25466,43 @@ exit 0
 #else old();function old(){var a=d.createElement('textarea');a.value=t;
 #a.style.position='fixed';a.style.opacity='0';d.body.appendChild(a);a.select();
 #try{d.execCommand('copy');ok()}catch(x){prompt('',t)}a.remove()}});
+#var cur=null;function cclose(){if(cur){cur.l.remove();cur.b.classList.remove('open');cur=null}}
+#function copen(sel,b){if(cur&&cur.b===b){cclose();return}cclose();var l=d.createElement('div'),items=[];
+#l.className='csel-list';l.setAttribute('role','listbox');
+#function add(o){var it=d.createElement('div');it.className='csel-o'+(o.selected?' on':'')+(o.disabled?' off':'');
+#it.textContent=o.text;it.tabIndex=-1;it.setAttribute('role','option');it.addEventListener('click',function(){
+#if(o.disabled)return;var ch=sel.selectedIndex!==o.index;sel.selectedIndex=o.index;cclose();b.focus();
+#if(ch)sel.dispatchEvent(new Event('change',{bubbles:true}))});l.appendChild(it);items.push(it)}
+#[].forEach.call(sel.children,function(n){if(n.tagName=='OPTGROUP'){var g=d.createElement('div');
+#g.className='csel-g';g.textContent=n.label;l.appendChild(g);[].forEach.call(n.children,add)}else add(n)});
+#d.body.appendChild(l);var r=b.getBoundingClientRect(),vw=d.documentElement.clientWidth;
+#l.style.minWidth=r.width+'px';var hh=Math.min(l.scrollHeight,320),below=innerHeight-r.bottom;
+#l.style.top=((below<hh+12&&r.top>below)?Math.max(6,r.top-hh-6):r.bottom+6)+'px';
+#if(h.dir=='rtl')l.style.right=Math.max(6,vw-r.right)+'px';else l.style.left=Math.max(6,r.left)+'px';
+#b.classList.add('open');cur={l:l,b:b};var on=l.querySelector('.csel-o.on')||items[0];
+#if(on){on.scrollIntoView({block:'nearest'});on.focus({preventScroll:true})}
+#l.addEventListener('keydown',function(e){var i=items.indexOf(d.activeElement);
+#if(e.key=='ArrowDown'){e.preventDefault();(items[i+1]||items[0]).focus()}
+#else if(e.key=='ArrowUp'){e.preventDefault();(items[i-1]||items[items.length-1]).focus()}
+#else if(e.key=='Enter'||e.key==' '){e.preventDefault();if(i>=0)items[i].click()}
+#else if(e.key=='Escape'||e.key=='Tab'){e.preventDefault();cclose();b.focus()}})}
+#function csel(sel){if(sel.dataset.csel||sel.multiple||sel.size>1)return;sel.dataset.csel='1';
+#var w=d.createElement('span'),b=d.createElement('button'),t=d.createElement('span'),c=d.createElement('i');
+#w.className='csel';b.type='button';b.className='csel-btn';b.setAttribute('aria-haspopup','listbox');
+#t.className='csel-t';c.className='csel-ch';b.appendChild(t);b.appendChild(c);
+#if(sel.style.width)w.style.width=sel.style.width;sel.parentNode.insertBefore(w,sel);w.appendChild(b);
+#w.appendChild(sel);sel.tabIndex=-1;function sync(){var o=sel.options[sel.selectedIndex];
+#t.textContent=o?o.text:'';b.disabled=sel.disabled}sync();sel.addEventListener('change',sync);
+#b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();copen(sel,b)});
+#b.addEventListener('keydown',function(e){if(e.key=='ArrowDown'||e.key=='ArrowUp'){e.preventDefault();
+#copen(sel,b)}})}
+#function cselAll(n){[].forEach.call((n||d).querySelectorAll('select'),csel)}
+#if(d.readyState=='loading')d.addEventListener('DOMContentLoaded',function(){cselAll()});else cselAll();
+#new MutationObserver(function(ms){ms.forEach(function(m){[].forEach.call(m.addedNodes,function(n){
+#if(n.nodeType!=1)return;if(n.tagName=='SELECT')csel(n);else if(n.querySelector)cselAll(n)})})})
+#.observe(h,{childList:true,subtree:true});
+#d.addEventListener('click',function(e){if(cur&&!cur.l.contains(e.target))cclose()});
+#addEventListener('resize',cclose);addEventListener('scroll',function(e){if(cur&&!cur.l.contains(e.target))cclose()},true);
 #addEventListener('pageshow',clear);
 #var on=d.querySelector('.side nav a.on');if(on&&innerWidth<=900){var n=on.parentNode;
 #n.scrollLeft+=on.getBoundingClientRect().left-n.getBoundingClientRect().left
@@ -26172,8 +26388,8 @@ exit 0
 #            (n_blocked, "قطع تا فردا (سقف آی‌پی)")))]
 #
 #    def tick(name, value, checked, label):
-#        return ("<label style='display:inline-block;margin-inline-end:14px'><input "
-#                "type='checkbox' name='%s' value='%s'%s> %s</label>"
+#        return ("<label class='tick'><input "
+#                "type='checkbox' name='%s' value='%s'%s><span>%s</span></label>"
 #                % (name, html.escape(value, quote=True), " checked" if checked else "", label))
 #
 #    relay_rows = []
@@ -26191,38 +26407,49 @@ exit 0
 #                             or str(x["id"]) in picked_plans, html.escape(x["name"]))
 #                        for x in plans) or "<span class='muted'>هنوز پلنی نیست</span>"
 #    endpoint = wg_setting("wg_endpoint") or "ip"
+#    # Grouped rows - what a setting is on one side, its control on the
+#    # other - in place of one long run of labels and inputs.
 #    out.append(
 #        "<div class='card'><h2>🛡 تنظیمات وایرگارد</h2>"
-#        "<form method='post' action='/%s/wg-save'>"
-#        "<label style='display:inline'><input type='checkbox' name='on' value='1'%s> "
-#        "<b>روشن</b></label> <label style='display:inline;margin-inline-start:14px'>"
-#        "<input type='checkbox' name='self' value='1'%s> مشتری خودش در پنل و ربات کانفیگ "
-#        "بسازد و حذف کند</label> <label style='display:inline;margin-inline-start:14px'>"
-#        "<input type='checkbox' name='bind' value='1'%s> کانفیگ فقط روی آی‌پی‌های "
-#        "ثبت‌شدهٔ مشتری کار کند</label>"
-#        "<h3>رله‌هایی که وایرگارد دارند</h3><div>%s</div>"
-#        "<h3>پلن‌هایی که وایرگارد دارند</h3>"
-#        "<label style='display:inline'><input type='radio' name='plans_mode' value='all'%s> "
-#        "همهٔ پلن‌ها</label> <label style='display:inline'><input type='radio' "
-#        "name='plans_mode' value='some'%s> فقط این‌ها:</label><div>%s</div>"
-#        "<h3>کانفیگ</h3>"
-#        "<label>اسم تونل در اپ وایرگارد <input name='name' value='%s' size='16' dir='ltr' "
-#        "maxlength='15'></label>"
-#        "<label>آدرس سرور در کانفیگ "
-#        "<label style='display:inline'><input type='radio' name='endpoint' value='ip'%s> "
-#        "آی‌پی رله</label> <label style='display:inline'><input type='radio' name='endpoint' "
-#        "value='domain'%s> دامنهٔ رله</label></label>"
-#        "<label>پورت UDP <input name='port' value='%d' size='6' dir='ltr'></label>"
-#        "<label>MTU <input name='mtu' value='%s' size='6' dir='ltr' placeholder='پیش‌فرض'>"
-#        "</label>"
-#        "<label>Keepalive (ثانیه) <input name='keepalive' value='%d' size='4' dir='ltr'>"
-#        "</label>"
-#        "<h3>محدودیت‌ها</h3>"
-#        "<label>هر کانفیگ از چند آی‌پی در روز <input name='ips' value='%s' size='4' "
-#        "dir='ltr' placeholder='بی‌حد'></label>"
-#        "<label>حذف کانفیگی که چند روز وصل نشده <input name='unused' value='%s' size='4' "
-#        "dir='ltr' placeholder='هرگز'></label>"
-#        "<button>ذخیره</button></form>"
+#        "<form method='post' action='/%s/wg-save' class='settings'>"
+#        "<div class='set-group'><h3>کلی</h3>"
+#        "<label class='set-row'><span><b>روشن</b><small>وایرگارد روی رله‌های انتخاب‌شده"
+#        "</small></span><input type='checkbox' name='on' value='1'%s></label>"
+#        "<label class='set-row'><span>ساختن و حذف کانفیگ توسط خود مشتری<small>در پنل مشتری "
+#        "و ربات</small></span><input type='checkbox' name='self' value='1'%s></label>"
+#        "<label class='set-row'><span>فقط روی آی‌پی‌های ثبت‌شده<small>کانفیگ مثل DNS فقط "
+#        "از اینترنت ثبت‌شدهٔ مشتری کار کند</small></span>"
+#        "<input type='checkbox' name='bind' value='1'%s></label></div>"
+#        "<div class='set-group'><h3>رله‌هایی که وایرگارد دارند</h3>"
+#        "<div class='set-list'>%s</div></div>"
+#        "<div class='set-group'><h3>پلن‌هایی که وایرگارد دارند</h3>"
+#        "<div class='seg'><label><input type='radio' name='plans_mode' value='all'%s>"
+#        "همهٔ پلن‌ها</label><label><input type='radio' name='plans_mode' value='some'%s>"
+#        "فقط این‌ها</label></div><div class='set-list'>%s</div></div>"
+#        "<div class='set-group'><h3>کانفیگ</h3>"
+#        "<label class='set-row'><span>اسم تونل در اپ وایرگارد</span>"
+#        "<input name='name' value='%s' size='16' dir='ltr' maxlength='15'></label>"
+#        "<div class='set-row'><span>آدرس سرور در کانفیگ</span><div class='seg'>"
+#        "<label><input type='radio' name='endpoint' value='ip'%s>آی‌پی رله</label>"
+#        "<label><input type='radio' name='endpoint' value='domain'%s>دامنهٔ رله</label>"
+#        "</div></div>"
+#        "<label class='set-row'><span>پورت UDP</span>"
+#        "<input name='port' value='%d' size='6' dir='ltr' inputmode='numeric'></label>"
+#        "<label class='set-row'><span>MTU<small>خالی یعنی پیش‌فرض اپ (۱۴۲۰)</small></span>"
+#        "<input name='mtu' value='%s' size='6' dir='ltr' placeholder='پیش‌فرض'"
+#        " inputmode='numeric'></label>"
+#        "<label class='set-row'><span>Keepalive<small>ثانیه؛ صفر یعنی خاموش</small></span>"
+#        "<input name='keepalive' value='%d' size='4' dir='ltr' inputmode='numeric'></label>"
+#        "</div>"
+#        "<div class='set-group'><h3>محدودیت‌ها</h3>"
+#        "<label class='set-row'><span>هر کانفیگ از چند آی‌پی در روز</span>"
+#        "<input name='ips' value='%s' size='4' dir='ltr' placeholder='بی‌حد'"
+#        " inputmode='numeric'></label>"
+#        "<label class='set-row'><span>حذف کانفیگی که چند روز وصل نشده</span>"
+#        "<input name='unused' value='%s' size='4' dir='ltr' placeholder='هرگز'"
+#        " inputmode='numeric'></label></div>"
+#        "<div class='set-save'><button>ذخیره</button></div></form>"
+#        "<details class='help'><summary>راهنما</summary>"
 #        "<p class='muted'>گوشی مشتری با وایرگارد فقط به رلهٔ ایران وصل می‌شود و از راه "
 #        "آن فقط DNS و سرویس‌هایی که این سرویس باز می‌کند؛ بقیهٔ اینترنتش مستقیم است و "
 #        "رله چیزی را فوروارد نمی‌کند، پس VPN نیست. هر مشتری برای هر رله یک کانفیگ "
@@ -26238,10 +26465,10 @@ exit 0
 #        "آی‌پی‌های ثبت‌شده»، کانفیگ مثل DNS فقط از اینترنتی کار می‌کند که مشتری آی‌پی‌اش "
 #        "را ثبت کرده؛ کسی که کانفیگ را از کس دیگری گرفته وصل نمی‌شود، و آی‌پی مشتری‌ای "
 #        "که با کانفیگ دیگری وصل شود ۱۰ دقیقه از وایرگارد بسته می‌شود. خاموشش کنید تا "
-#        "کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند.</p></div>"
+#        "کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند.</p></details></div>"
 #        % (p, " checked" if on else "", " checked" if wg_setting("wg_self") != "0" else "",
 #           " checked" if wg_setting("wg_bind_ip") != "0" else "",
-#           "<br>".join(relay_rows) or
+#           "".join(relay_rows) or
 #           "<span class='muted'>هنوز رله‌ای نیست</span>",
 #           " checked" if picked_plans is None else "",
 #           " checked" if picked_plans is not None else "", plan_rows,
@@ -26315,9 +26542,11 @@ exit 0
 #               if d["last_endpoint"] else "",
 #               " — <span class='bad'>امروز بیش از سقف آی‌پی وصل شده و تا فردا قطع است</span>"
 #               if d["blocked_day"] else "",
-#               ("<textarea readonly dir='ltr' rows='10' style='width:100%%;font-family:"
-#                "monospace'>%s</textarea><p><a href='/%s/wg-conf/%d' download>دانلود فایل "
-#                "کانفیگ</a></p>" % (html.escape(text), p, d["id"])) if text
+#               ("<textarea readonly dir='ltr' rows='10' class='conf'>%s</textarea>"
+#                "<div class='row conf-acts'><button type='button' class='ghost' data-copy='%s'>"
+#                "کپی کانفیگ</button><a class='dl' href='/%s/wg-conf/%d' download>دانلود فایل "
+#                "کانفیگ</a></div>" % (html.escape(text), html.escape(text, quote=True),
+#                                    p, d["id"])) if text
 #               else "<p class='muted'>کلید رله هنوز نرسیده؛ یک دقیقه بعد صفحه را تازه کنید.</p>",
 #               p, html.escape(json.dumps("این کانفیگ حذف شود؟ گوشی‌ای که با آن وصل است "
 #                                         "قطع می‌شود.", ensure_ascii=False), quote=True),
