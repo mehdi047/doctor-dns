@@ -398,6 +398,42 @@ check("the server can be given a name of its own",
 check("the Node page has the cards on top, refreshed live",
       "fleet_section" in admin.nodes_page.__code__.co_names
       and "FLEET_LIVE_JS" in admin.nodes_page.__code__.co_names and "['fleet']" in admin.FLEET_LIVE_JS)
+print("quick DNS")
+real_relays, real_apply = admin.set_relays, admin.apply_exit_tunnel
+admin.set_relays = lambda ips: (admin.set_env_list("RELAY_IP", ips), "")[1]
+admin.apply_exit_tunnel = lambda ip: ""
+quick = lambda **f: admin.quick_start(lambda k: f.get(k, ""))
+check("it refuses a private address, or the exit itself as the relay",
+      quick(relay="10.1.2.3").startswith("quick?m=!") and quick(relay="203.0.113.9").startswith("quick?m=!")
+      and quick(relay="93.184.216.20").startswith("quick?m=!"))
+got = quick(relay="93.184.216.50", tunnel="1")
+spec = admin.relay_tunnel("93.184.216.50") or {}
+check("a relay through this exit: added, its join made, a tunnel set",
+      got.startswith("quick?m=") and not got.startswith("quick?m=!")
+      and "93.184.216.50" in admin.relay_list() and "93.184.216.50" in admin.live_joins()
+      and spec.get("direction") == "reverse" and spec.get("transport") == "stealth"
+      and not admin.STORE.one("SELECT 1 FROM settings WHERE key = 'relay_exit:93.184.216.50'"))
+page = admin.quick_page()
+check("  the page follows it: the install step, with its command, and no address yet",
+      "سرور ایران را نصب کنید" in page and "/join/" in page and "DNS آماده است" not in page
+      and "id='quick-live'" in page and "quick-start" in page)
+admin.STORE.run("INSERT INTO metrics (host, at) VALUES ('93.184.216.50', ?)", (admin.now(),))
+admin.put_setting("relay_tunnel_state:93.184.216.50", json.dumps({"on": True, "running": True}))
+admin.put_setting("alert_state:exit:93.184.216.50:203.0.113.9", "up")
+check("  and once it reports, its tunnel is up and it gets out: the address to hand out",
+      "DNS آماده است" in admin.quick_page() and "data-copy='93.184.216.50'" in admin.quick_page())
+admin.put_setting("alert_state:exit:93.184.216.50:203.0.113.9", "down")
+check("  a relay that cannot get out is told so", "رله از سرور خارج جواب نمی‌گیرد" in admin.quick_page())
+got = quick(relay="93.184.216.51", exit="93.184.216.20", tunnel="1")
+check("through a node: the relay goes out of it, with a tunnel to it",
+      admin.setting("relay_exit:93.184.216.51") == "93.184.216.20"
+      and admin.relay_tunnel("93.184.216.51", "93.184.216.20") is not None
+      and [s["relay"] for s in admin.quick_setups()][:2] == ["93.184.216.51", "93.184.216.50"])
+check("  and the page is on the menu, for whoever may see the Node page",
+      admin.PAGE_SECTION["quick"] == "nodes" and admin.ACTION_SECTION["quick-start"] == "nodes"
+      and '("quick", "ساخت سریع")' in read("templates/smartdns-admin"))
+admin.set_env_list("RELAY_IP", ["198.51.100.1", "198.51.100.2"])
+admin.set_relays, admin.apply_exit_tunnel = real_relays, real_apply
 check("/join/ is answered ahead of the secret path's check",
       'if path.startswith("/join/"):' in read("templates/smartdns-admin"))
 admin.STORE.run("INSERT INTO users (telegram_id, username, status, created_at) VALUES"

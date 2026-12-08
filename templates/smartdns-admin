@@ -3333,6 +3333,20 @@ def icon_button(icon, title, extra=""):
             % (title, title, extra, svg_icon(icon)))
 
 
+def join_box(token, left):
+    """A server's install command and join link, each with its copy button."""
+    cmd = html.escape(join_command(REQ_HOST.get(), token), quote=True)
+    link = html.escape(join_link(REQ_HOST.get(), token), quote=True)
+    return ("<div class='joinbox'><div class='jb-top'><b>دستور نصب</b>"
+            "<small>%d دقیقه · یک‌بار</small></div>"
+            "<div class='jb-h'><span>روی خود سرور اجرا کنید</span>%s</div>"
+            "<code class='jb-code' dir='ltr'>%s</code>"
+            "<div class='jb-h'><span>یا لینک اتصال — گزینهٔ ۵ نصب‌کننده</span>%s</div>"
+            "<code class='jb-code' dir='ltr'>%s</code></div>"
+            % (max(1, left // 60), icon_button("copy", "کپی", " data-copy='%s'" % cmd), cmd,
+               icon_button("copy", "کپی", " data-copy='%s'" % link), link))
+
+
 def server_tile(p, ip, roles, joins, have):
     """One server's card: how it is now and what can be done to it."""
     here = "exit" in roles
@@ -3384,17 +3398,7 @@ def server_tile(p, ip, roles, joins, have):
     join = ""
     if not here:
         if ip in joins:
-            token, left = joins[ip]
-            cmd = html.escape(join_command(REQ_HOST.get(), token), quote=True)
-            link = html.escape(join_link(REQ_HOST.get(), token), quote=True)
-            join = ("<div class='joinbox'><div class='jb-top'><b>دستور نصب</b>"
-                    "<small>%d دقیقه · یک‌بار</small></div>"
-                    "<div class='jb-h'><span>روی خود سرور اجرا کنید</span>%s</div>"
-                    "<code class='jb-code' dir='ltr'>%s</code>"
-                    "<div class='jb-h'><span>یا لینک اتصال — گزینهٔ ۵ نصب‌کننده</span>%s</div>"
-                    "<code class='jb-code' dir='ltr'>%s</code></div>"
-                    % (max(1, left // 60), icon_button("copy", "کپی", " data-copy='%s'" % cmd), cmd,
-                       icon_button("copy", "کپی", " data-copy='%s'" % link), link))
+            join = join_box(*joins[ip])
         elif state == "wait":
             join = ("<form method='post' action='/%s/join-new' class='joinbox jb-new'>"
                     "<input type='hidden' name='ip' value='%s'><span>دستور نصب منقضی شد.</span>"
@@ -3491,6 +3495,236 @@ def fleet_section(p, host=""):
                " on" if well == len(tiles) else "", well, len(tiles),
                "<span class='fh-pill'>نصب‌کننده %s</span>" % html.escape(have) if have else "",
                "".join(tiles), add_tile(p)))
+
+
+# ------------------------------------------------------------- quick DNS
+# A whole setup from one form: the relay in Iran and the exit it goes out of
+# (this one, or a node added on the way). The panel adds them, points the
+# relay at that exit, sets a tunnel between them, and makes each its join
+# command; the page then follows them step by step until the relay answers
+# through the exit - from what the servers report, refreshed every 20 s.
+QUICK_MAX = 6
+QUICK_PORTS = range(8444, 8500)
+
+
+def ever_reported(host):
+    return bool(STORE.one("SELECT 1 FROM metrics WHERE host = ? LIMIT 1", (host,)))
+
+
+def quick_tunnel(ip, to):
+    """A reverse stealth tunnel from relay `ip` to exit `to`, on the first
+    free port from 8444 - "" or why not."""
+    for port in QUICK_PORTS:
+        if not tunnel_port_problem(port, ip, "reverse", to):
+            break
+    else:
+        return "درگاه آزادی برای تونل پیدا نشد"
+    if to != exit_address():
+        where = save_node_tunnel(ip, to, {"on": "1", "direction": "reverse", "transport": "stealth",
+                                          "port": str(port), "preset": ""}.get)
+        return where[len("nodes?m=!"):] if where.startswith("nodes?m=!") else ""
+    mine = installer_tunnel()
+    if mine and ip == mine["relay"]:
+        return ""                   # the installer's own tunnel is already there
+    STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+              " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+              ("relay_tunnel:" + ip, json.dumps({"transport": "stealth", "direction": "reverse",
+                                                 "port": port, "exit": to}, sort_keys=True)))
+    STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel_state:" + ip,))
+    return apply_exit_tunnel(ip)
+
+
+def quick_setups():
+    """The setups made here, newest first, while their relay is still on the panel."""
+    try:
+        rows = json.loads(setting("quick_setups") or "[]")
+    except ValueError:
+        rows = []
+    relays = relay_list()
+    return [s for s in rows if isinstance(s, dict) and s.get("relay") in relays]
+
+
+def quick_start(one):
+    """The form's work: where to go next, with what happened."""
+    here = exit_address()
+
+    def public(a):
+        try:
+            x = ipaddress.ip_address(a)
+            return x.version == 4 and x.is_global
+        except ValueError:
+            return False
+
+    ip, far = one("relay").strip(), one("exit").strip()
+    to = far or here
+    if not public(ip):
+        return "quick?m=!آی‌پی عمومی سرور ایران را بنویسید، مثل 5.6.7.8"
+    if to != here and not public(to):
+        return "quick?m=!آی‌پی سرور خارج درست نیست؛ خالی بگذارید تا همین سرور پنل باشد"
+    if ip in (here, to) or ip in node_list():
+        return "quick?m=!سرور ایران و سرور خارج باید دو سرور جدا باشند"
+    if to in relay_list():
+        return "quick?m=!%s یکی از رله‌هاست، نه سرور خارج" % to
+    if ip in relay_list() and is_single_server(ip):
+        return "quick?m=!%s تک‌سرور است، نه رله" % ip
+    if to != here and to not in node_list():
+        set_nodes(node_list() + [to])
+        node_slot(to)
+    if to != here and not ever_reported(to):
+        new_join("node", to)
+    if ip not in relay_list():
+        why = set_relays(relay_list() + [ip])
+        if why:
+            return "quick?m=!%s" % why
+    if not ever_reported(ip):
+        new_join("relay", ip)
+    if to == here:
+        STORE.run("DELETE FROM settings WHERE key = ?", ("relay_exit:" + ip,))
+    else:
+        put_setting("relay_exit:" + ip, to)
+    note = ""
+    if one("tunnel") == "1":
+        why = quick_tunnel(ip, to)
+        if why:
+            note = "؛ تونل روشن نشد: %s — از صفحهٔ نود تنظیمش کنید" % why
+    setups = [s for s in quick_setups() if s.get("relay") != ip]
+    setups.insert(0, {"relay": ip, "exit": to, "at": now()})
+    put_setting("quick_setups", json.dumps(setups[:QUICK_MAX]))
+    log(INFO, "quick DNS: relay %s through %s" % (ip, to))
+    return "quick?m=ساخته شد: حالا دستور هر سرور را روی خودش اجرا کنید%s" % note
+
+
+def report_age(host):
+    """Seconds since this server last reported, or None if it never has."""
+    row = STORE.one("SELECT MAX(at) at FROM metrics WHERE host = ?", (host,))
+    seen = parse_ts(row["at"]) if row and row["at"] else None
+    return (datetime.now(timezone.utc) - seen).total_seconds() if seen else None
+
+
+def quick_step(state, title, text, extra=""):
+    marks = {"done": "check", "now": "terminal", "wait": "hourglass", "bad": "alert",
+             "off": "dot"}
+    return ("<li class='qs qs-%s'><span class='qs-m'>%s</span><div class='qs-b'><b>%s</b>"
+            "<small>%s</small>%s</div></li>"
+            % (state, svg_icon(marks[state]), title, text, extra))
+
+
+def install_step(p, host, role, word, joins, age):
+    """The step of one server's install: its command, how long ago it
+    reported, or that it has stopped."""
+    if age is not None and age < 120:
+        return quick_step("done", "%s نصب و وصل شد" % word,
+                          "<span dir='ltr'>%s</span> — آخرین گزارش همین الان" % host)
+    if age is not None:
+        return quick_step("bad", "%s گزارش نمی‌دهد" % word,
+                          "<span dir='ltr'>%s</span> — %s است که خبری نیست؛ روشن است؟"
+                          % (host, silence(age)))
+    if host in joins:
+        extra = join_box(*joins[host])
+    else:
+        extra = ("<form method='post' action='/%s/join-new' class='joinbox jb-new'>"
+                 "<input type='hidden' name='ip' value='%s'><input type='hidden' name='back' "
+                 "value='quick'><span>دستور نصب منقضی یا مصرف شد.</span>"
+                 "<button class='ghost go'>ساخت دستور تازه</button></form>" % (p, host))
+    return quick_step("now", "%s را نصب کنید" % word,
+                      "روی سرور <span dir='ltr'>%s</span> با root اجرا کنید؛ چیزی نمی‌پرسد"
+                      % host, extra)
+
+
+def quick_progress(p, s, joins):
+    """One setup, step by step, and the address to hand out once it works."""
+    here = exit_address()
+    relay, to = s["relay"], s.get("exit") or here
+    r_age = report_age(relay)
+    r_on = r_age is not None and r_age < 120
+    steps = []
+    if to == here:
+        steps.append(quick_step("done", "سرور خارج آماده است",
+                                "همین سرور پنل — <span dir='ltr'>%s</span>" % here))
+        x_on = True
+    else:
+        x_age = report_age(to)
+        x_on = x_age is not None and x_age < 120
+        steps.append(install_step(p, to, "node", "سرور خارج", joins, x_age))
+    steps.append(install_step(p, relay, "relay", "سرور ایران", joins, r_age))
+    spec = relay_tunnel(relay) if to == here else relay_tunnel(relay, to)
+    key = ("relay_tunnel_state:" + relay if to == here
+           else "relay_tunnel_state:%s:%s" % (relay, to))
+    try:
+        seen = json.loads(setting(key) or "{}")
+    except ValueError:
+        seen = {}
+    if not spec:
+        tun = ("off", "بدون تونل", "رله مستقیم به سرور خارج وصل می‌شود")
+    elif seen.get("error"):
+        tun = ("bad", "تونل خطا دارد", html.escape(seen["error"]))
+    elif seen.get("on") and seen.get("running"):
+        tun = ("done", "تونل روشن است", "%s، درگاه %s" % (spec["transport"], spec["port"]))
+    else:
+        tun = ("wait", "تونل", "منتظر رله — بعد از نصب، تا یک دقیقه خودش برپا می‌شود")
+    steps.append(quick_step(*tun))
+    probe = setting("alert_state:exit:%s:%s" % (relay, to))
+    if not (r_on and x_on):
+        route = ("wait", "خروج از راه سرور خارج", "بعد از نصب هر دو سرور آزمایش می‌شود")
+    elif probe == "down":
+        route = ("bad", "رله از سرور خارج جواب نمی‌گیرد",
+                 "فایروال سرور خارج یا تونل را نگاه کنید؛ هر نیم دقیقه دوباره آزمایش می‌شود")
+    elif probe:
+        route = ("done", "خروج کار می‌کند", "رله از راه <span dir='ltr'>%s</span> به اینترنت "
+                 "آزاد می‌رسد" % to)
+    else:
+        route = ("wait", "خروج از راه سرور خارج", "منتظر اولین آزمایش رله — حدود یک دقیقه")
+    steps.append(quick_step(*route))
+    ready = r_on and x_on and route[0] == "done" and tun[0] in ("done", "off")
+    done = sum(1 for st in steps if "qs-done" in st)
+    head = ("<div class='qp-ready'>%s<div><b>DNS آماده است</b><small>این آی‌پی را به مشتری‌ها "
+            "بدهید، یا از ربات و پنل مشتری خودشان می‌گیرند</small></div>"
+            "<code dir='ltr'>%s</code>%s</div>"
+            % (svg_icon("check-circle"), relay, icon_button("copy", "کپی", " data-copy='%s'" % relay))
+            if ready else "")
+    return ("<article class='qp%s' id='qp-%s'><div class='qp-h'><span class='srv-ic'>%s</span>"
+            "<div><b dir='ltr'>%s → %s</b><small>%s</small></div>"
+            "<span class='qp-n'>%d / %d</span></div>"
+            "<i class='qp-bar'><i style='width:%d%%'></i></i>%s<ol class='qs-list'>%s</ol>"
+            "</article>"
+            % (" qp-ok" if ready else "", relay.replace(".", "-"), svg_icon("sparkles"),
+               relay, to, "ساخته شده " + ago(s.get("at")), done, len(steps),
+               100 * done // len(steps), head, "".join(steps)))
+
+
+def quick_page():
+    """The quick DNS page: the form, then each setup made from it."""
+    if one_server():
+        return ("<div class='card'><h2>ساخت سریع</h2><p class='muted'>این سرور تک‌سرور است و "
+                "رله جدا ندارد.</p></div>")
+    p, here = CFG["ADMIN_PATH"], exit_address()
+    joins = live_joins()
+    setups = quick_setups()
+    form = (
+        "<section class='qk-hero'><div class='qk-t'><span class='add-ic'>%s</span><div>"
+        "<h2>ساخت سریع DNS</h2><p>آی‌پی سرور ایران را بدهید؛ پنل بقیه را می‌سازد: رله را به "
+        "سرور خارج وصل می‌کند، تونل را روشن می‌کند و برای هر سرور یک دستور یک‌خطی می‌دهد."
+        "</p></div></div>"
+        "<ol class='qk-steps'><li><b>۱</b>آی‌پی‌ها</li><li><b>۲</b>یک دستور روی هر سرور</li>"
+        "<li><b>۳</b>DNS آماده</li></ol>"
+        "<form method='post' action='/%s/quick-start' class='qk-form'>"
+        "<label><span>سرور ایران (رله)</span><input name='relay' dir='ltr' required "
+        "placeholder='5.6.7.8' inputmode='decimal' autocomplete='off'></label>"
+        "<label><span>سرور خارج</span><input name='exit' dir='ltr' inputmode='decimal' "
+        "autocomplete='off' placeholder='خالی = همین سرور پنل (%s)'></label>"
+        "<label class='tick'><input type='checkbox' name='tunnel' value='1' checked> تونل "
+        "BackPack بین دو سرور (پیشنهادی)</label>"
+        "<button>%sبساز</button></form>"
+        "<p class='muted qk-note'>سرور ایران و سرور خارج باید Ubuntu یا Debian تازه باشند و "
+        "سرور ایران به درگاه این پنل دسترسی داشته باشد. دستورها ۳۰ دقیقه اعتبار دارند و "
+        "یک‌بار مصرف‌اند؛ اگر گذشت، از همین‌جا دستور تازه بسازید.</p></section>"
+        % (svg_icon("sparkles"), p, html.escape(here or "?"), svg_icon("sparkles")))
+    if setups:
+        body = "".join(quick_progress(p, s, joins) for s in setups)
+    else:
+        body = ("<p class='muted qk-empty'>هنوز چیزی از این‌جا ساخته نشده. هر سرور ساخته‌شده "
+                "این‌جا قدم‌به‌قدم دنبال می‌شود.</p>")
+    return form + "<div id='quick-live' class='qp-list'>%s</div>" % body + QUICK_LIVE_JS
 
 
 class _ReqHost(threading.local):
@@ -3616,6 +3850,7 @@ document.addEventListener('visibilitychange',function(){if(!document.hidden)pull
 """ % HOME_LIVE_SECONDS
 # The Node page's server cards, the same way.
 FLEET_LIVE_JS = HOME_LIVE_JS.replace("['live-sum','online','live-servers']", "['fleet']")
+QUICK_LIVE_JS = HOME_LIVE_JS.replace("['live-sum','online','live-servers']", "['quick-live']")
 
 
 def online_card(p, rows, show_seller=False, most=100):
@@ -4881,7 +5116,81 @@ html code.jb-code{display:block;margin:0;padding:8px 10px;border-radius:10px;bor
 .jb-manual{width:100%;font-size:12px}
 .jb-manual>summary{cursor:pointer;color:var(--accent);text-align:center;font-weight:600}
 .jb-manual pre{white-space:pre-wrap;word-break:break-all;font-size:11px;margin:8px 0}
+/* Quick DNS: the form on top, then each setup as a list of steps. */
+.qk-hero{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:14px 22px;padding:20px;
+ margin-bottom:16px;border-radius:22px;border:1px solid color-mix(in srgb,var(--accent) 28%,var(--line));
+ background:radial-gradient(520px 220px at 100% 0%,color-mix(in srgb,var(--accent) 12%,transparent),transparent 70%),
+ color-mix(in srgb,var(--card) 90%,transparent);box-shadow:var(--shadow);
+ animation:fx-rise .5s cubic-bezier(.2,.8,.2,1) both}
+.qk-t{display:flex;gap:14px;align-items:flex-start}
+.qk-t h2{margin:0 0 6px;font-size:19px;font-weight:800}
+.qk-t p{margin:0;color:var(--dim);font-size:13px;line-height:1.9}
+.qk-t .add-ic{flex:none;border-style:solid;background:color-mix(in srgb,var(--accent) 10%,transparent)}
+.qk-steps{grid-column:1;display:flex;flex-wrap:wrap;align-items:center;align-self:end;gap:8px;
+ margin:0;padding:0;list-style:none}
+.qk-steps li{display:flex;align-items:center;gap:8px;padding:6px 12px 6px 8px;border-radius:99px;
+ font-size:12px;color:var(--dim);background:var(--row);border:1px solid var(--line)}
+.qk-steps b{display:grid;place-items:center;width:20px;height:20px;border-radius:50%;font-size:11px;
+ background:var(--btn-grad);color:var(--on-btn)}
+.qk-form{grid-column:2;grid-row:1 / span 2;display:flex;flex-direction:column;gap:10px;margin:0;
+ padding:14px;border-radius:16px;background:color-mix(in srgb,var(--bg) 70%,transparent);
+ border:1px solid var(--line)}
+.qk-form label:not(.tick){display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;
+ color:var(--muted)}
+.qk-form input:not([type=checkbox]){height:42px;text-align:center;direction:ltr}
+.qk-form label.tick{justify-content:flex-start}
+.qk-form button{height:44px}
+.qk-note{grid-column:1 / -1;margin:0;font-size:12px}
+.qp-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px;
+ align-items:start}
+.qk-empty{grid-column:1 / -1;text-align:center;padding:24px}
+.qp{display:flex;flex-direction:column;gap:12px;padding:16px;border-radius:20px;border:1px solid var(--line);
+ background:color-mix(in srgb,var(--card) 88%,transparent);box-shadow:var(--shadow);min-width:0;
+ animation:fx-rise .5s cubic-bezier(.2,.8,.2,1) both}
+.qp.qp-ok{border-color:color-mix(in srgb,var(--accent) 45%,var(--line))}
+.qp-h{display:flex;align-items:center;gap:10px}
+.qp-h>div{display:flex;flex-direction:column;flex:1;min-width:0}
+.qp-h b{font-size:14px;font-weight:800;text-align:start;unicode-bidi:isolate}
+.qp-h small{font-size:11.5px;color:var(--muted)}
+.qp-n{font-size:12px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums}
+.qp-bar{display:block;height:4px;border-radius:99px;background:var(--row);overflow:hidden}
+.qp-bar>i{display:block;height:100%;border-radius:inherit;background:var(--btn-grad);
+ transition:width .6s cubic-bezier(.2,.8,.2,1)}
+.qp-ready{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;padding:12px;border-radius:14px;
+ background:var(--good-bg);border:1px solid color-mix(in srgb,var(--accent) 40%,transparent)}
+html .qp-ready>.ic{flex:none;width:22px;height:22px;margin:0;color:var(--accent)}
+.qp-ready>div{display:flex;flex-direction:column;gap:2px;flex:1 1 180px;min-width:0}
+.qp-ready b{color:var(--accent);font-size:14px}
+.qp-ready small{font-size:11.5px;color:var(--dim);line-height:1.6}
+html .qp-ready code{flex:1 1 100%;order:3;padding:8px 12px;border-radius:10px;font-size:17px;
+ font-weight:800;color:var(--fg);background:var(--bg);text-align:center;letter-spacing:.5px}
+.qp-ready .ib{order:2}
+.qs-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.qs{position:relative;display:flex;gap:12px;padding:0 0 14px}
+.qs:last-child{padding-bottom:0}
+.qs:not(:last-child)::before{content:'';position:absolute;inset-inline-start:13px;top:30px;bottom:2px;
+ width:2px;border-radius:2px;background:var(--line)}
+.qs-done:not(:last-child)::before{background:color-mix(in srgb,var(--accent) 45%,transparent)}
+.qs-m{flex:none;display:grid;place-items:center;width:28px;height:28px;border-radius:50%;
+ color:var(--muted);background:var(--row);border:1px solid var(--line)}
+html .qs-m .ic{width:14px;height:14px;margin:0;color:inherit}
+.qs-done .qs-m{color:var(--on-btn);background:var(--btn-grad);border-color:transparent}
+.qs-now .qs-m{color:var(--accent);border-color:var(--accent);
+ box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 14%,transparent)}
+.qs-bad .qs-m{color:var(--bad);background:var(--err-bg);border-color:transparent}
+.qs-wait .qs-m .ic{animation:fx-spin 2.4s linear infinite}
+.qs-b{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0;padding-top:4px}
+.qs-b>b{font-size:13px;font-weight:700}
+.qs-b>small{font-size:11.5px;color:var(--muted);line-height:1.7}
+.qs-bad .qs-b>b{color:var(--bad)}
+.qs-off .qs-b>b,.qs-wait .qs-b>b{color:var(--dim)}
+.qs-b .joinbox{margin-top:6px}
+@media (max-width:860px){
+ .qk-hero{grid-template-columns:1fr}
+ .qk-form{grid-column:1;grid-row:auto}
+}
 @media (max-width:640px){
+ .qp-list{grid-template-columns:1fr}
  .fleet{grid-template-columns:1fr}
  .set-row{flex-wrap:wrap}
  .set-row input:not([type=checkbox]):not([type=radio]){width:100%}
@@ -5101,7 +5410,8 @@ ICON_PATHS.update({
 # One icon for each section in the side menu.
 NAV_ICONS = {"": "home", "users": "users", "receipts": "receipt", "tickets": "ticket",
              "plans": "layers", "pay": "card", "templates": "file", "domains": "globe",
-             "bot": "bot", "api": "code", "nodes": "server", "wireguard": "shield",
+             "bot": "bot", "api": "code", "nodes": "server", "quick": "sparkles",
+             "wireguard": "shield",
              "settings": "settings", "logs": "list", "diagnose": "activity",
              "admins": "user-cog", "me": "user"}
 
@@ -7427,7 +7737,7 @@ PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
                 "wallet": "users", "usage": "users", "receipts": "receipts",
                 "plans": "plans", "pay": "plans", "tickets": "tickets",
                 "templates": "templates", "domains": "templates", "bot": "bot", "api": "bot",
-                "nodes": "nodes", "server": "nodes", "settings": "settings", "logs": "logs",
+                "nodes": "nodes", "quick": "nodes", "server": "nodes", "settings": "settings", "logs": "logs",
                 "diagnose": "logs", "admins": OWNER, "restore": OWNER}
 ACTION_SECTION = {
     "user-save": "users", "user-status": "users", "user-template": "users",
@@ -7449,7 +7759,7 @@ ACTION_SECTION = {
     "broadcast-send": "bot", "api-key-new": "bot", "api-key-revoke": "bot",
     "api-webhook-save": "bot", "api-webhook-test": "bot",
     "node-add": "nodes", "node-del": "nodes", "relay-add": "nodes", "relay-del": "nodes",
-    "single-add": "nodes", "join-new": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "cap-save": "nodes",
+    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "cap-save": "nodes",
     "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
     "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
     "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
@@ -8297,11 +8607,12 @@ def page(title, body, cfg, active="", msg=None, msg_kind="good"):
                         ("tickets", "تیکت‌ها (%d)" % waiting if waiting else "تیکت‌ها"),
                         ("plans", "پلن‌ها"), ("pay", "پرداخت"), ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"),
                         ("bot", "ربات"), ("api", "API"), ("nodes", "نود"),
+                        ("quick", "ساخت سریع"),
                         ("wireguard", "وایرگارد"), ("settings", "تنظیمات"),
                         ("logs", "لاگ"), ("diagnose", "عیب‌یابی"), ("admins", "ادمین‌ها"),
                         ("me", "حساب من")):
         # A single machine has no relays of its own to manage.
-        if path in ("nodes", "wireguard") and one_server():
+        if path in ("nodes", "quick", "wireguard") and one_server():
             continue
         # Only what this admin may use; the owner has no "my account".
         if not page_allowed(path) or (path == "me" and is_owner()):
@@ -9386,6 +9697,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                  "logs": ("لاگ", self.logs),
                  "diagnose": ("عیب‌یابی", diagnose_page),
                  "nodes": ("نود", nodes_page),
+                 "quick": ("ساخت سریع", quick_page),
                  "server": ("آمار سرور", self.server_page),
                  "usage": ("مصرف کاربر", self.user_usage_page),
                  "wallet": ("کیف پول کاربر", self.wallet_page),
@@ -12510,8 +12822,14 @@ class Admin(http.server.BaseHTTPRequestHandler):
             if not role:
                 return self.redirect("nodes?m=!این سرور در فهرست نیست")
             new_join(role, ip)
+            if one("back") == "quick":
+                return self.redirect("quick?m=دستور نصب تازهٔ %s آماده است؛ ۳۰ دقیقه اعتبار "
+                                     "دارد" % ip)
             return self.redirect("nodes?m=دستور نصب تازهٔ %s در کارتش آماده است؛ ۳۰ دقیقه "
                                  "اعتبار دارد" % ip)
+
+        if rest == "quick-start":
+            return self.redirect(quick_start(one))
 
         if rest == "server-name":
             ip = one("ip").strip()
