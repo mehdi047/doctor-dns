@@ -339,8 +339,51 @@ check("  and is kept", admin.relay_exit("198.51.100.2") == "93.184.216.20"
 card = admin.nodes_card("p")
 check("the Node page lists this exit and the node, and which relays go where",
       "این سرور — پنل" in card and "93.184.216.20" in card and "198.51.100.2" in card
-      and "action='/p/node-add'" in card)
+      and "action='/p/node-add'" in admin.add_tile("p"))
 check("  and the relays card a column to pick with", "action='/p/relay-exit'" in admin.relays_card("p"))
+
+print("the one-line join")
+joins = admin.live_joins()
+check("adding a node makes a join command for it", "93.184.216.20" in joins)
+tok = joins["93.184.216.20"][0]
+fleet = admin.fleet_section("p", "panel.example.com:2053")
+check("  shown on its card, by the name the admin reached the panel with",
+      "https://panel.example.com:2053/join/%s | sudo bash" % tok in fleet
+      and "id='srv-93-184-216-20'" in fleet and "منتظر نصب" in fleet
+      and "id='fleet'" in fleet and "افزودن سرور" in fleet)
+check("  and the host is not taken as it comes",
+      "evil" not in admin.join_origin("x'evil<b>") and admin.join_origin("").startswith("https://203.0.113.9:"))
+got, why = admin.take_join(tok, "198.51.100.77")
+check("from another address it is refused, and not used up",
+      why == "ip" and "93.184.216.20" in admin.live_joins())
+check("  a token that is not one gets nothing", admin.take_join("x" * 30, "93.184.216.20") == (None, ""))
+got, why = admin.take_join(tok, "::ffff:93.184.216.20")
+check("from its own address it answers once", got and got["role"] == "node" and why == "")
+check("  and never again", admin.take_join(tok, "93.184.216.20") == (None, "")
+      and "93.184.216.20" not in admin.live_joins())
+real_token, admin.pairing_token = admin.pairing_token, lambda: "s3cret.f1nger"
+script = admin.join_script(got).decode()
+admin.pairing_token = real_token
+check("the script joins it as a node to this panel, with the pairing token",
+      "export ROLE='node'" in script and "export PANEL_IP='203.0.113.9'" in script
+      and "export SYNC_TOKEN='s3cret" in script and "< /dev/tty" in script)
+old = admin.new_join("node", "93.184.216.20")
+admin.STORE.run("UPDATE settings SET value = replace(value, '\"exp\": ', '\"exp\": -') "
+                "WHERE key = ?", ("join:" + old,))
+check("an expired one is refused and cleared", admin.take_join(old, "93.184.216.20") == (None, "")
+      and admin.live_joins() == {})
+check("  and the card offers a fresh one", "action='/p/join-new'" in admin.fleet_section("p"))
+check("  which the action makes", act("join-new", ip="93.184.216.20").startswith("nodes?m=")
+      and "93.184.216.20" in admin.live_joins())
+check("the server can be given a name of its own",
+      act("server-name", ip="93.184.216.20", name="  Frankfurt  ").startswith("nodes?m=")
+      and admin.setting("server_name:93.184.216.20") == "Frankfurt"
+      and ">Frankfurt</b>" in admin.fleet_section("p"))
+check("the Node page has the cards on top, refreshed live",
+      "fleet_section" in admin.nodes_page.__code__.co_names
+      and "FLEET_LIVE_JS" in admin.nodes_page.__code__.co_names and "['fleet']" in admin.FLEET_LIVE_JS)
+check("/join/ is answered ahead of the secret path's check",
+      'if path.startswith("/join/"):' in read("templates/smartdns-admin"))
 admin.STORE.run("INSERT INTO users (telegram_id, username, status, created_at) VALUES"
                 " (9, 'nima', 'active', '2026-01-01')")
 nima = admin.STORE.one("SELECT id FROM users WHERE username = 'nima'")["id"]
@@ -693,7 +736,8 @@ admin.STORE.run("INSERT INTO settings (key, value) VALUES ('single:198.51.100.2'
                 " ON CONFLICT(key) DO UPDATE SET value = excluded.value")
 card, relays_only = admin.singles_card("p"), admin.relays_card("p")
 check("the Node page lists single servers apart, with how to join one",
-      "198.51.100.2" in card and "action='/p/single-add'" in card
+      "198.51.100.2" in card and "action='/p/single-add'" in admin.add_tile("p")
+      and "<span class='rb rb-single'>" in admin.fleet_section("p")
       and "198.51.100.2" not in relays_only and "198.51.100.1" in relays_only
       and "sudo env ROLE=single " in read("templates/smartdns-admin"))
 admin.set_relays = lambda ips: (open(admin.PANEL_ENV, "w").write(

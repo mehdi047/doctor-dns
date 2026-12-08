@@ -24604,16 +24604,452 @@ exit 0
 #    return "".join(out)
 #
 #
-#def nodes_page():
+#def nodes_page(host=""):
 #    """The relays this exit serves and their tunnels - a page of its own, not
-#    part of the settings."""
+#    part of the settings. On top, a card for each server with how it is now,
+#    kept current like the home page; under it the tables that configure them.
+#    `host` is what the admin's browser called this panel, for the join link."""
 #    if one_server():
 #        return ("<div class='card'><h2>نود</h2><p class='muted'>این سرور تک‌سرور است و رلهٔ "
 #                "جدایی ندارد.</p></div>")
-#    return (alerts_card() + servers_card() + nodes_card(CFG["ADMIN_PATH"])
-#            + singles_card(CFG["ADMIN_PATH"]) + relays_card(CFG["ADMIN_PATH"])
-#            + customer_servers_card(CFG["ADMIN_PATH"])
-#            + standby_card(CFG["ADMIN_PATH"]))
+#    p = CFG["ADMIN_PATH"]
+#    return (fleet_section(p, host) + alerts_card() + servers_card() + nodes_card(p)
+#            + singles_card(p) + relays_card(p) + customer_servers_card(p)
+#            + standby_card(p) + FLEET_LIVE_JS)
+#
+#
+## ------------------------------------------------------------ joining a server
+## Adding a server makes a one-line command for it: curl fetches /join/<token>
+## from this panel, which answers once with a short script carrying the
+## installer this exit keeps and the pairing token, and runs it. The token is
+## random, good for JOIN_TTL, bound to the address the server was added with
+## (the panel refuses it from anywhere else) and gone once used. curl pins this
+## panel's own key, so a self-signed certificate is checked too, not skipped.
+## The pairing token itself is the one the Node page always showed; nothing the
+## relays and nodes check of each other changes.
+#JOIN_TTL = 30 * 60
+#JOIN_WORDS = {"relay": "رله", "node": "نود خارج", "single": "تک‌سرور"}
+#
+#
+#def new_join(role, ip):
+#    """A fresh join token for this server; any older one of its is gone. A
+#    server added without one can still get it from its card."""
+#    token = secrets.token_urlsafe(24)
+#    try:
+#        drop_joins(ip)
+#        put_setting("join:" + token, json.dumps(
+#            {"role": role, "ip": ip, "exp": int(time.time()) + JOIN_TTL}, sort_keys=True))
+#    except (sqlite3.Error, AttributeError) as e:
+#        log(WARN, "no join command for %s: %r" % (ip, e))
+#        return ""
+#    return token
+#
+#
+#def drop_joins(ip):
+#    STORE.run("DELETE FROM settings WHERE key LIKE 'join:%' AND value LIKE ?",
+#              ('%"ip": "' + ip + '"%',))
+#
+#
+#def live_joins():
+#    """{ip: (token, seconds left)} for the join commands still good; the
+#    others are thrown away."""
+#    out, now_s = {}, time.time()
+#    for r in STORE.q("SELECT key, value FROM settings WHERE key LIKE 'join:%'"):
+#        try:
+#            j = json.loads(r["value"] or "{}")
+#        except ValueError:
+#            j = {}
+#        left = int(j.get("exp", 0) - now_s)
+#        if left <= 0 or not j.get("ip"):
+#            STORE.run("DELETE FROM settings WHERE key = ?", (r["key"],))
+#            continue
+#        out[j["ip"]] = (r["key"][len("join:"):], left)
+#    return out
+#
+#
+#def take_join(token, who):
+#    """The join a server asks for: (its record, "") once, then never again;
+#    (record, "ip") from another address, which does not use it up; (None,
+#    "") for a token that is not one."""
+#    if not re.fullmatch(r"[A-Za-z0-9_-]{20,64}", token or ""):
+#        return None, ""
+#    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("join:" + token,))
+#    try:
+#        j = json.loads(row["value"]) if row else None
+#    except ValueError:
+#        j = None
+#    if not j or j.get("exp", 0) < time.time():
+#        STORE.run("DELETE FROM settings WHERE key = ?", ("join:" + token,))
+#        return None, ""
+#    if who.startswith("::ffff:"):
+#        who = who[len("::ffff:"):]
+#    if who != j.get("ip"):
+#        return j, "ip"
+#    # Single use even with two asking at once: only one delete finds it.
+#    if STORE.run("DELETE FROM settings WHERE key = ?", ("join:" + token,)).rowcount != 1:
+#        return None, ""
+#    return j, ""
+#
+#
+#def der_item(blob, at):
+#    """One DER element at `at`: (tag, where its content starts, where it ends)."""
+#    tag, size, at = blob[at], blob[at + 1], at + 2
+#    if size & 0x80:
+#        n = size & 0x7f
+#        size, at = int.from_bytes(blob[at:at + n], "big"), at + n
+#    return tag, at, at + size
+#
+#
+#def cert_pin(path):
+#    """curl's --pinnedpubkey for the first certificate in this PEM file, or
+#    "": the sha256 of its public key, which a renewal with the same key keeps."""
+#    try:
+#        with open(path, encoding="utf-8") as fh:
+#            m = re.search(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----",
+#                          fh.read(), re.S)
+#        der = ssl.PEM_cert_to_DER_cert(m.group(0))
+#        _, at, _ = der_item(der, 0)             # Certificate
+#        _, at, end = der_item(der, at)          # tbsCertificate
+#        parts = []
+#        while at < end:
+#            tag, start, stop = der_item(der, at)
+#            parts.append((tag, at, stop))
+#            at = stop
+#        if parts and parts[0][0] == 0xa0:       # [0] version
+#            parts = parts[1:]
+#        _, a, b = parts[5]                      # serial, alg, issuer, validity, subject, key
+#        return "sha256//" + base64.b64encode(hashlib.sha256(der[a:b]).digest()).decode()
+#    except (OSError, ValueError, AttributeError, IndexError):
+#        return ""
+#
+#
+#def join_origin(host):
+#    """https://name:port of this panel, as the admin's browser reached it, or
+#    by this exit's address."""
+#    host = (host or "").strip()
+#    if not re.fullmatch(r"[A-Za-z0-9.\-]+(:\d{1,5})?|\[[0-9A-Fa-f:.]+\](:\d{1,5})?", host):
+#        host = "%s:%s" % (exit_address() or "127.0.0.1", CFG.get("ADMIN_PORT") or "443")
+#    return "https://" + host
+#
+#
+#def join_command(host, token):
+#    pin = cert_pin(CFG.get("ADMIN_CERT") or "")
+#    return "curl -fsSL%s %s/join/%s | sudo bash" % (
+#        " -k --pinnedpubkey '%s'" % pin if pin else "", join_origin(host), token)
+#
+#
+#def join_env(role):
+#    """The installer's settings for joining a server of this role here."""
+#    token, here = pairing_token(), exit_address()
+#    if role == "relay":
+#        return {"ROLE": "relay", "PEER_IP": here, "SYNC_TOKEN": token}
+#    return {"ROLE": role, "PANEL_IP": here, "SYNC_TOKEN": token}
+#
+#
+#def join_script(j):
+#    """What /join/<token> answers: the installer, checked against its hash,
+#    run with the role and the pairing token - on the terminal it was started
+#    from, so its questions can still be answered."""
+#    env = join_env(j["role"])
+#    if not env["SYNC_TOKEN"] or not env.get("PANEL_IP", env.get("PEER_IP")):
+#        return ("#!/bin/bash\necho 'doctor dns: this panel has no pairing token yet' >&2\n"
+#                "exit 1\n").encode()
+#    head = ("#!/bin/bash\n# doctor dns: join %s to the panel on %s as a %s\n"
+#            "[ \"$(id -u)\" = 0 ] || { echo 'run it with sudo' >&2; exit 1; }\n"
+#            "f=\"$(mktemp /tmp/doctor-dns.XXXXXX)\" || exit 1\n"
+#            % (j["ip"], exit_address(), j["role"]))
+#    try:
+#        with open(INSTALLER_COPY, "rb") as fh:
+#            blob = fh.read()
+#    except OSError:
+#        blob = b""
+#    if blob and b"\nDOCTOR_DNS_JOIN_EOF\n" not in blob:
+#        if not blob.endswith(b"\n"):
+#            blob += b"\n"
+#        body = (head.encode() + b"cat > \"$f\" <<'DOCTOR_DNS_JOIN_EOF'\n" + blob
+#                + b"DOCTOR_DNS_JOIN_EOF\n" + ("echo '%s  '\"$f\" | sha256sum -c --status || "
+#                                              "{ echo 'installer damaged on the way' >&2; "
+#                                              "rm -f \"$f\"; exit 1; }\n"
+#                                              % hashlib.sha256(blob).hexdigest()).encode())
+#    else:
+#        body = (head + "curl -fsSL '%s' -o \"$f\" || { rm -f \"$f\"; exit 1; }\n"
+#                % GITHUB_RAW).encode()
+#    tail = "".join("export %s='%s'\n" % (k, v) for k, v in sorted(env.items())
+#                   if re.fullmatch(r"[A-Za-z0-9.:_-]*", v))
+#    tail += ("if [ -r /dev/tty ] && : < /dev/tty 2>/dev/null; then bash \"$f\" < /dev/tty\n"
+#             "else ASSUME_YES=1 bash \"$f\" < /dev/null; fi\nrc=$?\nrm -f \"$f\"\nexit $rc\n")
+#    return body + tail.encode()
+#
+#
+## -------------------------------------------------------- the servers' cards
+#def metrics_view(hostkey, since_s=86400, points=36):
+#    """A server's last day from its health samples: (latest row or None,
+#    bytes moved, sparkline values)."""
+#    since = (datetime.now(timezone.utc) - timedelta(seconds=since_s)).isoformat(
+#        timespec="seconds")
+#    try:
+#        rows = STORE.q("SELECT at, cpu, mem_used, mem_total, rx_bps, tx_bps, uptime"
+#                       " FROM metrics WHERE host = ? AND at >= ? ORDER BY at",
+#                       (hostkey, since))
+#    except sqlite3.OperationalError:
+#        rows = []
+#    last = rows[-1] if rows else STORE.one(
+#        "SELECT * FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1", (hostkey,))
+#    moved, prev, spark = 0.0, None, [0.0] * points
+#    counts = [0] * points
+#    start = datetime.now(timezone.utc) - timedelta(seconds=since_s)
+#    for r in rows:
+#        t = parse_ts(r["at"])
+#        if not t:
+#            continue
+#        rate = ((r["rx_bps"] or 0) + (r["tx_bps"] or 0)) / 8.0
+#        if prev is not None:
+#            moved += rate * min(300.0, max(0.0, (t - prev).total_seconds()))
+#        prev = t
+#        slot = min(points - 1, max(0, int((t - start).total_seconds() * points / since_s)))
+#        spark[slot] += rate
+#        counts[slot] += 1
+#    return last, moved, [s / c if c else None for s, c in zip(spark, counts)]
+#
+#
+#def sparkline(values):
+#    """A small line of the last day's traffic, with the area under it."""
+#    pts = [(i, v) for i, v in enumerate(values) if v is not None]
+#    if len(pts) < 2:
+#        return "<svg class='spk' viewBox='0 0 100 30' preserveAspectRatio='none'></svg>"
+#    top = max(v for _, v in pts) or 1.0
+#    span = max(1, len(values) - 1)
+#    xy = ["%.1f,%.1f" % (100.0 * i / span, 28 - 24.0 * v / top) for i, v in pts]
+#    return ("<svg class='spk' viewBox='0 0 100 30' preserveAspectRatio='none' aria-hidden='true'>"
+#            "<polygon points='%s,28 %s %s,28'/><polyline points='%s'/></svg>"
+#            % (xy[0].split(",")[0], " ".join(xy), xy[-1].split(",")[0], " ".join(xy)))
+#
+#
+#def long_time(secs):
+#    secs = int(secs or 0)
+#    if secs >= 86400:
+#        return "%d روز %d ساعت" % (secs // 86400, secs % 86400 // 3600)
+#    if secs >= 3600:
+#        return "%d ساعت %d دقیقه" % (secs // 3600, secs % 3600 // 60)
+#    return "%d دقیقه" % (secs // 60)
+#
+#
+#def silence(secs):
+#    secs = int(secs)
+#    if secs < 120:
+#        return "%d ثانیه" % secs
+#    if secs < 7200:
+#        return "%d دقیقه" % (secs // 60)
+#    if secs < 172800:
+#        return "%d ساعت" % (secs // 3600)
+#    return "%d روز" % (secs // 86400)
+#
+#
+#def open_alerts(hostkey):
+#    keys = [r["key"] for r in STORE.q(
+#        "SELECT key FROM settings WHERE key LIKE 'alert_state:%' AND value = 'down'")]
+#    return sum(1 for k in keys if k.endswith(":" + hostkey) or (":" + hostkey + ":") in k)
+#
+#
+#def month_text(host):
+#    try:
+#        cap = json.loads(setting("cap:" + host) or "{}")
+#        state = json.loads(setting("net_month:" + host) or "{}")
+#    except (ValueError, TypeError):
+#        return ""
+#    used = state.get("out", 0) + (0 if cap.get("count") == "out" else state.get("in", 0))
+#    if not state:
+#        return ""
+#    gb = float(cap.get("gb") or 0)
+#    if gb:
+#        pct = int(100 * used / (gb * 1e9))
+#        return "<span class='%s'>این ماه %s از %s GB</span>" % (
+#            "bad" if pct >= 100 else "warn" if pct >= 80 else "", "%.0f" % (used / 1e9),
+#            cap.get("gb"))
+#    return "این ماه %s" % human(used)
+#
+#
+#def online_on(ip):
+#    try:
+#        row = STORE.one("SELECT COUNT(*) n FROM users WHERE last_server = ? AND last_seen >= ?",
+#                        (ip, online_since()))
+#        return row["n"] if row else 0
+#    except sqlite3.OperationalError:
+#        return 0
+#
+#
+#def icon_button(icon, title, extra=""):
+#    return ("<button type='button' class='ib' title='%s' aria-label='%s'%s>%s</button>"
+#            % (title, title, extra, svg_icon(icon)))
+#
+#
+#def server_tile(p, ip, roles, joins, have):
+#    """One server's card: how it is now and what can be done to it."""
+#    here = "exit" in roles
+#    hostkey = "exit" if here else ip
+#    last, moved, spark = metrics_view(hostkey)
+#    seen = parse_ts(last["at"]) if last else None
+#    quiet = (datetime.now(timezone.utc) - seen).total_seconds() if seen else None
+#    if quiet is not None and quiet < 120:
+#        state, word = "on", "آنلاین"
+#    elif quiet is not None:
+#        state, word = "late", "بی‌خبر %s" % silence(quiet)
+#    else:
+#        state, word = "wait", "منتظر نصب"
+#    name = setting("server_name:" + ip) if ip else ""
+#    tags = "".join("<span class='rb rb-%s'>%s</span>" % (r, w) for r, w in (
+#        ("panel", "پنل"), ("exit", "خروجی"), ("node", "نود"), ("relay", "رله"),
+#        ("single", "تک‌سرور")) if r in roles)
+#    version = app_version() if here else setting("version:" + ip)
+#    behind = bool(version and have and version_key(version) < version_key(have))
+#    cpu = "%d٪" % round(last["cpu"]) if last and last["cpu"] is not None else "—"
+#    mem = ("%d٪" % round(100.0 * last["mem_used"] / last["mem_total"])
+#           if last and last["mem_total"] else "—")
+#
+#    def kpi(label, value, cls="", ltr=True):
+#        return "<div class='k%s'><span>%s</span><b%s>%s</b></div>" % (
+#            " " + cls if cls else "", label, " dir='ltr'" if ltr else "", value)
+#
+#    kpis = (kpi("پردازنده · رم", "%s · %s" % (cpu, mem))
+#            + kpi("ترافیک ۲۴ساعت", human(moved) if last else "—")
+#            + kpi("روشن از", long_time(last["uptime"]) if last and last["uptime"] else "—",
+#                  ltr=False)
+#            + kpi("نسخه", html.escape(version or "—"), "old" if behind else ""))
+#    meta = []
+#    if last and state == "on":
+#        meta.append("<span dir='ltr'>↓%s/s ↑%s/s</span>" % (human((last["rx_bps"] or 0) // 8),
+#                                                         human((last["tx_bps"] or 0) // 8)))
+#    month = month_text(hostkey)
+#    if month:
+#        meta.append(month)
+#    if "relay" in roles or "single" in roles:
+#        n = online_on(ip)
+#        if n:
+#            meta.append("%d مشتری آنلاین" % n)
+#    alerts = open_alerts(hostkey)
+#    if alerts:
+#        meta.append("<span class='bad'>%d هشدار باز</span>" % alerts)
+#    if behind:
+#        meta.append("<span class='warn'>نسخهٔ %s آماده است</span>" % html.escape(have))
+#    join = ""
+#    if not here:
+#        if ip in joins:
+#            token, left = joins[ip]
+#            cmd = html.escape(join_command(REQ_HOST.get(), token), quote=True)
+#            join = ("<div class='joinbox'><div class='jb-h'><span>دستور نصب — روی خود سرور "
+#                    "اجرا کنید</span><small>%d دقیقه، یک‌بار</small></div>"
+#                    "<div class='jb-cmd'><code dir='ltr'>%s</code>%s</div></div>"
+#                    % (max(1, left // 60), cmd, icon_button("copy", "کپی", " data-copy='%s'" % cmd)))
+#        elif state == "wait":
+#            join = ("<form method='post' action='/%s/join-new' class='joinbox jb-new'>"
+#                    "<input type='hidden' name='ip' value='%s'><span>دستور نصب منقضی شد.</span>"
+#                    "<button class='ghost go'>ساخت دستور تازه</button></form>" % (p, ip))
+#    acts = ["<a class='ib' title='نمودارها' href='/%s/server?k=%s&amp;h=%s'>%s</a>"
+#            % (p, "exit" if ("exit" in roles or "node" in roles) else "relay", ip,
+#               svg_icon("chart"))]
+#    acts.append("<details class='ib-pop'><summary class='ib' title='نام'>%s</summary>"
+#                "<form method='post' action='/%s/server-name'><input type='hidden' name='ip' "
+#                "value='%s'><input name='name' maxlength='40' value='%s' placeholder='نام دلخواه'>"
+#                "<button>ذخیره</button></form></details>"
+#                % (svg_icon("pencil"), p, ip, html.escape(name or "", quote=True)))
+#    if behind:
+#        acts.append("<form method='post' action='/%s/upgrade-start' onsubmit=\"return confirm("
+#                    "'همهٔ سرورهای عقب‌مانده یکی‌یکی به نسخهٔ %s برده شوند؟')\">"
+#                    "<button class='ib' title='به‌روزرسانی'>%s</button></form>"
+#                    % (p, html.escape(have), svg_icon("refresh")))
+#    if not here and state != "wait":
+#        acts.append("<form method='post' action='/%s/join-new'><input type='hidden' name='ip' "
+#                    "value='%s'><button class='ib' title='دستور نصب دوباره'>%s</button></form>"
+#                    % (p, ip, svg_icon("terminal")))
+#    if "node" in roles:
+#        acts.append("<form method='post' action='/%s/node-del' onsubmit=\"return confirm("
+#                    "'این سرور از پنل جدا می‌شود و رله‌هایی که از آن می‌روند به این سرور "
+#                    "برمی‌گردند. ادامه؟')\"><input type='hidden' name='ip' value='%s'>"
+#                    "<button class='ib del' title='برداشتن'>%s</button></form>"
+#                    % (p, ip, svg_icon("trash")))
+#    elif not here and len(relay_list()) > 1:
+#        acts.append("<form method='post' action='/%s/relay-del' onsubmit=\"return confirm("
+#                    "'این سرور از پنل جدا می‌شود و مشتری‌هایی که DNS را رویش گذاشته‌اند "
+#                    "قطع می‌شوند. ادامه؟')\"><input type='hidden' name='ip' value='%s'>"
+#                    "<button class='ib del' title='برداشتن'>%s</button></form>"
+#                    % (p, ip, svg_icon("trash")))
+#    return ("<article class='srv s-%s' id='srv-%s'>"
+#            "<div class='srv-top'><span class='srv-ic'>%s</span><div class='srv-id'>"
+#            "<b>%s</b><code dir='ltr'>%s</code></div><span class='srv-st'><i></i>%s</span></div>"
+#            "<div class='srv-tags'>%s</div>%s<div class='srv-meta'>%s</div>%s"
+#            "<div class='srv-act'><small>%s</small><span>%s</span></div></article>"
+#            % (state, (ip or "exit").replace(".", "-"), svg_icon("server"),
+#               html.escape(name or ("این سرور" if here else JOIN_WORDS.get(
+#                   "single" if "single" in roles else "node" if "node" in roles else "relay"))),
+#               html.escape(ip or "?"), word, tags,
+#               "" if state == "wait" else "<div class='srv-kpi'>%s</div><div class='srv-spark'>%s"
+#               "</div>" % (kpis, sparkline(spark)),
+#               " · ".join(meta) or "<span class='muted'>%s</span>" % (
+#                   "هنوز گزارشی نداده" if state == "wait" else "بدون هشدار"),
+#               join, "آخرین گزارش: %s" % ago(last["at"]) if last else "—", "".join(acts)))
+#
+#
+#def add_tile(p):
+#    """The dashed card at the end: a new server's address and what it is."""
+#    token, here = pairing_token(), exit_address() or "IP"
+#    manual = ""
+#    if token:
+#        manual = ("<details class='jb-manual'><summary>نصب دستی، بدون لینک</summary><pre>"
+#                  "sudo env ROLE=relay PEER_IP=%s SYNC_TOKEN=%s bash doctor-dns.sh\n\n"
+#                  "sudo env ROLE=node PANEL_IP=%s SYNC_TOKEN=%s bash doctor-dns.sh\n\n"
+#                  "sudo env ROLE=single PANEL_IP=%s SYNC_TOKEN=%s bash doctor-dns.sh</pre>"
+#                  "<small>توکن جفت‌کردن را فقط به خودتان بدهید — با آن هر کسی می‌تواند سروری "
+#                  "بسازد که به این پنل وصل شود.</small></details>"
+#                  % ((html.escape(here), html.escape(token)) * 3))
+#    return ("<div class='srv srv-add'><form method='post' action='/%s/relay-add'>"
+#            "<span class='add-ic'>%s</span><b>افزودن سرور</b>"
+#            "<input name='ip' dir='ltr' placeholder='آی‌پی سرور تازه' required "
+#            "inputmode='decimal' autocomplete='off'>"
+#            "<div class='add-roles'><button formaction='/%s/relay-add' title='سرور داخل ایران "
+#            "که مشتری DNS را رویش می‌گذارد'>رله در ایران</button>"
+#            "<button class='ghost' formaction='/%s/node-add' title='سرور خارج دیگری که رله‌ها "
+#            "از آن بیرون می‌روند'>نود خارج</button>"
+#            "<button class='ghost' formaction='/%s/single-add' title='یک سرور خارج که هم ورودی "
+#            "است هم خروجی'>تک‌سرور</button></div>"
+#            "<small>بعد از افزودن، دستور یک‌خطی نصب در کارت همان سرور می‌آید: ۳۰ دقیقه "
+#            "اعتبار دارد، یک‌بار مصرف است و فقط از همان آی‌پی پذیرفته می‌شود.</small></form>%s</div>"
+#            % (p, svg_icon("plus"), p, p, p, manual))
+#
+#
+#def fleet_section(p, host=""):
+#    """Every server on a card of its own, this exit first."""
+#    if host:
+#        REQ_HOST.set(host)
+#    here, nodes = exit_address(), node_list()
+#    singles = [ip for ip in relay_list() if is_single_server(ip)]
+#    relays = [ip for ip in relay_list() if ip not in singles]
+#    joins, have = live_joins(), installer_version()
+#    tiles = [server_tile(p, here, ("panel", "exit"), joins, have)]
+#    tiles += [server_tile(p, ip, ("node",), joins, have) for ip in nodes]
+#    tiles += [server_tile(p, ip, ("relay",), joins, have) for ip in relays]
+#    tiles += [server_tile(p, ip, ("single",), joins, have) for ip in singles]
+#    well = sum(1 for t in tiles if "class='srv s-on'" in t)
+#    return ("<section class='fleet-sec'><div class='fleet-head'><h2>%s سرورها</h2>"
+#            "<span class='fh-pill%s'><span class='dot%s'></span>%d از %d آنلاین</span>%s</div>"
+#            "<div class='fleet' id='fleet'>%s%s</div></section>"
+#            % (svg_icon("server"), "" if well == len(tiles) else " warn",
+#               " on" if well == len(tiles) else "", well, len(tiles),
+#               "<span class='fh-pill'>نصب‌کننده %s</span>" % html.escape(have) if have else "",
+#               "".join(tiles), add_tile(p)))
+#
+#
+#class _ReqHost(threading.local):
+#    """The Host the admin's browser sent, for the page being drawn."""
+#    value = ""
+#
+#    def set(self, v):
+#        self.value = v or ""
+#
+#    def get(self):
+#        return self.value
+#
+#
+#REQ_HOST = _ReqHost()
 #
 #
 #def node_list():
@@ -24723,6 +25159,8 @@ exit 0
 #setInterval(pull,%d000);
 #document.addEventListener('visibilitychange',function(){if(!document.hidden)pull()})})()</script>
 #""" % HOME_LIVE_SECONDS
+## The Node page's server cards, the same way.
+#FLEET_LIVE_JS = HOME_LIVE_JS.replace("['live-sum','online','live-servers']", "['fleet']")
 #
 #
 #def online_card(p, rows, show_seller=False, most=100):
@@ -24775,6 +25213,9 @@ exit 0
 #    STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("wg_pub:" + ip, "wg_error:" + ip))
 #    # And the last log it sent, which the logs page kept showing for good.
 #    STORE.run("DELETE FROM relay_logs WHERE relay = ?", (ip,))
+#    # A join command that would still let it in, and the name it was given.
+#    drop_joins(ip)
+#    STORE.run("DELETE FROM settings WHERE key = ?", ("server_name:" + ip,))
 #
 #
 #def current_hosts():
@@ -24961,23 +25402,11 @@ exit 0
 #                   % (html.escape(ip or "?"), kind, seen,
 #                      html.escape(", ".join(users)) or "<span class='muted'>-</span>", remove))
 #    out.append("</table>")
-#    out.append("<form method='post' action='/%s/node-add' class='row' style='margin-top:12px'>"
-#               "<input name='ip' dir='ltr' placeholder='آی‌پی سرور خارج تازه' "
-#               "style='min-width:200px'><button>افزودن سرور</button></form>" % p)
-#    token = pairing_token()
-#    if token:
-#        out.append(
-#            "<details style='margin-top:12px'><summary>نصب یک سرور خارج تازه</summary>"
-#            "<ol class='muted'><li>آی‌پی سرور تازه را این بالا اضافه کنید.</li>"
-#            "<li>روی آن سرور، با فایل نصب‌کنندهٔ همین نسخه، این را اجرا کنید:</li></ol>"
-#            "<pre dir='ltr' style='white-space:pre-wrap;word-break:break-all'>"
-#            "sudo env ROLE=node PANEL_IP=%s SYNC_TOKEN=%s bash doctor-dns.sh</pre>"
-#            "<p class='muted'>وقتی در این جدول «وصل» شد، از ستون «سرور خارج» جدول رله‌ها "
-#            "رله‌هایی را که باید از آن بروند انتخاب کنید. توکن را فقط به خودتان بدهید.</p>"
-#            "</details>" % (html.escape(here or "آی‌پی-همین-سرور"), html.escape(token)))
 #    out.append("<p class='muted'>هر رله از سرور خارجی که برایش انتخاب شده می‌رود؛ اگر آن "
 #               "سرور در دسترس نباشد، خودکار از بقیه می‌رود. مشتری‌ها و حجمشان بین همه "
-#               "مشترک است.</p></div>")
+#               "مشترک است. سرور خارج تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ "
+#               "وقتی وصل شد، از ستون «سرور خارج» جدول رله‌ها رله‌هایی را که باید از آن بروند "
+#               "انتخاب کنید.</p></div>")
 #    return "".join(out)
 #
 #
@@ -24997,19 +25426,8 @@ exit 0
 #            out.append("<tr><td dir='ltr'><code>%s</code></td><td>%s</td><td>%s</td></tr>"
 #                       % (ip, seen_cell(ip), remove))
 #        out.append("</table>")
-#    out.append("<form method='post' action='/%s/single-add' class='row' style='margin-top:12px'>"
-#               "<input name='ip' dir='ltr' placeholder='آی‌پی تک‌سرور تازه' "
-#               "style='min-width:200px'><button>افزودن تک‌سرور</button></form>" % p)
-#    token, here = pairing_token(), exit_address()
-#    if token:
-#        out.append(
-#            "<details style='margin-top:12px'><summary>نصب یک تک‌سرور تازه</summary>"
-#            "<ol class='muted'><li>آی‌پی آن را این بالا اضافه کنید.</li>"
-#            "<li>روی آن سرور، با فایل نصب‌کنندهٔ همین نسخه، این را اجرا کنید:</li></ol>"
-#            "<pre dir='ltr' style='white-space:pre-wrap;word-break:break-all'>sudo env ROLE=single "
-#            "PANEL_IP=%s SYNC_TOKEN=%s bash doctor-dns.sh</pre>"
-#            "<p class='muted'>توکن را فقط به خودتان بدهید.</p></details>"
-#            % (html.escape(here or "آی‌پی-همین-سرور"), html.escape(token)))
+#    else:
+#        return ""
 #    out.append("<p class='muted'>تک‌سرور یک سرور در کشوری دیگر است که هم ورودی است و هم "
 #               "خروجی: مشتری DNS را مستقیم روی خودش می‌گذارد و رله لازم ندارد. مشتری‌ها، حجمشان "
 #               "و تنظیمات همین پنل را دارد؛ مصرف روی آن از همان حجم مشترک کم می‌شود.</p></div>")
@@ -25040,26 +25458,10 @@ exit 0
 #        if len(ips) > 1:
 #            out.append("<p class='muted'>کدام رله‌ها به هر مشتری به‌عنوان DNS اول و دوم نشان "
 #                       "داده شوند، از ستون «DNS» صفحهٔ کاربران.</p>")
-#    out.append("<form method='post' action='/%s/relay-add' class='row' style='margin-top:12px'>"
-#               "<input name='ip' dir='ltr' placeholder='آی‌پی رلهٔ تازه' style='min-width:200px'>"
-#               "<button>افزودن رله</button></form>" % p)
-#    token, here = pairing_token(), exit_address()
-#    if token:
-#        out.append(
-#            "<details style='margin-top:12px'><summary>نصب یک رلهٔ تازه</summary>"
-#            "<ol class='muted'><li>آی‌پی رلهٔ تازه را این بالا اضافه کنید.</li>"
-#            "<li>روی رله نصب‌کننده را اجرا کنید و «relay» را انتخاب کنید؛ آدرس این سرور "
-#            "<code dir='ltr'>%s</code> است.</li>"
-#            "<li>وقتی توکن جفت‌کردن خواست، این را بدهید:</li></ol>"
-#            "<pre dir='ltr' style='white-space:pre-wrap;word-break:break-all'>%s</pre>"
-#            "<p class='muted'>وقتی رله در جدول «وصل» شد، اگر تونل می‌خواهد، از ستون «تونل» "
-#            "روشنش کنید؛ رله تا یک دقیقه بعد خودش آن را برپا می‌کند.</p>"
-#
-#            "<p class='muted'>توکن را فقط به خودتان بدهید — با آن هر کسی می‌تواند رله‌ای بسازد "
-#            "که به این پنل وصل شود.</p></details>"
-#            % (html.escape(here or "آی‌پی همین سرور"), html.escape(token)))
 #    out.append("<p class='muted'>هر رله یک در ورود مشتری‌هاست؛ همهٔ رله‌ها مشتری‌ها و حجم "
-#               "مشترک دارند. مشتری می‌تواند یکی را DNS اول و دیگری را DNS دوم بگذارد.</p></div>")
+#               "مشترک دارند. مشتری می‌تواند یکی را DNS اول و دیگری را DNS دوم بگذارد. رلهٔ "
+#               "تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، اگر تونل "
+#               "می‌خواهد، از ستون «تونل» روشنش کنید.</p></div>")
 #    return "".join(out)
 #
 #
@@ -25902,7 +26304,125 @@ exit 0
 #.card pre{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:12px 14px;
 # font:12px/1.65 ui-monospace,'Cascadia Code',Consolas,monospace;color:var(--dim);overflow:auto;
 # direction:ltr;text-align:left}
+#/* The Node page: a card per server, and a dashed one to add another. */
+#.fleet-sec{margin:0 0 18px}
+#.fleet-head{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:4px 2px 12px}
+#.fleet-head h2{display:flex;align-items:center;gap:8px;margin:0;font-size:17px;font-weight:800;
+# margin-inline-end:auto}
+#.fleet-head h2 .ic{color:var(--accent)}
+#.fh-pill{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:99px;
+# font-size:12px;font-weight:600;color:var(--dim);background:color-mix(in srgb,var(--card) 80%,transparent);
+# border:1px solid var(--line)}
+#.fh-pill .dot{margin:0}
+#.fh-pill.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 35%,transparent);
+# background:var(--warn-bg)}
+#.fh-pill.warn .dot{background:var(--warn)}
+#.fleet{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:14px;
+# border-radius:20px}
+#.srv{position:relative;display:flex;flex-direction:column;gap:12px;padding:16px;border-radius:20px;
+# border:1px solid var(--line);background:linear-gradient(180deg,var(--sheen),transparent 40%),
+# color-mix(in srgb,var(--card) 88%,transparent);-webkit-backdrop-filter:blur(14px);
+# backdrop-filter:blur(14px);box-shadow:var(--shadow);min-width:0;
+# animation:fx-rise .5s cubic-bezier(.2,.8,.2,1) both;transition:border-color .25s,transform .25s}
+#.srv:hover{border-color:color-mix(in srgb,var(--accent) 35%,var(--line))}
+#.srv::before{content:'';position:absolute;inset-inline-start:16px;top:0;width:44px;height:2px;
+# border-radius:0 0 4px 4px;background:var(--accent);opacity:.8}
+#.srv.s-late{border-color:color-mix(in srgb,var(--warn) 45%,var(--line))}
+#.srv.s-late::before{background:var(--warn)}
+#.srv.s-wait{border-style:dashed}
+#.srv.s-wait::before{background:var(--muted);opacity:.5}
+#.srv-top{display:flex;align-items:center;gap:10px;min-width:0}
+#.srv-ic{flex:none;display:grid;place-items:center;width:36px;height:36px;border-radius:12px;
+# color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent)}
+#.srv-ic .ic{width:18px;height:18px;margin:0}
+#.s-late .srv-ic{color:var(--warn);background:var(--warn-bg)}
+#.s-wait .srv-ic{color:var(--muted);background:var(--row)}
+#.srv-id{display:flex;flex-direction:column;min-width:0;flex:1}
+#.srv-id b{font-size:14.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#.srv-id code{font-size:12px;color:var(--dim);background:none;padding:0;text-align:start;
+# direction:ltr;unicode-bidi:isolate}
+#.srv-st{flex:none;display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;
+# color:var(--accent)}
+#.srv-st i{width:8px;height:8px;border-radius:50%;background:currentColor;
+# box-shadow:0 0 0 3px color-mix(in srgb,currentColor 18%,transparent)}
+#.s-on .srv-st i{animation:fx-pulse 2s ease-in-out infinite}
+#.s-late .srv-st{color:var(--warn)}
+#.s-wait .srv-st{color:var(--muted)}
+#.srv-tags{display:flex;flex-wrap:wrap;gap:5px;margin-top:-4px}
+#.rb{padding:2px 9px;border-radius:99px;font-size:11px;font-weight:700;color:var(--dim);
+# background:var(--row);border:1px solid var(--line)}
+#.rb-panel{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 35%,transparent);
+# background:color-mix(in srgb,var(--accent) 10%,transparent)}
+#.rb-relay,.rb-single{color:var(--accent2);border-color:color-mix(in srgb,var(--accent2) 35%,transparent);
+# background:color-mix(in srgb,var(--accent2) 10%,transparent)}
+#.srv-kpi{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+#.srv-kpi .k{display:flex;flex-direction:column;gap:3px;padding:8px 10px;border-radius:12px;
+# background:color-mix(in srgb,var(--bg) 70%,transparent);border:1px solid var(--line);min-width:0}
+#.srv-kpi span{font-size:11px;color:var(--muted)}
+#.srv-kpi b{font-size:13.5px;font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap;
+# overflow:hidden;text-overflow:ellipsis;text-align:start;unicode-bidi:isolate}
+#.srv-kpi .old{border-color:color-mix(in srgb,var(--warn) 40%,transparent);background:var(--warn-bg)}
+#.srv-kpi .old b{color:var(--warn)}
+#.srv-spark{height:38px;border-radius:12px;overflow:hidden;
+# background:linear-gradient(180deg,transparent,color-mix(in srgb,var(--accent) 5%,transparent))}
+#.spk{display:block;width:100%;height:100%}
+#.spk polyline{fill:none;stroke:var(--accent);stroke-width:1.6;vector-effect:non-scaling-stroke;
+# stroke-linejoin:round}
+#.spk polygon{fill:color-mix(in srgb,var(--accent) 16%,transparent);stroke:none}
+#.s-late .spk polyline{stroke:var(--warn)}
+#.s-late .spk polygon{fill:color-mix(in srgb,var(--warn) 14%,transparent)}
+#.srv-meta{font-size:12px;color:var(--dim);line-height:1.7;min-height:20px}
+#.srv-act{display:flex;align-items:center;gap:8px;margin-top:auto;padding-top:10px;
+# border-top:1px solid var(--line)}
+#.srv-act small{color:var(--muted);font-size:11.5px;margin-inline-end:auto}
+#.srv-act>span{display:flex;align-items:center;gap:4px}
+#.srv-act form{display:inline;margin:0}
+#html .ib,html details.ib-pop>summary.ib{display:inline-grid;place-items:center;width:32px;height:32px;
+# min-height:32px;padding:0;margin:0;border-radius:10px;background:transparent;border:1px solid transparent;
+# color:var(--dim);box-shadow:none;cursor:pointer;list-style:none}
+#html .ib::-webkit-details-marker{display:none}
+#html .ib .ic{width:16px;height:16px;margin:0}
+#html .ib:hover{transform:none;box-shadow:none;color:var(--accent);border-color:var(--line2);
+# background:color-mix(in srgb,var(--accent) 8%,transparent)}
+#html .ib.del:hover{color:var(--bad);background:var(--err-bg);border-color:transparent}
+#details.ib-pop{position:relative;display:inline-block}
+#details.ib-pop[open]>summary.ib{color:var(--accent);border-color:var(--line2)}
+#details.ib-pop>form{position:absolute;bottom:40px;inset-inline-end:0;z-index:20;display:flex;gap:6px;
+# width:250px;padding:8px;border-radius:14px;border:1px solid var(--line2);
+# background:color-mix(in srgb,var(--card) 96%,transparent);box-shadow:var(--pop);
+# animation:fx-pop .16s ease both}
+#details.ib-pop input{flex:1;min-width:0;height:36px}
+#details.ib-pop button{min-height:36px;padding-inline:12px}
+#.joinbox{display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:14px;
+# border:1px solid color-mix(in srgb,var(--accent) 30%,transparent);
+# background:color-mix(in srgb,var(--accent) 6%,var(--bg))}
+#.jb-h{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700;color:var(--accent)}
+#.jb-h small{margin-inline-start:auto;font-weight:500;color:var(--muted)}
+#.jb-cmd{display:flex;align-items:flex-start;gap:6px}
+#.jb-cmd code{flex:1;min-width:0;max-height:66px;overflow:auto;padding:6px 8px;border-radius:10px;
+# background:var(--bg);font:11px/1.55 ui-monospace,'Cascadia Code',Consolas,monospace;
+# color:var(--fg);word-break:break-all;text-align:left}
+#.jb-new{flex-direction:row;align-items:center;justify-content:space-between;font-size:12px;
+# color:var(--dim);border-style:dashed}
+#.jb-new button{min-height:34px;padding-inline:14px}
+#.srv-add{justify-content:center;border:1.5px dashed var(--line2);background:transparent;
+# -webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:none}
+#.srv-add::before{display:none}
+#.srv-add:hover{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 4%,transparent)}
+#.srv-add form{display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;margin:0}
+#.add-ic{display:grid;place-items:center;width:44px;height:44px;border-radius:14px;color:var(--accent);
+# border:1.5px dashed color-mix(in srgb,var(--accent) 55%,transparent)}
+#.add-ic .ic{width:20px;height:20px;margin:0}
+#.srv-add b{font-size:15px}
+#.srv-add input{width:100%;max-width:260px;text-align:center;direction:ltr}
+#.add-roles{display:flex;flex-wrap:wrap;justify-content:center;gap:6px}
+#.add-roles button{min-height:36px;padding-inline:14px;font-size:12.5px}
+#.srv-add small{color:var(--muted);font-size:11.5px;line-height:1.7;max-width:300px}
+#.jb-manual{width:100%;font-size:12px}
+#.jb-manual>summary{cursor:pointer;color:var(--accent);text-align:center;font-weight:600}
+#.jb-manual pre{white-space:pre-wrap;word-break:break-all;font-size:11px;margin:8px 0}
 #@media (max-width:640px){
+# .fleet{grid-template-columns:1fr}
 # .set-row{flex-wrap:wrap}
 # .set-row input:not([type=checkbox]):not([type=radio]){width:100%}
 # .set-group{padding:4px 12px}
@@ -26128,6 +26648,14 @@ exit 0
 #
 #ICON_PATHS["copy"] = ("<rect x='9' y='9' width='13' height='13' rx='2'/>"
 #                      "<path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/>")
+#ICON_PATHS.update({
+#    "pencil": "<path d='M17 3a2.8 2.8 0 0 1 4 4L7.5 20.5 2 22l1.5-5.5z'/><path d='m15 5 4 4'/>",
+#    "trash": "<path d='M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 "
+#             "2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6'/>",
+#    "refresh": "<path d='M21 12a9 9 0 1 1-2.6-6.4L21 8'/><path d='M21 3v5h-5'/>",
+#    "terminal": "<path d='m4 17 6-6-6-6M12 19h8'/>",
+#    "plus": "<path d='M12 5v14M5 12h14'/>",
+#})
 #
 #
 #def stepper(field, step=1, low=0, high=None):
@@ -28461,7 +28989,7 @@ exit 0
 #    "broadcast-send": "bot", "api-key-new": "bot", "api-key-revoke": "bot",
 #    "api-webhook-save": "bot", "api-webhook-test": "bot",
 #    "node-add": "nodes", "node-del": "nodes", "relay-add": "nodes", "relay-del": "nodes",
-#    "single-add": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "cap-save": "nodes",
+#    "single-add": "nodes", "join-new": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "cap-save": "nodes",
 #    "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
 #    "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
@@ -30198,6 +30726,24 @@ exit 0
 #        rest = path[len(prefix):].strip("/")
 #        return rest
 #
+#    def send_join(self, token):
+#        """A new server's one-line install: the script for it once, from the
+#        address it was added with; to anybody else the same 404 as any path."""
+#        try:
+#            j, why = take_join(token, self.client_address[0])
+#        except Exception:
+#            log_exception("join failed")
+#            j, why = None, ""
+#        if not j:
+#            return self.lost()
+#        plain = {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"}
+#        if why == "ip":
+#            log(WARN, "join for %s asked from %s - refused" % (j.get("ip"), self.client_address[0]))
+#            return self.send(("#!/bin/bash\necho 'doctor dns: this command is for %s; run it "
+#                              "on that server' >&2\nexit 1\n" % j.get("ip")).encode(), 200, plain)
+#        log(INFO, "join: %s fetched its install as a %s" % (j["ip"], j["role"]))
+#        return self.send(join_script(j), 200, plain)
+#
 #    def lost(self):
 #        """Answer a request that did not name the secret path.
 #
@@ -30215,6 +30761,9 @@ exit 0
 #        return self.send("<h1>404</h1>", 404)
 #
 #    def do_GET(self):
+#        path = urllib.parse.urlparse(self.path).path
+#        if path.startswith("/join/"):
+#            return self.send_join(path[len("/join/"):])
 #        rest = self.route()
 #        if rest is None:
 #            return self.lost()
@@ -30350,6 +30899,7 @@ exit 0
 #        msg = msg[0] if msg else None
 #        kind = "err" if (msg or "").startswith("!") else "good"
 #        msg = msg.lstrip("!") if msg else None
+#        REQ_HOST.set(self.headers.get("Host", "") if getattr(self, "headers", None) else "")
 #        pages = {"": ("پنل مدیریت", self.home), "index": ("پنل مدیریت", self.home),
 #                 "users": ("کاربران", self.users),
 #                 "receipts": ("رسیدها", self.receipts),
@@ -33228,10 +33778,12 @@ exit 0
 #                    return self.redirect("nodes?m=!%s یکی از رله‌هاست" % ip)
 #                set_nodes(nodes + [ip])
 #                node_slot(ip)
-#                return self.redirect("nodes?m=سرور %s اضافه شد؛ حالا نصب‌کننده را روی آن اجرا "
-#                                     "کنید" % ip)
+#                new_join("node", ip)
+#                return self.redirect("nodes?m=سرور %s اضافه شد؛ دستور یک‌خطی نصبش در کارتش "
+#                                     "آماده است — روی خود آن سرور اجرا کنید" % ip)
 #            if ip not in nodes:
 #                return self.redirect("nodes?m=!این سرور در فهرست نیست")
+#            drop_joins(ip)
 #            # Its relays go back to this exit first.
 #            STORE.run("DELETE FROM settings WHERE key LIKE 'relay_exit:%' AND value = ?", (ip,))
 #            STORE.run("UPDATE users SET exit = NULL WHERE exit = ?", (ip,))
@@ -33480,6 +34032,27 @@ exit 0
 #            return self.redirect("nodes?m=تونل رلهٔ %s ذخیره شد؛ رله تا یک دقیقه دیگر سر خودش "
 #                                 "را برپا می‌کند — وضعیتش همین‌جاست" % ip)
 #
+#        if rest == "join-new":
+#            ip = one("ip").strip()
+#            role = ("node" if ip in node_list() else "single" if is_single_server(ip)
+#                    else "relay" if ip in relay_list() else "")
+#            if not role:
+#                return self.redirect("nodes?m=!این سرور در فهرست نیست")
+#            new_join(role, ip)
+#            return self.redirect("nodes?m=دستور نصب تازهٔ %s در کارتش آماده است؛ ۳۰ دقیقه "
+#                                 "اعتبار دارد" % ip)
+#
+#        if rest == "server-name":
+#            ip = one("ip").strip()
+#            name = re.sub(r"\s+", " ", one("name") or "").strip()[:40]
+#            if ip not in current_hosts() and ip != exit_address():
+#                return self.redirect("nodes?m=!این سرور در فهرست نیست")
+#            if name:
+#                put_setting("server_name:" + ip, name)
+#            else:
+#                STORE.run("DELETE FROM settings WHERE key = ?", ("server_name:" + ip,))
+#            return self.redirect("nodes?m=نام %s ذخیره شد" % ip)
+#
 #        if rest in ("relay-add", "relay-del", "single-add"):
 #            ip = one("ip").strip()
 #            ips = relay_list()
@@ -33513,8 +34086,11 @@ exit 0
 #                STORE.run("INSERT INTO settings (key, value) VALUES (?, '1')"
 #                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 #                          ("single:" + ip,))
-#                return self.redirect("nodes?m=تک‌سرور %s اضافه شد؛ حالا دستور نصبش را روی آن "
-#                                     "اجرا کنید" % ip)
+#                new_join("single", ip)
+#                return self.redirect("nodes?m=تک‌سرور %s اضافه شد؛ دستور یک‌خطی نصبش در کارتش "
+#                                     "آماده است — روی خود آن سرور اجرا کنید" % ip)
+#            if rest == "relay-add":
+#                new_join("relay", ip)
 #            if rest == "relay-del":
 #                STORE.run("DELETE FROM settings WHERE key IN (?, ?, ?)",
 #                          ("relay_tunnel:" + ip, "relay_tunnel_state:" + ip, "single:" + ip))
@@ -33523,7 +34099,8 @@ exit 0
 #                apply_exit_tunnel(ip)
 #                forget_server(ip)
 #            return self.redirect("nodes?m=%s" % (
-#                "رله %s اضافه شد؛ حالا نصب‌کننده را روی آن اجرا کنید" % ip if rest == "relay-add"
+#                "رله %s اضافه شد؛ دستور یک‌خطی نصبش در کارتش آماده است — روی خود آن سرور "
+#                "اجرا کنید" % ip if rest == "relay-add"
 #                else "رله %s برداشته شد" % ip))
 #
 #        if rest == "doh-name":
@@ -43373,6 +43950,7 @@ exit 0
 #"آخرین نسخه در گیت‌هاب:": "Latest on GitHub:",
 #"آخرین پیام‌های ربات:": "The bot’s latest messages:",
 #"آخرین گزارش": "Last report",
+#"آخرین گزارش:": "Last report:",
 #"آدرس": "Address",
 #"آدرس API:": "API address:",
 #"آدرس DNS": "DNS address",
@@ -43407,6 +43985,7 @@ exit 0
 #"آستتو کورسا": "Assetto Corsa",
 #"آلبیون آنلاین": "Albion Online",
 #"آماده": "ready",
+#"آماده است": "is ready",
 #"آماده: آخرین بکاپ و نصب‌کننده روی": "Ready: the latest backup and installer are on",
 #"آمار سرور": "Server stats",
 #"آمار و کارها": "Stats and actions",
@@ -43436,31 +44015,24 @@ exit 0
 #"آیکون:": "Icon:",
 #"آی‌پی": "IP",
 #"آی‌پی DNS را بنویسید": "Write the DNS server IP",
-#"آی‌پی آن را این بالا اضافه کنید.": "Add its IP up here.",
 #"آی‌پی ایرانی رله": "Relay’s Iranian IP",
 #"آی‌پی ایرانی مشتری": "Customer’s Iranian IP",
 #"آی‌پی اینترنت شما با آنچه ثبت شده فرق دارد. این دکمه آی‌پی فعلی را جایگزین می‌کند.": "Your internet IP is different from the registered one. This button replaces it with your current IP.",
 #"آی‌پی اینترنتی را که می‌خواهید سرویس رویش کار کند بفرستید.": "Send the IP of the internet connection you want the service to work on.",
-#"آی‌پی تک‌سرور تازه": "New single server’s IP",
 #"آی‌پی ثبت نشده": "No IP registered",
 #"آی‌پی ثبت کردن لازم نیست و روی هر اینترنتی کار می‌کند.": "No address to register; it works on any connection.",
 #"آی‌پی ثبت‌شده": "Registered IP",
 #"آی‌پی خانگی معمولاً ثابت نیست. اگر مودم را ریست کردید و سرویس قطع شد، دوباره به همین صفحه بیایید و ثبت کنید.": "A home IP is usually not fixed. If you reset your router and the service stops, come back to this page and register again.",
 #"آی‌پی درستی نیست": "is not a valid IP",
 #"آی‌پی رله": "the relay's IP",
-#"آی‌پی رلهٔ تازه": "New relay’s IP",
-#"آی‌پی رلهٔ تازه را این بالا اضافه کنید.": "Add the new relay’s IP up here.",
-#"آی‌پی سرور تازه را این بالا اضافه کنید.": "Add the new server’s IP up here.",
-#"آی‌پی سرور خارج تازه": "New exit server’s IP",
+#"آی‌پی سرور تازه": "New server's IP",
 #"آی‌پی شما درست ثبت شده. اگر مودم را ریست کردید و سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.": "Your IP is registered correctly. If you reset your router and the service stops, open this page and press this button.",
 #"آی‌پی عمومی رله را بنویسید، مثل 5.6.7.8": "Write the relay’s public IP, like 5.6.7.8",
 #"آی‌پی عمومی سرور را بنویسید، مثل 5.6.7.8": "Write the server’s public IP, like 5.6.7.8",
 #"آی‌پی عمومی نیست": "is not a public IP",
 #"آی‌پی نامعتبر": "Invalid IP",
 #"آی‌پی نامعتبر است؛ آی‌پی عمومی اینترنت مشتری لازم است": "Invalid IP; the customer’s public internet IP is needed",
-#"آی‌پی همین سرور": "This server’s IP",
 #"آی‌پی هم‌زمان. هر دستگاه اضافه": "IPs at once. Each extra device is",
-#"آی‌پی-همین-سرور": "this-server-ip",
 #"آی‌پی:": "IP:",
 #"آی‌پی‌های ثبت‌شده": "Registered IPs",
 #"اتصال امن برقرار نشد": "A secure connection could not be made",
@@ -43508,7 +44080,6 @@ exit 0
 #"اساسینز کرید": "Assassin's Creed",
 #"است": "is",
 #"است (بکاپ": "is (backup",
-#"است.": ".",
 #"است، نه در دیتابیس — پس نسخهٔ پشتیبان هم رمزگذاری‌شده است. برای بازگردانی روی سرور دیگری این کلید را هم لازم دارید؛ کنار نسخهٔ پشتیبان ولی جدا از آن نگهش دارید. کلید گم شود، عکس‌ها برنمی‌گردند (بقیهٔ اطلاعات چرا).": ", not in the database — so the backup is encrypted too. To restore on another server you need this key as well; keep it next to the backup but apart from it. If the key is lost, the pictures cannot be recovered (the rest of the data can).",
 #"است؛ از این به بعد با آن وارد شوید": "; sign in with it from now on",
 #"است؛ اول": "on; upgrade",
@@ -43535,16 +44106,13 @@ exit 0
 #"اسکیپ فرام تارکوف": "Escape from Tarkov",
 #"اصلی": "main",
 #"اضافه شد": "added",
-#"اضافه شد؛ حالا دستور نصبش را روی آن اجرا کنید": "added; now run its install command on it",
-#"اضافه شد؛ حالا نصب‌کننده را روی آن اجرا کنید": "added; now run the installer on it",
+#"اضافه شد؛ دستور یک‌خطی نصبش در کارتش آماده است — روی خود آن سرور اجرا کنید": "added; its one-line install command is on its card - run it on that server",
 #"اطلاعات پرداخت": "Payment details",
 #"اطلاعات پرداخت ذخیره شد؛ در پنل مشتری و ربات دیده می‌شود": "Payment details saved; they show in the customer panel and the bot",
 #"اطلاعات پرداخت پاک شد": "Payment details cleared",
 #"اعمال": "Apply",
 #"اعمال شد": "Applied",
 #"افزودن": "Add",
-#"افزودن تک‌سرور": "Add single server",
-#"افزودن رله": "Add relay",
 #"افزودن سرور": "Add server",
 #"افزوده": "Added",
 #"الان": "Right now",
@@ -43637,6 +44205,7 @@ exit 0
 #"این رمز را در تنظیمات ربات بگذارید.": "Put this secret in the bot’s settings.",
 #"این سرور": "This server",
 #"این سرور از پنل جدا می‌شود و رله‌هایی که از آن می‌روند به این سرور برمی‌گردند. ادامه؟": "This server is detached from the panel and the relays that go through it come back to this server. Continue?",
+#"این سرور از پنل جدا می‌شود و مشتری‌هایی که DNS را رویش گذاشته‌اند قطع می‌شوند. ادامه؟": "This server leaves the panel and customers using it as their DNS are cut off. Continue?",
 #"این سرور تک‌سرور است و رلهٔ جدایی ندارد.": "This is a single server and has no separate relay.",
 #"این سرور خارج در فهرست نیست": "This exit server is not in the list",
 #"این سرور در فهرست نیست": "This server is not in the list",
@@ -43662,6 +44231,7 @@ exit 0
 #"این لینک درست نیست یا قبلاً استفاده شده": "This link is not valid or was already used",
 #"این لینک را با همان اینترنتی باز کنید که می‌خواهید سرویس رویش کار کند (مثلاً وای‌فای خانه، نه اینترنت گوشی)؛ خودکار وارد حسابتان می‌شوید و فقط «ثبت آی‌پی» را بزنید:": "Open this link on the internet connection you want the service to work on (for example your home Wi-Fi, not your phone’s data); you will be signed in automatically, then just press “Register IP”:",
 #"این لینک منقضی شده؛ از ربات یکی تازه بگیرید": "This link has expired; get a new one from the bot",
+#"این ماه": "this month",
 #"این مشتری از سرور خارج هر رله می‌رود": "This customer goes through each relay’s exit server",
 #"این مشتری تا یک دقیقه دیگر روی همهٔ رله‌ها از": "Within a minute, on every relay, this customer goes through",
 #"این نام کاربری قبلاً گرفته شده. یکی دیگر بنویسید یا وارد شوید": "This username is already taken. Write another one or sign in",
@@ -43748,6 +44318,7 @@ exit 0
 #"بدون آیکون": "No icon",
 #"بدون دامنه: فقط DNS معمولی": "No domain: plain DNS only",
 #"بدون محدودیت": "No limit",
+#"بدون هشدار": "no alerts",
 #"بدون پلن": "No plan",
 #"بدون گروه": "No group",
 #"براول استارز": "Brawl Stars",
@@ -43783,6 +44354,7 @@ exit 0
 #"برای گرفتن کانفیگ وایرگارد به پشتیبانی پیام بدهید.": "Message support for a WireGuard config.",
 #"برداشتن": "Remove",
 #"برداشته شد": "Removed",
+#"برده شوند؟": "?",
 #"بررسی دوباره": "Check again",
 #"بررسی فایل": "Check file",
 #"برش گردانید.": "brought it back.",
@@ -43800,6 +44372,7 @@ exit 0
 #"بزنید و توکن را بگیرید.": "press it and get the token.",
 #"بستن تیکت": "Close ticket",
 #"بسته": "Closed",
+#"بعد از افزودن، دستور یک‌خطی نصب در کارت همان سرور می‌آید: ۳۰ دقیقه اعتبار دارد، یک‌بار مصرف است و فقط از همان آی‌پی پذیرفته می‌شود.": "Once added, a one-line install command shows on that server's card: good for 30 minutes, once, and only from that IP.",
 #"بعد از جدا کردن، می‌توانید تلگرام تازه را وصل کنید.": "After unlinking, you can link a new Telegram.",
 #"بعد از دانلود: تنظیمات ← پروفایل دانلودشده ← نصب.": "After downloading: Settings ← Profile Downloaded ← Install.",
 #"بعد از واریز، عکس رسید را همین‌جا بفرستید.": "After paying, send a photo of the receipt here.",
@@ -43822,6 +44395,7 @@ exit 0
 #"به کیف پول شما اضافه می‌شود.": "is added to your wallet.",
 #"به گروه دیگری رفت": "moved to another group",
 #"به‌روز": "updated",
+#"به‌روزرسانی": "Upgrade",
 #"بوم بیچ": "Boom Beach",
 #"بکاپ برای ادمین‌های ربات فرستاده شد (": "Backup sent to the bot’s admins (",
 #"بکاپ خودکار خاموش شد": "Automatic backup turned off",
@@ -43841,6 +44415,7 @@ exit 0
 #"بیشترین مصرف": "Most used",
 #"بیشترین کیف پول": "Most in wallet",
 #"بی‌حد": "Unlimited",
+#"بی‌خبر": "silent for",
 #"بی‌خطا": "No errors",
 #"بی‌مهلت": "No end date",
 #"بی‌نهایت": "Unlimited",
@@ -43869,6 +44444,7 @@ exit 0
 #"تخفیف": "Discount",
 #"ترابایت": "TB",
 #"ترافیک این ماه": "This month’s traffic",
+#"ترافیک ۲۴ساعت": "Traffic 24h",
 #"تراکنش‌ها": "Transactions",
 #"ترتیب": "Order",
 #"ترراریا": "Terraria",
@@ -43964,9 +44540,8 @@ exit 0
 #"تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به سرور خارج می‌رود": "The tunnel is up but carries nothing; the relay goes straight to the exit for now",
 #"تونل — سرور خارج": "Tunnel — exit server",
 #"تونل‌ها": "Tunnels",
+#"توکن جفت‌کردن را فقط به خودتان بدهید — با آن هر کسی می‌تواند سروری بسازد که به این پنل وصل شود.": "Keep the pairing token to yourself - with it anyone can build a server that joins this panel.",
 #"توکن درست نیست؛ از @BotFather کپی کنید": "The token is not valid; copy it from @BotFather",
-#"توکن را فقط به خودتان بدهید — با آن هر کسی می‌تواند رله‌ای بسازد که به این پنل وصل شود.": "Give the token only to yourself — with it anyone can make a relay that connects to this panel.",
-#"توکن را فقط به خودتان بدهید.": "Give the token only to yourself.",
 #"توکن ربات": "Bot token",
 #"تکرار رمز تازه": "Repeat the new password",
 #"تکرار رمز عبور": "Repeat password",
@@ -43989,6 +44564,7 @@ exit 0
 #"تیکت‌ها (": "Tickets (",
 #"تیکت‌های شما:": "Your tickets:",
 #"تیکِ مسدودها و DNS جداگانه یعنی برای مشتری‌های این قالب. برداشتن تیکِ ردیفی که «همهٔ قالب‌ها» است آن را فقط برای قالب‌های دیگر نگه می‌دارد. اگر دامنه‌ای در این قالب هم مسدود باشد هم DNS جداگانه داشته باشد، مسدود بودن برنده است.": "A tick on a block or a separate DNS means it is for this template’s customers. Unticking a row that is “All templates” keeps it for the other templates only. If a domain in this template is both blocked and has a separate DNS, the block wins.",
+#"ثانیه": "seconds",
 #"ثانیه —": "seconds —",
 #"ثبت": "Save",
 #"ثبت آی‌پی": "Register IP",
@@ -44093,6 +44669,7 @@ exit 0
 #"خبرها به": "Messages to",
 #"خروج": "Sign out",
 #"خروج از حساب": "Sign out",
+#"خروجی": "exit",
 #"خرید با رسید": "Buy with a receipt",
 #"خرید پلن": "Buy a plan",
 #"خرید یا تمدید": "Buy or renew",
@@ -44171,6 +44748,7 @@ exit 0
 #"در قالب شما از رله نمی‌رود": "Does not go through the relay in your template",
 #"در قالبش از رله می‌رود": "Goes through the relay in their template",
 #"در قالبش از رله نمی‌رود": "Does not go through the relay in their template",
+#"در کارتش آماده است؛ ۳۰ دقیقه اعتبار دارد": "is on its card; good for 30 minutes",
 #"در کروم: تنظیمات ← حریم خصوصی و امنیت ← استفاده از DNS امن ← سفارشی، و آدرس DoH را بگذارید. یا برای کل گوشی: تنظیمات ← Private DNS ← نام میزبان، و نام DoT بالا را بگذارید.": "In Chrome: Settings ← Privacy and security ← Use secure DNS ← Custom, and enter the DoH address. Or for the whole phone: Settings ← Private DNS ← Hostname, and enter the DoT name above.",
 #"در کنسول، مودم یا گوشی، هم DNS اول و هم دوم را روی آدرس یکی از این سرورها بگذارید. اگر یکی کند یا فیلتر شد، سراغ دیگری بروید.": "On a console, modem or phone, set both the first and the second DNS to one of these servers. If one is slow or filtered, use another.",
 #"در ۲۴ ساعت گذشته": "In the last 24 hours you have registered a new IP",
@@ -44198,6 +44776,10 @@ exit 0
 #"دسترسی ادمین": "Admin access",
 #"دسترسی ندارید": "No access",
 #"دسترسی:": "Access:",
+#"دستور نصب تازهٔ": "A new install command for",
+#"دستور نصب دوباره": "Install command again",
+#"دستور نصب منقضی شد.": "The install command expired.",
+#"دستور نصب — روی خود سرور اجرا کنید": "Install command - run it on the server itself",
 #"دستور ویندوز": "Windows command",
 #"دستور ویندوز ۱۱": "Windows 11 command",
 #"دستگاه": "devices",
@@ -44222,6 +44804,7 @@ exit 0
 #"دعوت از دوستان روشن شد:": "Inviting friends turned on:",
 #"دعوت‌شده": "Invited",
 #"دعوت‌شده‌ها (": "Invited (",
+#"دقیقه": "minutes",
 #"دقیقه است جواب پنل به آن نمی‌رسد؛ کاربرها و تنظیمات تازه روی آن اعمال نمی‌شوند. راه بین این سرور و پنل را بررسی کنید.": "minutes the panel's answers have not reached it; new customers and settings are not applied there. Check the road between this server and the panel.",
 #"دقیقه اعتبار دارد و یک بار کار می‌کند)": "minutes and works once)",
 #"دقیقه اعتبار دارد.": "minutes.",
@@ -44229,6 +44812,7 @@ exit 0
 #"دقیقه دیگر امتحان کنید.": "minutes.",
 #"دقیقه دیگر.": "minutes.",
 #"دقیقه پیش": "minutes ago",
+#"دقیقه، یک‌بار": "min, once",
 #"دقیقهٔ دیگر خودش خاموش می‌شود": "minutes it turns itself off",
 #"دلتا فورس": "Delta Force",
 #"دلخواه": "Custom",
@@ -44355,6 +44939,7 @@ exit 0
 #"رسیدی نرسیده.": "No receipts have come in.",
 #"رفتن به کاربران": "Go to users",
 #"رله": "Relay",
+#"رله در ایران": "Relay in Iran",
 #"رله هنوز نگرفته است": "the relay has not got it yet",
 #"رله و سرور خارج مشتری‌هایش را خودش انتخاب کند": "Picks the relays and exit servers of their customers",
 #"رله:": "Relay:",
@@ -44427,6 +45012,7 @@ exit 0
 #"روزی که این سرور از دست رفت": "The day this server is lost",
 #"روشن": "On",
 #"روشن / تیره": "Light / dark",
+#"روشن از": "Up for",
 #"روشن است": "is on",
 #"روشن تا": "On until",
 #"روشن در هر دو سر": "On at both ends",
@@ -44447,10 +45033,8 @@ exit 0
 #"روی": "on",
 #"روی UDP — در آزمایش ما وصل نشد": "Over UDP — did not connect in our test",
 #"روی UDP، برای مسیری که بسته گم می‌کند": "Over UDP, for a path that loses packets",
-#"روی آن سرور، با فایل نصب‌کنندهٔ همین نسخه، این را اجرا کنید:": "On that server, with this version’s installer file, run:",
 #"روی این رله وایرگارد آماده نیست": "WireGuard is not ready on that relay",
 #"روی این سرور وایرگارد نیست؛ سرور دیگری را انتخاب کنید": "That server has no WireGuard; choose another",
-#"روی رله نصب‌کننده را اجرا کنید و «relay» را انتخاب کنید؛ آدرس این سرور": "Run the installer on the relay and choose “relay”; this server’s address",
 #"روی رله.": "on the relay.",
 #"روی سرور هم:": "On the server too:",
 #"روی نام هر ادمین بزنید تا آمار و کارهایش را ببینید.": "Click an admin’s name to see their stats and actions.",
@@ -44480,6 +45064,7 @@ exit 0
 #"زیرشبکهٔ ایرانی رله را به سرویس‌ها می‌گوید: PUBG Mobile و بقیهٔ بازی‌های Tencent برای مشتری‌ها باز نمی‌شوند. Cloudflare یا Quad9 را بگذارید.": "tells services the relay's Iranian subnet: PUBG Mobile and the other Tencent games do not open for customers. Pick Cloudflare or Quad9.",
 #"زیرشبکهٔ پرسنده (ECS) را به سرویس‌ها می‌گوید. سرویس‌هایی که ایران را در DNS رد می‌کنند — بازی‌های Tencent مثل PUBG Mobile — آی‌پی ایرانی رله را می‌بینند و جواب نمی‌دهند.": "passes the asker’s subnet (ECS) on to services. Services that refuse Iran in DNS — Tencent games like PUBG Mobile — see the relay’s Iranian IP and do not answer.",
 #"ساخت حساب": "Create account",
+#"ساخت دستور تازه": "New command",
 #"ساختن": "Create",
 #"ساختن آدرس تازه": "Make a new address",
 #"ساختن رمز موقت برای این کاربر": "Make a temporary password for this user",
@@ -44521,7 +45106,9 @@ exit 0
 #"سرور خارج (نود)": "Exit server (node)",
 #"سرور خارج اصلی": "Main exit server",
 #"سرور خارج این مشتری برای هر رله ذخیره شد": "This customer’s exit server saved for each relay",
+#"سرور خارج دیگری که رله‌ها از آن بیرون می‌روند": "Another server abroad the relays go out through",
 #"سرور خارج — پنل": "Exit server — panel",
+#"سرور داخل ایران که مشتری DNS را رویش می‌گذارد": "The server in Iran customers set as their DNS",
 #"سرور دیگر به نسخهٔ": "other servers to",
 #"سرور پشتیبان یکی از نودهاست؛ اول یک نود اضافه کنید.": "The standby server is one of the nodes; add a node first.",
 #"سرور پشتیبان:": "Standby server:",
@@ -44810,6 +45397,7 @@ exit 0
 #"مسیر مخفی": "Secret path",
 #"مسیری نیست": "No path",
 #"مشتری": "Customer",
+#"مشتری آنلاین": "customers online",
 #"مشتری از همهٔ دستگاه‌ها بیرون آمد. اینترنتش قطع نشده.": "The customer was signed out of every device. Their internet was not cut.",
 #"مشتری این را می‌بیند": "The customer sees this",
 #"مشتری با رسیدها و تیکت‌هایشان، و پلن‌ها، قالب‌ها و رباتش پاک می‌شوند و قابل برگشت نیست.": "customers with their receipts and tickets, and their plans, templates and bot are deleted, with no undo.",
@@ -44857,6 +45445,7 @@ exit 0
 #"منتظر جواب شما": "Waiting for your reply",
 #"منتظر جواب پشتیبانی": "Waiting for support’s reply",
 #"منتظر نتیجه": "Waiting for the result",
+#"منتظر نصب": "waiting for install",
 #"منتظر همگام‌سازی بعدی": "Waiting for the next sync",
 #"منقضی": "Expired",
 #"مهلت این کد تخفیف تمام شده": "This discount code has expired",
@@ -44896,6 +45485,7 @@ exit 0
 #"نام (برای خودتان، مثلاً «ربات فروش»)": "Name (for yourself, e.g. “Sales bot”)",
 #"نام DNS امن (DoH و DoT)": "Secure DNS name (DoH and DoT)",
 #"نام DoT": "DoT name",
+#"نام دلخواه": "A name of your own",
 #"نام قالب": "Template name",
 #"نام لازم است": "A name is required",
 #"نام کاربری": "Username",
@@ -44918,6 +45508,7 @@ exit 0
 #"نرسید": "Did not arrive",
 #"نزدیک پر شدن است:": "is nearly full:",
 #"نسخه": "Version",
+#"نسخهٔ": "version",
 #"نسخهٔ قبلی اینجا نگه داشته شد:": "The previous copy was kept here:",
 #"نسخهٔ پشتیبان": "Backup",
 #"نشان داده می‌شود و بعداً خوانده نمی‌شود؛ اگر گمش کردید، یکی تازه بسازید و این را باطل کنید.": "is shown and cannot be read later; if you lose it, make a new one and revoke this one.",
@@ -44931,9 +45522,8 @@ exit 0
 #"نشست معتبر نیست": "The session is not valid",
 #"نشست منقضی شده": "Session expired",
 #"نصب": "Installing",
-#"نصب یک تک‌سرور تازه": "Install a new single server",
-#"نصب یک رلهٔ تازه": "Install a new relay",
-#"نصب یک سرور خارج تازه": "Install a new exit server",
+#"نصب دستی، بدون لینک": "Manual install, without the link",
+#"نصب‌کننده": "Installer",
 #"نصب‌کننده گرفته نشد:": "The installer was not taken:",
 #"نصب‌کننده‌ای روی این سرور نگه داشته نشده": "No installer has been kept on this server",
 #"نفر": "people",
@@ -44946,7 +45536,9 @@ exit 0
 #"نفر)": "people)",
 #"نمایش لاگ کامل": "Show the full log",
 #"نمودار مصرف": "Usage chart",
+#"نمودارها": "Charts",
 #"نود": "Node",
+#"نود خارج": "node abroad",
 #"نود و سرورها": "Nodes and servers",
 #"نویسه": "characters",
 #"نویسه است": "characters",
@@ -44969,9 +45561,9 @@ exit 0
 #"هر خرید و تمدیدش": "every purchase and renewal",
 #"هر خریدش": "every purchase",
 #"هر ردیف یک تیک دارد: زدنش یعنی همهٔ دامنه‌های آن از رله می‌رود، از جمله دامنه‌هایی که بعداً اضافه شوند. کشو را باز کنید تا خود دامنه‌ها را ببینید و یکی‌یکی انتخاب کنید.": "Each row has one tick: ticking it means all its domains go through the relay, including domains added later. Open the drawer to see the domains themselves and pick them one by one.",
-#"هر رله از سرور خارجی که برایش انتخاب شده می‌رود؛ اگر آن سرور در دسترس نباشد، خودکار از بقیه می‌رود. مشتری‌ها و حجمشان بین همه مشترک است.": "Each relay goes through the exit server chosen for it; if that server cannot be reached, it goes through the others automatically. Customers and their quotas are shared by all.",
+#"هر رله از سرور خارجی که برایش انتخاب شده می‌رود؛ اگر آن سرور در دسترس نباشد، خودکار از بقیه می‌رود. مشتری‌ها و حجمشان بین همه مشترک است. سرور خارج تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، از ستون «سرور خارج» جدول رله‌ها رله‌هایی را که باید از آن بروند انتخاب کنید.": "Each relay goes out through the server abroad picked for it; if that one is down, through the others. Customers and their quota are shared by all. Add a new server abroad from the Add server card at the top; once it is connected, pick in the relays table's Exit column which relays go through it.",
 #"هر رله هر نیم دقیقه از راه هر سرور خارج یک سایت را امتحان می‌کند؛ اگر دو بار پشت هم جواب نگیرد، آن سرور را برای مشتری‌هایش آخر صف می‌گذارد تا وقتی دوباره جواب بدهد. این‌ها هم این‌جا می‌آیند: سروری که ۳ دقیقه گزارش ندهد، دیسک بالای ۹۰٪، جدول اتصال‌ها بالای ۸۰٪، گواهی HTTPS که کمتر از ۱۴ روز مانده و تمدید نشده، و رم یا پردازندهٔ بالای ۹۰٪ در ۱۰ دقیقه. هر تغییر یک بار به ادمین‌های ربات هم فرستاده می‌شود.": "Every half minute each relay tries a site through each exit server; if it gets no answer twice in a row, it puts that server last for its customers until it answers again. These also show here: a server silent for 3 minutes, a disk over 90%, a connection table over 80%, an HTTPS certificate with less than 14 days left and not renewed, and RAM or CPU over 90% for 10 minutes. Each change is also sent once to the bot’s admins.",
-#"هر رله یک در ورود مشتری‌هاست؛ همهٔ رله‌ها مشتری‌ها و حجم مشترک دارند. مشتری می‌تواند یکی را DNS اول و دیگری را DNS دوم بگذارد.": "Each relay is a way in for customers; all relays share the customers and their quotas. A customer can set one as DNS 1 and another as DNS 2.",
+#"هر رله یک در ورود مشتری‌هاست؛ همهٔ رله‌ها مشتری‌ها و حجم مشترک دارند. مشتری می‌تواند یکی را DNS اول و دیگری را DNS دوم بگذارد. رلهٔ تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، اگر تونل می‌خواهد، از ستون «تونل» روشنش کنید.": "Each relay is a way in for customers; all relays share customers and quota. A customer can set one as the first DNS and another as the second. Add a new relay from the Add server card at the top; once it is connected, turn its tunnel on from the Tunnel column if it needs one.",
 #"هر سرور نصب‌کننده را از همین پنل می‌گیرد، هشش را چک می‌کند و اجرایش می‌کند. سرور بعدی فقط وقتی شروع می‌شود که قبلی موفق شده باشد. اگر یکی خطا بدهد یا ۲۰ دقیقه جواب ندهد، کار متوقف می‌شود و هشدار می‌آید. نسخهٔ قدیمی‌تر هیچ‌وقت روی نسخهٔ جدیدتر نصب نمی‌شود.": "Each server takes the installer from this panel, checks its hash and runs it. The next server starts only after the previous one succeeded. If one fails or does not answer for 20 minutes, the job stops and you are alerted. An older version is never installed over a newer one.",
 #"هر ماه شروع می‌شود": "starts every month",
 #"هر مشتری": "Per customer",
@@ -44986,6 +45578,7 @@ exit 0
 #"هر کس با لینک شما حساب بسازد و پلن بخرد،": "When someone makes an account with your link and buys a plan,",
 #"هرگز": "Never",
 #"هست": "exists",
+#"هشدار باز": "open alerts",
 #"هشدارها": "Alerts",
 #"هشدارهای هستهٔ لینوکس — سرور خارج": "Linux kernel warnings — exit server",
 #"هشدارهای هستهٔ لینوکس — کم آمدن حافظه، پر شدن جدول اتصال‌ها": "Linux kernel warnings — running out of memory, the connection table filling up",
@@ -45011,6 +45604,7 @@ exit 0
 #"همهٔ سرورها روی همین نسخه‌اند": "All servers are on this version",
 #"همهٔ سرورها سالم‌اند.": "All servers are healthy.",
 #"همهٔ سرورها همین حالا": "Every server already has",
+#"همهٔ سرورهای عقب‌مانده یکی‌یکی به نسخهٔ": "Upgrade every server that is behind, one at a time, to",
 #"همهٔ قالب‌ها": "All templates",
 #"همهٔ مشتری‌ها": "All customers",
 #"همهٔ پلن‌ها": "Every plan",
@@ -45101,9 +45695,6 @@ exit 0
 #"وضعیت نامعتبر": "Invalid status",
 #"وضعیت:": "Status:",
 #"وقتی به سقف رسید:": "When the cap is reached:",
-#"وقتی توکن جفت‌کردن خواست، این را بدهید:": "When it asks for the pairing token, give it this:",
-#"وقتی در این جدول «وصل» شد، از ستون «سرور خارج» جدول رله‌ها رله‌هایی را که باید از آن بروند انتخاب کنید. توکن را فقط به خودتان بدهید.": "When it shows “Connected” in this table, pick in the relays table’s “Exit server” column the relays that should go through it. Give the token only to yourself.",
-#"وقتی رله در جدول «وصل» شد، اگر تونل می‌خواهد، از ستون «تونل» روشنش کنید؛ رله تا یک دقیقه بعد خودش آن را برپا می‌کند.": "When the relay shows “Connected” in the table, if it needs a tunnel, turn it on from the “Tunnel” column; the relay sets it up by itself within a minute.",
 #"وقتی روشن باشد، DNS برای همه باز است: کسی لازم نیست ثبت‌نام کند یا آی‌پی ثبت کند، و سهمیه، تاریخ پایان و مسدود بودن مشتری‌ها هم جلوی کسی را نمی‌گیرد. مصرف کسانی که آی‌پی ثبت نکرده‌اند جایی شمرده نمی‌شود. تا یک دقیقه روی همهٔ رله‌ها و تک‌سرورها اعمال می‌شود؛ با خاموش کردنش همه‌چیز مثل قبل می‌شود. DoH و DoT همچنان فقط برای مشتری‌ها کار می‌کنند.": "When it is on, the DNS is open to everyone: nobody needs to sign up or register an IP, and quotas, end dates and blocked customers stop no one. The usage of those without a registered IP is not counted anywhere. It reaches every relay and single server within a minute; turning it off puts everything back as it was. DoH and DoT still work only for customers.",
 #"وقتی سرویسی باز نمی‌شود، این را روشن کنید و همان سرویس را دوباره باز کنید: این‌جا می‌بینید دستگاه‌هایتان چه اسم‌هایی پرسیدند، هر کدام از رله رفت یا مستقیم، و چرا. پشتیبانی هم همین را می‌بیند. فقط تا یک ساعت نگه داشته می‌شود و خاموشش که کنید همان لحظه پاک می‌شود.": "When a service does not open, turn this on and open that service again: here you see which names your devices asked, whether each went through the relay or directly, and why. Support sees the same. It is kept for up to an hour, and when you turn it off it is deleted at once.",
 #"وقتی مشتری پلن را انتخاب می‌کند، در پنل خودش و در ربات همین را می‌بیند: کجا و به نام چه کسی واریز کند. عوض کردنش فوراً همه‌جا عوض می‌شود.": "When a customer picks a plan, they see exactly this in their own panel and in the bot: where and in whose name to pay. Changing it changes it everywhere at once.",
@@ -45141,6 +45732,7 @@ exit 0
 #"پر شده است:": "is full:",
 #"پراکسی": "Proxy",
 #"پرداخت": "Payment",
+#"پردازنده · رم": "CPU · RAM",
 #"پرسیده می‌شود": "is asked",
 #"پرش به:": "Jump to:",
 #"پرفکت ورلد": "Perfect World",
@@ -45187,6 +45779,7 @@ exit 0
 #"پلن‌هایی این قالب را می‌فروشند؛ اول آن‌ها را حذف کنید یا قالبشان را عوض کنید": "Plans sell this template; delete them or change their template first",
 #"پلن‌هایی که وایرگارد دارند": "Plans with WireGuard",
 #"پلی‌استیشن": "PlayStation Network",
+#"پنل": "panel",
 #"پنل ادمین — سرور خارج": "Admin panel — exit server",
 #"پنل به این آدرس ربات خبر می‌دهد: تأیید یا رد رسید، جواب تیکت، ۸۰٪ و ۹۵٪ حجم، تمام شدن حجم، نزدیک شدن و تمام شدن دوره. هر خبر یک متن فارسی آماده دارد که ربات می‌تواند عیناً برای مشتری بفرستد.": "The panel tells the bot at this address about: a receipt approved or rejected, a ticket reply, 80% and 95% of the quota, the quota running out, the period ending soon and ending. Each message has a ready text the bot can send to the customer as it is.",
 #"پنل تا چند ثانیهٔ دیگر روی آدرس تازه بالا می‌آید. اگر باز نشد، به احتمال زیاد فایروال یا security group سرور پورت را نمی‌گذارد رد شود؛ از روی خود سرور با": "The panel comes up on the new address within a few seconds. If it does not open, most likely the server’s firewall or security group is not letting the port through; from the server itself with",
@@ -45388,6 +45981,7 @@ exit 0
 #"یک راه دیگر برای استفاده از سرویس، کنار DNS: برنامهٔ وایرگارد را روی گوشی نصب می‌کنید و کانفیگ را به آن می‌دهید. جایی که DNS کار نمی‌کند، این کار می‌کند.": "Another way to use the service, beside DNS: you install the WireGuard app on your phone and give it the config. Where DNS does not work, this does.",
 #"یک راه دیگر برای استفاده از سرویس، کنار DNS؛ جایی که DNS کار نمی‌کند، این کار می‌کند.": "Another way to use the service, beside DNS; where DNS does not work, this does.",
 #"یک ربات تلگرام برای مشتری‌ها و خودتان: خرید پلن و فرستادن رسید، ثبت آی‌پی، تیکت، و برای شما رسید تازه با دکمهٔ تأیید. همه‌چیز روی همین سرور است.": "A Telegram bot for your customers and yourself: buying a plan and sending a receipt, registering an IP, tickets, and for you new receipts with an approve button. Everything is on this server.",
+#"یک سرور خارج که هم ورودی است هم خروجی": "One server abroad, entry and exit both",
 #"یک فایل sqlite با همهٔ کاربران، آی‌پی‌ها، قالب‌ها، تراکنش‌ها و تنظیمات. آمار سلامت سرورها داخلش نیست — حجم زیادی است و ارزشی در بازگردانی ندارد.": "An sqlite file with all users, IPs, templates, transactions and settings. The servers’ health stats are not in it — they are large and not worth restoring.",
 #"یک فایل، رمزگذاری‌شده با همین رمز: دیتابیس، کلید عکس‌ها، و آنچه برای بالا آوردن همین پنل روی سرور دیگری لازم است. رمز را جایی جدا نگه دارید؛ بدون آن فایل باز نمی‌شود و این‌جا هم نشان داده نمی‌شود. برای بازگردانی، فایل را با همین رمز در کارت «نسخهٔ پشتیبان» بفرستید؛ یا روی هر سیستمی با openssl:": "One file, encrypted with this password: the database, the picture key, and what is needed to bring this panel up on another server. Keep the password somewhere separate; without it the file does not open, and it is not shown here either. To restore, upload the file with this password in the “Backup” card; or on any system with openssl:",
 #"یک نام برای کلید بنویسید": "Write a name for the key",
