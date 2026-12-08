@@ -1,5 +1,18 @@
 <h2 align="center">تقدیم به حدیث❤️ که منو تو اولین پروژم یاری و تحمل کرد</h2>
 
+<p align="center"><img src="docs/banner.svg" alt="doctor dns" width="100%"></p>
+
+<p align="center">
+  <a href="https://github.com/NPNTEI/ddns/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/NPNTEI/ddns?logo=github&label=release&color=0fb87d"></a>
+  <a href="https://github.com/NPNTEI/ddns/releases"><img alt="downloads" src="https://img.shields.io/github/downloads/NPNTEI/ddns/total?logo=github&label=downloads&color=2ff5a8"></a>
+  <a href="https://github.com/NPNTEI/ddns/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/NPNTEI/ddns?logo=github&label=stars&color=8b5cf6"></a>
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/NPNTEI/ddns?label=license&color=555"></a>
+  <img alt="Python" src="https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white">
+  <img alt="Debian / Ubuntu" src="https://img.shields.io/badge/Debian%20%2F%20Ubuntu-22.04%2B-E95420?logo=ubuntu&logoColor=white">
+</p>
+
+<p align="center"><a href="#install">Install</a> · <a href="#what-it-looks-like">Screenshots</a> · <a href="README.fa.md">فارسی</a> · <a href="https://github.com/NPNTEI/ddns/issues">Issues</a> · <a href="https://github.com/NPNTEI/ddns/releases">Releases</a></p>
+
 # doctor dns
 
 *[فارسی](README.fa.md)*
@@ -16,7 +29,7 @@ in one install script with no dependencies beyond what Debian ships.
 
 They are worth more than anything else right now. If something breaks, or a
 service you expected to work does not,
-[open an issue](https://github.com/mehdi047/doctor-dns/issues) — say which
+[open an issue](https://github.com/NPNTEI/ddns/issues) — say which
 side it was, what you ran, and what happened. A report of one console failing
 one download is a genuinely useful thing; most of what is in here was learnt
 exactly that way.
@@ -83,52 +96,38 @@ certificate naming no console host at all.
 
 ## What it looks like
 
-The operator's panel, on the exit. Customers, what each has used, their
-wallet, quota, speed, days, template, plan, DNS servers and exit — all
-editable in the row:
+The operator's panel, on the exit: the sections down the side, the summary,
+the customers online and the servers' health refreshing by themselves, and
+the customers' table with - and + beside every number and each customer's
+subscription link one click away:
 
-![The operator's user list](docs/screenshots/admin-users.png)
+![The operator's home page](docs/screenshots/admin-home.png)
 
-The home page: the sellers and how far into their traffic and days they are,
-and every customer's usage together:
+WireGuard: every choice as a row of its own, relays and plans as switches,
+and each customer's configs to copy or download:
 
-![The home page](docs/screenshots/admin-home.png)
+![WireGuard settings](docs/screenshots/admin-wireguard.png)
 
-Servers for customers: the order they are shown in, a domain given from the
-panel for each one's DoH and DoT, a note the customer sees beside it, and a
-way to hide one from everybody for a while:
+![A customer's WireGuard config](docs/screenshots/admin-wg-config.png)
 
-![Servers for customers](docs/screenshots/admin-servers.png)
+The customer's own page, served by the relay - what is left, the addresses
+connected now, and a menu for the rest:
 
-A seller: their own customers, plans and card number, with a cap on how many
-customers, how much traffic and how many days:
+![The customer's page](docs/screenshots/user-panel.png)
 
-![A seller](docs/screenshots/admin-seller.png)
+Ping, from the customer's own browser, to every service the panel routes:
 
-And a seller's own page, opened from their name: their customers, traffic,
-days and sales, and their customers' usage:
+![Ping to the panel's services](docs/screenshots/user-ping.png)
 
-![A seller's stats](docs/screenshots/admin-stats.png)
+Signing in, for the operator and for customers:
 
-A template decides which brands a customer's plan carries. Open a service and
-the domains inside it can be picked one at a time. Each row carries its
-service's logo, and your own domains can be put in groups on the Domains page -
-a name and an icon of your own, SVG or PNG - each a row of its own in the
-templates with one tick; deleting a group deletes its domains too:
+<p align="center">
+  <img src="docs/screenshots/admin-login.png" alt="The operator's sign-in" width="49%">
+  <img src="docs/screenshots/user-login.png" alt="The customer's sign-in" width="49%">
+</p>
 
-![The template editor](docs/screenshots/admin-template.png)
-
-And at its foot, ad networks and adult sites, closed row by row:
-
-![Block lists](docs/screenshots/admin-blocks.png)
-
-The customer's own page, served by the relay. What is left, and each of their
-servers' DNS address with the operator's note beside it:
-
-<img src="docs/screenshots/user-panel.png" alt="The customer's page" width="360">
-
-*(Made-up customers, documentation addresses and example.com names. Nothing
-in these pictures is real.)*
+*(Made-up customers, documentation addresses and example names. Nothing in
+these pictures is real.)*
 
 ## Install
 
@@ -136,7 +135,7 @@ One script, run once on each machine. It asks which side it is on and the
 address of the other.
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/mehdi047/doctor-dns/main/doctor-dns.sh && sudo bash doctor-dns.sh
+curl -fsSLO https://github.com/NPNTEI/ddns/releases/latest/download/doctor-dns.sh && sudo bash doctor-dns.sh
 ```
 
 It downloads rather than pipes on purpose. Every config this installs is
@@ -625,7 +624,7 @@ sudo smartdns del example.com
 What this cannot fix: names a service looks up itself without asking DNS -
 some mobile games do, and nothing shows in `smartdns-watch` for them - traffic
 that is neither HTTPS nor plain HTTP, and names that are `filtered in Iran`.
-When a set of names works, [open an issue](https://github.com/mehdi047/doctor-dns/issues)
+When a set of names works, [open an issue](https://github.com/NPNTEI/ddns/issues)
 with them, so they can go in the default list.
 
 **`smartdns-acl`** — who may use the relay, and what they have used. The panel

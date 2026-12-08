@@ -1,5 +1,18 @@
 <h2 align="center">تقدیم به حدیث❤️ که منو تو اولین پروژم یاری و تحمل کرد</h2>
 
+<p align="center"><img src="docs/banner.svg" alt="doctor dns" width="100%"></p>
+
+<p align="center">
+  <a href="https://github.com/NPNTEI/ddns/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/NPNTEI/ddns?logo=github&label=release&color=0fb87d"></a>
+  <a href="https://github.com/NPNTEI/ddns/releases"><img alt="downloads" src="https://img.shields.io/github/downloads/NPNTEI/ddns/total?logo=github&label=downloads&color=2ff5a8"></a>
+  <a href="https://github.com/NPNTEI/ddns/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/NPNTEI/ddns?logo=github&label=stars&color=8b5cf6"></a>
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/NPNTEI/ddns?label=license&color=555"></a>
+  <img alt="Python" src="https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white">
+  <img alt="Debian / Ubuntu" src="https://img.shields.io/badge/Debian%20%2F%20Ubuntu-22.04%2B-E95420?logo=ubuntu&logoColor=white">
+</p>
+
+<p align="center"><a href="#نصب">نصب</a> · <a href="#چه-شکلیه">تصویرها</a> · <a href="README.md">English</a> · <a href="https://github.com/NPNTEI/ddns/issues">گزارش مشکل</a> · <a href="https://github.com/NPNTEI/ddns/releases">نسخه‌ها</a></p>
+
 # doctor dns
 
 *[English](README.md)*
@@ -10,7 +23,7 @@
 
 > **نسخه آلفا:** با گزارش باگ هاتون کمک کنید این پروژه رو ببریم جلو
 
-الان این گزارش‌ها از هر چیزی بیشتر ارزش دارن اگه چیزی خراب شد یا سرویسی که انتظار داشتید کار نکرد تو گیت‌هاب [یه ایشو باز کنید](https://github.com/mehdi047/doctor-dns/issues) بگید کدوم سمت سرور بوده چی ران کردید و چه اتفاقی افتاده گزارش اینکه یه کنسول نتونسته یه دانلود رو تموم کنه واقعا به درد بخوره بیشتر چیزایی که اینجا هست دقیقا همینجوری یاد گرفته شده
+الان این گزارش‌ها از هر چیزی بیشتر ارزش دارن اگه چیزی خراب شد یا سرویسی که انتظار داشتید کار نکرد تو گیت‌هاب [یه ایشو باز کنید](https://github.com/NPNTEI/ddns/issues) بگید کدوم سمت سرور بوده چی ران کردید و چه اتفاقی افتاده گزارش اینکه یه کنسول نتونسته یه دانلود رو تموم کنه واقعا به درد بخوره بیشتر چیزایی که اینجا هست دقیقا همینجوری یاد گرفته شده
 
 ---
 
@@ -69,37 +82,30 @@
 
 ## چه شکلیه
 
-پنل ادمین روی سرور خروجی: کاربرا، مصرف، کیف پول، سهمیه، سرعت، روزهای باقی‌مونده، قالب، پلن، DNSها و سرور خارج؛ همه تو همون ردیف قابل ادیت هستن
+پنل ادمین روی سرور خروجی: منو کنار صفحه، خلاصه و آنلاین‌ها و سلامت سرورها که خودشون به‌روز میشن، و جدول کاربرها با − و + کنار هر عدد و لینک ساب هر کاربر با یک کلیک
 
-![The operator's user list](docs/screenshots/admin-users.png)
+![صفحهٔ اول پنل ادمین](docs/screenshots/admin-home.png)
 
-صفحهٔ اول: فروشنده‌ها و اینکه چقدر از حجم و روزشون مونده، و مصرف همهٔ مشتری‌ها با هم
+وایرگارد: هر تنظیم یه ردیف، رله‌ها و پلن‌ها با سوییچ، و کانفیگ‌های هر مشتری برای کپی یا دانلود
 
-![The home page](docs/screenshots/admin-home.png)
+![تنظیمات وایرگارد](docs/screenshots/admin-wireguard.png)
 
-سرورها برای مشتری: ترتیبی که مشتری می‌بینه، دامنه‌ای که از خود پنل به هر سرور داده میشه تا DoH و DoT بگیره، توضیحی که مشتری کنار هر سرور می‌بینه، و پنهان کردن یه سرور از همه وقتی در حال تعمیره
+![کانفیگ وایرگارد یک مشتری](docs/screenshots/admin-wg-config.png)
 
-![Servers for customers](docs/screenshots/admin-servers.png)
+صفحهٔ خود کاربر که رله سرویس میده: حجم باقی‌مونده، آی‌پی‌های وصل، و یه منو برای بقیه
 
-فروشنده: مشتری‌ها، پلن‌ها و شماره کارت خودش، با سقف تعداد مشتری، حجم کل و روز
+![صفحهٔ مشتری](docs/screenshots/user-panel.png)
 
-![A seller](docs/screenshots/admin-seller.png)
+پینگ از مرورگر خود کاربر به همهٔ سرویس‌هایی که پنل هدایت می‌کنه
 
-و صفحه آمار هر فروشنده که با کلیک روی اسمش باز میشه: مشتری‌ها، حجم، روز، فروش، و نمودار مصرف مشتری‌هاش
+![پینگ به سرویس‌های پنل](docs/screenshots/user-ping.png)
 
-![A seller's stats](docs/screenshots/admin-stats.png)
+ورود ادمین و ورود کاربر
 
-یه قالب مشخص میکنه پلن کاربر کدوم برندها رو هندل کنه؛ یه سرویس رو باز کنید میتونید دامنه‌ها رو دونه دونه انتخاب کنید. هر ردیف لوگوی سرویس خودش رو داره، و دامنه‌های دلخواه خودتون رو میتونید تو صفحه «دامنه‌ها» گروه کنید (با اسم و آیکون دلخواه، SVG یا PNG) تا هر گروه تو قالب‌ها یه ردیف جدا با یه تیک باشه؛ حذف گروه دامنه‌هاش رو هم پاک میکنه
-
-![The template editor](docs/screenshots/admin-template.png)
-
-و پایین همون قالب، مسدودی‌ها: شبکه‌های تبلیغاتی و سایت‌های بزرگسالان، ردیف به ردیف
-
-![Block lists](docs/screenshots/admin-blocks.png)
-
-صفحهٔ خود کاربر که رله سرویس میده: حجم باقی‌مونده، و آدرس DNS هر سرورش با توضیحی که ادمین براش نوشته
-
-<img src="docs/screenshots/user-panel.png" alt="صفحهٔ مشتری" width="360">
+<p align="center">
+  <img src="docs/screenshots/admin-login.png" alt="ورود ادمین" width="49%">
+  <img src="docs/screenshots/user-login.png" alt="ورود کاربر" width="49%">
+</p>
 
 *(مشتری‌ها، آی‌پی‌ها و دامنه‌های این تصویرها ساختگی‌اند. هیچ‌کدام واقعی نیستند.)*
 
@@ -108,7 +114,7 @@
 یه اسکریپت که یک بار روی هر ماشین ران میشه خودش میپرسه این ماشین کدوم سمته و آدرس اون یکی سرور چیه
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/mehdi047/doctor-dns/main/doctor-dns.sh && sudo bash doctor-dns.sh
+curl -fsSLO https://github.com/NPNTEI/ddns/releases/latest/download/doctor-dns.sh && sudo bash doctor-dns.sh
 ```
 
 این اسکریپت عمدا دانلود میشه و پایپ نمیشه چون هر کانفیگی که نصب میکنه داخل خود اسکریپت زیر خط exit 0 ذخیره شده پس باید بتونه فایل خودشو بخونه سوال هم میپرسه که پایپ نمیتونه جواب بده دانلود کردن باعث میشه یه کپی داشته باشید که بتونید بخونید دوباره ران کنید یا باهاش آنینستال کنید اگه فایل کامل دانلود نشه اسکریپت اصلا ران نمیشه
@@ -372,7 +378,7 @@ sudo smartdns add example.com
 sudo smartdns del example.com
 ```
 
-کاری که از این راه نمی‌شود کرد: اسم‌هایی که سرویس خودش پیدا می‌کند و از DNS نمی‌پرسد - بعضی بازی‌های موبایل این‌طورند و در `smartdns-watch` هیچ چیزی از آن‌ها دیده نمی‌شود - ترافیکی که نه HTTPS است نه HTTP ساده، و اسم‌هایی که `filtered in Iran` هستند. وقتی مجموعه‌ای از اسم‌ها جواب داد، [یک issue باز کنید](https://github.com/mehdi047/doctor-dns/issues) و بنویسیدشان تا به لیست پیش‌فرض اضافه شوند.
+کاری که از این راه نمی‌شود کرد: اسم‌هایی که سرویس خودش پیدا می‌کند و از DNS نمی‌پرسد - بعضی بازی‌های موبایل این‌طورند و در `smartdns-watch` هیچ چیزی از آن‌ها دیده نمی‌شود - ترافیکی که نه HTTPS است نه HTTP ساده، و اسم‌هایی که `filtered in Iran` هستند. وقتی مجموعه‌ای از اسم‌ها جواب داد، [یک issue باز کنید](https://github.com/NPNTEI/ddns/issues) و بنویسیدشان تا به لیست پیش‌فرض اضافه شوند.
 
 **`smartdns-acl`** — چه کسی اجازهٔ استفاده از رله را دارد و چقدر مصرف کرده. پنل به‌جای دست‌زدن مستقیم به nftables همین را صدا می‌زند، تا قانونِ اینکه چه چیزی مجاز است یک جا بیشتر نباشد.
 
