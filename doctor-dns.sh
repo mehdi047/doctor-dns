@@ -997,6 +997,8 @@ case "${1:-}" in
         printf '                 that panel - the token is on its admin panel'"'"'s Node page\n'
         printf '  ROLE=single PANEL_IP=<main exit> SYNC_TOKEN=<token>   a single server in\n'
         printf '                 another country, its customers and quota those of that panel\n'
+        printf '  JOIN_LINK=<link>  join the panel with the link on its Node page: the role,\n'
+        printf '                 the panel and the token come from it\n'
         printf '  BACKPACK_TARBALL=/path/backpack_linux_amd64.tar.gz   BackPack without GitHub\n'
         exit 0 ;;
 esac
@@ -1522,20 +1524,66 @@ valid_ip() {
 
 ROLE="${ROLE:-}"; PEER_IP="${PEER_IP:-}"; SELF_IP="${SELF_IP:-}"
 
+# Joining with the link from the admin panel's Node page: the panel answers
+# it once, from the address the server was added with, with this server's
+# role, the panel's address and the pairing token - so nothing else is asked
+# here. curl pins the key after the # (the panel's certificate may be
+# self-signed); the answer is read line by line, never run.
+join_with_link() {
+    local link="$1" url pin answer line key value
+    command -v curl >/dev/null 2>&1 || die "joining with a link needs curl: apt-get install -y curl"
+    url="${link%%#*}"
+    pin=""
+    case "$link" in *'#'*) pin="${link#*#}" ;; esac
+    printf '%s' "$url" | grep -Eq '^https://[][A-Za-z0-9.:-]+/join/[A-Za-z0-9_-]{20,64}$' \
+        || die "that is not a join link - copy it from the panel's Node page, on the server's card"
+    if [ -n "$pin" ]; then
+        printf '%s' "$pin" | grep -Eq '^sha256//[A-Za-z0-9+/=]{40,64}$' || die "the link's key part is damaged - copy it again"
+        answer="$(curl -fsS -m 30 -k --pinnedpubkey "$pin" "$url?env=1")" \
+            || die "the panel did not answer the link (or its key did not match) - is its port open to this server?"
+    else
+        answer="$(curl -fsS -m 30 "$url?env=1")" || die "the panel did not answer the link"
+    fi
+    while IFS= read -r line; do
+        key="${line%%=*}"; value="${line#*=}"
+        case "$key" in
+            ERROR) die "the panel says: $value" ;;
+            ROLE|PEER_IP|PANEL_IP|SYNC_TOKEN)
+                printf '%s' "$value" | grep -Eq '^[A-Za-z0-9.:_-]+$' || die "the panel's answer is damaged"
+                printf -v "$key" '%s' "$value" ;;
+        esac
+    done <<EOF
+$answer
+EOF
+    case "${ROLE:-}" in relay|single|node) ;; *) die "the panel's answer had no role" ;; esac
+    [ -n "${SYNC_TOKEN:-}" ] || die "the panel's answer had no pairing token"
+    export ROLE PEER_IP PANEL_IP SYNC_TOKEN
+    step "Joining the panel as a $ROLE"
+}
+
+if [ -n "${JOIN_LINK:-}" ] && [ -z "$ROLE" ]; then
+    join_with_link "$JOIN_LINK"
+fi
+
 if [ -z "$ROLE" ]; then
     printf '\n%sWhich side is this machine?%s\n\n' "$B" "$N"
     printf '  1) relay  - the server inside Iran, the one clients point their DNS at\n'
     printf '  2) exit   - the server abroad, which reaches the blocked sites\n'
     printf '  3) single - both on one server abroad, with no relay in Iran\n'
-    printf '  4) node   - another exit abroad, joined to the panel on an exit\n\n'
+    printf '  4) node   - another exit abroad, joined to the panel on an exit\n'
+    printf '  5) join   - with the link from the admin panel'"'"'s Node page\n\n'
     while :; do
-        read -r -p "  choice [1/2/3/4]: " answer
+        read -r -p "  choice [1/2/3/4/5]: " answer
         case "$answer" in
             1|relay)  ROLE=relay;  break ;;
             2|exit)   ROLE=exit;   break ;;
             3|single) ROLE=single; break ;;
             4|node)   ROLE=node;   break ;;
-            *) warn "answer 1, 2, 3 or 4" ;;
+            5|join|link)
+                read -r -p "  link from the panel: " JOIN_LINK
+                join_with_link "$(printf '%s' "$JOIN_LINK" | tr -d '[:space:]')"
+                break ;;
+            *) warn "answer 1, 2, 3, 4 or 5" ;;
         esac
     done
 fi
@@ -24660,35 +24708,70 @@ exit 0
 #        except ValueError:
 #            j = {}
 #        left = int(j.get("exp", 0) - now_s)
-#        if left <= 0 or not j.get("ip"):
+#        # A used or expired one is kept a day, to say why it no longer works.
+#        if not j.get("ip") or left < -86400:
 #            STORE.run("DELETE FROM settings WHERE key = ?", (r["key"],))
 #            continue
-#        out[j["ip"]] = (r["key"][len("join:"):], left)
+#        if left > 0 and not j.get("used"):
+#            out[j["ip"]] = (r["key"][len("join:"):], left)
 #    return out
 #
 #
 #def take_join(token, who):
-#    """The join a server asks for: (its record, "") once, then never again;
-#    (record, "ip") from another address, which does not use it up; (None,
-#    "") for a token that is not one."""
+#    """The join a server asks for: (its record, "") once; then (record,
+#    "used"); (record, "expired") after JOIN_TTL; (record, "ip") from another
+#    address, which does not use it up; (None, "") for a token never made,
+#    or a day after it stopped working."""
 #    if not re.fullmatch(r"[A-Za-z0-9_-]{20,64}", token or ""):
 #        return None, ""
-#    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("join:" + token,))
+#    key = "join:" + token
+#    row = STORE.one("SELECT value FROM settings WHERE key = ?", (key,))
 #    try:
 #        j = json.loads(row["value"]) if row else None
 #    except ValueError:
 #        j = None
-#    if not j or j.get("exp", 0) < time.time():
-#        STORE.run("DELETE FROM settings WHERE key = ?", ("join:" + token,))
+#    if not j:
 #        return None, ""
+#    if j.get("used"):
+#        return j, "used"
+#    if j.get("exp", 0) < time.time():
+#        return j, "expired"
 #    if who.startswith("::ffff:"):
 #        who = who[len("::ffff:"):]
 #    if who != j.get("ip"):
 #        return j, "ip"
-#    # Single use even with two asking at once: only one delete finds it.
-#    if STORE.run("DELETE FROM settings WHERE key = ?", ("join:" + token,)).rowcount != 1:
-#        return None, ""
+#    # Single use even with two asking at once: only one update finds it
+#    # unused.
+#    used = dict(j, used=int(time.time()))
+#    if STORE.run("UPDATE settings SET value = ? WHERE key = ? AND value = ?",
+#                 (json.dumps(used, sort_keys=True), key, row["value"])).rowcount != 1:
+#        return j, "used"
 #    return j, ""
+#
+#
+#JOIN_WHY = {
+#    "used": "this command was used already - make a new one on the panel's Node page",
+#    "expired": "this command expired (30 minutes) - make a new one on the panel's Node page",
+#    "ip": "this command is for %s - run it on that server, or add this server's IP on the panel",
+#}
+#
+#
+#def join_link(host, token):
+#    """The link the installer's 'join with a link' takes: the panel, the
+#    token, and after # the key curl pins - nothing secret in it but the
+#    token, which is good once."""
+#    pin = cert_pin(CFG.get("ADMIN_CERT") or "")
+#    return "%s/join/%s%s" % (join_origin(host), token, "#" + pin if pin else "")
+#
+#
+#def join_env_text(j, why):
+#    """What the installer asks for with ?env=1: KEY=value lines, or ERROR=."""
+#    if why:
+#        return "ERROR=%s\n" % (JOIN_WHY[why] % j.get("ip") if why == "ip" else JOIN_WHY[why])
+#    env = join_env(j["role"])
+#    if not env["SYNC_TOKEN"]:
+#        return "ERROR=this panel has no pairing token yet\n"
+#    return "".join("%s=%s\n" % (k, v) for k, v in sorted(env.items()))
 #
 #
 #def der_item(blob, at):
@@ -24936,10 +25019,15 @@ exit 0
 #        if ip in joins:
 #            token, left = joins[ip]
 #            cmd = html.escape(join_command(REQ_HOST.get(), token), quote=True)
+#            link = html.escape(join_link(REQ_HOST.get(), token), quote=True)
 #            join = ("<div class='joinbox'><div class='jb-h'><span>دستور نصب — روی خود سرور "
 #                    "اجرا کنید</span><small>%d دقیقه، یک‌بار</small></div>"
+#                    "<div class='jb-cmd'><code dir='ltr'>%s</code>%s</div>"
+#                    "<div class='jb-h'><span>یا لینک اتصال — در نصب‌کننده گزینهٔ ۵ را بزنید و "
+#                    "این را بدهید</span></div>"
 #                    "<div class='jb-cmd'><code dir='ltr'>%s</code>%s</div></div>"
-#                    % (max(1, left // 60), cmd, icon_button("copy", "کپی", " data-copy='%s'" % cmd)))
+#                    % (max(1, left // 60), cmd, icon_button("copy", "کپی", " data-copy='%s'" % cmd),
+#                       link, icon_button("copy", "کپی", " data-copy='%s'" % link)))
 #        elif state == "wait":
 #            join = ("<form method='post' action='/%s/join-new' class='joinbox jb-new'>"
 #                    "<input type='hidden' name='ip' value='%s'><span>دستور نصب منقضی شد.</span>"
@@ -30727,21 +30815,32 @@ exit 0
 #        return rest
 #
 #    def send_join(self, token):
-#        """A new server's one-line install: the script for it once, from the
-#        address it was added with; to anybody else the same 404 as any path."""
+#        """A new server's join, once, from the address it was added with: the
+#        install script, or with ?env=1 only the settings - what the
+#        installer's 'join with a link' asks for. A used, expired or misplaced
+#        one is told why; a token never made gets the same 404 as any path."""
+#        env = "env=1" in (urllib.parse.urlparse(self.path).query or "")
 #        try:
 #            j, why = take_join(token, self.client_address[0])
 #        except Exception:
 #            log_exception("join failed")
 #            j, why = None, ""
 #        if not j:
+#            log(WARN, "join: unknown token asked from %s" % self.client_address[0])
 #            return self.lost()
 #        plain = {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"}
-#        if why == "ip":
-#            log(WARN, "join for %s asked from %s - refused" % (j.get("ip"), self.client_address[0]))
-#            return self.send(("#!/bin/bash\necho 'doctor dns: this command is for %s; run it "
-#                              "on that server' >&2\nexit 1\n" % j.get("ip")).encode(), 200, plain)
-#        log(INFO, "join: %s fetched its install as a %s" % (j["ip"], j["role"]))
+#        if why:
+#            log(WARN, "join for %s asked from %s - refused: %s"
+#                % (j.get("ip"), self.client_address[0], why))
+#        else:
+#            log(INFO, "join: %s fetched its %s as a %s"
+#                % (j["ip"], "settings" if env else "install", j["role"]))
+#        if env:
+#            return self.send(join_env_text(j, why).encode(), 200, plain)
+#        if why:
+#            text = JOIN_WHY[why] % j.get("ip") if why == "ip" else JOIN_WHY[why]
+#            return self.send(("#!/bin/bash\necho 'doctor dns: %s' >&2\nexit 1\n"
+#                              % text).encode(), 200, plain)
 #        return self.send(join_script(j), 200, plain)
 #
 #    def lost(self):
@@ -45969,6 +46068,7 @@ exit 0
 #"یا آی‌پی دلخواه": "or a custom IP",
 #"یا آی‌پی را همین‌جا بفرستید.": "Or send the IP here.",
 #"یا تازه‌تر را دارند": "or newer",
+#"یا لینک اتصال — در نصب‌کننده گزینهٔ ۵ را بزنید و این را بدهید": "Or the join link - pick option 5 in the installer and paste this",
 #"یا:": "Or:",
 #"یادداشت": "Note",
 #"یادداشت (اختیاری)": "Note (optional)",

@@ -997,6 +997,8 @@ case "${1:-}" in
         printf '                 that panel - the token is on its admin panel'"'"'s Node page\n'
         printf '  ROLE=single PANEL_IP=<main exit> SYNC_TOKEN=<token>   a single server in\n'
         printf '                 another country, its customers and quota those of that panel\n'
+        printf '  JOIN_LINK=<link>  join the panel with the link on its Node page: the role,\n'
+        printf '                 the panel and the token come from it\n'
         printf '  BACKPACK_TARBALL=/path/backpack_linux_amd64.tar.gz   BackPack without GitHub\n'
         exit 0 ;;
 esac
@@ -1522,20 +1524,66 @@ valid_ip() {
 
 ROLE="${ROLE:-}"; PEER_IP="${PEER_IP:-}"; SELF_IP="${SELF_IP:-}"
 
+# Joining with the link from the admin panel's Node page: the panel answers
+# it once, from the address the server was added with, with this server's
+# role, the panel's address and the pairing token - so nothing else is asked
+# here. curl pins the key after the # (the panel's certificate may be
+# self-signed); the answer is read line by line, never run.
+join_with_link() {
+    local link="$1" url pin answer line key value
+    command -v curl >/dev/null 2>&1 || die "joining with a link needs curl: apt-get install -y curl"
+    url="${link%%#*}"
+    pin=""
+    case "$link" in *'#'*) pin="${link#*#}" ;; esac
+    printf '%s' "$url" | grep -Eq '^https://[][A-Za-z0-9.:-]+/join/[A-Za-z0-9_-]{20,64}$' \
+        || die "that is not a join link - copy it from the panel's Node page, on the server's card"
+    if [ -n "$pin" ]; then
+        printf '%s' "$pin" | grep -Eq '^sha256//[A-Za-z0-9+/=]{40,64}$' || die "the link's key part is damaged - copy it again"
+        answer="$(curl -fsS -m 30 -k --pinnedpubkey "$pin" "$url?env=1")" \
+            || die "the panel did not answer the link (or its key did not match) - is its port open to this server?"
+    else
+        answer="$(curl -fsS -m 30 "$url?env=1")" || die "the panel did not answer the link"
+    fi
+    while IFS= read -r line; do
+        key="${line%%=*}"; value="${line#*=}"
+        case "$key" in
+            ERROR) die "the panel says: $value" ;;
+            ROLE|PEER_IP|PANEL_IP|SYNC_TOKEN)
+                printf '%s' "$value" | grep -Eq '^[A-Za-z0-9.:_-]+$' || die "the panel's answer is damaged"
+                printf -v "$key" '%s' "$value" ;;
+        esac
+    done <<EOF
+$answer
+EOF
+    case "${ROLE:-}" in relay|single|node) ;; *) die "the panel's answer had no role" ;; esac
+    [ -n "${SYNC_TOKEN:-}" ] || die "the panel's answer had no pairing token"
+    export ROLE PEER_IP PANEL_IP SYNC_TOKEN
+    step "Joining the panel as a $ROLE"
+}
+
+if [ -n "${JOIN_LINK:-}" ] && [ -z "$ROLE" ]; then
+    join_with_link "$JOIN_LINK"
+fi
+
 if [ -z "$ROLE" ]; then
     printf '\n%sWhich side is this machine?%s\n\n' "$B" "$N"
     printf '  1) relay  - the server inside Iran, the one clients point their DNS at\n'
     printf '  2) exit   - the server abroad, which reaches the blocked sites\n'
     printf '  3) single - both on one server abroad, with no relay in Iran\n'
-    printf '  4) node   - another exit abroad, joined to the panel on an exit\n\n'
+    printf '  4) node   - another exit abroad, joined to the panel on an exit\n'
+    printf '  5) join   - with the link from the admin panel'"'"'s Node page\n\n'
     while :; do
-        read -r -p "  choice [1/2/3/4]: " answer
+        read -r -p "  choice [1/2/3/4/5]: " answer
         case "$answer" in
             1|relay)  ROLE=relay;  break ;;
             2|exit)   ROLE=exit;   break ;;
             3|single) ROLE=single; break ;;
             4|node)   ROLE=node;   break ;;
-            *) warn "answer 1, 2, 3 or 4" ;;
+            5|join|link)
+                read -r -p "  link from the panel: " JOIN_LINK
+                join_with_link "$(printf '%s' "$JOIN_LINK" | tr -d '[:space:]')"
+                break ;;
+            *) warn "answer 1, 2, 3, 4 or 5" ;;
         esac
     done
 fi

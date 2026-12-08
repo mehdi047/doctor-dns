@@ -359,8 +359,10 @@ check("from another address it is refused, and not used up",
 check("  a token that is not one gets nothing", admin.take_join("x" * 30, "93.184.216.20") == (None, ""))
 got, why = admin.take_join(tok, "::ffff:93.184.216.20")
 check("from its own address it answers once", got and got["role"] == "node" and why == "")
-check("  and never again", admin.take_join(tok, "93.184.216.20") == (None, "")
-      and "93.184.216.20" not in admin.live_joins())
+again = admin.take_join(tok, "93.184.216.20")
+check("  and never again, saying it was used", again[1] == "used"
+      and "93.184.216.20" not in admin.live_joins()
+      and "used already" in admin.join_env_text(*again))
 real_token, admin.pairing_token = admin.pairing_token, lambda: "s3cret.f1nger"
 script = admin.join_script(got).decode()
 admin.pairing_token = real_token
@@ -370,8 +372,22 @@ check("the script joins it as a node to this panel, with the pairing token",
 old = admin.new_join("node", "93.184.216.20")
 admin.STORE.run("UPDATE settings SET value = replace(value, '\"exp\": ', '\"exp\": -') "
                 "WHERE key = ?", ("join:" + old,))
-check("an expired one is refused and cleared", admin.take_join(old, "93.184.216.20") == (None, "")
-      and admin.live_joins() == {})
+check("an expired one is refused, saying so, and not offered", admin.take_join(old, "93.184.216.20")[1]
+      == "expired" and admin.live_joins() == {})
+fresh = admin.new_join("relay", "93.184.216.20")
+admin.pairing_token = lambda: "s3cret.f1nger"
+check("the installer's link asks for settings only: the role, the panel and the token",
+      admin.join_env_text(*admin.take_join(fresh, "93.184.216.20"))
+      == "PEER_IP=203.0.113.9\nROLE=relay\nSYNC_TOKEN=s3cret.f1nger\n")
+admin.pairing_token = real_token
+check("  from another address, an error it can show",
+      admin.join_env_text({"ip": "1.2.3.4"}, "ip").startswith("ERROR=this command is for 1.2.3.4"))
+check("  the link carries the token, and the key to pin after #",
+      admin.join_link("p.example.com:2053", "T" * 32) == "https://p.example.com:2053/join/" + "T" * 32)
+check("the installer joins with that link: option 5, or JOIN_LINK",
+      "5|join|link)" in logic and 'join_with_link "$JOIN_LINK"' in logic
+      and '"$url?env=1"' in logic and 'printf -v "$key"' in logic)
+admin.STORE.run("DELETE FROM settings WHERE key LIKE 'join:%'")
 check("  and the card offers a fresh one", "action='/p/join-new'" in admin.fleet_section("p"))
 check("  which the action makes", act("join-new", ip="93.184.216.20").startswith("nodes?m=")
       and "93.184.216.20" in admin.live_joins())
