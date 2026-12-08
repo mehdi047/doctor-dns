@@ -59,10 +59,89 @@ if [ -t 1 ]; then
 else
     B=""; G=""; Y=""; RD=""; N=""
 fi
-step() { printf '\n%s==>%s %s%s%s\n' "$G" "$N" "$B" "$*" "$N"; }
+# The screen and the log. In a terminal, once the questions are answered
+# (fancy_on), each step is one line - a spinner, its name and how long it has
+# been going - that turns into a tick when the next one starts; everything a
+# step prints goes to LOG_FILE instead, to read when something goes wrong.
+# Warnings, questions, errors and the closing summary still reach the screen.
+# Not in a terminal - the panel's upgrades, a git deploy, a pipe - nothing
+# changes: every line goes where it always went. DD_PLAIN=1 asks for that too.
+exec 3>&1 4>&2
+LOG_FILE=/var/log/doctor-dns-install.log
+FANCY=""; SPIN_PID=""; CUR_STEP=""; STEP_T0=0
+if [ -t 1 ]; then C=$'\033[38;5;49m'; DIM=$'\033[2m'; else C=""; DIM=""; fi
+spin_stop() {
+    if [ -n "$SPIN_PID" ]; then
+        kill "$SPIN_PID" 2>/dev/null || true
+        wait "$SPIN_PID" 2>/dev/null || true
+        SPIN_PID=""
+        printf '\r\033[K' >&3
+    fi
+    return 0
+}
+# However the script ends - done, died, Ctrl+C - the spinner goes with it.
+trap 'spin_stop' EXIT
+step_done() {
+    [ -n "$CUR_STEP" ] || return 0
+    spin_stop
+    printf '  %s✔%s %s %s%ss%s\n' "$G" "$N" "$CUR_STEP" "$DIM" "$(( SECONDS - STEP_T0 ))" "$N" >&3
+    CUR_STEP=""
+}
+fancy_on() {
+    [ -t 1 ] && [ -z "${DD_PLAIN:-}" ] || return 0
+    mkdir -p "$(dirname "$LOG_FILE")" && : > "$LOG_FILE" || return 0
+    exec >>"$LOG_FILE" 2>&1
+    FANCY=1; SINK=log
+    printf '\n  %sInstalling%s %s- full log: %s%s\n\n' "$B" "$N" "$DIM" "$LOG_FILE" "$N" >&3
+}
+fancy_off() {
+    [ -n "$FANCY" ] || return 0
+    step_done
+    exec 1>&3 2>&4
+    FANCY=""; SINK=screen
+}
+# Before a question in the middle of a step: the spinner would write over it.
+prompt_ready() { [ -n "$FANCY" ] && spin_stop; return 0; }
+# Around a question with an explanation printed before it: the screen gets
+# everything again (loud) until the answer is in (quiet).
+SINK=screen
+loud()  { [ -n "$FANCY" ] || return 0; spin_stop; exec 1>&3 2>&4; SINK=screen; }
+quiet() { [ -n "$FANCY" ] || return 0; exec >>"$LOG_FILE" 2>&1; SINK=log; }
+step() {
+    if [ -z "$FANCY" ]; then
+        printf '\n%s==>%s %s%s%s\n' "$G" "$N" "$B" "$*" "$N"; return
+    fi
+    step_done
+    printf '\n==> %s\n' "$*"
+    CUR_STEP="$*"; STEP_T0=$SECONDS
+    (
+        f=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏); i=0; t0=$SECONDS
+        trap 'exit 0' TERM
+        while :; do
+            printf '\r  %s%s%s %s %s%ss%s\033[K' "$C" "${f[i % 10]}" "$N" "$CUR_STEP" \
+                   "$DIM" "$(( SECONDS - t0 ))" "$N" >&3
+            i=$(( i + 1 )); sleep 0.1
+        done
+    ) &
+    SPIN_PID=$!
+}
 info() { printf '    %s\n' "$*"; }
-warn() { printf '    %s%s%s\n' "$Y" "$*" "$N"; }
-die()  { printf '\n%sERROR:%s %s\n\n' "$RD" "$N" "$*" >&2; exit 1; }
+warn() {
+    printf '    %s%s%s\n' "$Y" "$*" "$N"
+    [ "$SINK" = log ] && printf '\r\033[K    %s!%s %s\n' "$Y" "$N" "$*" >&3
+    return 0
+}
+die()  {
+    if [ -n "$FANCY" ]; then
+        spin_stop
+        printf '  %s✘%s %s\n\n%sERROR:%s %s\n\n' "$RD" "$N" "${CUR_STEP:-}" "$RD" "$N" "$*" >&3
+        printf '  %sthe last lines of %s:%s\n' "$DIM" "$LOG_FILE" "$N" >&3
+        tail -n 15 "$LOG_FILE" | sed 's/^/    /' >&3
+        printf '\n' >&3
+        exit 1
+    fi
+    printf '\n%sERROR:%s %s\n\n' "$RD" "$N" "$*" >&2; exit 1
+}
 
 # ---------------------------------------------------------------- payloads
 # Configs live at the bottom of this file, after exit 0, between markers, with
@@ -1682,6 +1761,7 @@ if [ -z "${ASSUME_YES:-}" ] && [ -z "$UPGRADE" ]; then
     read -r -p "  proceed? [y/N]: " ok
     case "$ok" in y|Y|yes) ;; *) die "cancelled" ;; esac
 fi
+fancy_on
 
 export DEBIAN_FRONTEND=noninteractive
 NGINX_CHANGED=0
@@ -1770,8 +1850,10 @@ fi
 HAVE_SWAP="$(free -m | awk '/Swap/{print $2}')"
 if [ -z "${SWAP_GB:-}" ] && [ -z "${ASSUME_YES:-}" ] && [ -z "$UPGRADE" ]; then
     if [ "${HAVE_SWAP:-0}" = 0 ]; then
+        loud
         printf '\n%sThis machine has no swap.%s\n\n' "$B" "$N"
-        read -r -p "  create a swap file? size in GB, or enter to skip: " SWAP_GB
+        prompt_ready; read -r -p "  create a swap file? size in GB, or enter to skip: " SWAP_GB 2>&3
+        quiet
     else
         # Say so rather than skipping in silence. An operator who expected a
         # question and got nothing cannot tell "already handled" from "the
@@ -1829,12 +1911,14 @@ if [ -z "${ENABLE_BBR:-}" ]; then
             ENABLE_BBR=no
         fi
     else
+        loud
         printf '\n    %sBBR congestion control%s\n' "$B" "$N"
         printf '    Paces by measured bandwidth instead of backing off on loss.\n'
         printf '    On a %s ms link it is worth a great deal, but it affects every\n' "90"
         printf '    connection on this machine, not only this service.\n\n'
-        read -r -p "    enable BBR? [Y/n]: " answer
+        prompt_ready; read -r -p "    enable BBR? [Y/n]: " answer 2>&3
         case "$answer" in n|N|no) ENABLE_BBR=no ;; *) ENABLE_BBR=yes ;; esac
+        quiet
     fi
 fi
 case "$ENABLE_BBR" in
@@ -2363,6 +2447,7 @@ EOF
             # have tomorrow - a generated one gets pasted somewhere careless
             # or lost. Both have answers, so pressing enter is fine.
             if [ -z "${ASSUME_YES:-}" ]; then
+                loud
                 printf '\n%sAdmin panel%s\n\n' "$B" "$N"
                 if [ -z "${ADMIN_PORT:-}" ]; then
                     # Said before the question rather than after a rejected
@@ -2382,10 +2467,10 @@ EOF
                     warn "on a relay, 3478 is taken as well."
                     warn "pick anything else, and open it in your firewall."
                     printf '\n'
-                    read -r -p "  port to serve it on [9443]: " ADMIN_PORT
+                    prompt_ready; read -r -p "  port to serve it on [9443]: " ADMIN_PORT 2>&3
                 fi
                 if [ -z "${ADMIN_USER:-}" ]; then
-                    read -r -p "  username [admin]: " ADMIN_USER
+                    prompt_ready; read -r -p "  username [admin]: " ADMIN_USER 2>&3
                 fi
                 if [ -z "${ADMIN_PASS:-}" ]; then
                     printf '  password [enter for a generated one]: '
@@ -2399,6 +2484,7 @@ EOF
                             || die "use a password of 8 characters or more"
                     fi
                 fi
+                quiet
             fi
             ADMIN_PORT="${ADMIN_PORT:-9443}"
             ADMIN_USER="$(printf '%s' "${ADMIN_USER:-admin}" | tr 'A-Z' 'a-z')"
@@ -2467,8 +2553,10 @@ try:
 except Exception:
     pass' "$STATE_DIR/panel.db" 2>/dev/null || true)"
                 if [ -z "${ADMIN_USER:-}" ] && [ -z "${ASSUME_YES:-}" ]; then
+                    loud
                     printf '\n  The admin panel now asks for a username as well as the password.\n'
-                    read -r -p "  username [admin]: " ADMIN_USER
+                    prompt_ready; read -r -p "  username [admin]: " ADMIN_USER 2>&3
+                    quiet
                 fi
                 ADMIN_USER="$(printf '%s' "${ADMIN_USER:-admin}" | tr 'A-Z' 'a-z')"
                 printf '%s' "$ADMIN_USER" | grep -Eq '^[a-z0-9._-]{3,32}$' || ADMIN_USER=admin
@@ -2706,6 +2794,11 @@ fail=0
 check() {
     if [ "$2" = "$3" ]; then printf '    %s.%s %s\n' "$G" "$N" "$1"
     else printf '    %sx%s %s  (got: %s)\n' "$RD" "$N" "$1" "$2"; fail=1; fi
+    # On the screen too: what was checked is worth seeing, not only the log.
+    if [ "$SINK" = log ]; then
+        if [ "$2" = "$3" ]; then printf '\r\033[K      %s·%s %s\n' "$G" "$N" "$1" >&3
+        else printf '\r\033[K      %s✘%s %s %s(got: %s)%s\n' "$RD" "$N" "$1" "$DIM" "$2" "$N" >&3; fi
+    fi
 }
 check "nginx running" "$(systemctl is-active nginx)" active
 if is_relay; then
@@ -2790,6 +2883,7 @@ if [ "$TUNNEL" = backpack ]; then
     fi
 fi
 
+fancy_off
 printf '\n'
 if [ "$fail" = 0 ]; then
     # Written here and nowhere earlier: a run that died half way through has
