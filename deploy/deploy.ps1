@@ -64,7 +64,10 @@ if (-not $Remotes) { throw "no server set up - run deploy\setup-server.ps1 first
 $failed = @()
 foreach ($r in $Remotes) {
     Write-Host "== pushing to $r"
-    git push $r main
+    # A deploy remote is only a copy of this repo for the server to install
+    # from, so it always takes this main as it is - even after the history
+    # here has been rewritten.
+    git push $r +main:main
     if ($LASTEXITCODE -ne 0) { $failed += $r }
 }
 if ($failed) { throw "push or install failed on: $($failed -join ', ')" }
