@@ -555,6 +555,65 @@ h2.usec-h{font-size:17px;font-weight:800;margin:4px 0 14px;color:var(--head)}
 .pg.bad .pg-v{color:var(--bad)}.pg.bad .pg-bar b{background:var(--bad);opacity:.5}
 .pg.run .pg-v{animation:pg-blink 1s ease-in-out infinite}
 @keyframes pg-blink{50%{opacity:.3}}
+/* The ping section: a meter of how many answered, the average and a
+   progress line on top; then one row per service, opened to show its
+   addresses one by one. */
+.pg-top{display:flex;align-items:center;gap:14px;padding:4px 0 12px}
+.pg-meter{position:relative;flex:none;width:84px;height:84px}
+.pg-meter svg{width:100%;height:100%;transform:rotate(-90deg)}
+.pg-meter circle{fill:none;stroke-width:7;stroke-linecap:round}
+.pg-track{stroke:var(--track)}
+.pg-fill{stroke:var(--accent);stroke-dasharray:213.6;stroke-dashoffset:213.6;
+ filter:drop-shadow(0 0 6px var(--glow));transition:stroke-dashoffset .5s cubic-bezier(.2,.8,.2,1)}
+.pg-meter>div{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+ justify-content:center;line-height:1.1}
+.pg-meter b{font-size:22px;font-weight:800;color:var(--head)}
+.pg-meter small{font-size:11px;color:var(--muted)}
+.pg-sum{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.pg-sum small{font-size:11px;color:var(--muted)}
+.pg-sum>b{font-size:20px;font-weight:800;direction:ltr;text-align:start;color:var(--accent)}
+#pg-state{font-size:12px;color:var(--dim)}
+.pg-prog{display:block;height:4px;margin-top:6px;border-radius:99px;background:var(--track);overflow:hidden}
+.pg-prog b{display:block;height:100%;width:0;border-radius:99px;
+ background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .3s}
+.pingbox.running .pg-prog b{box-shadow:0 0 10px var(--glow)}
+.pg-top button{width:auto;margin:0;flex:none}
+.pg-filter{margin:0 0 8px}
+.pg-filter button{width:auto;min-height:0;margin:0;padding:6px 14px;border:0;border-radius:9px;
+ background:transparent;color:var(--dim);font-size:12.5px;font-weight:500;box-shadow:none}
+.pg-filter button:hover{background:var(--row);transform:none;box-shadow:none}
+.pg-filter button.on{background:var(--btn-grad);color:var(--on-btn);font-weight:700}
+.pgs[data-f=slow] .pg:not(.slow):not(.bad),.pgs[data-f=bad] .pg:not(.bad){display:none}
+.pg{display:block;padding:9px 6px;border-radius:12px;border-top:0;transition:background .2s}
+.pg+.pg{border-top:1px solid var(--row)}
+.pg:hover{background:color-mix(in srgb,var(--row) 60%,transparent)}
+.pg-row{display:flex;align-items:center;gap:10px;cursor:pointer}
+.pg-logo{flex:none;width:30px;height:30px;border-radius:10px;display:grid;place-items:center;
+ font-size:13px;font-weight:800;color:var(--accent);
+ background:color-mix(in srgb,var(--accent) 12%,transparent);
+ box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 22%,transparent)}
+.pg.bad .pg-logo{color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent);
+ box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bad) 25%,transparent)}
+.pg.slow .pg-logo{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}
+.pg-n{flex:1;min-width:0;display:flex;flex-direction:column;font-weight:600;direction:ltr;
+ text-align:right}
+.pg-n small{font-size:10.5px;color:var(--muted);font-weight:400;direction:rtl}
+.pg .pg-bar{margin-top:8px}
+.pg.run .pg-bar b{width:35%;background:linear-gradient(90deg,transparent,var(--accent),transparent);
+ animation:pg-sweep 1s linear infinite}
+@keyframes pg-sweep{from{transform:translateX(-120%)}to{transform:translateX(320%)}}
+html[dir=rtl] .pg.run .pg-bar b{animation-direction:reverse}
+.pg:not(.run) .pg-v{animation:pg-pop .35s cubic-bezier(.2,.9,.3,1.4)}
+@keyframes pg-pop{from{transform:scale(.7);opacity:0}}
+.pg-hosts{display:none;margin-top:8px;padding:6px 10px;border-radius:10px;background:var(--bg)}
+.pg.open .pg-hosts{display:block;animation:fx-rise .25s ease both}
+.pgh{display:flex;justify-content:space-between;gap:10px;padding:5px 0;font-size:12px;direction:ltr}
+.pgh+.pgh{border-top:1px solid var(--row)}
+.pgh code{background:none;padding:0;color:var(--dim);font-size:12px;overflow:hidden;
+ text-overflow:ellipsis;white-space:nowrap}
+.pgh b{flex:none;font-weight:700}
+.pgh.ok b{color:var(--accent)}.pgh.fine b{color:color-mix(in srgb,var(--accent) 55%,var(--warn))}
+.pgh.slow b{color:var(--warn)}.pgh.bad b{color:var(--bad)}
 .fx-flash{animation:fx-flash 1.2s ease-out}
 @keyframes fx-flash{from{box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 45%,transparent),
  0 0 24px -4px var(--glow)}to{box-shadow:0 0 0 0 transparent}}
@@ -784,25 +843,50 @@ addEventListener('pageshow',clear);
 var on=d.querySelector('.side nav a.on');if(on&&innerWidth<=900){var n=on.parentNode;
 n.scrollLeft+=on.getBoundingClientRect().left-n.getBoundingClientRect().left
 -(n.clientWidth-on.offsetWidth)/2}})()</script>
-<div class="uapp"><aside class='uside'><div class='uside-h'>منو</div><nav><a href='/#home' data-sec='home' class='on'><svg class='ic ic-home' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z'/></svg><span>خانه</span></a><a href='/#ping' data-sec='ping'><svg class='ic ic-activity' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M22 12h-4l-3 9L9 3l-3 9H2'/></svg><span>پینگ</span></a><a href='/usage' data-sec='usage'><svg class='ic ic-chart' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M3 3v18h18'/><path d='M18 17V9M13 17V5M8 17v-3'/></svg><span>مصرف</span></a><a href='/#account' data-sec='account'><svg class='ic ic-user' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='8' r='4'/><path d='M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1'/></svg><span>حساب کاربری</span></a></nav><a class='out' href='/logout'><svg class='ic ic-logout' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9'/></svg><span>خروج</span></a></aside><div class="shell"><div class='brand'><span class='mark'><svg class='ic ic-stethoscope' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M5 2H4a2 2 0 0 0-2 2v5a6 6 0 0 0 12 0V4a2 2 0 0 0-2-2h-1'/><path d='M8 15v1a6 6 0 0 0 12 0v-4'/><circle cx='20' cy='10' r='2'/></svg></span><span class='name'>doctor dns</span></div><div class="card"><h1>ali</h1><div class='sub'>doctor dns</div><section class='usec on' id='sec-home'><div id='live-rows'><div class='hero'><div class='ring' style='--p:98'><div><b>98%</b><small>باقی‌مانده</small></div></div><div class='hero-tiles'><div class='ht'><small>حجم باقی‌مانده</small><b>49.00 گیگابایت</b></div><div class='ht'><small>مصرف شده</small><b>1.00 گیگابایت</b></div><div class='ht'><small>زمان باقی‌مانده</small><b>12 روز</b></div><div class='ht'><small>سرعت</small><b>50 مگابیت</b></div></div></div><div class='row'><span class='k'>قالب</span><span class='v'>همه</span></div><div class='row'><span class='k'>سهمیه</span><span class='v'>50.00 گیگابایت</span></div><div class='row'><span class='k'>پایان دوره</span><span class='v'>2027-01-06</span></div><div class='row'><span class='k'>کیف پول</span><span class='v'>0 تومان</span></div><div class='row'><span class='k'>وضعیت</span><span class='v'><span class='ok'>فعال</span></span></div><div class='bar'><i class='' style='width:2%'></i></div></div><div id='live-ips'><div class='ipbox'><div class='ipbox-h'><span>آی‌پی‌های متصل</span><span class='count'>1 وصل · 2 از 2</span></div><div class='iprow live'><span class='dot on'></span><code>5.120.33.7</code><span class='me'>این دستگاه</span><small>وصل · همین الان</small></div><div class='iprow'><span class='dot'></span><code>2.180.14.92</code><small>آخرین استفاده 1 ساعت پیش</small></div></div></div><a class='btn ghost' href='/register-ip'>ثبت دوباره همین آی‌پی</a><p class='note'>آی‌پی شما درست ثبت شده. اگر مودم را ریست کردید و سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.</p><a class='btn ghost' href='/usage'><svg class='ic ic-chart' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M3 3v18h18'/><path d='M18 17V9M13 17V5M8 17v-3'/></svg> نمودار مصرف و سرعت</a></section><section class='usec' id='sec-ping'><h2 class='usec-h'>پینگ</h2><div class='ipbox pingbox'><div class='ipbox-h'><span>پینگ</span><button type='button' class='small ghost' id='pings-go'>دوباره</button></div><div class='pgs' id='pings'><div class='pg' data-u='/ping'><span class='pg-n'>سرور سرویس</span><span class='pg-v'>…</span><i class='pg-bar'><b></b></i></div><div class='pg' data-u='https://www.google.com/generate_204'><span class='pg-n'>گوگل</span><span class='pg-v'>…</span><i class='pg-bar'><b></b></i></div><div class='pg' data-u='https://www.youtube.com/generate_204'><span class='pg-n'>یوتیوب</span><span class='pg-v'>…</span><i class='pg-bar'><b></b></i></div><div class='pg' data-u='https://www.instagram.com/favicon.ico'><span class='pg-n'>اینستاگرام</span><span class='pg-v'>…</span><i class='pg-bar'><b></b></i></div><div class='pg' data-u='https://telegram.org/favicon.ico'><span class='pg-n'>تلگرام</span><span class='pg-v'>…</span><i class='pg-bar'><b></b></i></div><div class='pg' data-u='https://discord.com/favicon.ico'><span class='pg-n'>دیسکورد</span><span class='pg-v'>…</span><i class='pg-bar'><b></b></i></div><div class='pg' data-u='https://www.playstation.com/favicon.ico'><span class='pg-n'>پلی‌استیشن</span><span class='pg-v'>…</span><i class='pg-bar'><b></b></i></div><div class='pg' data-u='https://www.xbox.com/favicon.ico'><span class='pg-n'>ایکس‌باکس</span><span class='pg-v'>…</span><i class='pg-bar'><b></b></i></div><div class='pg' data-u='https://store.steampowered.com/favicon.ico'><span class='pg-n'>استیم</span><span class='pg-v'>…</span><i class='pg-bar'><b></b></i></div><div class='pg' data-u='https://www.epicgames.com/favicon.ico'><span class='pg-n'>اپیک گیمز</span><span class='pg-v'>…</span><i class='pg-bar'><b></b></i></div><div class='pg' data-u='https://www.riotgames.com/favicon.ico'><span class='pg-n'>رایت (ولورانت)</span><span class='pg-v'>…</span><i class='pg-bar'><b></b></i></div><div class='pg' data-u='https://www.cloudflare.com/favicon.ico'><span class='pg-n'>کلادفلر</span><span class='pg-v'>…</span><i class='pg-bar'><b></b></i></div></div><p class='note'>از همین مرورگر و همین اینترنت اندازه گرفته می‌شود، با همان مسیری که ترافیک شما می‌رود. «در دسترس نیست» یعنی در 5 ثانیه جوابی نیامد.</p></div><script>(function(){var box=document.getElementById('pings');if(!box)return;
+<div class="uapp"><aside class='uside'><div class='uside-h'>منو</div><nav><a href='/#home' data-sec='home' class='on'><svg class='ic ic-home' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z'/></svg><span>خانه</span></a><a href='/#ping' data-sec='ping'><svg class='ic ic-activity' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M22 12h-4l-3 9L9 3l-3 9H2'/></svg><span>پینگ</span></a><a href='/usage' data-sec='usage'><svg class='ic ic-chart' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M3 3v18h18'/><path d='M18 17V9M13 17V5M8 17v-3'/></svg><span>مصرف</span></a><a href='/#account' data-sec='account'><svg class='ic ic-user' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='8' r='4'/><path d='M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1'/></svg><span>حساب کاربری</span></a></nav><a class='out' href='/logout'><svg class='ic ic-logout' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9'/></svg><span>خروج</span></a></aside><div class="shell"><div class='brand'><span class='mark'><svg class='ic ic-stethoscope' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M5 2H4a2 2 0 0 0-2 2v5a6 6 0 0 0 12 0V4a2 2 0 0 0-2-2h-1'/><path d='M8 15v1a6 6 0 0 0 12 0v-4'/><circle cx='20' cy='10' r='2'/></svg></span><span class='name'>doctor dns</span></div><div class="card"><h1>ali</h1><div class='sub'>doctor dns</div><section class='usec on' id='sec-home'><div id='live-rows'><div class='hero'><div class='ring' style='--p:98'><div><b>98%</b><small>باقی‌مانده</small></div></div><div class='hero-tiles'><div class='ht'><small>حجم باقی‌مانده</small><b>49.00 گیگابایت</b></div><div class='ht'><small>مصرف شده</small><b>1.00 گیگابایت</b></div><div class='ht'><small>زمان باقی‌مانده</small><b>12 روز</b></div><div class='ht'><small>سرعت</small><b>50 مگابیت</b></div></div></div><div class='row'><span class='k'>قالب</span><span class='v'>همه</span></div><div class='row'><span class='k'>سهمیه</span><span class='v'>50.00 گیگابایت</span></div><div class='row'><span class='k'>پایان دوره</span><span class='v'>2027-01-06</span></div><div class='row'><span class='k'>کیف پول</span><span class='v'>0 تومان</span></div><div class='row'><span class='k'>وضعیت</span><span class='v'><span class='ok'>فعال</span></span></div><div class='bar'><i class='' style='width:2%'></i></div></div><div id='live-ips'><div class='ipbox'><div class='ipbox-h'><span>آی‌پی‌های متصل</span><span class='count'>1 وصل · 2 از 2</span></div><div class='iprow live'><span class='dot on'></span><code>5.120.33.7</code><span class='me'>این دستگاه</span><small>وصل · همین الان</small></div><div class='iprow'><span class='dot'></span><code>2.180.14.92</code><small>آخرین استفاده 1 ساعت پیش</small></div></div></div><a class='btn ghost' href='/register-ip'>ثبت دوباره همین آی‌پی</a><p class='note'>آی‌پی شما درست ثبت شده. اگر مودم را ریست کردید و سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.</p><a class='btn ghost' href='/usage'><svg class='ic ic-chart' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M3 3v18h18'/><path d='M18 17V9M13 17V5M8 17v-3'/></svg> نمودار مصرف و سرعت</a></section><section class='usec' id='sec-ping'><h2 class='usec-h'>پینگ</h2><div class='ipbox pingbox'><div class='pg-top'><div class='pg-meter'><svg viewBox='0 0 80 80'><circle cx='40' cy='40' r='34' class='pg-track'/><circle cx='40' cy='40' r='34' class='pg-fill' id='pg-ring'/></svg><div><b id='pg-ok'>0</b><small>از 6</small></div></div><div class='pg-sum'><small>میانگین</small><b id='pg-avg'>—</b><span id='pg-state'>برای شروع «اندازه‌گیری» را بزنید</span><i class='pg-prog'><b id='pg-prog'></b></i></div><button type='button' class='small' id='pings-go'>اندازه‌گیری</button></div><div class='seg pg-filter'><button type='button' class='on' data-f='all'>همه</button><button type='button' data-f='slow'>کند</button><button type='button' data-f='bad'>قطع</button></div><div class='pgs' id='pings' data-f='all'><div class='pg' data-h='[&quot;/ping&quot;]'><div class='pg-row'><span class='pg-logo'>س</span><span class='pg-n'>سرور سرویس<small>1 آدرس</small></span><span class='pg-v'>…</span></div><i class='pg-bar'><b></b></i><div class='pg-hosts'></div></div><div class='pg' data-h='[&quot;www.adobe.com&quot;, &quot;helpx.adobe.com&quot;]'><div class='pg-row'><span class='pg-logo'>A</span><span class='pg-n'>Adobe<small>2 آدرس</small></span><span class='pg-v'>…</span></div><i class='pg-bar'><b></b></i><div class='pg-hosts'></div></div><div class='pg' data-h='[&quot;discord.com&quot;, &quot;media.discordapp.net&quot;]'><div class='pg-row'><span class='pg-logo'>D</span><span class='pg-n'>Discord<small>2 آدرس</small></span><span class='pg-v'>…</span></div><i class='pg-bar'><b></b></i><div class='pg-hosts'></div></div><div class='pg' data-h='[&quot;www.playstation.com&quot;, &quot;apollo2.dl.playstation.net&quot;]'><div class='pg-row'><span class='pg-logo'>P</span><span class='pg-n'>PlayStation<small>2 آدرس</small></span><span class='pg-v'>…</span></div><i class='pg-bar'><b></b></i><div class='pg-hosts'></div></div><div class='pg' data-h='[&quot;store.steampowered.com&quot;]'><div class='pg-row'><span class='pg-logo'>S</span><span class='pg-n'>Steam<small>1 آدرس</small></span><span class='pg-v'>…</span></div><i class='pg-bar'><b></b></i><div class='pg-hosts'></div></div><div class='pg' data-h='[&quot;nonexistent.invalid&quot;]'><div class='pg-row'><span class='pg-logo'>B</span><span class='pg-n'>Broken example<small>1 آدرس</small></span><span class='pg-v'>…</span></div><i class='pg-bar'><b></b></i><div class='pg-hosts'></div></div></div><p class='note'>از همین مرورگر و همین اینترنت، با همان مسیری که ترافیک شما می‌رود. روی هر سرویس بزنید تا آدرس‌هایش را جدا ببینید. «در دسترس نیست» یعنی در 5 ثانیه جوابی نیامد.</p></div><script>(function(){var box=document.getElementById('pings');if(!box)return;
+var ring=document.getElementById('pg-ring'),okEl=document.getElementById('pg-ok'),
+avgEl=document.getElementById('pg-avg'),prog=document.getElementById('pg-prog'),
+stateEl=document.getElementById('pg-state'),C=2*Math.PI*34;
+function url(h){return h.charAt(0)=='/'?h:'https://'+h+'/favicon.ico'}
 function one(u){var c=window.AbortController?new AbortController():null,
 t=setTimeout(function(){if(c)c.abort()},5000),s=performance.now(),own=u.charAt(0)=='/',
-o={cache:'no-store',referrerPolicy:'no-referrer'};if(c)o.signal=c.signal;if(!own)o.mode='no-cors';
+o={cache:'no-store',referrerPolicy:'no-referrer'};if(c)o.signal=c.signal;
+if(!own)o.mode='no-cors';
 return fetch(u+(u.indexOf('?')<0?'?':'&')+'_='+Math.random().toString(36).slice(2),o)
 .then(function(){clearTimeout(t);return performance.now()-s},function(){clearTimeout(t);return null})}
-function show(el,ms){var v=el.querySelector('.pg-v'),b=el.querySelector('.pg-bar b');
-if(ms==null){el.className='pg bad';v.textContent='در دسترس نیست';b.style.width='100%';return}
-ms=Math.round(ms);el.className='pg '+(ms<80?'ok':ms<160?'fine':ms<300?'slow':'bad');
-v.textContent=ms+' ms';b.style.width=Math.max(8,Math.min(100,100-ms/5))+'%'}
-function test(el){el.className='pg run';el.querySelector('.pg-v').textContent='…';
-el.querySelector('.pg-bar b').style.width='0';var u=el.getAttribute('data-u');
-return one(u).then(function(w){if(w==null)return null;return one(u).then(function(a){
-return one(u).then(function(b){return a==null?b:b==null?a:Math.min(a,b)})})})
-.then(function(ms){show(el,ms)})}
-var busy=false;function run(){if(busy)return;busy=true;var els=[].slice.call(box.querySelectorAll('.pg')),
-i=0,left=3;function nx(){var el=els[i++];if(!el){if(--left==0)busy=false;return}test(el).then(nx)}
-nx();nx();nx()}var go=document.getElementById('pings-go');if(go)go.onclick=run;
-// Measured when its section is first opened, not on every visit to the page.
+function hostMs(h){var u=url(h);return one(u).then(function(w){if(w==null)return null;
+return one(u).then(function(a){return a==null?w:Math.min(a,w)})})}
+function cls(ms){return ms==null?'bad':ms<80?'ok':ms<160?'fine':'slow'}
+function word(ms){return ms==null?'\u062f\u0631 \u062f\u0633\u062a\u0631\u0633 \u0646\u06cc\u0633\u062a':Math.round(ms)+' ms'}
+var done=0,ok=0,sum=0,total=0;
+function tally(ms){done++;if(ms!=null){ok++;sum+=ms}
+okEl.textContent=ok;prog.style.width=(100*done/total)+'%';
+ring.style.strokeDashoffset=C*(1-(total?ok/total:0));
+avgEl.textContent=ok?Math.round(sum/ok)+' ms':'\u2014';
+if(done==total){box.parentNode.classList.remove('running');stateEl.textContent=
+ok==total?'\u0647\u0645\u0647 \u062f\u0631 \u062f\u0633\u062a\u0631\u0633':
+(total-ok)+' \u0633\u0631\u0648\u06cc\u0633 \u062c\u0648\u0627\u0628 \u0646\u062f\u0627\u062f'}}
+function test(el){var hs=JSON.parse(el.getAttribute('data-h')),v=el.querySelector('.pg-v'),
+list=el.querySelector('.pg-hosts');el.className='pg run';v.textContent='\u2026';
+el.querySelector('.pg-bar b').style.width='';list.innerHTML='';
+return Promise.all(hs.map(hostMs)).then(function(r){var best=null;r.forEach(function(x){
+if(x!=null&&(best==null||x<best))best=x});el.className='pg '+cls(best)+(el.classList.contains('open')?' open':'');
+v.textContent=word(best);el.querySelector('.pg-bar b').style.width=
+best==null?'100%':Math.max(8,Math.min(100,100-best/5))+'%';
+list.innerHTML=hs.map(function(h,i){var s=document.createElement('span');s.textContent=h;
+return '<div class=\'pgh '+cls(r[i])+'\'><code>'+s.innerHTML+'</code><b>'+word(r[i])+'</b></div>'}).join('');
+tally(best)})}
+var busy=false;function run(){if(busy)return;busy=true;var els=[].slice.call(box.querySelectorAll('.pg'));
+done=ok=sum=0;total=els.length;okEl.textContent='0';prog.style.width='0';avgEl.textContent='\u2014';
+ring.style.strokeDashoffset=C;stateEl.textContent='\u062f\u0631 \u062d\u0627\u0644 \u0627\u0646\u062f\u0627\u0632\u0647\u200c\u06af\u06cc\u0631\u06cc\u2026';
+box.parentNode.classList.add('running');var i=0,left=6;
+function nx(){var el=els[i++];if(!el){if(--left==0)busy=false;return}test(el).then(nx)}
+for(var k=0;k<6;k++)nx()}
+box.addEventListener('click',function(e){var r=e.target.closest('.pg-row');if(r)r.parentNode.classList.toggle('open')});
+[].forEach.call(document.querySelectorAll('.pg-filter button'),function(b){b.onclick=function(){
+box.setAttribute('data-f',b.getAttribute('data-f'));[].forEach.call(b.parentNode.children,function(x){
+x.classList.toggle('on',x===b)})}});
+var go=document.getElementById('pings-go');if(go)go.onclick=run;
 window.usecPing=run})()</script></section><section class='usec' id='sec-account'><h2 class='usec-h'>حساب کاربری</h2><details class='pw'><summary>تغییر رمز عبور</summary><form method='post' action='/password'><label>رمز فعلی</label><input name='current' type='password' required autocomplete='current-password'><label>رمز تازه (دست‌کم 8 نویسه)</label><input name='new' type='password' required minlength='8' autocomplete='new-password'><label>تکرار رمز تازه</label><input name='again' type='password' required minlength='8' autocomplete='new-password'><button class='ghost'>تغییر رمز</button></form><p class='note'>اگر جای دیگری وارد حسابتان باشید، با تغییر رمز از آنجا خارج می‌شوید.</p></details><p class='alt'><a href='/logout'>خروج از حساب</a></p></section><script>(function(){var ids=['live-rows','live-ips'],busy=false;
 function pull(){if(busy||document.hidden)return;busy=true;
 fetch('/',{credentials:'same-origin',cache:'no-store'}).then(function(r){

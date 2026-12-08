@@ -5230,6 +5230,32 @@ def upgrade_order(store, who):
     return {"version": job["version"], "sha": job["sha"]}
 
 
+def probe_services(store, per=2, most=80):
+    """The services the admin's last diagnosis checked, each with a couple of
+    the hosts it found answering for it - for the customer's ping page to
+    try from their own browser. [] before any diagnosis has run."""
+    try:
+        job = json.loads(store.setting("probe_job") or "null")
+    except ValueError:
+        return []
+    if not isinstance(job, dict):
+        return []
+    out, by_key = [], {}
+    for item in job.get("items") or []:
+        if not isinstance(item, list) or len(item) < 4 or not item[3]:
+            continue
+        key, label, host = str(item[0]), str(item[1]), str(item[3])
+        svc = by_key.get(key)
+        if svc is None:
+            if len(out) >= most:
+                continue
+            svc = by_key[key] = {"key": key, "label": label, "hosts": []}
+            out.append(svc)
+        if len(svc["hosts"]) < per and host not in svc["hosts"]:
+            svc["hosts"].append(host)
+    return out
+
+
 def domain_order(store, who):
     """The domain the admin gave this relay or single server, and the
     installer that turns DoH and DoT on for it - until it has it."""
@@ -6624,6 +6650,8 @@ class API(http.server.BaseHTTPRequestHandler):
             "ips": [r["ip"] for r in ips],
             # The same addresses with when each was added and when its DNS
             # last reached a relay, for the list of connected addresses.
+            # What the ping page tries: the services the last diagnosis checked.
+            "probe_services": probe_services(self.store),
             "ip_list": [{"ip": r["ip"], "added_at": r["added_at"],
                          "dns_seen_at": r["dns_seen_at"] if "dns_seen_at" in r.keys() else None}
                         for r in ips],

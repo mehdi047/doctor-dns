@@ -4007,6 +4007,65 @@ h2.usec-h{font-size:17px;font-weight:800;margin:4px 0 14px;color:var(--head)}
 .pg.bad .pg-v{color:var(--bad)}.pg.bad .pg-bar b{background:var(--bad);opacity:.5}
 .pg.run .pg-v{animation:pg-blink 1s ease-in-out infinite}
 @keyframes pg-blink{50%{opacity:.3}}
+/* The ping section: a meter of how many answered, the average and a
+   progress line on top; then one row per service, opened to show its
+   addresses one by one. */
+.pg-top{display:flex;align-items:center;gap:14px;padding:4px 0 12px}
+.pg-meter{position:relative;flex:none;width:84px;height:84px}
+.pg-meter svg{width:100%;height:100%;transform:rotate(-90deg)}
+.pg-meter circle{fill:none;stroke-width:7;stroke-linecap:round}
+.pg-track{stroke:var(--track)}
+.pg-fill{stroke:var(--accent);stroke-dasharray:213.6;stroke-dashoffset:213.6;
+ filter:drop-shadow(0 0 6px var(--glow));transition:stroke-dashoffset .5s cubic-bezier(.2,.8,.2,1)}
+.pg-meter>div{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+ justify-content:center;line-height:1.1}
+.pg-meter b{font-size:22px;font-weight:800;color:var(--head)}
+.pg-meter small{font-size:11px;color:var(--muted)}
+.pg-sum{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.pg-sum small{font-size:11px;color:var(--muted)}
+.pg-sum>b{font-size:20px;font-weight:800;direction:ltr;text-align:start;color:var(--accent)}
+#pg-state{font-size:12px;color:var(--dim)}
+.pg-prog{display:block;height:4px;margin-top:6px;border-radius:99px;background:var(--track);overflow:hidden}
+.pg-prog b{display:block;height:100%;width:0;border-radius:99px;
+ background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .3s}
+.pingbox.running .pg-prog b{box-shadow:0 0 10px var(--glow)}
+.pg-top button{width:auto;margin:0;flex:none}
+.pg-filter{margin:0 0 8px}
+.pg-filter button{width:auto;min-height:0;margin:0;padding:6px 14px;border:0;border-radius:9px;
+ background:transparent;color:var(--dim);font-size:12.5px;font-weight:500;box-shadow:none}
+.pg-filter button:hover{background:var(--row);transform:none;box-shadow:none}
+.pg-filter button.on{background:var(--btn-grad);color:var(--on-btn);font-weight:700}
+.pgs[data-f=slow] .pg:not(.slow):not(.bad),.pgs[data-f=bad] .pg:not(.bad){display:none}
+.pg{display:block;padding:9px 6px;border-radius:12px;border-top:0;transition:background .2s}
+.pg+.pg{border-top:1px solid var(--row)}
+.pg:hover{background:color-mix(in srgb,var(--row) 60%,transparent)}
+.pg-row{display:flex;align-items:center;gap:10px;cursor:pointer}
+.pg-logo{flex:none;width:30px;height:30px;border-radius:10px;display:grid;place-items:center;
+ font-size:13px;font-weight:800;color:var(--accent);
+ background:color-mix(in srgb,var(--accent) 12%,transparent);
+ box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 22%,transparent)}
+.pg.bad .pg-logo{color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent);
+ box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bad) 25%,transparent)}
+.pg.slow .pg-logo{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}
+.pg-n{flex:1;min-width:0;display:flex;flex-direction:column;font-weight:600;direction:ltr;
+ text-align:right}
+.pg-n small{font-size:10.5px;color:var(--muted);font-weight:400;direction:rtl}
+.pg .pg-bar{margin-top:8px}
+.pg.run .pg-bar b{width:35%;background:linear-gradient(90deg,transparent,var(--accent),transparent);
+ animation:pg-sweep 1s linear infinite}
+@keyframes pg-sweep{from{transform:translateX(-120%)}to{transform:translateX(320%)}}
+html[dir=rtl] .pg.run .pg-bar b{animation-direction:reverse}
+.pg:not(.run) .pg-v{animation:pg-pop .35s cubic-bezier(.2,.9,.3,1.4)}
+@keyframes pg-pop{from{transform:scale(.7);opacity:0}}
+.pg-hosts{display:none;margin-top:8px;padding:6px 10px;border-radius:10px;background:var(--bg)}
+.pg.open .pg-hosts{display:block;animation:fx-rise .25s ease both}
+.pgh{display:flex;justify-content:space-between;gap:10px;padding:5px 0;font-size:12px;direction:ltr}
+.pgh+.pgh{border-top:1px solid var(--row)}
+.pgh code{background:none;padding:0;color:var(--dim);font-size:12px;overflow:hidden;
+ text-overflow:ellipsis;white-space:nowrap}
+.pgh b{flex:none;font-weight:700}
+.pgh.ok b{color:var(--accent)}.pgh.fine b{color:color-mix(in srgb,var(--accent) 55%,var(--warn))}
+.pgh.slow b{color:var(--warn)}.pgh.bad b{color:var(--bad)}
 .fx-flash{animation:fx-flash 1.2s ease-out}
 @keyframes fx-flash{from{box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 45%,transparent),
  0 0 24px -4px var(--glow)}to{box-shadow:0 0 0 0 transparent}}
@@ -5433,57 +5492,98 @@ def summary_tiles(info):
                              for t in tiles)))
 
 
-# What the ping box measures, from the customer's own browser: this server,
-# and the services people use it for. A browser cannot send a real ping, so
-# each is the time of a small request once the connection is open - the
-# same path their traffic takes, through this service where it routes it.
-PING_TARGETS = (
-    ("سرور سرویس", "/ping"),
-    ("گوگل", "https://www.google.com/generate_204"),
-    ("یوتیوب", "https://www.youtube.com/generate_204"),
-    ("اینستاگرام", "https://www.instagram.com/favicon.ico"),
-    ("تلگرام", "https://telegram.org/favicon.ico"),
-    ("دیسکورد", "https://discord.com/favicon.ico"),
-    ("پلی‌استیشن", "https://www.playstation.com/favicon.ico"),
-    ("ایکس‌باکس", "https://www.xbox.com/favicon.ico"),
-    ("استیم", "https://store.steampowered.com/favicon.ico"),
-    ("اپیک گیمز", "https://www.epicgames.com/favicon.ico"),
-    ("رایت (ولورانت)", "https://www.riotgames.com/favicon.ico"),
-    ("کلادفلر", "https://www.cloudflare.com/favicon.ico"),
+# What the ping section measures, from the customer's own browser: this
+# server, and every service the admin's last diagnosis checked - a couple of
+# the hosts it found answering for each, the same list the admin's own
+# diagnosis page shows. Before any diagnosis has run, a short fixed list. A
+# browser cannot send a real ping, so each is the time of a small request
+# once the connection is open - the path their traffic really takes,
+# through this service where it routes it.
+PING_FALLBACK = (
+    ("Google", ["www.google.com"]), ("YouTube", ["www.youtube.com"]),
+    ("Instagram", ["www.instagram.com"]), ("Telegram", ["telegram.org"]),
+    ("Discord", ["discord.com"]), ("PlayStation", ["www.playstation.com"]),
+    ("Xbox", ["www.xbox.com"]), ("Steam", ["store.steampowered.com"]),
+    ("Epic Games", ["www.epicgames.com"]), ("Riot Games", ["www.riotgames.com"]),
+    ("Cloudflare", ["www.cloudflare.com"]),
 )
 PING_JS = """<script>(function(){var box=document.getElementById('pings');if(!box)return;
+var ring=document.getElementById('pg-ring'),okEl=document.getElementById('pg-ok'),
+avgEl=document.getElementById('pg-avg'),prog=document.getElementById('pg-prog'),
+stateEl=document.getElementById('pg-state'),C=2*Math.PI*34;
+function url(h){return h.charAt(0)=='/'?h:'https://'+h+'/favicon.ico'}
 function one(u){var c=window.AbortController?new AbortController():null,
 t=setTimeout(function(){if(c)c.abort()},5000),s=performance.now(),own=u.charAt(0)=='/',
-o={cache:'no-store',referrerPolicy:'no-referrer'};if(c)o.signal=c.signal;if(!own)o.mode='no-cors';
+o={cache:'no-store',referrerPolicy:'no-referrer'};if(c)o.signal=c.signal;
+if(!own)o.mode='no-cors';
 return fetch(u+(u.indexOf('?')<0?'?':'&')+'_='+Math.random().toString(36).slice(2),o)
 .then(function(){clearTimeout(t);return performance.now()-s},function(){clearTimeout(t);return null})}
-function show(el,ms){var v=el.querySelector('.pg-v'),b=el.querySelector('.pg-bar b');
-if(ms==null){el.className='pg bad';v.textContent='در دسترس نیست';b.style.width='100%';return}
-ms=Math.round(ms);el.className='pg '+(ms<80?'ok':ms<160?'fine':ms<300?'slow':'bad');
-v.textContent=ms+' ms';b.style.width=Math.max(8,Math.min(100,100-ms/5))+'%'}
-function test(el){el.className='pg run';el.querySelector('.pg-v').textContent='…';
-el.querySelector('.pg-bar b').style.width='0';var u=el.getAttribute('data-u');
-return one(u).then(function(w){if(w==null)return null;return one(u).then(function(a){
-return one(u).then(function(b){return a==null?b:b==null?a:Math.min(a,b)})})})
-.then(function(ms){show(el,ms)})}
-var busy=false;function run(){if(busy)return;busy=true;var els=[].slice.call(box.querySelectorAll('.pg')),
-i=0,left=3;function nx(){var el=els[i++];if(!el){if(--left==0)busy=false;return}test(el).then(nx)}
-nx();nx();nx()}var go=document.getElementById('pings-go');if(go)go.onclick=run;
-// Measured when its section is first opened, not on every visit to the page.
+function hostMs(h){var u=url(h);return one(u).then(function(w){if(w==null)return null;
+return one(u).then(function(a){return a==null?w:Math.min(a,w)})})}
+function cls(ms){return ms==null?'bad':ms<80?'ok':ms<160?'fine':'slow'}
+function word(ms){return ms==null?'\\u062f\\u0631 \\u062f\\u0633\\u062a\\u0631\\u0633 \\u0646\\u06cc\\u0633\\u062a':Math.round(ms)+' ms'}
+var done=0,ok=0,sum=0,total=0;
+function tally(ms){done++;if(ms!=null){ok++;sum+=ms}
+okEl.textContent=ok;prog.style.width=(100*done/total)+'%';
+ring.style.strokeDashoffset=C*(1-(total?ok/total:0));
+avgEl.textContent=ok?Math.round(sum/ok)+' ms':'\\u2014';
+if(done==total){box.parentNode.classList.remove('running');stateEl.textContent=
+ok==total?'\\u0647\\u0645\\u0647 \\u062f\\u0631 \\u062f\\u0633\\u062a\\u0631\\u0633':
+(total-ok)+' \\u0633\\u0631\\u0648\\u06cc\\u0633 \\u062c\\u0648\\u0627\\u0628 \\u0646\\u062f\\u0627\\u062f'}}
+function test(el){var hs=JSON.parse(el.getAttribute('data-h')),v=el.querySelector('.pg-v'),
+list=el.querySelector('.pg-hosts');el.className='pg run';v.textContent='\\u2026';
+el.querySelector('.pg-bar b').style.width='';list.innerHTML='';
+return Promise.all(hs.map(hostMs)).then(function(r){var best=null;r.forEach(function(x){
+if(x!=null&&(best==null||x<best))best=x});el.className='pg '+cls(best)+(el.classList.contains('open')?' open':'');
+v.textContent=word(best);el.querySelector('.pg-bar b').style.width=
+best==null?'100%':Math.max(8,Math.min(100,100-best/5))+'%';
+list.innerHTML=hs.map(function(h,i){var s=document.createElement('span');s.textContent=h;
+return '<div class=\\'pgh '+cls(r[i])+'\\'><code>'+s.innerHTML+'</code><b>'+word(r[i])+'</b></div>'}).join('');
+tally(best)})}
+var busy=false;function run(){if(busy)return;busy=true;var els=[].slice.call(box.querySelectorAll('.pg'));
+done=ok=sum=0;total=els.length;okEl.textContent='0';prog.style.width='0';avgEl.textContent='\\u2014';
+ring.style.strokeDashoffset=C;stateEl.textContent='\\u062f\\u0631 \\u062d\\u0627\\u0644 \\u0627\\u0646\\u062f\\u0627\\u0632\\u0647\\u200c\\u06af\\u06cc\\u0631\\u06cc\\u2026';
+box.parentNode.classList.add('running');var i=0,left=6;
+function nx(){var el=els[i++];if(!el){if(--left==0)busy=false;return}test(el).then(nx)}
+for(var k=0;k<6;k++)nx()}
+box.addEventListener('click',function(e){var r=e.target.closest('.pg-row');if(r)r.parentNode.classList.toggle('open')});
+[].forEach.call(document.querySelectorAll('.pg-filter button'),function(b){b.onclick=function(){
+box.setAttribute('data-f',b.getAttribute('data-f'));[].forEach.call(b.parentNode.children,function(x){
+x.classList.toggle('on',x===b)})}});
+var go=document.getElementById('pings-go');if(go)go.onclick=run;
 window.usecPing=run})()</script>"""
 
 
-def ping_box():
+def ping_box(info=None):
+    services = [(s.get("label") or s.get("key") or "?", list(s.get("hosts") or []))
+                for s in (info or {}).get("probe_services") or [] if s.get("hosts")]
+    if not services:
+        services = [(n, h) for n, h in PING_FALLBACK]
+    services = [("سرور سرویس", ["/ping"])] + services
     rows = "".join(
-        "<div class='pg' data-u='%s'><span class='pg-n'>%s</span><span class='pg-v'>…</span>"
-        "<i class='pg-bar'><b></b></i></div>" % (html.escape(u, quote=True), html.escape(n))
-        for n, u in PING_TARGETS)
-    return ("<div class='ipbox pingbox'><div class='ipbox-h'><span>پینگ</span>"
-            "<button type='button' class='small ghost' id='pings-go'>دوباره</button></div>"
-            "<div class='pgs' id='pings'>%s</div>"
-            "<p class='note'>از همین مرورگر و همین اینترنت اندازه گرفته می‌شود، با همان "
-            "مسیری که ترافیک شما می‌رود. «در دسترس نیست» یعنی در ۵ ثانیه جوابی نیامد."
-            "</p></div>%s" % (rows, PING_JS))
+        "<div class='pg' data-h='%s'><div class='pg-row'><span class='pg-logo'>%s</span>"
+        "<span class='pg-n'>%s<small>%d آدرس</small></span><span class='pg-v'>…</span></div>"
+        "<i class='pg-bar'><b></b></i><div class='pg-hosts'></div></div>"
+        % (html.escape(json.dumps(hosts), quote=True),
+           html.escape((name.strip()[:1] or "?").upper()), html.escape(name), len(hosts))
+        for name, hosts in services)
+    return (
+        "<div class='ipbox pingbox'>"
+        "<div class='pg-top'><div class='pg-meter'><svg viewBox='0 0 80 80'>"
+        "<circle cx='40' cy='40' r='34' class='pg-track'/>"
+        "<circle cx='40' cy='40' r='34' class='pg-fill' id='pg-ring'/></svg>"
+        "<div><b id='pg-ok'>0</b><small>از %d</small></div></div>"
+        "<div class='pg-sum'><small>میانگین</small><b id='pg-avg'>—</b>"
+        "<span id='pg-state'>برای شروع «اندازه‌گیری» را بزنید</span>"
+        "<i class='pg-prog'><b id='pg-prog'></b></i></div>"
+        "<button type='button' class='small' id='pings-go'>اندازه‌گیری</button></div>"
+        "<div class='seg pg-filter'><button type='button' class='on' data-f='all'>همه</button>"
+        "<button type='button' data-f='slow'>کند</button>"
+        "<button type='button' data-f='bad'>قطع</button></div>"
+        "<div class='pgs' id='pings' data-f='all'>%s</div>"
+        "<p class='note'>از همین مرورگر و همین اینترنت، با همان مسیری که ترافیک شما می‌رود. "
+        "روی هر سرویس بزنید تا آدرس‌هایش را جدا ببینید. «در دسترس نیست» یعنی در ۵ ثانیه "
+        "جوابی نیامد.</p></div>%s" % (len(services), rows, PING_JS))
 
 
 # An address counts as connected now while its DNS reached a relay within
@@ -7269,7 +7369,7 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
         home += body + ["<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>"]
         sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"),
                              doh_box(info), wg_box(info)]
-        sections["ping"] = [ping_box()]
+        sections["ping"] = [ping_box(info)]
         sections["buy"] = [trial_box(info), receipt_box(info), device_box(info)]
         sections["wallet"] = [wallet_box(info),
                               ref_box(info, (self.headers.get("Host") or "").strip())]
