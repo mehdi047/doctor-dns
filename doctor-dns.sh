@@ -16770,6 +16770,48 @@ exit 0
 #.iprow small{margin-inline-start:auto;color:var(--muted);font-size:11.5px}
 #.iprow.live small{color:var(--accent)}
 ##live-rows,#live-ips{border-radius:14px}
+#/* The account's menu: a column beside the card on a wide screen, a bar of
+#   icons along the bottom on a phone. One section of the page at a time. */
+#body:has(.uapp){align-items:flex-start}
+#.uapp{display:flex;align-items:flex-start;gap:22px;width:100%;max-width:960px;margin:0 auto}
+#.uapp>.shell{flex:1;min-width:0;max-width:620px}
+#.uapp>.shell:has(.usage){max-width:640px}
+#.uside{position:sticky;top:76px;margin-top:56px;flex:none;width:224px;display:flex;
+# flex-direction:column;gap:4px;padding:12px 10px;border:1px solid var(--line);border-radius:22px;
+# background:color-mix(in srgb,var(--card) 70%,transparent);
+# -webkit-backdrop-filter:blur(20px) saturate(150%);backdrop-filter:blur(20px) saturate(150%);
+# box-shadow:var(--shadow);animation:fx-rise .45s cubic-bezier(.2,.8,.2,1) both;z-index:20}
+#.uside-h{padding:4px 12px 8px;font-size:12px;font-weight:700;color:var(--muted)}
+#.uside nav{display:flex;flex-direction:column;gap:2px}
+#.uside a{position:relative;display:flex;align-items:center;gap:11px;padding:10px 12px;
+# border-radius:12px;color:var(--dim);font-size:14px;text-decoration:none;white-space:nowrap;
+# transition:background .2s,color .2s,box-shadow .2s}
+#.uside a .ic{width:18px;height:18px;margin:0;flex:none;opacity:.8}
+#.uside a:hover{background:var(--row);color:var(--fg)}
+#.uside a.on{background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);
+# font-weight:700;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent)}
+#.uside a.on .ic{opacity:1;filter:drop-shadow(0 0 6px var(--glow))}
+#.uside a.out{margin-top:6px;border-top:1px solid var(--line);border-radius:0 0 12px 12px;
+# color:var(--muted)}
+#.uside a.out:hover{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad)}
+#html.usec-js .usec:not(.on){display:none}
+#html.usec-js .usec.on{animation:fx-rise .35s cubic-bezier(.2,.8,.2,1) both}
+#h2.usec-h{font-size:17px;font-weight:800;margin:4px 0 14px;color:var(--head)}
+#@media (max-width:860px){
+# body:has(.uapp){padding:20px 12px 96px}
+# .uapp{flex-direction:column;gap:0}
+# .uapp>.shell{max-width:none;width:100%}
+# .uside{position:fixed;top:auto;bottom:10px;left:10px;right:10px;margin:0;width:auto;
+#  flex-direction:row;align-items:stretch;gap:2px;padding:6px;border-radius:20px;z-index:60;
+#  box-shadow:var(--pop)}
+# .uside-h{display:none}
+# .uside nav{flex:1;flex-direction:row;gap:2px;overflow-x:auto;scrollbar-width:none}
+# .uside nav::-webkit-scrollbar{display:none}
+# .uside a{flex-direction:column;justify-content:center;gap:3px;min-width:62px;padding:7px 6px;
+#  font-size:10.5px;border-radius:14px}
+# .uside a .ic{width:20px;height:20px}
+# .uside a.out{margin:0;border:0;border-radius:14px;border-inline-start:1px solid var(--line)}
+#}
 #/* The account page's summary - a ring of what is left beside four numbers -
 #   and the ping box, one row per service with its time and a bar. */
 #.hero{display:flex;align-items:center;gap:16px;margin:6px 0 14px;padding:14px;
@@ -17476,15 +17518,70 @@ exit 0
 #
 #
 #
-#def user_page(inner):
+#ICON_PATHS.update({
+#    "home": "<path d='M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z'/>",
+#    "activity": "<path d='M22 12h-4l-3 9L9 3l-3 9H2'/>",
+#    "ticket": "<path d='M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'/>"
+#              "<path d='M8 9h8M8 13h5'/>",
+#    "user": "<circle cx='12' cy='8' r='4'/><path d='M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1'/>",
+#    "logout": "<path d='M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9'/>",
+#})
+#
+## The account page's menu: each section of it, in the order a customer
+## needs them. "usage" is a page of its own; the rest are parts of the
+## account page, shown one at a time by the menu.
+#USER_SECTIONS = (("home", "خانه", "home"), ("setup", "اتصال و DNS", "globe"),
+#                 ("ping", "پینگ", "activity"), ("usage", "مصرف", "chart"),
+#                 ("buy", "خرید و تمدید", "card"), ("wallet", "کیف پول و دعوت", "wallet"),
+#                 ("support", "پشتیبانی", "ticket"), ("account", "حساب کاربری", "user"))
+#
+#
+#def user_nav(active, present=None):
+#    """The menu beside the page (a bar along the bottom on a phone). Only
+#    the sections in `present`, when given - an empty one has no entry."""
+#    links = []
+#    for key, label, icon in USER_SECTIONS:
+#        if present is not None and key != "usage" and key not in present:
+#            continue
+#        href = "/usage" if key == "usage" else "/#" + key
+#        links.append("<a href='%s' data-sec='%s'%s>%s<span>%s</span></a>"
+#                     % (href, key, " class='on'" if key == active else "",
+#                        svg_icon(icon), label))
+#    return ("<aside class='uside'><div class='uside-h'>منو</div><nav>%s</nav>"
+#            "<a class='out' href='/logout'>%s<span>خروج</span></a></aside>"
+#            % ("".join(links), svg_icon("logout")))
+#
+#
+## Shows one section of the account page at a time, by the address's #part,
+## so a section can be bookmarked and Back works. Without script every
+## section simply shows, one under the other, as before.
+#USEC_JS = """<script>(function(){var h=document.documentElement,secs=document.querySelectorAll('.usec');
+#if(!secs.length)return;h.classList.add('usec-js');var pinged=false;
+#function show(){var want=(location.hash||'').slice(1),found=false;
+#if(!want){try{want=sessionStorage.getItem('usec')||'';sessionStorage.removeItem('usec')}catch(e){}}
+#[].forEach.call(secs,function(s){if(s.id=='sec-'+want)found=true});if(!found)want='home';
+#[].forEach.call(secs,function(s){s.classList.toggle('on',s.id=='sec-'+want)});
+#[].forEach.call(document.querySelectorAll('.uside a[data-sec]'),function(a){
+#a.classList.toggle('on',a.getAttribute('data-sec')==want)});
+#if(want=='ping'&&!pinged&&window.usecPing){pinged=true;window.usecPing()}}
+#addEventListener('hashchange',function(){show();scrollTo(0,0)});
+#document.addEventListener('submit',function(e){var s=document.querySelector('.usec.on');
+#if(s&&s.id!='sec-home'){try{sessionStorage.setItem('usec',s.id.slice(4))}catch(x){}}},true);
+#show()})()</script>"""
+#
+#
+#def user_page(inner, nav=""):
 #    if is_single():
 #        inner = one_server_words(inner)
+#    shell = ("<div class=\"shell\">%s<div class=\"card\">%s</div>%s</div>"
+#             % (brand_html(), inner, footer_html()))
+#    if nav:
+#        shell = "<div class=\"uapp\">%s%s</div>" % (nav, shell)
 #    return ("""<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
 #<meta name="viewport" content="width=device-width,initial-scale=1">
 #<title>%s</title>%s<style>%s</style></head><body>%s
-#<div class="shell">%s<div class="card">%s</div>%s</div></body></html>"""
-#            % (html.escape(brand()), THEME_HEAD, USER_CSS, THEME_BUTTON,
-#               brand_html(), inner, footer_html()))
+#%s</body></html>"""
+#            % (html.escape(brand()), THEME_HEAD, USER_CSS, THEME_BUTTON, shell))
 #
 #
 ## A Persian keyboard types these, and the address box should not care.
@@ -18215,7 +18312,9 @@ exit 0
 #.then(function(ms){show(el,ms)})}
 #var busy=false;function run(){if(busy)return;busy=true;var els=[].slice.call(box.querySelectorAll('.pg')),
 #i=0,left=3;function nx(){var el=els[i++];if(!el){if(--left==0)busy=false;return}test(el).then(nx)}
-#nx();nx();nx()}var go=document.getElementById('pings-go');if(go)go.onclick=run;run()})()</script>"""
+#nx();nx();nx()}var go=document.getElementById('pings-go');if(go)go.onclick=run;
+#// Measured when its section is first opened, not on every visit to the page.
+#window.usecPing=run})()</script>"""
 #
 #
 #def ping_box():
@@ -19187,8 +19286,8 @@ exit 0
 #        # anyone register any address by sending one.
 #        return self.client_address[0]
 #
-#    def send_html(self, body, code=200, headers=None):
-#        page = polish_html(user_page(body))
+#    def send_html(self, body, code=200, headers=None, nav=""):
+#        page = polish_html(user_page(body, nav))
 #        if wants_english(getattr(self, "headers", None)):
 #            page = english_page(page)
 #        blob = page.encode("utf-8")
@@ -19873,7 +19972,7 @@ exit 0
 #            return self.send_html(NOT_NOW, 502)
 #        if not view.get("ok"):
 #            return self.redirect("/")
-#        return self.send_html(usage_page(view))
+#        return self.send_html(usage_page(view), nav=user_nav("usage"))
 #
 #    def doh_setup(self, path):
 #        """Where nginx sends a browser that opened the DoH address - which
@@ -19987,10 +20086,12 @@ exit 0
 #                        "<span class='v'>%s</span></div>" % (k, v))
 #        body.append(gauge + "</div>")
 #        body.append("<div id='live-ips'>%s</div>" % connected_ips_box(info, seen))
-#        body.append(ping_box())
-#        body.append("<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>")
-#        body.append(dns_box(info))
-#        body.append(qlog_box(info))
+#        # The rest goes into the menu's sections; what is above stays on top
+#        # of every one of them as the home section's own part.
+#        # The name, the message from the last form and any warning stay above
+#        # every section; the rest of what is here is the home section.
+#        header, home, sections = body[:4], body[4:], {}
+#        body = []
 #
 #        if not info["ip"]:
 #            body.append(
@@ -20009,17 +20110,16 @@ exit 0
 #                "ثبت دوباره همین آی‌پی</a>"
 #                "<p class='note'>آی‌پی شما درست ثبت شده. اگر مودم را ریست کردید و "
 #                "سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.</p>")
-#        body.append(manual_ip_box("/"))
-#        body.append(doh_box(info))
-#        body.append(wg_box(info))
-#        body.append(trial_box(info))
-#        body.append(receipt_box(info))
-#        body.append(wallet_box(info))
-#        body.append(device_box(info))
-#        body.append(ref_box(info, (self.headers.get("Host") or "").strip()))
-#        body.append(support_box(info))
-#        if not info.get("telegram_required"):
-#            body.append(telegram_box(info))
+#        home += body + ["<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>"]
+#        sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"),
+#                             doh_box(info), wg_box(info)]
+#        sections["ping"] = [ping_box()]
+#        sections["buy"] = [trial_box(info), receipt_box(info), device_box(info)]
+#        sections["wallet"] = [wallet_box(info),
+#                              ref_box(info, (self.headers.get("Host") or "").strip())]
+#        sections["support"] = [support_box(info), "" if info.get("telegram_required")
+#                               else telegram_box(info)]
+#        body = []
 #        body.append(
 #            "<details class='pw'><summary>تغییر رمز عبور</summary>"
 #            "<form method='post' action='/password'>"
@@ -20036,8 +20136,19 @@ exit 0
 #            "<p class='note'>اگر جای دیگری وارد حسابتان باشید، با تغییر رمز "
 #            "از آنجا خارج می‌شوید.</p></details>")
 #        body.append("<p class='alt'><a href='/logout'>خروج از حساب</a></p>")
-#        body.append(LIVE_JS)
-#        return self.send_html("".join(body))
+#        sections["account"] = body
+#        titles = {k: t for k, t, _ in USER_SECTIONS}
+#        page = header + ["<section class='usec on' id='sec-home'>%s</section>" % "".join(home)]
+#        present = {"home"}
+#        for key in ("setup", "ping", "buy", "wallet", "support", "account"):
+#            inner = "".join(x for x in sections[key] if x)
+#            if not inner.strip():
+#                continue
+#            present.add(key)
+#            page.append("<section class='usec' id='sec-%s'><h2 class='usec-h'>%s</h2>%s"
+#                        "</section>" % (key, titles[key], inner))
+#        page.append(LIVE_JS + USEC_JS)
+#        return self.send_html("".join(page), nav=user_nav("home", present))
 #
 #
 #class PortalPage(http.server.BaseHTTPRequestHandler):
