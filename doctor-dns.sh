@@ -25020,14 +25020,14 @@ exit 0
 #            token, left = joins[ip]
 #            cmd = html.escape(join_command(REQ_HOST.get(), token), quote=True)
 #            link = html.escape(join_link(REQ_HOST.get(), token), quote=True)
-#            join = ("<div class='joinbox'><div class='jb-h'><span>دستور نصب — روی خود سرور "
-#                    "اجرا کنید</span><small>%d دقیقه، یک‌بار</small></div>"
-#                    "<div class='jb-cmd'><code dir='ltr'>%s</code>%s</div>"
-#                    "<div class='jb-h'><span>یا لینک اتصال — در نصب‌کننده گزینهٔ ۵ را بزنید و "
-#                    "این را بدهید</span></div>"
-#                    "<div class='jb-cmd'><code dir='ltr'>%s</code>%s</div></div>"
-#                    % (max(1, left // 60), cmd, icon_button("copy", "کپی", " data-copy='%s'" % cmd),
-#                       link, icon_button("copy", "کپی", " data-copy='%s'" % link)))
+#            join = ("<div class='joinbox'><div class='jb-top'><b>دستور نصب</b>"
+#                    "<small>%d دقیقه · یک‌بار</small></div>"
+#                    "<div class='jb-h'><span>روی خود سرور اجرا کنید</span>%s</div>"
+#                    "<code class='jb-code' dir='ltr'>%s</code>"
+#                    "<div class='jb-h'><span>یا لینک اتصال — گزینهٔ ۵ نصب‌کننده</span>%s</div>"
+#                    "<code class='jb-code' dir='ltr'>%s</code></div>"
+#                    % (max(1, left // 60), icon_button("copy", "کپی", " data-copy='%s'" % cmd), cmd,
+#                       icon_button("copy", "کپی", " data-copy='%s'" % link), link))
 #        elif state == "wait":
 #            join = ("<form method='post' action='/%s/join-new' class='joinbox jb-new'>"
 #                    "<input type='hidden' name='ip' value='%s'><span>دستور نصب منقضی شد.</span>"
@@ -25074,7 +25074,7 @@ exit 0
 #               "</div>" % (kpis, sparkline(spark)),
 #               " · ".join(meta) or "<span class='muted'>%s</span>" % (
 #                   "هنوز گزارشی نداده" if state == "wait" else "بدون هشدار"),
-#               join, "آخرین گزارش: %s" % ago(last["at"]) if last else "—", "".join(acts)))
+#               join, "آخرین گزارش: %s" % ago(last["at"]) if last else "", "".join(acts)))
 #
 #
 #def add_tile(p):
@@ -26484,12 +26484,17 @@ exit 0
 #.joinbox{display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:14px;
 # border:1px solid color-mix(in srgb,var(--accent) 30%,transparent);
 # background:color-mix(in srgb,var(--accent) 6%,var(--bg))}
-#.jb-h{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700;color:var(--accent)}
-#.jb-h small{margin-inline-start:auto;font-weight:500;color:var(--muted)}
-#.jb-cmd{display:flex;align-items:flex-start;gap:6px}
-#.jb-cmd code{flex:1;min-width:0;max-height:66px;overflow:auto;padding:6px 8px;border-radius:10px;
-# background:var(--bg);font:11px/1.55 ui-monospace,'Cascadia Code',Consolas,monospace;
-# color:var(--fg);word-break:break-all;text-align:left}
+#.joinbox{gap:6px}
+#.jb-top{display:flex;align-items:baseline;gap:8px}
+#.jb-top b{font-size:13px;font-weight:800;color:var(--accent)}
+#.jb-top small{margin-inline-start:auto;font-size:11px;color:var(--muted);white-space:nowrap}
+#.jb-h{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;
+# color:var(--dim)}
+#html .jb-h .ib{width:28px;height:28px;min-height:28px;border-color:var(--line2);flex:none}
+#html .jb-h .ib .ic{width:14px;height:14px}
+#html code.jb-code{display:block;margin:0;padding:8px 10px;border-radius:10px;border:1px solid var(--line);
+# background:var(--bg);color:var(--fg);font:10.5px/1.6 ui-monospace,'Cascadia Code',Consolas,monospace;
+# white-space:pre-wrap;word-break:break-all;text-align:left;direction:ltr;user-select:all}
 #.jb-new{flex-direction:row;align-items:center;justify-content:space-between;font-size:12px;
 # color:var(--dim);border-style:dashed}
 #.jb-new button{min-height:34px;padding-inline:14px}
@@ -44875,10 +44880,10 @@ exit 0
 #"دسترسی ادمین": "Admin access",
 #"دسترسی ندارید": "No access",
 #"دسترسی:": "Access:",
+#"دستور نصب": "Install command",
 #"دستور نصب تازهٔ": "A new install command for",
 #"دستور نصب دوباره": "Install command again",
 #"دستور نصب منقضی شد.": "The install command expired.",
-#"دستور نصب — روی خود سرور اجرا کنید": "Install command - run it on the server itself",
 #"دستور ویندوز": "Windows command",
 #"دستور ویندوز ۱۱": "Windows 11 command",
 #"دستگاه": "devices",
@@ -44904,6 +44909,7 @@ exit 0
 #"دعوت‌شده": "Invited",
 #"دعوت‌شده‌ها (": "Invited (",
 #"دقیقه": "minutes",
+#"دقیقه · یک‌بار": "min · once",
 #"دقیقه است جواب پنل به آن نمی‌رسد؛ کاربرها و تنظیمات تازه روی آن اعمال نمی‌شوند. راه بین این سرور و پنل را بررسی کنید.": "minutes the panel's answers have not reached it; new customers and settings are not applied there. Check the road between this server and the panel.",
 #"دقیقه اعتبار دارد و یک بار کار می‌کند)": "minutes and works once)",
 #"دقیقه اعتبار دارد.": "minutes.",
@@ -44911,7 +44917,6 @@ exit 0
 #"دقیقه دیگر امتحان کنید.": "minutes.",
 #"دقیقه دیگر.": "minutes.",
 #"دقیقه پیش": "minutes ago",
-#"دقیقه، یک‌بار": "min, once",
 #"دقیقهٔ دیگر خودش خاموش می‌شود": "minutes it turns itself off",
 #"دلتا فورس": "Delta Force",
 #"دلخواه": "Custom",
@@ -45134,6 +45139,7 @@ exit 0
 #"روی UDP، برای مسیری که بسته گم می‌کند": "Over UDP, for a path that loses packets",
 #"روی این رله وایرگارد آماده نیست": "WireGuard is not ready on that relay",
 #"روی این سرور وایرگارد نیست؛ سرور دیگری را انتخاب کنید": "That server has no WireGuard; choose another",
+#"روی خود سرور اجرا کنید": "Run it on the server itself",
 #"روی رله.": "on the relay.",
 #"روی سرور هم:": "On the server too:",
 #"روی نام هر ادمین بزنید تا آمار و کارهایش را ببینید.": "Click an admin’s name to see their stats and actions.",
@@ -46068,7 +46074,7 @@ exit 0
 #"یا آی‌پی دلخواه": "or a custom IP",
 #"یا آی‌پی را همین‌جا بفرستید.": "Or send the IP here.",
 #"یا تازه‌تر را دارند": "or newer",
-#"یا لینک اتصال — در نصب‌کننده گزینهٔ ۵ را بزنید و این را بدهید": "Or the join link - pick option 5 in the installer and paste this",
+#"یا لینک اتصال — گزینهٔ ۵ نصب‌کننده": "Or the join link - installer option 5",
 #"یا:": "Or:",
 #"یادداشت": "Note",
 #"یادداشت (اختیاری)": "Note (optional)",
