@@ -5230,16 +5230,43 @@ def upgrade_order(store, who):
     return {"version": job["version"], "sha": job["sha"]}
 
 
+def catalogue_services(store, per=2, most=80):
+    """The catalogue's routed services and their first domains - the groups
+    the admin's diagnosis would check: never the bypass list, never a group
+    that is off unless a template has turned it on."""
+    try:
+        ticked = {(r["service_key"], r["group_key"]) for r in store.q(
+            "SELECT DISTINCT service_key, group_key FROM template_services")}
+    except sqlite3.OperationalError:
+        ticked = set()
+    out = []
+    for svc in CATALOGUE:
+        if svc.get("key") == "bypass" or len(out) >= most:
+            continue
+        hosts = []
+        for g in svc.get("groups") or []:
+            if g.get("locked") or g.get("opt_in") and (svc["key"], g.get("key")) not in ticked:
+                continue
+            for d in g.get("domains") or []:
+                if len(hosts) < per and d not in hosts:
+                    hosts.append(d)
+        if hosts:
+            out.append({"key": svc["key"], "label": svc.get("label") or svc["key"],
+                        "hosts": hosts})
+    return out
+
+
 def probe_services(store, per=2, most=80):
-    """The services the admin's last diagnosis checked, each with a couple of
-    the hosts it found answering for it - for the customer's ping page to
-    try from their own browser. [] before any diagnosis has run."""
+    """The panel's own services - the catalogue the templates route - each
+    with a couple of its hosts, for the customer's ping page to try from
+    their own browser: the hosts the admin's last diagnosis found answering,
+    or before any diagnosis the catalogue's own domains."""
     try:
         job = json.loads(store.setting("probe_job") or "null")
     except ValueError:
-        return []
-    if not isinstance(job, dict):
-        return []
+        job = None
+    if not isinstance(job, dict) or not job.get("items"):
+        return catalogue_services(store, per, most)
     out, by_key = [], {}
     for item in job.get("items") or []:
         if not isinstance(item, list) or len(item) < 4 or not item[3]:

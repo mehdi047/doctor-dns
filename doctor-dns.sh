@@ -9911,16 +9911,43 @@ exit 0
 #    return {"version": job["version"], "sha": job["sha"]}
 #
 #
+#def catalogue_services(store, per=2, most=80):
+#    """The catalogue's routed services and their first domains - the groups
+#    the admin's diagnosis would check: never the bypass list, never a group
+#    that is off unless a template has turned it on."""
+#    try:
+#        ticked = {(r["service_key"], r["group_key"]) for r in store.q(
+#            "SELECT DISTINCT service_key, group_key FROM template_services")}
+#    except sqlite3.OperationalError:
+#        ticked = set()
+#    out = []
+#    for svc in CATALOGUE:
+#        if svc.get("key") == "bypass" or len(out) >= most:
+#            continue
+#        hosts = []
+#        for g in svc.get("groups") or []:
+#            if g.get("locked") or g.get("opt_in") and (svc["key"], g.get("key")) not in ticked:
+#                continue
+#            for d in g.get("domains") or []:
+#                if len(hosts) < per and d not in hosts:
+#                    hosts.append(d)
+#        if hosts:
+#            out.append({"key": svc["key"], "label": svc.get("label") or svc["key"],
+#                        "hosts": hosts})
+#    return out
+#
+#
 #def probe_services(store, per=2, most=80):
-#    """The services the admin's last diagnosis checked, each with a couple of
-#    the hosts it found answering for it - for the customer's ping page to
-#    try from their own browser. [] before any diagnosis has run."""
+#    """The panel's own services - the catalogue the templates route - each
+#    with a couple of its hosts, for the customer's ping page to try from
+#    their own browser: the hosts the admin's last diagnosis found answering,
+#    or before any diagnosis the catalogue's own domains."""
 #    try:
 #        job = json.loads(store.setting("probe_job") or "null")
 #    except ValueError:
-#        return []
-#    if not isinstance(job, dict):
-#        return []
+#        job = None
+#    if not isinstance(job, dict) or not job.get("items"):
+#        return catalogue_services(store, per, most)
 #    out, by_key = [], {}
 #    for item in job.get("items") or []:
 #        if not isinstance(item, list) or len(item) < 4 or not item[3]:
@@ -16840,6 +16867,24 @@ exit 0
 # .uside a .ic{width:20px;height:20px}
 # .uside a.out{margin:0;border:0;border-radius:14px;border-inline-start:1px solid var(--line)}
 #}
+#/* The account page's header: a badge with the first letter, the greeting
+#   and name, and the state as a pill. */
+#.uhead{display:flex;align-items:center;gap:12px;margin:-4px 0 14px;padding:4px 2px 14px;
+# border-bottom:1px solid var(--line)}
+#.uhead .av{flex:none;width:46px;height:46px;border-radius:14px;display:grid;place-items:center;
+# font-size:20px;font-weight:800;color:var(--on-btn);background:var(--btn-grad);
+# box-shadow:0 6px 18px -6px var(--glow);direction:ltr}
+#.uhead-t{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.3}
+#.uhead-t small{font-size:11.5px;color:var(--muted)}
+#.uhead-t h1{margin:0;font-size:18px;font-weight:800;color:var(--head);overflow:hidden;
+# text-overflow:ellipsis;white-space:nowrap;direction:ltr;text-align:right}
+#.upill{flex:none;display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:99px;
+# font-size:12px;font-weight:700;background:var(--row);color:var(--dim)}
+#.upill::before{content:'';width:7px;height:7px;border-radius:50%;background:currentColor;
+# box-shadow:0 0 8px currentColor}
+#.upill.ok{background:var(--good-bg);color:var(--accent)}
+#.upill.warn{background:var(--warn-bg);color:var(--warn)}
+#.upill.bad{background:var(--err-bg);color:var(--bad)}
 #/* The account page's summary - a ring of what is left beside four numbers -
 #   and the ping box, one row per service with its time and a bar. */
 #.hero{display:flex;align-items:center;gap:16px;margin:6px 0 14px;padding:14px;
@@ -17668,7 +17713,7 @@ exit 0
 #<meta name="viewport" content="width=device-width,initial-scale=1">
 #<title>%s</title>%s<style>%s</style></head><body>%s
 #%s</body></html>"""
-#            % (html.escape(brand()), THEME_HEAD, USER_CSS, THEME_BUTTON, shell))
+#            % ("doctor dns", THEME_HEAD, USER_CSS, THEME_BUTTON, shell))
 #
 #
 ## A Persian keyboard types these, and the address box should not care.
@@ -18339,6 +18384,20 @@ exit 0
 #document.addEventListener('visibilitychange',function(){if(!document.hidden)pull()})})()</script>
 #""" % LIVE_SECONDS
 #
+#ACCOUNT_STATE = {"active": ("ok", "فعال"), "pending": ("warn", "در انتظار فعال‌سازی"),
+#                 "over_quota": ("warn", "سهمیه تمام شده"), "expired": ("warn", "دوره تمام شده")}
+#
+#
+#def account_head(info):
+#    """The top of the account page: a round badge with the name's first
+#    letter, a greeting and the name, and the account's state beside them."""
+#    name = info.get("name") or "حساب شما"
+#    cls, word = ACCOUNT_STATE.get(info.get("status"), ("bad", "غیرفعال"))
+#    return ("<div class='uhead'><span class='av'>%s</span><div class='uhead-t'>"
+#            "<small>خوش آمدید</small><h1>%s</h1></div><span class='upill %s'>%s</span></div>"
+#            % (html.escape(name.strip()[:1].upper() or "?"), html.escape(name), cls, word))
+#
+#
 #def summary_tiles(info):
 #    """The top of the account page: what is left of the allowance as a ring,
 #    and beside it the four numbers a customer looks for first."""
@@ -18365,20 +18424,13 @@ exit 0
 #
 #
 ## What the ping section measures, from the customer's own browser: this
-## server, and every service the admin's last diagnosis checked - a couple of
-## the hosts it found answering for each, the same list the admin's own
-## diagnosis page shows. Before any diagnosis has run, a short fixed list. A
+## server, and the panel's own services by the names and domains in its
+## catalogue - the hosts the admin's last diagnosis found for each, or the
+## catalogue's domains before one has run (www. tried when the bare name does
+## not answer). Nothing outside the panel's list. A
 ## browser cannot send a real ping, so each is the time of a small request
 ## once the connection is open - the path their traffic really takes,
 ## through this service where it routes it.
-#PING_FALLBACK = (
-#    ("Google", ["www.google.com"]), ("YouTube", ["www.youtube.com"]),
-#    ("Instagram", ["www.instagram.com"]), ("Telegram", ["telegram.org"]),
-#    ("Discord", ["discord.com"]), ("PlayStation", ["www.playstation.com"]),
-#    ("Xbox", ["www.xbox.com"]), ("Steam", ["store.steampowered.com"]),
-#    ("Epic Games", ["www.epicgames.com"]), ("Riot Games", ["www.riotgames.com"]),
-#    ("Cloudflare", ["www.cloudflare.com"]),
-#)
 #PING_JS = """<script>(function(){var box=document.getElementById('pings');if(!box)return;
 #var ring=document.getElementById('pg-ring'),okEl=document.getElementById('pg-ok'),
 #avgEl=document.getElementById('pg-avg'),prog=document.getElementById('pg-prog'),
@@ -18390,8 +18442,10 @@ exit 0
 #if(!own)o.mode='no-cors';
 #return fetch(u+(u.indexOf('?')<0?'?':'&')+'_='+Math.random().toString(36).slice(2),o)
 #.then(function(){clearTimeout(t);return performance.now()-s},function(){clearTimeout(t);return null})}
-#function hostMs(h){var u=url(h);return one(u).then(function(w){if(w==null)return null;
+#function twice(u){return one(u).then(function(w){if(w==null)return null;
 #return one(u).then(function(a){return a==null?w:Math.min(a,w)})})}
+#function hostMs(h){return twice(url(h)).then(function(ms){
+#if(ms!=null||h.charAt(0)=='/'||h.indexOf('www.')==0)return ms;return twice(url('www.'+h))})}
 #function cls(ms){return ms==null?'bad':ms<80?'ok':ms<160?'fine':'slow'}
 #function word(ms){return ms==null?'\\u062f\\u0631 \\u062f\\u0633\\u062a\\u0631\\u0633 \\u0646\\u06cc\\u0633\\u062a':Math.round(ms)+' ms'}
 #var done=0,ok=0,sum=0,total=0;
@@ -18429,8 +18483,8 @@ exit 0
 #def ping_box(info=None):
 #    services = [(s.get("label") or s.get("key") or "?", list(s.get("hosts") or []))
 #                for s in (info or {}).get("probe_services") or [] if s.get("hosts")]
-#    if not services:
-#        services = [(n, h) for n, h in PING_FALLBACK]
+#    # Only the panel's own services: none of its list, no list - just this
+#    # server, until the panel sends one.
 #    services = [("سرور سرویس", ["/ping"])] + services
 #    rows = "".join(
 #        "<div class='pg' data-h='%s'><div class='pg-row'><span class='pg-logo'>%s</span>"
@@ -20203,9 +20257,7 @@ exit 0
 #            gauge = ("<div class='bar'><i class='%s' style='width:%d%%'></i></div>"
 #                     % (cls, pct))
 #
-#        body = ["<h1>%s</h1>" % html.escape(info.get("name") or "حساب شما"),
-#                "<div class='sub'>%s</div>" % html.escape(brand()),
-#                banner, account_notice(info)]
+#        body = [account_head(info), "", banner, account_notice(info)]
 #        # The parts that change while the page is open carry an id, and the
 #        # script at the foot fetches this same page again and swaps them in.
 #        body.append("<div id='live-rows'>" + summary_tiles(info))
