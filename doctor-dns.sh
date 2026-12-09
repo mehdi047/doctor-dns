@@ -28221,10 +28221,27 @@ exit 0
 #/* The customers on a phone: each a card of its own instead of a row of a
 #   table wider than the screen - every field under its column's name, which
 #   FX_JS copies onto the cells, and the buttons along the bottom. */
-#@media (max-width:760px){
+#/* On a wide screen the table, tighter so it fits: smaller steppers, narrower
+#   lists, and the card scrolls rather than cutting the buttons off. */
+#html .card:has(table.users){overflow-x:auto}
+#table.users th,table.users td{padding-inline:6px}
+#table.users .step{height:32px;border-radius:9px}
+#table.users .step .st{width:26px}
+#table.users .step input,table.users td .step input{width:40px}
+#table.users .step input[name=days]{width:50px}
+#table.users td select,table.users td .csel{min-width:0;max-width:140px}
+#table.users td .csel-btn{min-height:32px;padding:0 10px;gap:6px}
+#table.users td.acts button,table.users td.acts details.more>summary{height:32px;min-height:32px;
+# padding-inline:10px}
+#table.users td.acts{white-space:nowrap}
+#table.users td.acts form{margin:0}
+#/* Narrower than that - a laptop, a tablet, a phone - a card per customer,
+#   side by side while they fit. */
+#@media (max-width:1400px){
 # html .card:has(>table.users),html .card:has(table.users){overflow:visible}
 # html table.users{display:block;width:100%;min-width:0;border:0;background:none}
-# html table.users>tbody{display:flex;flex-direction:column;gap:12px}
+# html table.users>tbody{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));
+#  gap:12px}
 # html table.users tr:has(>th){display:none}
 # html table.users tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 12px;
 #  padding:14px;border:1px solid var(--line);border-radius:12px;
