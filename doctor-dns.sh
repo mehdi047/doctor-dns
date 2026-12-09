@@ -27501,6 +27501,18 @@ exit 0
 ## marked, never disabled - a disabled button's name and value would be left
 ## out of what the form sends. Coming back with the browser's Back button, or a
 ## form that answers with a download and never leaves the page, clears it.
+## Each cell of the customers' table carries its column's name, which a phone
+## shows above it - rows loaded later as the page scrolls included.
+#CARD_LABELS_JS = """<script>(function(){var d=document;
+#function label(t){var hs=t.querySelectorAll('tr>th');if(!hs.length)return;
+#var names=[].map.call(hs,function(x){return x.textContent.trim()});
+#[].forEach.call(t.querySelectorAll('tr'),function(r){[].forEach.call(r.children,function(c,i){
+#if(c.tagName=='TD'&&!c.hasAttribute('data-l'))c.setAttribute('data-l',names[i]||'')})})}
+#function all(){[].forEach.call(d.querySelectorAll('table.users'),label)}
+#if(d.readyState=='loading')d.addEventListener('DOMContentLoaded',all);else all();
+#var due=0;if(window.MutationObserver)new MutationObserver(function(){if(due)return;
+#due=requestAnimationFrame(function(){due=0;all()})}).observe(d.documentElement,
+#{childList:true,subtree:true})})()</script>"""
 #FX_JS = """<script>(function(){var d=document,h=d.documentElement;
 #function clear(){h.classList.remove('fx-loading');
 #[].forEach.call(d.querySelectorAll('button.busy'),function(b){b.classList.remove('busy')})}
@@ -28191,7 +28203,8 @@ exit 0
 #  border:1px solid var(--line2);color:var(--fg);cursor:pointer;background:var(--row)}
 # html .navbtn .ic{width:20px;height:20px;margin:0}
 # .navt:checked+.navbtn{color:var(--accent);border-color:var(--accent)}
-# html .side nav{display:none;flex-basis:100%;flex-direction:column;flex-wrap:nowrap;
+# html .side nav{-webkit-mask:none;mask:none;scroll-padding:0;
+#  display:none;flex-basis:100%;flex-direction:column;flex-wrap:nowrap;
 #  max-height:calc(100vh - 80px);overflow-y:auto;overflow-x:hidden;margin:10px 0 0;padding:4px 0 6px;
 #  border-top:1px solid var(--line)}
 # html .navt:checked~nav{display:flex}
@@ -28205,6 +28218,35 @@ exit 0
 # .top-tools{margin-inline-start:auto}
 #}
 ##live-servers td{white-space:nowrap}
+#/* The customers on a phone: each a card of its own instead of a row of a
+#   table wider than the screen - every field under its column's name, which
+#   FX_JS copies onto the cells, and the buttons along the bottom. */
+#@media (max-width:760px){
+# html .card:has(>table.users),html .card:has(table.users){overflow:visible}
+# html table.users{display:block;width:100%;min-width:0;border:0;background:none}
+# html table.users>tbody{display:flex;flex-direction:column;gap:12px}
+# html table.users tr:has(>th){display:none}
+# html table.users tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 12px;
+#  padding:14px;border:1px solid var(--line);border-radius:12px;
+#  background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
+# html table.users td{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0;
+#  padding:0;border:0;white-space:normal;text-align:start;background:none}
+# html table.users td::before{content:attr(data-l);font-size:11px;font-weight:600;color:var(--muted)}
+# html table.users td[data-l='']::before{display:none}
+# html table.users td.who{grid-column:1 / -1;padding-bottom:10px;border-bottom:1px solid var(--line)}
+# html table.users td.who code{font-size:15px}
+# html table.users td.acts{grid-column:1 / -1;flex-direction:row;flex-wrap:wrap;align-items:center;
+#  gap:8px;padding-top:10px;border-top:1px solid var(--line)}
+# html table.users td.acts::before{display:none}
+# html table.users td.acts>button,html table.users td.acts>form{flex:1}
+# html table.users td.acts>form>button{width:100%}
+# html table.users td.num{font-size:15px;font-weight:700}
+# html table.users .step{width:100%;display:flex}
+# html table.users .step input{flex:1;min-width:0}
+# html table.users td select,html table.users td .csel{width:100%;max-width:none}
+# html table.users td>form{margin:0}
+# html table.users td .pill{align-self:flex-start}
+#}
 #@media (max-width:640px){
 # html .card{padding:16px;border-radius:12px}
 # html .dcard{padding:16px 18px;gap:12px}
@@ -31153,12 +31195,13 @@ exit 0
 #<title>%s</title>%s<style>%s</style></head><body class="has-side"><div class="app">
 #<aside class="side">%s<input type='checkbox' id='navt' class='navt' aria-hidden='true'><label for='navt' class='navbtn' title='منو' aria-label='منو'>%s</label><nav>%s<a class='out' href='/%s/logout'>%s<span>خروج</span></a></nav></aside>
 #<main class="wrap"><div class="topbar"><div><h1>%s</h1>%s</div><div class="top-tools">%s</div></div>
-#%s%s%s</main></div></body></html>""" % (html.escape(title), THEME_HEAD,
+#%s%s%s</main></div>%s</body></html>""" % (html.escape(title), THEME_HEAD,
 #                                        font_face("/" + cfg["ADMIN_PATH"]) + CSS,
 #                                        brand_html(), svg_icon("list"), nav, cfg["ADMIN_PATH"],
 #                                        svg_icon("logout"), html.escape(title),
 #                                        "<span class='sub'>%s</span>" % sub if sub else "",
-#                                        THEME_BUTTON, banner, body, footer_html()))
+#                                        THEME_BUTTON, banner, body, footer_html(),
+#                                        CARD_LABELS_JS))
 #
 #
 ## The line under each page's title: what the page is for.
