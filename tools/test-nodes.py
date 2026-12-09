@@ -429,6 +429,17 @@ check("through a node: the relay goes out of it, with a tunnel to it",
       admin.setting("relay_exit:93.184.216.51") == "93.184.216.20"
       and admin.relay_tunnel("93.184.216.51", "93.184.216.20") is not None
       and [s["relay"] for s in admin.quick_setups()][:2] == ["93.184.216.51", "93.184.216.50"])
+quick(relay="93.184.216.52", tunnel="1", direction="l3", transport="xdi", port="9100",
+      preset="turbo")
+spec = admin.relay_tunnel("93.184.216.52") or {}
+check("the tunnel's kind is the form's: direction, transport, port and profile",
+      spec.get("direction") == "l3" and spec.get("transport") == "xdi"
+      and spec.get("port") == 9100 and spec.get("preset") == "turbo"
+      and "name='transport'" in admin.quick_page() and "tunnelPick" in admin.quick_page())
+got = quick(relay="93.184.216.53", tunnel="1", direction="l3", transport="wss")
+check("  one it cannot carry is refused, and the rest is still made",
+      "تونل روشن نشد" in got and "93.184.216.53" in admin.relay_list()
+      and not admin.relay_tunnel("93.184.216.53"))
 check("  and the page is on the menu, for whoever may see the Node page",
       admin.PAGE_SECTION["quick"] == "nodes" and admin.ACTION_SECTION["quick-start"] == "nodes"
       and '("quick", "ساخت سریع")' in read("templates/smartdns-admin"))

@@ -25144,27 +25144,70 @@ exit 0
 #    return bool(STORE.one("SELECT 1 FROM metrics WHERE host = ? LIMIT 1", (host,)))
 #
 #
-#def quick_tunnel(ip, to):
-#    """A reverse stealth tunnel from relay `ip` to exit `to`, on the first
-#    free port from 8444 - "" or why not."""
-#    for port in QUICK_PORTS:
-#        if not tunnel_port_problem(port, ip, "reverse", to):
-#            break
+#def quick_tunnel(ip, to, direction="reverse", transport="stealth", port="", preset=""):
+#    """The tunnel from relay `ip` to exit `to` as the form picked it - by
+#    default reverse stealth, on the first free port from 8444 - "" or why not."""
+#    if direction not in ("reverse", "l3"):
+#        return "جهت تونل را انتخاب کنید"
+#    if transport not in TUNNEL_TRANSPORTS[direction]:
+#        return TRANSPORT_LIMIT[direction]
+#    why = preset_problem(direction, transport, preset)
+#    if why:
+#        return why
+#    if str(port).strip():
+#        try:
+#            port = int(str(port).strip())
+#        except ValueError:
+#            return "درگاه را عددی بنویسید"
+#        why = tunnel_port_problem(port, ip, direction, to)
+#        if why:
+#            return why
 #    else:
-#        return "درگاه آزادی برای تونل پیدا نشد"
+#        for port in QUICK_PORTS:
+#            if not tunnel_port_problem(port, ip, direction, to):
+#                break
+#        else:
+#            return "درگاه آزادی برای تونل پیدا نشد"
 #    if to != exit_address():
-#        where = save_node_tunnel(ip, to, {"on": "1", "direction": "reverse", "transport": "stealth",
-#                                          "port": str(port), "preset": ""}.get)
+#        where = save_node_tunnel(ip, to, {"on": "1", "direction": direction,
+#                                          "transport": transport, "port": str(port),
+#                                          "preset": preset}.get)
 #        return where[len("nodes?m=!"):] if where.startswith("nodes?m=!") else ""
 #    mine = installer_tunnel()
 #    if mine and ip == mine["relay"]:
 #        return ""                   # the installer's own tunnel is already there
+#    spec = {"transport": transport, "direction": direction, "port": port, "exit": to}
+#    if preset:
+#        spec["preset"] = preset
 #    STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
 #              " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-#              ("relay_tunnel:" + ip, json.dumps({"transport": "stealth", "direction": "reverse",
-#                                                 "port": port, "exit": to}, sort_keys=True)))
+#              ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
 #    STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel_state:" + ip,))
 #    return apply_exit_tunnel(ip)
+#
+#
+#def quick_tunnel_fields():
+#    """The tunnel's kind on the quick form: direction, transport, port and
+#    speed profile - the choices the Node page's tunnel form has, each
+#    transport and profile shown only under the directions that have it."""
+#    transports = "".join(
+#        "<option value='%s' data-d='%s'%s>%s — %s</option>"
+#        % (t, " ".join(d for d in ("reverse", "l3") if t in TUNNEL_TRANSPORTS[d]),
+#           " selected" if t == "stealth" else "", t, TRANSPORT_WORDS.get(t, ""))
+#        for t in TUNNEL_TRANSPORTS["reverse"] + ("sni",))
+#    presets = "".join(
+#        "<option value='%s' data-d='%s'>%s</option>"
+#        % (k, " ".join(d for d in ("reverse", "l3") if preset_ok(d, "kcp", k)), PRESET_WORDS[k])
+#        for k in ("",) + TUNNEL_PRESETS)
+#    return ("<div class='qk-tun'>"
+#            "<label><span>جهت</span><select name='direction'>"
+#            "<option value='reverse' selected>معکوس — سرور خارج به رله وصل می‌شود</option>"
+#            "<option value='l3'>مستقیم — رله به سرور خارج وصل می‌شود</option></select></label>"
+#            "<label><span>ترنسپورت</span><select name='transport'>%s</select></label>"
+#            "<label><span>درگاه</span><input name='port' dir='ltr' inputmode='numeric' "
+#            "placeholder='خالی = خودکار از ۸۴۴۴'></label>"
+#            "<label><span>پروفایل سرعت</span><select name='preset'>%s</select></label>"
+#            "</div>" % (transports, presets))
 #
 #
 #def quick_setups():
@@ -25217,7 +25260,8 @@ exit 0
 #        put_setting("relay_exit:" + ip, to)
 #    note = ""
 #    if one("tunnel") == "1":
-#        why = quick_tunnel(ip, to)
+#        why = quick_tunnel(ip, to, one("direction") or "reverse", one("transport") or "stealth",
+#                           one("port") or "", one("preset") or "")
 #        if why:
 #            note = "؛ تونل روشن نشد: %s — از صفحهٔ نود تنظیمش کنید" % why
 #    setups = [s for s in quick_setups() if s.get("relay") != ip]
@@ -25340,24 +25384,28 @@ exit 0
 #        "</p></div></div>"
 #        "<ol class='qk-steps'><li><b>۱</b>آی‌پی‌ها</li><li><b>۲</b>یک دستور روی هر سرور</li>"
 #        "<li><b>۳</b>DNS آماده</li></ol>"
-#        "<form method='post' action='/%s/quick-start' class='qk-form'>"
+#        "<form method='post' action='/%s/quick-start' class='qk-form' "
+#        "onchange='if(this.direction)tunnelPick(this)'>"
 #        "<label><span>سرور ایران (رله)</span><input name='relay' dir='ltr' required "
 #        "placeholder='5.6.7.8' inputmode='decimal' autocomplete='off'></label>"
 #        "<label><span>سرور خارج</span><input name='exit' dir='ltr' inputmode='decimal' "
 #        "autocomplete='off' placeholder='خالی = همین سرور پنل (%s)'></label>"
 #        "<label class='tick'><input type='checkbox' name='tunnel' value='1' checked> تونل "
-#        "BackPack بین دو سرور (پیشنهادی)</label>"
+#        "BackPack بین دو سرور (پیشنهادی)</label>%s"
 #        "<button>%sبساز</button></form>"
 #        "<p class='muted qk-note'>سرور ایران و سرور خارج باید Ubuntu یا Debian تازه باشند و "
 #        "سرور ایران به درگاه این پنل دسترسی داشته باشد. دستورها ۳۰ دقیقه اعتبار دارند و "
 #        "یک‌بار مصرف‌اند؛ اگر گذشت، از همین‌جا دستور تازه بسازید.</p></section>"
-#        % (svg_icon("sparkles"), p, html.escape(here or "?"), svg_icon("sparkles")))
+#        % (svg_icon("sparkles"), p, html.escape(here or "?"), quick_tunnel_fields(),
+#           svg_icon("sparkles")))
 #    if setups:
 #        body = "".join(quick_progress(p, s, joins) for s in setups)
 #    else:
 #        body = ("<p class='muted qk-empty'>هنوز چیزی از این‌جا ساخته نشده. هر سرور ساخته‌شده "
 #                "این‌جا قدم‌به‌قدم دنبال می‌شود.</p>")
-#    return form + "<div id='quick-live' class='qp-list'>%s</div>" % body + QUICK_LIVE_JS
+#    return (form + "<div id='quick-live' class='qp-list'>%s</div>" % body + TUNNEL_PICK
+#            + "<script>[].forEach.call(document.querySelectorAll('.qk-form'),tunnelPick)</script>"
+#            + QUICK_LIVE_JS)
 #
 #
 #class _ReqHost(threading.local):
@@ -26830,6 +26878,12 @@ exit 0
 # color:var(--muted)}
 #.qk-form input:not([type=checkbox]){height:42px;text-align:center;direction:ltr}
 #.qk-form label.tick{justify-content:flex-start}
+#.qk-tun{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:12px;
+# border-radius:10px;border:1px dashed var(--line2)}
+#.qk-tun label{display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;color:var(--muted)}
+#.qk-tun select,.qk-tun .csel{width:100%}
+#.qk-form:has(input[name=tunnel]:not(:checked)) .qk-tun{display:none}
+#@media (max-width:640px){.qk-tun{grid-template-columns:1fr}}
 #.qk-form button{height:44px}
 #.qk-note{grid-column:1 / -1;margin:0;font-size:12px}
 #.qp-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px;
@@ -45082,6 +45136,7 @@ exit 0
 #"تراکنش‌ها": "Transactions",
 #"ترتیب": "Order",
 #"ترراریا": "Terraria",
+#"ترنسپورت": "Transport",
 #"ترنسپورت:": "Transport:",
 #"تست رایگان امروز:": "Free trials today:",
 #"تست رایگان را قبلاً گرفته‌اید": "You have already had the free trial",
@@ -45230,6 +45285,7 @@ exit 0
 #"جستجو": "Search",
 #"جستجو: اسم، نام کاربری، شماره، آیدی تلگرام یا آی‌پی": "Search: name, username, phone, Telegram id or IP",
 #"جستجوی بازی یا دامنه…": "Search a game or domain…",
+#"جهت": "Direction",
 #"جهت تونل را انتخاب کنید": "Choose the tunnel direction",
 #"جواب": "Reply",
 #"جواب آمده": "Answered",
@@ -45290,6 +45346,7 @@ exit 0
 #"خالی = بی‌نهایت": "Empty = unlimited",
 #"خالی = بی‌پایان": "Empty = no end",
 #"خالی = خاموش": "Empty = off",
+#"خالی = خودکار از ۸۴۴۴": "empty = automatic, from 8444",
 #"خالی = فروخته نمی‌شود": "Empty = not sold",
 #"خالی = همین سرور پنل (": "empty = this panel's server (",
 #"خالی است": "is empty",
@@ -46054,6 +46111,7 @@ exit 0
 #"مستقیم قدیمی — دیگر انتخاب نمی‌شود": "Old direct - not offered any more",
 #"مستقیم همان Direct منوی خود BackPack است: رله به سرور خارج وصل می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck، sni، udp و quic را دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.": "Direct is BackPack's own menu's Direct: the relay dials the exit, the two servers get a small network of their own, and it has xdi, pck, sni, udp and quic only; xdi needs no port opened, only ping both ways. In reverse this port is opened on the relay, and in direct on the exit; if a firewall is in front of it, open it. While the tunnel carries nothing, the relay goes straight to the exit.",
 #"مستقیم کار می‌کند؛ فقط برای مشتری‌های اپراتوری روشن کنید که بازی رویش باز نمی‌شود — آپدیت‌های بازی هم از سرورها رد می‌شود": "works directly; only turn it on for customers of an operator the game does not open on — game updates go through the servers too",
+#"مستقیم — رله به سرور خارج وصل می‌شود": "Direct - the relay connects to the server abroad",
 #"مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو سرور": "Direct - the relay dials the exit, over a network of the two servers' own",
 #"مسدود": "Blocked",
 #"مسدود شد": "blocked",
@@ -46418,6 +46476,7 @@ exit 0
 #"پرمصرف‌ترین‌ها — ۷ روز اخیر": "Top users — last 7 days",
 #"پروفایل آیفون این سرور": "iPhone profile for this server",
 #"پروفایل را از فهرست انتخاب کنید": "Pick a preset from the list",
+#"پروفایل سرعت": "Speed profile",
 #"پروفایل سرعت:": "Performance preset:",
 #"پروفایل‌ها همان‌های خود BackPack‌اند و روی هر دو سر تونل نوشته می‌شوند؛ «پیش‌فرض» یعنی تونل همان‌طور که تا حالا بود. مستقیم throughput ندارد و در حالت معکوس throughput فقط روی kcp است. با عوض کردن پروفایل، تونل یک بار ری‌استارت می‌شود.": "The presets are BackPack's own and are written at both ends of the tunnel; \"default\" is the tunnel as it has always been. Direct has no throughput, and in reverse throughput is on kcp only. Changing the preset restarts the tunnel once.",
 #"پشتیبان": "Standby",
