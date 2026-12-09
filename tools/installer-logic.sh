@@ -1548,7 +1548,10 @@ join_with_link() {
         key="${line%%=*}"; value="${line#*=}"
         case "$key" in
             ERROR) die "the panel says: $value" ;;
-            ROLE|PEER_IP|PANEL_IP|SYNC_TOKEN)
+            # The rest is what the panel's quick setup answered ahead -
+            # this server's own address, its domain, swap and BBR - so
+            # nothing is asked here.
+            ROLE|PEER_IP|PANEL_IP|SYNC_TOKEN|SELF_IP|PANEL_DOMAIN|SWAP_GB|ENABLE_BBR|ASSUME_YES)
                 printf '%s' "$value" | grep -Eq '^[A-Za-z0-9.:_-]+$' || die "the panel's answer is damaged"
                 printf -v "$key" '%s' "$value" ;;
         esac
@@ -1557,7 +1560,7 @@ $answer
 EOF
     case "${ROLE:-}" in relay|single|node) ;; *) die "the panel's answer had no role" ;; esac
     [ -n "${SYNC_TOKEN:-}" ] || die "the panel's answer had no pairing token"
-    export ROLE PEER_IP PANEL_IP SYNC_TOKEN
+    export ROLE PEER_IP PANEL_IP SYNC_TOKEN SELF_IP PANEL_DOMAIN SWAP_GB ENABLE_BBR ASSUME_YES
     step "Joining the panel as a $ROLE"
 }
 

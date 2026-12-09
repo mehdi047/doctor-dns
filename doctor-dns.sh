@@ -1548,7 +1548,10 @@ join_with_link() {
         key="${line%%=*}"; value="${line#*=}"
         case "$key" in
             ERROR) die "the panel says: $value" ;;
-            ROLE|PEER_IP|PANEL_IP|SYNC_TOKEN)
+            # The rest is what the panel's quick setup answered ahead -
+            # this server's own address, its domain, swap and BBR - so
+            # nothing is asked here.
+            ROLE|PEER_IP|PANEL_IP|SYNC_TOKEN|SELF_IP|PANEL_DOMAIN|SWAP_GB|ENABLE_BBR|ASSUME_YES)
                 printf '%s' "$value" | grep -Eq '^[A-Za-z0-9.:_-]+$' || die "the panel's answer is damaged"
                 printf -v "$key" '%s' "$value" ;;
         esac
@@ -1557,7 +1560,7 @@ $answer
 EOF
     case "${ROLE:-}" in relay|single|node) ;; *) die "the panel's answer had no role" ;; esac
     [ -n "${SYNC_TOKEN:-}" ] || die "the panel's answer had no pairing token"
-    export ROLE PEER_IP PANEL_IP SYNC_TOKEN
+    export ROLE PEER_IP PANEL_IP SYNC_TOKEN SELF_IP PANEL_DOMAIN SWAP_GB ENABLE_BBR ASSUME_YES
     step "Joining the panel as a $ROLE"
 }
 
@@ -24679,14 +24682,22 @@ exit 0
 #JOIN_WORDS = {"relay": "رله", "node": "نود خارج", "single": "تک‌سرور"}
 #
 #
-#def new_join(role, ip):
+#JOIN_EXTRA = ("PANEL_DOMAIN", "SWAP_GB", "ENABLE_BBR", "ASSUME_YES")
+#
+#
+#def new_join(role, ip, extra=None):
 #    """A fresh join token for this server; any older one of its is gone. A
-#    server added without one can still get it from its card."""
+#    server added without one can still get it from its card. `extra`: the
+#    installer's other answers, given ahead (JOIN_EXTRA only)."""
 #    token = secrets.token_urlsafe(24)
+#    record = {"role": role, "ip": ip, "exp": int(time.time()) + JOIN_TTL}
+#    extra = {k: str(v) for k, v in (extra or {}).items()
+#             if k in JOIN_EXTRA and re.fullmatch(r"[A-Za-z0-9.-]{1,253}", str(v))}
+#    if extra:
+#        record["env"] = extra
 #    try:
 #        drop_joins(ip)
-#        put_setting("join:" + token, json.dumps(
-#            {"role": role, "ip": ip, "exp": int(time.time()) + JOIN_TTL}, sort_keys=True))
+#        put_setting("join:" + token, json.dumps(record, sort_keys=True))
 #    except (sqlite3.Error, AttributeError) as e:
 #        log(WARN, "no join command for %s: %r" % (ip, e))
 #        return ""
@@ -24768,7 +24779,7 @@ exit 0
 #    """What the installer asks for with ?env=1: KEY=value lines, or ERROR=."""
 #    if why:
 #        return "ERROR=%s\n" % (JOIN_WHY[why] % j.get("ip") if why == "ip" else JOIN_WHY[why])
-#    env = join_env(j["role"])
+#    env = join_env(j["role"], j)
 #    if not env["SYNC_TOKEN"]:
 #        return "ERROR=this panel has no pairing token yet\n"
 #    return "".join("%s=%s\n" % (k, v) for k, v in sorted(env.items()))
@@ -24821,19 +24832,25 @@ exit 0
 #        " -k --pinnedpubkey '%s'" % pin if pin else "", join_origin(host), token)
 #
 #
-#def join_env(role):
-#    """The installer's settings for joining a server of this role here."""
+#def join_env(role, j=None):
+#    """The installer's settings for joining a server of this role here: its
+#    own address, and whatever else was answered ahead for it."""
 #    token, here = pairing_token(), exit_address()
 #    if role == "relay":
-#        return {"ROLE": "relay", "PEER_IP": here, "SYNC_TOKEN": token}
-#    return {"ROLE": role, "PANEL_IP": here, "SYNC_TOKEN": token}
+#        env = {"ROLE": "relay", "PEER_IP": here, "SYNC_TOKEN": token}
+#    else:
+#        env = {"ROLE": role, "PANEL_IP": here, "SYNC_TOKEN": token}
+#    if j:
+#        env["SELF_IP"] = j.get("ip") or ""
+#        env.update({k: v for k, v in (j.get("env") or {}).items() if k in JOIN_EXTRA})
+#    return env
 #
 #
 #def join_script(j):
 #    """What /join/<token> answers: the installer, checked against its hash,
 #    run with the role and the pairing token - on the terminal it was started
 #    from, so its questions can still be answered."""
-#    env = join_env(j["role"])
+#    env = join_env(j["role"], j)
 #    if not env["SYNC_TOKEN"] or not env.get("PANEL_IP", env.get("PEER_IP")):
 #        return ("#!/bin/bash\necho 'doctor dns: this panel has no pairing token yet' >&2\n"
 #                "exit 1\n").encode()
@@ -25220,6 +25237,20 @@ exit 0
 #    return [s for s in rows if isinstance(s, dict) and s.get("relay") in relays]
 #
 #
+#def quick_extra(ip):
+#    """The answers a quick setup gave ahead for this server, for a fresh
+#    join command: its domain too if it is the relay. None if not from there."""
+#    for s in quick_setups():
+#        if s.get("relay") == ip:
+#            env = dict(s.get("env") or {})
+#            if s.get("domain"):
+#                env["PANEL_DOMAIN"] = s["domain"]
+#            return env or None
+#        if s.get("exit") == ip:
+#            return dict(s.get("env") or {}) or None
+#    return None
+#
+#
 #def quick_start(one):
 #    """The form's work: where to go next, with what happened."""
 #    here = exit_address()
@@ -25243,17 +25274,28 @@ exit 0
 #        return "quick?m=!%s یکی از رله‌هاست، نه سرور خارج" % to
 #    if ip in relay_list() and is_single_server(ip):
 #        return "quick?m=!%s تک‌سرور است، نه رله" % ip
+#    domain = one("domain").strip().lower().rstrip(".")
+#    if domain and not re.fullmatch(r"(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+"
+#                                   r"[a-z]{2,63}", domain):
+#        return "quick?m=!دامنه درست نیست؛ مثل dns.example.ir بنویسید، بدون http"
+#    swap = one("swap").strip() or "0"
+#    if swap not in ("0", "1", "2", "4"):
+#        swap = "0"
+#    # The installer's other questions, answered here: it asks nothing there.
+#    extra = {"ASSUME_YES": "1", "SWAP_GB": swap,
+#             "ENABLE_BBR": "yes" if one("bbr") == "1" else "no"}
 #    if to != here and to not in node_list():
 #        set_nodes(node_list() + [to])
 #        node_slot(to)
 #    if to != here and not ever_reported(to):
-#        new_join("node", to)
+#        new_join("node", to, extra)
 #    if ip not in relay_list():
 #        why = set_relays(relay_list() + [ip])
 #        if why:
 #            return "quick?m=!%s" % why
+#    relay_extra = dict(extra, PANEL_DOMAIN=domain) if domain else extra
 #    if not ever_reported(ip):
-#        new_join("relay", ip)
+#        new_join("relay", ip, relay_extra)
 #    if to == here:
 #        STORE.run("DELETE FROM settings WHERE key = ?", ("relay_exit:" + ip,))
 #    else:
@@ -25265,7 +25307,7 @@ exit 0
 #        if why:
 #            note = "؛ تونل روشن نشد: %s — از صفحهٔ نود تنظیمش کنید" % why
 #    setups = [s for s in quick_setups() if s.get("relay") != ip]
-#    setups.insert(0, {"relay": ip, "exit": to, "at": now()})
+#    setups.insert(0, {"relay": ip, "exit": to, "at": now(), "env": extra, "domain": domain})
 #    put_setting("quick_setups", json.dumps(setups[:QUICK_MAX]))
 #    log(INFO, "quick DNS: relay %s through %s" % (ip, to))
 #    return "quick?m=ساخته شد: حالا دستور هر سرور را روی خودش اجرا کنید%s" % note
@@ -25407,7 +25449,22 @@ exit 0
 #        "</p></div></div>"
 #        "<ol class='qk-steps'><li><b>۱</b>آی‌پی‌ها</li><li><b>۲</b>یک دستور روی هر سرور</li>"
 #        "<li><b>۳</b>DNS آماده</li></ol>"
-#        "<form method='post' action='/%s/quick-start' class='qk-form' "
+#        "<div class='qk-ir'><h3>%sتنظیمات سرور ایران — همین‌جا</h3>"
+#        "<p>نصب‌کننده این‌ها را دیگر روی سرور نمی‌پرسد؛ با دستور یک‌خطی همه‌اش با خودش می‌رود.</p>"
+#        "<label><span>دامنهٔ سرور ایران <small>(اختیاری)</small></span><input form='quickf' "
+#        "name='domain' dir='ltr' placeholder='dns.example.ir' autocomplete='off' "
+#        "spellcheck='false'></label>"
+#        "<small class='qk-hint'>برای صفحهٔ ثبت آی‌پی مشتری با HTTPS و DNS امن (DoH/DoT). اول یک "
+#        "رکورد A به آی‌پی سرور ایران بسازید و پورت ۸۰ آن باز باشد؛ گواهی خودکار گرفته "
+#        "می‌شود. خالی = بدون دامنه.</small>"
+#        "<div class='qk-two'><label><span>Swap</span><select form='quickf' name='swap'>"
+#        "<option value='0'>نسازد</option><option value='1'>۱ گیگ</option>"
+#        "<option value='2' selected>۲ گیگ</option><option value='4'>۴ گیگ</option></select>"
+#        "</label><label class='tick'><input form='quickf' type='checkbox' name='bbr' value='1' "
+#        "checked> BBR روشن (پیشنهادی)</label></div>"
+#        "<small class='qk-hint'>آی‌پی خود سرور، توکن، نقش و آدرس پنل هم خودکارند. همین‌ها "
+#        "برای سرور خارجِ تازه هم به کار می‌رود.</small></div>"
+#        "<form method='post' action='/%s/quick-start' class='qk-form' id='quickf' "
 #        "onchange='if(this.direction)tunnelPick(this)'>"
 #        "<label><span>سرور ایران (رله)</span><input name='relay' dir='ltr' required "
 #        "placeholder='5.6.7.8' inputmode='decimal' autocomplete='off'></label>"
@@ -25419,7 +25476,8 @@ exit 0
 #        "<p class='muted qk-note'>سرور ایران و سرور خارج باید Ubuntu یا Debian تازه باشند و "
 #        "سرور ایران به درگاه این پنل دسترسی داشته باشد. دستورها ۳۰ دقیقه اعتبار دارند و "
 #        "یک‌بار مصرف‌اند؛ اگر گذشت، از همین‌جا دستور تازه بسازید.</p></section>"
-#        % (svg_icon("sparkles"), p, html.escape(here or "?"), quick_tunnel_fields(),
+#        % (svg_icon("sparkles"), svg_icon("settings"), p, html.escape(here or "?"),
+#           quick_tunnel_fields(),
 #           svg_icon("sparkles")))
 #    if setups:
 #        body = "".join(quick_progress(p, s, joins) for s in setups)
@@ -26894,7 +26952,18 @@ exit 0
 # font-size:12px;color:var(--dim);background:var(--row);border:1px solid var(--line)}
 #.qk-steps b{display:grid;place-items:center;width:20px;height:20px;border-radius:50%;font-size:11px;
 # background:var(--btn-grad);color:var(--on-btn)}
-#.qk-form{grid-column:2;grid-row:1 / span 2;display:flex;flex-direction:column;gap:10px;margin:0;
+#.qk-ir{grid-column:1;display:flex;flex-direction:column;gap:8px;padding:14px;border-radius:10px;
+# border:1px solid var(--line);background:var(--bg)}
+#.qk-ir h3{display:flex;align-items:center;gap:8px;margin:0;font-size:13.5px;font-weight:700;color:var(--head)}
+#html .qk-ir h3 .ic{width:16px;height:16px;margin:0;color:var(--accent)}
+#.qk-ir p{margin:0 0 4px;font-size:12px;color:var(--dim)}
+#.qk-ir label:not(.tick){display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;color:var(--muted)}
+#.qk-ir label small{color:var(--faint)}
+#.qk-ir input:not([type=checkbox]){height:40px;text-align:left;direction:ltr}
+#.qk-hint{font-size:11.5px;line-height:1.8;color:var(--muted)}
+#.qk-two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;align-items:end}
+#.qk-two label.tick{height:40px;margin:0}
+#.qk-form{grid-column:2;grid-row:1 / span 3;display:flex;flex-direction:column;gap:10px;margin:0;
 # padding:14px;border-radius:16px;background:color-mix(in srgb,var(--bg) 70%,transparent);
 # border:1px solid var(--line)}
 #.qk-form label:not(.tick){display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;
@@ -34776,7 +34845,7 @@ exit 0
 #                    else "relay" if ip in relay_list() else "")
 #            if not role:
 #                return self.redirect("nodes?m=!این سرور در فهرست نیست")
-#            new_join(role, ip)
+#            new_join(role, ip, quick_extra(ip))
 #            if one("back") == "quick":
 #                return self.redirect("quick?m=دستور نصب تازهٔ %s آماده است؛ ۳۰ دقیقه اعتبار "
 #                                     "دارد" % ip)
@@ -44541,6 +44610,7 @@ exit 0
 
 #__BEGIN_I18N_EN__
 #{
+#"(اختیاری)": "(optional)",
 #"(با": "(with",
 #"(بعد از تمام شدن پلن فعلی خودکار فعال می‌شود)": "(starts by itself when the current plan ends)",
 #"(خالی = همین بماند)": "(empty = keep it)",
@@ -44571,6 +44641,7 @@ exit 0
 #": این نوع تونل این پروفایل را ندارد": ": this kind of tunnel does not have this preset",
 #"API ربات": "Bot API",
 #"API همگام‌سازی و پنل مشتری": "Sync API and customer panel",
+#"BBR روشن (پیشنهادی)": "BBR on (recommended)",
 #"BackPack روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "BackPack is not installed on this relay; run the installer on the relay once more",
 #"BackPack یا سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر اجرا کنید": "BackPack or the tunnel service is not on this relay; run the installer once more",
 #"BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار دیگر روی همین سرور اجرا کنید": "BackPack or the tunnel service is not installed on this server; run the new version’s installer on this server once more",
@@ -44771,6 +44842,7 @@ exit 0
 #"آی‌پی ثبت کردن لازم نیست و روی هر اینترنتی کار می‌کند.": "No address to register; it works on any connection.",
 #"آی‌پی ثبت‌شده": "Registered IP",
 #"آی‌پی خانگی معمولاً ثابت نیست. اگر مودم را ریست کردید و سرویس قطع شد، دوباره به همین صفحه بیایید و ثبت کنید.": "A home IP is usually not fixed. If you reset your router and the service stops, come back to this page and register again.",
+#"آی‌پی خود سرور، توکن، نقش و آدرس پنل هم خودکارند. همین‌ها برای سرور خارجِ تازه هم به کار می‌رود.": "The server's own IP, the token, its role and the panel's address are automatic too. The same apply to a new server abroad.",
 #"آی‌پی درستی نیست": "is not a valid IP",
 #"آی‌پی رله": "the relay's IP",
 #"آی‌پی سرور ایران را بدهید؛ پنل بقیه را می‌سازد: رله را به سرور خارج وصل می‌کند، تونل را روشن می‌کند و برای هر سرور یک دستور یک‌خطی می‌دهد.": "Give the Iran server's IP and the panel does the rest: it connects the relay to the server abroad, turns the tunnel on and gives each server a one-line command.",
@@ -45100,6 +45172,7 @@ exit 0
 #"برای روزی که نام فعلی در ایران فیلتر شود. اول یک رکورد A برای نام تازه بسازید که به آی‌پی رله اشاره کند؛ بعد اینجا ذخیره کنید. رله برای نام تازه گواهی می‌گیرد (حدود بیست ثانیه پورت ۸۰ به Let": "For the day the current name is filtered in Iran. First make an A record for the new name pointing at the relay’s IP; then save it here. The relay gets a certificate for the new name (for about twenty seconds port 80 is given to Let’",
 #"برای روش پرداخت با پشتیبانی تماس بگیرید.": "Contact support for how to pay.",
 #"برای شارژ کیف پول": "to top up the wallet",
+#"برای صفحهٔ ثبت آی‌پی مشتری با HTTPS و DNS امن (DoH/DoT). اول یک رکورد A به آی‌پی سرور ایران بسازید و پورت ۸۰ آن باز باشد؛ گواهی خودکار گرفته می‌شود. خالی = بدون دامنه.": "For the customers' IP page over HTTPS and secure DNS (DoH/DoT). First make an A record to the Iran server's IP, with its port 80 open; the certificate is fetched by itself. Empty = no domain.",
 #"برای فعال شدن سرویس، رسید پرداختتان را از پایین همین صفحه بفرستید — بعد از تأیید، پلن برایتان ثبت می‌شود.": "To activate the service, send your payment receipt from the bottom of this page — after it is approved, your plan is set.",
 #"برای مسیری که TCP وصل می‌شود و بعد می‌میرد": "For a path where TCP connects and then dies",
 #"برای هر سرور یک کانفیگ. در برنامهٔ WireGuard هر کدام را جدا اضافه کنید: + ← Scan from QR code، یا فایلش را باز کنید. اگر یکی کار نکرد، دیگری را روشن کنید.": "One config for each server. Add each to the WireGuard app on its own: + → Scan from QR code, or open its file. If one does not work, turn the other on.",
@@ -45266,6 +45339,7 @@ exit 0
 #"تنظیمات": "Settings",
 #"تنظیمات ذخیره شد ولی ربات روشن نشد؛ پیام‌های پایین صفحه را ببینید": "Settings saved but the bot did not start; see the messages below",
 #"تنظیمات ربات": "Bot settings",
+#"تنظیمات سرور ایران — همین‌جا": "The Iran server's settings - here",
 #"تنظیمات وایرگارد ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "WireGuard settings saved; the relays take them within a minute",
 #"تنظیمات کلی پنل و DNS": "The panel's and DNS's general settings",
 #"توضیح": "Description",
@@ -45470,10 +45544,12 @@ exit 0
 #"دارد؛ ربات با این رمز چکش می‌کند که از طرف پنل آمده باشد. راهنما: docs/bot-api.md": "; the bot checks with this secret that it came from the panel. Guide: docs/bot-api.md",
 #"دامنه": "Domain",
 #"دامنه (DoH و DoT)": "Domain (DoH and DoT)",
+#"دامنه درست نیست؛ مثل dns.example.ir بنویسید، بدون http": "The domain is not right; write it like dns.example.ir, without http",
 #"دامنه: اول یک رکورد A بسازید که به آی‌پی همان سرور اشاره کند و پورت‌های ۸۰، ۴۴۳ و ۸۵۳ آن را باز کنید؛ بعد دامنه را این‌جا بنویسید و ذخیره کنید. سرور تا یک دقیقه خودش گواهی می‌گیرد و DoH و DoT را روی آن روشن می‌کند (چند دقیقه‌ای طول می‌کشد، و دانلود کنسول‌ها روی همان سرور حدود بیست ثانیه مکث می‌کند)؛ بعد به مشتری‌ها نشان داده می‌شود. اگر رکورد هنوز درست نباشد، همین‌جا گفته می‌شود و ربع ساعت بعد دوباره امتحان می‌شود.": "Domain: first make an A record pointing at that server’s IP and open its ports 80, 443 and 853; then write the domain here and save. Within a minute the server gets a certificate by itself and turns DoH and DoT on for it (it takes a few minutes, and console downloads on that server pause for about twenty seconds); then customers are shown it. If the record is not right yet, it says so here and tries again a quarter of an hour later.",
 #"دامنهٔ داخلش پاک شوند؟": "domains in it?",
 #"دامنهٔ دلخواهی که بعداً اضافه کنید، در قالبی که دست‌کم یکی از این‌ها تیک خورده، خودکار از رله می‌رود.": "A custom domain you add later goes through the relay automatically in a template where at least one of these is ticked.",
 #"دامنهٔ رله": "the relay's domain",
+#"دامنهٔ سرور ایران": "The Iran server's domain",
 #"دامنه‌اش پاک شد": "of its domains were deleted",
 #"دامنه‌ای ندارد.": "Has no domains.",
 #"دامنه‌ای که با نصاب می‌آید.": "domains that come with the installer.",
@@ -46317,6 +46393,7 @@ exit 0
 #"ندارد": "none",
 #"نرسید": "Did not arrive",
 #"نزدیک پر شدن است:": "is nearly full:",
+#"نسازد": "None",
 #"نسخه": "Version",
 #"نسخهٔ": "version",
 #"نسخهٔ قبلی اینجا نگه داشته شد:": "The previous copy was kept here:",
@@ -46335,6 +46412,7 @@ exit 0
 #"نصب دستی، بدون لینک": "Manual install, without the link",
 #"نصب و وصل شد": "installed and connected",
 #"نصب‌کننده": "Installer",
+#"نصب‌کننده این‌ها را دیگر روی سرور نمی‌پرسد؛ با دستور یک‌خطی همه‌اش با خودش می‌رود.": "The installer no longer asks these on the server; the one-line command carries them all.",
 #"نصب‌کننده گرفته نشد:": "The installer was not taken:",
 #"نصب‌کننده‌ای روی این سرور نگه داشته نشده": "No installer has been kept on this server",
 #"نفر": "people",
@@ -46821,9 +46899,11 @@ exit 0
 #"یکی از رله‌هاست، نه سرور خارج": "is one of the relays, not a server abroad",
 #"یکی از سرورهای خارج است": "is one of the exit servers",
 #"۱ دقیقه": "1 minute",
+#"۱ گیگ": "1 GB",
 #"۱. برنامهٔ": "1. Install the",
 #"۱. برنامهٔ WireGuard را از App Store یا Google Play نصب کنید.": "1. Install the WireGuard app from the App Store or Google Play.",
 #"۲ دقیقه": "2 minutes",
+#"۲ گیگ": "2 GB",
 #"۲. در برنامه + را بزنید و QR کد را اسکن کنید، یا فایل کانفیگ را باز کنید.": "2. In the app tap + and scan the QR code, or open the config file.",
 #"۲. در برنامه + را بزنید و QR کد را اسکن کنید؛ یا فایل کانفیگ را دانلود کنید و در برنامه «Import from file» / «Create from file» را بزنید.": "2. In the app tap + and scan the QR code; or download the config file and choose “Import from file” / “Create from file” in the app.",
 #"۲۰۰ خط آخر": "Last 200 lines",
@@ -46835,6 +46915,7 @@ exit 0
 #"۳۰ روز اخیر — دانلود / آپلود": "Last 30 days — download / upload",
 #"۳۰ روز — آپلود": "30 days — upload",
 #"۳۰ روز — دانلود": "30 days — download",
+#"۴ گیگ": "4 GB",
 #"۵ دقیقه": "5 minutes",
 #"۷ روز": "7 days",
 #"۷ روز اخیر": "Last 7 days",

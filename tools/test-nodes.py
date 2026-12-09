@@ -378,7 +378,7 @@ fresh = admin.new_join("relay", "93.184.216.20")
 admin.pairing_token = lambda: "s3cret.f1nger"
 check("the installer's link asks for settings only: the role, the panel and the token",
       admin.join_env_text(*admin.take_join(fresh, "93.184.216.20"))
-      == "PEER_IP=203.0.113.9\nROLE=relay\nSYNC_TOKEN=s3cret.f1nger\n")
+      == "PEER_IP=203.0.113.9\nROLE=relay\nSELF_IP=93.184.216.20\nSYNC_TOKEN=s3cret.f1nger\n")
 admin.pairing_token = real_token
 check("  from another address, an error it can show",
       admin.join_env_text({"ip": "1.2.3.4"}, "ip").startswith("ERROR=this command is for 1.2.3.4"))
@@ -443,6 +443,24 @@ got = quick(relay="93.184.216.53", tunnel="1", direction="l3", transport="wss")
 check("  one it cannot carry is refused, and the rest is still made",
       "تونل روشن نشد" in got and "93.184.216.53" in admin.relay_list()
       and not admin.relay_tunnel("93.184.216.53"))
+check("a domain that is not one is refused",
+      quick(relay="93.184.216.54", domain="http://x").startswith("quick?m=!"))
+quick(relay="93.184.216.54", domain="DNS.Example.ir", swap="2", bbr="1")
+tok54 = admin.live_joins()["93.184.216.54"][0]
+admin.pairing_token = lambda: "s3cret.f1nger"
+env54 = admin.join_env_text(*admin.take_join(tok54, "93.184.216.54"))
+check("the Iran server's answers go with its join: domain, swap, BBR, its address, ask nothing",
+      "PANEL_DOMAIN=dns.example.ir\n" in env54 and "SWAP_GB=2\n" in env54
+      and "ENABLE_BBR=yes\n" in env54 and "ASSUME_YES=1\n" in env54
+      and "SELF_IP=93.184.216.54\n" in env54, env54)
+act("join-new", ip="93.184.216.54", back="quick")
+tok54 = admin.live_joins()["93.184.216.54"][0]
+check("  and a fresh command for it carries them again",
+      "PANEL_DOMAIN=dns.example.ir" in admin.join_env_text(*admin.take_join(tok54, "93.184.216.54")))
+admin.pairing_token = real_token
+check("  the form asks for them, and the installer takes them from the link",
+      "name='domain'" in admin.quick_page() and "form='quickf'" in admin.quick_page()
+      and "SELF_IP|PANEL_DOMAIN|SWAP_GB|ENABLE_BBR|ASSUME_YES)" in logic)
 check("  and the page is on the menu, for whoever may see the Node page",
       admin.PAGE_SECTION["quick"] == "nodes" and admin.ACTION_SECTION["quick-start"] == "nodes"
       and '("quick", "ساخت سریع")' in read("templates/smartdns-admin"))
