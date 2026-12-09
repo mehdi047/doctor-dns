@@ -22669,6 +22669,114 @@ exit 0
 #    return "".join(out), rows
 #
 #
+#def bars_chart(days, n):
+#    """The last n days as tall rounded bars, download below and upload on top,
+#    with a dashed grid - the home page's usage at a glance."""
+#    now_day = datetime.now(TEHRAN).date()
+#    by = {b: (u, d) for b, u, d in days}
+#    rows = []
+#    for i in range(n - 1, -1, -1):
+#        day = now_day - timedelta(days=i)
+#        u, d = by.get(day.strftime("%Y-%m-%d"), (0, 0))
+#        rows.append((day, u, d))
+#    W, H, L, B, T = 560, 240, 56, 28, 10
+#    top = nice_bytes(max((u + d) for _, u, d in rows) or 1)
+#    slot = (W - L - 6) / float(n)
+#    bw = min(38.0, max(5.0, slot * (0.62 if n <= 14 else 0.7)))
+#    out = ["<svg viewBox='0 0 %d %d' class='chart bars' role='img' aria-label='مصرف روزانه'>"
+#           % (W, H)]
+#    for k in range(5):
+#        frac = k / 4.0
+#        y = (H - B) - frac * (H - B - T)
+#        out.append("<line x1='%d' x2='%d' y1='%.1f' y2='%.1f' class='%s'/>"
+#                   "<text x='%d' y='%.1f' class='axis' text-anchor='end'>%s</text>"
+#                   % (L, W, y, y, "base" if k == 0 else "grid dash", L - 8, y + 4,
+#                      short_size(top * frac) if k else "0"))
+#    scale = (H - B - T) / float(top)
+#    every = 1 if n <= 7 else 2 if n <= 14 else 5
+#    for i, (day, u, d) in enumerate(rows):
+#        x = L + 3 + i * slot + (slot - bw) / 2
+#        base = H - B
+#        hd, hu = d * scale, u * scale
+#        tip = "%s — دانلود %s، آپلود %s" % (month_day(day), human(d), human(u))
+#        out.append("<g class='bar-g'><title>%s</title>" % html.escape(tip))
+#        out.append("<rect x='%.1f' y='%d' width='%.1f' height='%d' rx='6' class='bar-bg'/>"
+#                   % (x, T, bw, base - T))
+#        if hd + hu >= 1:
+#            r = min(6, bw / 2)
+#            if hu >= 1:
+#                out.append("<path d='%s' fill='%s'/>" % (top_rounded(x, base - hd - hu, bw,
+#                                                                     hu + min(hd, r), r), UP))
+#            if hd >= 1:
+#                out.append("<path d='%s' fill='%s'/>"
+#                           % (top_rounded(x, base - hd, bw, hd, 0 if hu >= 1 else r), DOWN))
+#        out.append("</g>")
+#        if (n - 1 - i) % every == 0:
+#            edge = x + bw / 2 + 18 > W
+#            out.append("<text x='%.1f' y='%d' class='axis' text-anchor='%s'>%s</text>"
+#                       % (min(x + bw / 2, W - 1) if edge else x + bw / 2, H - 8,
+#                          "end" if edge else "middle", month_day(day)))
+#    out.append("</svg>")
+#    return "".join(out), rows
+#
+#
+#def bars_panel(days, n):
+#    """A period's bars, with what it came to and how that compares with the
+#    period before it."""
+#    svg, rows = bars_chart(days, n)
+#    total = sum(u + d for _, u, d in rows)
+#    today = datetime.now(TEHRAN).date()
+#    by = {b: u + d for b, u, d in days}
+#    before = sum(by.get((today - timedelta(days=i)).strftime("%Y-%m-%d"), 0)
+#                 for i in range(n, 2 * n))
+#    trend = ""
+#    if before:
+#        pct = 100.0 * (total - before) / before
+#        trend = ("<span class='trend %s'>%s %d٪ %s از %d روز قبل</span>"
+#                 % ("up" if pct >= 0 else "down", "▲" if pct >= 0 else "▼", abs(round(pct)),
+#                    "بیشتر" if pct >= 0 else "کمتر", n))
+#    return ("<div class='upanel p%d'>%s<div class='usum'>%s<span>مصرف این %d روز: "
+#            "<b dir='ltr'>%s</b></span><span class='muted'>دانلود %s · آپلود %s</span></div></div>"
+#            % (n, svg, trend, n, human(total), human(sum(d for _, _, d in rows)),
+#               human(sum(u for _, u, _ in rows))))
+#
+#
+#def status_list(owner=None):
+#    """The customers by how they stand - each with a dot of its colour, its
+#    share and its count - for the home page beside the usage."""
+#    where, args = "", ()
+#    if owner == "own":
+#        where = " AND owner_admin IS NULL"
+#    elif owner:
+#        where, args = " AND owner_admin = ?", (owner,)
+#    by = {r["status"]: r["c"] for r in STORE.q(
+#        "SELECT status, count(*) c FROM users WHERE 1 = 1" + where + " GROUP BY status", args)}
+#    try:
+#        online = STORE.one("SELECT count(*) c FROM users WHERE last_seen >= ?" + where,
+#                           (online_since(),) + args)["c"]
+#    except sqlite3.OperationalError:
+#        online = 0
+#    total = sum(by.values())
+#    rows = [("users", "همهٔ کاربرها", total, ""),
+#            ("active", "فعال", by.get("active", 0), "var(--accent)"),
+#            ("online", "آنلاین", online, "#22c55e"),
+#            ("expired", "دوره تمام شده", by.get("expired", 0), "#f97316"),
+#            ("over_quota", "حجم تمام شده", by.get("over_quota", 0), "var(--bad)"),
+#            ("pending", "در انتظار پلن", by.get("pending", 0), "var(--accent2)"),
+#            ("suspended", "مسدود", by.get("suspended", 0), "var(--faint)")]
+#    out = ["<div class='slist'><div class='slist-h'><b>کاربرها</b><small>به تفکیک وضعیت</small>"
+#           "</div>"]
+#    for key, label, n, colour in rows:
+#        mark = (svg_icon("users") if key == "users" else
+#                "<i class='sdot' style='background:%s'></i>" % colour)
+#        pct = ("<span class='spct'>%d٪</span>" % round(100.0 * n / total)
+#               if total and key != "users" else "")
+#        out.append("<div class='srow'>%s<span class='slabel'>%s</span>%s<b dir='ltr'>%s</b></div>"
+#                   % (mark, label, pct, format(n, ",")))
+#    out.append("</div>")
+#    return "".join(out)
+#
+#
 #def speed_chart(five):
 #    """The last day's average speed, five minutes at a time."""
 #    now_t = datetime.now(TEHRAN).replace(second=0, microsecond=0)
@@ -22696,7 +22804,10 @@ exit 0
 #
 #    for idx, colour in ((2, DOWN), (1, UP)):
 #        line = " ".join("%.1f,%.1f" % xy(i, p[idx]) for i, p in enumerate(pts))
-#        out.append("<polyline points='%s' fill='none' stroke='%s' stroke-width='2'"
+#        # A light fill under each line, so the shape reads before the numbers.
+#        out.append("<polygon points='%.1f,%d %s %.1f,%d' fill='%s' fill-opacity='.12'/>"
+#                   % (xy(0, 0)[0], H - B, line, xy(len(pts) - 1, 0)[0], H - B, colour))
+#        out.append("<polyline points='%s' fill='none' stroke='%s' stroke-width='1.8'"
 #                   " stroke-linejoin='round'/>" % (line, colour))
 #    # One hit target per half hour, with both numbers, so the hover reads the
 #    # pair at once instead of making the reader find the other line.
@@ -22998,13 +23109,18 @@ exit 0
 #                  " WHERE g.grain = '1d' AND g.bucket >= ?" + mine_only + " GROUP BY u.id"
 #                  " ORDER BY SUM(g.down) + SUM(g.up) DESC LIMIT 10",
 #                  (since,) + ((owner,) if owner and owner != "own" else ()))
-#    card = usage_card(p, title, view, top)
+#    card = usage_card(p, title, view, top, status_list(owner))
 #    if extra and card.endswith("</div>"):
 #        card = card[:-len("</div>")] + extra + "</div>"
 #    return card
 #
 #
-#def usage_card(p, title, view, top):
+#def zlib_crc(text):
+#    import zlib
+#    return zlib.crc32(text.encode("utf-8"))
+#
+#
+#def usage_card(p, title, view, top, side=""):
 #    """Usage drawn as the home page draws it - now, today, the week and the
 #    month, then the charts and who used the most - for any set of figures:
 #    the whole service, or one server."""
@@ -23040,10 +23156,24 @@ exit 0
 #        out.append("<div class='stat'><div class='n' dir='ltr'>%s</div><div class='l'>%s</div>"
 #                   "<div class='l'>%s</div></div>" % (html.escape(n), l, html.escape(note)))
 #    out.append("</div>")
-#    days_svg, _ = days_chart(view["days"])
-#    out.append("<h3 class='chart-h'>روزانه</h3>" + legend() + days_svg)
-#    out.append("<h3 class='chart-h'>سرعت کل ۲۴ ساعت اخیر</h3>" + legend() + speed_chart(view["five"]))
-#    out.append("<h3 class='chart-h'>ساعت‌های پرمصرف — ۷ روز اخیر</h3>" + heat_chart(view["hours"]))
+#    # The daily usage beside the customers by status (when there are any to
+#    # show), then the day's speed beside the busy hours - two by two, so the
+#    # charts fill the card instead of leaving half of it empty.
+#    name = "uper%x" % (zlib_crc(title) & 0xffffff)
+#    toggle = "".join("<label><input type='radio' name='%s' value='%d'%s>%s</label>"
+#                     % (name, n, " checked" if n == 7 else "", word)
+#                     for n, word in ((7, "۷ روز"), (14, "۱۴ روز"), (30, "۳۰ روز")))
+#    bars = ("<div class='ubox ubars'><div class='ubox-h'><div><b>مصرف روزانه</b>%s</div>"
+#            "<div class='seg useg'>%s</div></div>%s%s%s</div>"
+#            % (legend(), toggle, bars_panel(view["days"], 7), bars_panel(view["days"], 14),
+#               bars_panel(view["days"], 30)))
+#    out.append("<div class='ucols%s'>%s%s</div>" % ("" if side else " one",
+#                                                     "<div class='ubox'>%s</div>" % side
+#                                                     if side else "", bars))
+#    out.append("<div class='ucols'><div class='ubox'><div class='ubox-h'><div><b>سرعت کل ۲۴ "
+#               "ساعت اخیر</b>%s</div></div>%s</div><div class='ubox'><div class='ubox-h'><div>"
+#               "<b>ساعت‌های پرمصرف — ۷ روز اخیر</b></div></div>%s</div></div>"
+#               % (legend(), speed_chart(view["five"]), heat_chart(view["hours"])))
 #    if top:
 #        total = sum(week) or 1
 #        out.append("<h3 class='chart-h'>پرمصرف‌ترین‌ها — ۷ روز اخیر</h3><table><tr><th>مشتری</th>"
@@ -27986,6 +28116,43 @@ exit 0
 #.dusers .dcard .di{width:26px;height:26px;border-radius:6px;background:none}
 #.dusers .dcard .dv b{font-size:24px}
 #@media (max-width:700px){.dash{grid-template-columns:1fr}}
+#/* The usage card: two by two, the charts filling it. */
+#.ucols{display:grid;grid-template-columns:minmax(260px,.8fr) minmax(0,1.6fr);gap:14px;margin-top:16px}
+#.ucols.one{grid-template-columns:minmax(0,1fr)}
+#.ucols:has(>.ubox:nth-child(2)):not(:has(.slist)){grid-template-columns:repeat(2,minmax(0,1fr))}
+#.ubox{min-width:0;padding:16px;border-radius:12px;border:1px solid var(--line);
+# background:color-mix(in srgb,var(--bg) 55%,transparent)}
+#.ubox-h{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;
+# margin-bottom:8px}
+#.ubox-h b{display:block;font-size:13.5px;font-weight:700;color:var(--head);margin-bottom:4px}
+#.ubox-h .legend{margin:0}
+#.useg{margin:0}
+#.useg label{padding:5px 11px;font-size:12px}
+#.ubars .upanel{display:none}
+#.ubars:has(input[value='7']:checked) .p7,.ubars:has(input[value='14']:checked) .p14,
+#.ubars:has(input[value='30']:checked) .p30{display:block}
+#html svg.chart{max-width:none}
+#svg.chart .dash{stroke-dasharray:3 4}
+#svg.chart .bar-bg{fill:var(--row);opacity:.45}
+#svg.chart .bar-g:hover .bar-bg{opacity:1}
+#.usum{display:flex;flex-direction:column;gap:3px;margin-top:10px;font-size:12.5px;color:var(--dim)}
+#.usum b{color:var(--head)}
+#.trend{font-weight:700}
+#.trend.up{color:var(--accent)}
+#.trend.down{color:var(--bad)}
+#.slist{display:flex;flex-direction:column;gap:8px}
+#.slist-h{display:flex;flex-direction:column;margin-bottom:4px}
+#.slist-h b{font-size:13.5px;color:var(--head)}
+#.slist-h small{font-size:11.5px;color:var(--muted)}
+#.srow{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;
+# border:1px solid var(--line);background:var(--card)}
+#html .srow .ic{width:17px;height:17px;margin:0;color:var(--dim)}
+#.sdot{flex:none;width:9px;height:9px;border-radius:50%;margin:0 4px}
+#.slabel{flex:1;font-size:13px;color:var(--fg)}
+#.spct{padding:2px 8px;border-radius:6px;font-size:11px;color:var(--dim);background:var(--row)}
+#.srow b{min-width:44px;text-align:end;font-size:14px;color:var(--head);font-variant-numeric:tabular-nums}
+#@media (max-width:980px){.ucols,.ucols:has(>.ubox:nth-child(2)):not(:has(.slist)){
+# grid-template-columns:minmax(0,1fr)}}
 #/* The Node page's server cards, tighter: four figures in one row, the
 #   roles beside the address, and a word where the chart is still empty. */
 #.fleet{grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:12px}
@@ -45237,6 +45404,7 @@ exit 0
 #"|  🧪 تست امروز:": "|  🧪 Trials today:",
 #"«ترافیک این ماه» از شمارندهٔ کارت شبکهٔ خود سرور است، همان چیزی که سرویس‌دهنده حساب می‌کند؛ رویش بزنید تا سقف ماهانه، روز شروع دوره و کاری که با رسیدن به سقف بشود را تعیین کنید. هشدار در ۸۰ و ۹۵ و ۱۰۰ درصد می‌آید.": "“This month’s traffic” comes from the server’s own network card counter, the same thing the provider bills; click it to set the monthly cap, the day the period starts and what happens when the cap is reached. Alerts come at 80, 95 and 100 percent.",
 #"· آخرین نسخه در گیت‌هاب:": "· latest on GitHub:",
+#"· آپلود": "· upload",
 #"· از کیف پول": "· from wallet",
 #"· توکن پوشانده شده است.": "· the token is hidden.",
 #"· دسترسی:": "· access:",
@@ -45753,6 +45921,7 @@ exit 0
 #"به آدرسی داخلی اشاره می‌کند (مثل 127.0.0.1) — اسم خراب است": "points at an internal address (like 127.0.0.1) — the name is broken",
 #"به اینترنت آزاد می‌رسد": "to the open internet",
 #"به تفکیک سرویس — ۳۰ روز اخیر": "By service — last 30 days",
+#"به تفکیک وضعیت": "by status",
 #"به تلگرام نرسیدیم:": "Could not reach Telegram:",
 #"به روی همه باز است": "is open to everyone",
 #"به سقف": "You have reached the limit of",
@@ -45986,6 +46155,7 @@ exit 0
 #"حالت مستقیم فقط xdi، pck، sni، udp و quic را دارد": "Direct has xdi, pck, sni, udp and quic only",
 #"حجم": "Traffic",
 #"حجم (گیگ)": "Quota (GB)",
+#"حجم تمام شده": "Out of data",
 #"حجم تمام شده ⛔": "Quota used up ⛔",
 #"حجم را به گیگ بنویسید، یا تیک «نامحدود» را بزنید": "Write the quota in GB, or tick “Unlimited”",
 #"حجم سرویس شما تمام شد و سرویس قطع است. برای ادامه، پلن را تمدید کنید.": "Your service quota is used up and the service is cut off. To continue, renew your plan.",
@@ -46236,6 +46406,7 @@ exit 0
 #"دوباره وصل است.": "is connected again.",
 #"دور زده‌ها": "Bypassed",
 #"دوره از روز": "Period from day",
+#"دوره تمام شده": "Expired",
 #"دوره تمام شده ⛔": "Period ended ⛔",
 #"دورهٔ": "period",
 #"دورهٔ سرویس شما": "Your service period",
@@ -46409,6 +46580,7 @@ exit 0
 #"روز بعد پاک می‌شوند؛ متن می‌ماند.": "days later; the text stays.",
 #"روز دیگر": "days",
 #"روز دیگر منقضی می‌شود و هنوز تمدید نشده؛ لاگ «تمدید گواهی» را ببینید.": "days and has not been renewed; see the “certificate renewal” log.",
+#"روز قبل": "days before",
 #"روز قبل از پایان دوره": "days before the period ends",
 #"روز مانده": "Days left",
 #"روز و": "days,",
@@ -46418,6 +46590,7 @@ exit 0
 #"روز یک بار": "days",
 #"روز یک بار صفر می‌شود": "days",
 #"روز یک بار، برای ادمین‌های ربات بفرست": "days, send it to the bot’s admins",
+#"روز:": "days:",
 #"روزانه": "Daily",
 #"روزشان تمام شده (منقضی) یا حجمشان (سهمیه تمام شده)": "their days ran out (expired) or their allowance (used up)",
 #"روزهای حذف خودکار": "The days before deleting",
@@ -46850,6 +47023,7 @@ exit 0
 #"مشکلم حل شد، تیکت را ببند": "My problem is solved, close the ticket",
 #"مصرف": "Usage",
 #"مصرف امروز": "Today’s usage",
+#"مصرف این": "Used in these",
 #"مصرف این دوره": "Usage this period",
 #"مصرف این فروشنده صفر شود؟": "Reset this seller’s usage?",
 #"مصرف این کاربر صفر شود؟": "Reset this user’s usage to zero?",
@@ -47049,6 +47223,7 @@ exit 0
 #"همهٔ قالب‌ها": "All templates",
 #"همهٔ مشتری‌ها": "All customers",
 #"همهٔ پلن‌ها": "Every plan",
+#"همهٔ کاربرها": "All users",
 #"همگام‌سازی با پنل": "Sync with the panel",
 #"همگام‌سازی و پنل مشتری": "Sync and customer panel",
 #"همین آدرس": "This address",
@@ -47457,6 +47632,7 @@ exit 0
 #"۱ گیگ": "1 GB",
 #"۱. برنامهٔ": "1. Install the",
 #"۱. برنامهٔ WireGuard را از App Store یا Google Play نصب کنید.": "1. Install the WireGuard app from the App Store or Google Play.",
+#"۱۴ روز": "14 days",
 #"۲ دقیقه": "2 minutes",
 #"۲ گیگ": "2 GB",
 #"۲. در برنامه + را بزنید و QR کد را اسکن کنید، یا فایل کانفیگ را باز کنید.": "2. In the app tap + and scan the QR code, or open the config file.",
