@@ -28176,12 +28176,48 @@ exit 0
 #.srv{container-type:inline-size}
 #@container (max-width:400px){.srv-kpi{grid-template-columns:repeat(2,minmax(0,1fr))}}
 #@media (max-width:420px){.srv-kpi{grid-template-columns:repeat(2,minmax(0,1fr))}}
+#/* Phones and narrow windows: one column, a bar across the top with the
+#   name and a menu button, the menu opening under it in its groups. */
+#.navt,.navbtn{display:none}
 #@media (max-width:900px){
-# .app{padding:0}
-# .side{position:sticky;top:0;height:auto;border-inline-end:0;border-bottom:1px solid var(--line);
-#  padding:6px 8px}
-# .side nav .nav-h{display:none}
-# .app>.wrap{padding:16px 12px}
+# html .app{grid-template-columns:minmax(0,1fr);padding:0;gap:0}
+# html .side{position:sticky;top:0;z-index:60;height:auto;display:flex;flex-direction:row;
+#  flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0;padding:10px 14px;
+#  border-inline-end:0;border-bottom:1px solid var(--line);border-radius:0;
+#  background:color-mix(in srgb,var(--card) 96%,transparent)}
+# html .side .brand{display:flex;margin:0;padding:0;border:0}
+# html .side .brand .name{font-size:17px}
+# .navbtn{display:grid;place-items:center;width:40px;height:40px;margin:0;border-radius:10px;
+#  border:1px solid var(--line2);color:var(--fg);cursor:pointer;background:var(--row)}
+# html .navbtn .ic{width:20px;height:20px;margin:0}
+# .navt:checked+.navbtn{color:var(--accent);border-color:var(--accent)}
+# html .side nav{display:none;flex-basis:100%;flex-direction:column;flex-wrap:nowrap;
+#  max-height:calc(100vh - 80px);overflow-y:auto;overflow-x:hidden;margin:10px 0 0;padding:4px 0 6px;
+#  border-top:1px solid var(--line)}
+# html .navt:checked~nav{display:flex}
+# html .side nav .nav-h{display:block;padding:12px 10px 4px}
+# html .side nav a{padding:11px 12px;font-size:14px}
+# html .side nav a.on::before{display:none}
+# html .side nav a.out{margin-top:6px}
+# html .app>.wrap{padding:18px 14px 24px}
+# .topbar{gap:10px;margin-bottom:16px;padding-bottom:14px}
+# .topbar h1{font-size:20px}
+# .top-tools{margin-inline-start:auto}
+#}
+##live-servers td{white-space:nowrap}
+#@media (max-width:640px){
+# html .card{padding:16px;border-radius:12px}
+# html .dcard{padding:16px 18px;gap:12px}
+# .dv b{font-size:22px}
+# .ubox{padding:12px}
+# .srow{padding:9px 10px}
+# .qk-hero{padding:14px}
+# .qk-tun,.qk-two{grid-template-columns:minmax(0,1fr)}
+# .qlink{padding:12px 8px;gap:6px}
+# .qn{width:74px}
+# .ql-tag{font-size:10px;padding:2px 7px}
+# .fleet-head{margin-top:0}
+# .srv-act span{flex-wrap:wrap}
 #}
 #"""
 #
@@ -31115,11 +31151,11 @@ exit 0
 #<meta name="viewport" content="width=device-width,initial-scale=1">
 #<link rel="icon" href="data:,">
 #<title>%s</title>%s<style>%s</style></head><body class="has-side"><div class="app">
-#<aside class="side">%s<nav>%s<a class='out' href='/%s/logout'>%s<span>خروج</span></a></nav></aside>
+#<aside class="side">%s<input type='checkbox' id='navt' class='navt' aria-hidden='true'><label for='navt' class='navbtn' title='منو' aria-label='منو'>%s</label><nav>%s<a class='out' href='/%s/logout'>%s<span>خروج</span></a></nav></aside>
 #<main class="wrap"><div class="topbar"><div><h1>%s</h1>%s</div><div class="top-tools">%s</div></div>
 #%s%s%s</main></div></body></html>""" % (html.escape(title), THEME_HEAD,
 #                                        font_face("/" + cfg["ADMIN_PATH"]) + CSS,
-#                                        brand_html(), nav, cfg["ADMIN_PATH"],
+#                                        brand_html(), svg_icon("list"), nav, cfg["ADMIN_PATH"],
 #                                        svg_icon("logout"), html.escape(title),
 #                                        "<span class='sub'>%s</span>" % sub if sub else "",
 #                                        THEME_BUTTON, banner, body, footer_html()))
@@ -32305,7 +32341,8 @@ exit 0
 #                    "<td>%s</td><td>%s</td>"
 #                    "<td class='muted'>↓%s/s ↑%s/s</td>"
 #                    "<td class='muted'>%d روز</td></tr>"
-#                    % (html.escape(who or r["host"]), server_word(r["host"]), stale, r["cpu"],
+#                    % (html.escape(who or r["host"]), server_word(r["host"]), stale,
+#                       round(r["cpu"] or 0),
 #                       bar(r["mem_used"], r["mem_total"]), swap,
 #                       bar(r["disk_used"], r["disk_total"]),
 #                       human(r["rx_bps"]), human(r["tx_bps"]),
