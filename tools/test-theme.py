@@ -84,9 +84,8 @@ for name, pal in (("dark", dark), ("light", light)):
     for a, b in PAIRS:
         c = contrast(pal[a], pal[b])
         check("%s: %s on %s is readable (%.1f)" % (name, a, b, c), c >= 4.5)
-check("the admin's dark theme is the plain graphite one",
-      dark["bg"] == "#111113" and dark["card"] == "#18181b" and
-      dark["shadow"] == "none" and dark["sheen"] == "transparent")
+check("the admin's dark theme is the quiet green one, between neon and plain",
+      dark["bg"] == "#0c0f0e" and dark["card"] == "#131816" and dark["accent"] == "#3ee0a0")
 
 print("without a choice the browser decides, and a choice beats it")
 t = admin.THEME_CSS

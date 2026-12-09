@@ -4854,18 +4854,19 @@ def check_group_icon(blob):
 # somebody picks, the browser's own setting decides; the button in the corner
 # overrides it, and the choice is kept in that browser.
 DARK = """color-scheme:dark;
- --bg:#111113;--card:#18181b;--line:#26262b;--line2:#323238;--row:#1f1f23;
- --track:#232328;--fg:#e6e6e9;--head:#fafafa;--muted:#8b8b94;--dim:#b3b3bb;
- --faint:#5f5f68;--accent:#34c38f;--accent2:#8b8bf5;--btn:#2fb383;
- --btn-hover:#38c792;--on-btn:#06140e;--danger:#6e2c2c;--warn:#e5b454;
- --bad:#f0616d;--good-bg:#15251e;--err-bg:#2a1719;--warn-bg:#29230f;
+ --bg:#0c0f0e;--card:#131816;--line:#1f2823;--line2:#2b3630;--row:#18201c;
+ --track:#1c2420;--fg:#e8f0ec;--head:#fbfffd;--muted:#859389;--dim:#b2beb7;
+ --faint:#5c6963;--accent:#3ee0a0;--accent2:#8b8bf5;--btn:#22c387;
+ --btn-hover:#34d398;--on-btn:#04150e;--danger:#6e2c2c;--warn:#e9b949;
+ --bad:#f0616d;--good-bg:#0f2a1f;--err-bg:#2c1517;--warn-bg:#2a2210;
  --warn-line:#6e5a2c;--sun:inline;--moon:none;
- --btn-grad:#2fb383;--btn-grad-h:#38c792;
- --glow:rgba(0,0,0,.35);--glow-bg:transparent;
+ --btn-grad:linear-gradient(180deg,#36dca0,#1fb67f);
+ --btn-grad-h:linear-gradient(180deg,#4fe9b0,#25c58b);
+ --glow:rgba(62,224,160,.28);--glow-bg:rgba(30,190,130,.07);
  --violet-bg:rgba(139,139,245,.1);--grid:transparent;
- --sheen:transparent;
- --shadow:none;
- --pop:0 12px 32px -8px rgba(0,0,0,.6)"""
+ --sheen:rgba(255,255,255,.022);
+ --shadow:inset 0 1px 0 rgba(255,255,255,.03),0 10px 30px -18px rgba(0,0,0,.85);
+ --pop:0 16px 40px -10px rgba(0,0,0,.7)"""
 LIGHT = """color-scheme:light;
  --bg:#f5f5f7;--card:#ffffff;--line:#e4e4e8;--line2:#d4d4da;--row:#f0f0f3;
  --track:#e8e8ec;--fg:#18181b;--head:#09090b;--muted:#6b6b74;--dim:#4a4a52;
@@ -4873,11 +4874,12 @@ LIGHT = """color-scheme:light;
  --btn-hover:#0d6545;--on-btn:#ffffff;--danger:#cf222e;--warn:#a35d07;
  --bad:#d42a2a;--good-bg:#e3f4ec;--err-bg:#fde8e8;--warn-bg:#fdf3dc;
  --warn-line:#d4a72c;--sun:none;--moon:inline;
- --btn-grad:#11744f;--btn-grad-h:#0d6545;
- --glow:rgba(0,0,0,.12);--glow-bg:transparent;
+ --btn-grad:linear-gradient(180deg,#14875e,#0e7350);
+ --btn-grad-h:linear-gradient(180deg,#169468,#0d6545);
+ --glow:rgba(14,115,80,.22);--glow-bg:rgba(16,185,129,.06);
  --violet-bg:rgba(91,91,214,.07);--grid:transparent;
- --sheen:transparent;
- --shadow:none;
+ --sheen:rgba(255,255,255,0);
+ --shadow:0 1px 2px rgba(10,40,30,.05),0 8px 24px -16px rgba(10,40,30,.18);
  --pop:0 12px 32px -10px rgba(0,0,0,.18)"""
 THEME_CSS = (":root{%s}\n"
              "@media (prefers-color-scheme: light){:root:not([data-theme=dark]){%s}}\n"
@@ -6097,15 +6099,27 @@ html[dir=ltr] table.users details>form,html[dir=ltr] table.users details>.menu{t
    border, no glow, blur, sheen or floating, a side menu the full height of
    the window in groups, and a page title with a line under it. */
 html *{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;text-shadow:none!important}
-body{background:var(--bg)!important;font-size:13.5px}
-.card,.srv,.qp,.qk-hero,.fleet-sec,.stat,.tile{box-shadow:none!important;animation:none!important}
-.card{border-radius:12px;border:1px solid var(--line);background:var(--card);padding:20px}
+/* Between the two looks: a faint green glow in the corner, cards with a
+   soft shadow and a sheen along their top, a glow under the main buttons
+   - and nothing that pulses, blurs or floats. */
+body{background:radial-gradient(900px 460px at 100% -160px,var(--glow-bg),transparent 70%),
+ radial-gradient(700px 380px at 0% 110%,var(--glow-bg),transparent 70%),var(--bg)!important;
+ background-attachment:fixed!important;font-size:13.5px}
+.stat,.tile{box-shadow:none!important;animation:none!important}
+.card,.srv,.qp,.qk-hero,.dcard,.dgroup{box-shadow:var(--shadow)!important;
+ animation:fx-rise .35s cubic-bezier(.2,.8,.2,1) both!important}
+.fleet-sec{animation:none!important}
+.card{border-radius:14px;border:1px solid var(--line);padding:20px;
+ background:linear-gradient(180deg,var(--sheen),transparent 140px),var(--card)}
 .card h2{font-size:15px;font-weight:700;letter-spacing:0}
 .stat,.tile{border-radius:10px;background:var(--bg);border:1px solid var(--line)}
 .stat:hover,.tile:hover,a.tk:hover{transform:none;box-shadow:none}
 .stat .n{font-size:24px;font-weight:700;letter-spacing:-.2px}
-button,a.btn,a.dl{border-radius:8px;font-weight:600;box-shadow:none!important}
-button:hover,a.btn:hover,a.dl:hover{transform:none}
+button,a.btn,a.dl{border-radius:10px;font-weight:600;box-shadow:none}
+button:not(.ghost):not(.danger):not(.del):not(.ib):not(.theme):not(.csel-btn):not(.st):not(.copy-sub),
+a.btn:not(.ghost),a.dl{box-shadow:0 6px 18px -10px var(--glow)}
+button:not(.ghost):not(.danger):not(.del):not(.ib):not(.theme):not(.csel-btn):not(.st):not(.copy-sub):hover,
+a.btn:not(.ghost):hover,a.dl:hover{box-shadow:0 8px 24px -8px var(--glow);transform:translateY(-1px)}
 button:active,a.btn:active,a.dl:active{transform:scale(.98)}
 input,select,textarea,html button.csel-btn{border-radius:8px}
 input:focus,select:focus,textarea:focus{box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 16%,transparent)}
@@ -6117,7 +6131,9 @@ input:focus,select:focus,textarea:focus{box-shadow:0 0 0 3px color-mix(in srgb,v
 .pill.ok{box-shadow:none}
 .app{grid-template-columns:232px minmax(0,1fr);gap:0;max-width:none;padding:0}
 .side{position:sticky;top:0;height:100vh;padding:18px 12px 12px;border:0;
- border-inline-end:1px solid var(--line);border-radius:0;background:var(--card);animation:none}
+ border-inline-end:1px solid var(--line);border-radius:0;animation:none;
+ background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 5%,transparent),transparent 220px),
+ var(--card)}
 .side .brand{justify-content:flex-start;margin:0 0 10px;padding:0 8px 16px}
 .side .brand .name{font-size:18px;letter-spacing:.3px}
 .side .brand .mark{font-size:20px}
@@ -6127,9 +6143,11 @@ input:focus,select:focus,textarea:focus{box-shadow:0 0 0 3px color-mix(in srgb,v
 .side nav a{padding:7px 12px;border-radius:8px;font-size:13px;color:var(--dim)}
 .side nav a .ic{width:17px;height:17px;opacity:.8}
 .side nav a:hover .ic{transform:none}
-.side nav a.on{background:var(--row);color:var(--head);font-weight:600;box-shadow:none}
+.side nav a.on{background:color-mix(in srgb,var(--accent) 10%,transparent);color:var(--accent);
+ font-weight:700;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 16%,transparent)}
 .side nav a.on .ic{filter:none;color:var(--accent)}
-.side nav a.on::before{display:none}
+.side nav a.on::before{display:block;inset-inline-start:-12px;top:8px;bottom:8px;width:3px;
+ box-shadow:none}
 .app>.wrap{padding:22px 30px 30px}
 .topbar{margin:0 0 22px;padding:0 0 18px;border-bottom:1px solid var(--line);align-items:flex-start}
 .topbar h1{font-size:21px;font-weight:700;letter-spacing:-.2px}
@@ -6137,8 +6155,14 @@ input:focus,select:focus,textarea:focus{box-shadow:0 0 0 3px color-mix(in srgb,v
 .top-tools button.theme{width:34px;height:34px;border-radius:8px;border:1px solid var(--line);
  background:var(--card)}
 .top-tools button.theme:hover{transform:none;border-color:var(--line2)}
-.srv,.qp{border-radius:12px;background:var(--card)}
-.srv::before{display:none}
+.srv,.qp{border-radius:14px;background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
+.srv::before{display:block;box-shadow:none}
+html .dcard,html .dgroup{border-radius:14px;
+ background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
+html .dusers .dcard{background:var(--bg);box-shadow:none!important}
+html .di{background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 20%,transparent),
+ color-mix(in srgb,var(--accent) 8%,transparent))}
+.topbar h1{background:none}
 .srv-kpi .k,.joinbox,html code.jb-code{border-radius:8px}
 .qk-hero{border-radius:12px;background:var(--card);border-color:var(--line)}
 .qk-steps b,.qs-done .qs-m,.qp-bar>i{background:var(--accent)}
