@@ -63,6 +63,16 @@ m = bot.premium_markup({"inline_keyboard": [[{"text": "✅ تأیید", "callbac
 check("  and an inline one keeps its data",
       m["inline_keyboard"][0][0] == {"text": "تأیید", "callback_data": "ok:1",
                                      "icon_custom_emoji_id": "5987885383646451415"})
+m = bot.premium_markup({"inline_keyboard": [[{"text": "❌ لغو", "callback_data": "cancel",
+                                               "style": "danger"},
+                                              {"text": "📝 کپی", "copy_text": {"text": "1"}}]]})
+check("  its colour and what it copies kept",
+      m["inline_keyboard"][0][0]["style"] == "danger"
+      and m["inline_keyboard"][0][1]["copy_text"] == {"text": "1"})
+check("the card number read out of the payment text, Persian digits and groups too",
+      bot.card_number("کارت ۶۲۱۹-۸۶۱۸-۴۷۴۲-۰۶۳۴ به نام") == "6219861847420634"
+      and bot.card_number("6219 8618 4742 0634") == "6219861847420634"
+      and bot.card_number("شبا IR12 0000") == "")
 check("  a button that is only an emoji keeps it as its words",
       bot.premium_split("✅") == ("✅", None))
 

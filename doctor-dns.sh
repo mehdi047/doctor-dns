@@ -38222,6 +38222,14 @@ exit 0
 #_PREMIUM_LEAD = re.compile(r"^(%s)\s*" % _PREMIUM_RE.pattern)
 #
 #
+#def card_number(text):
+#    """The first card number in the payment text - 16 digits, Persian or not,
+#    in groups or not - as plain digits, or ""."""
+#    text = (text or "").translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+#    m = re.search(r"(?<!\d)\d(?:[ \-]?\d){15}(?!\d)", text)
+#    return re.sub(r"\D", "", m.group(0)) if m else ""
+#
+#
 #def premium_html(text):
 #    """The text as Telegram HTML, each known emoji its premium one."""
 #    return _PREMIUM_RE.sub(
@@ -39300,7 +39308,9 @@ exit 0
 #            line += " و %d بازی دیگر" % rest
 #        return "\n\n🎮 شامل: " + line
 #
-#    def chose_plan(self, chat, sender, plan_id, code=""):
+#    def plan_offer(self, chat, sender, plan_id, code=""):
+#        """The plan as sold to this customer - with the code's price if one
+#        was given - and the panel's sale; None after saying why not."""
 #        sale = self.panel.call("GET", "/plans")
 #        plans = {p["id"]: p for p in sale["plans"]}
 #        if code:
@@ -39310,41 +39320,90 @@ exit 0
 #                                        {"code": code})
 #                plans = {p["id"]: p for p in found["plans"]}
 #            except ApiError as e:
-#                return self.say(chat, "⚠️ %s" % e, MENU)
-#        # What the admin panel says, first: changing the card there changes it
-#        # here at once. PAY_TEXT is only for a panel that has none set.
-#        pay = (sale.get("pay_text") or "").strip() or self.cfg["pay"]
+#                self.say(chat, "⚠️ %s" % e, MENU)
+#                return None, sale
 #        plan = plans.get(plan_id)
 #        if not plan:
-#            return self.say(chat, "این پلن دیگر فروخته نمی‌شود.", MENU)
+#            self.say(chat, "این پلن دیگر فروخته نمی‌شود.", MENU)
+#        return plan, sale
+#
+#    def chose_plan(self, chat, sender, plan_id, code=""):
+#        """The invoice: what is bought, for how much, and how to pay - the
+#        wallet when it is enough, card to card, a discount code, or not."""
+#        plan, sale = self.plan_offer(chat, sender, plan_id, code)
+#        if not plan:
+#            return None
 #        u = self.account(sender)
-#        warn = ""
-#        if u["status"] == "active" and u.get("expires_at"):
-#            warn = ("\n\n⏳ پلن فعلی شما%s هنوز تمام نشده؛ این پلن رزرو می‌شود و بعد از تمام "
-#                    "شدن آن خودکار فعال می‌شود." % (" «%s»" % u["plan"]["name"]
-#                                                    if u["plan"] else ""))
-#        self.state[chat] = ("receipt", (plan_id, code) if code else plan_id)
-#        price = ("%s تومان (به‌جای %s، با کد %s)" % (format(plan["price"], ","),
-#                                                  format(plan["list_price"], ","), code)
-#                 if code and plan.get("list_price") else "%s تومان" % format(plan["price"], ","))
-#        self.say(chat, "پلن «%s» — %s%s%s\n\n%s\n\nبعد از واریز، عکس رسید را همین‌جا "
-#                 "بفرستید." % (plan["name"], price,
-#                               self.plan_games(plan), warn,
-#                               pay or "برای روش پرداخت با پشتیبانی تماس بگیرید."),
-#                 CANCEL)
+#        self.state.pop(chat, None)
+#        renew = u["status"] == "active" and u.get("expires_at")
+#        price = ("%s تومان (به‌جای %s، با کد %s)" % (money(plan["price"]),
+#                                                  money(plan["list_price"]), code)
+#                 if code and plan.get("list_price") else "%s تومان" % money(plan["price"]))
 #        wallet = u.get("wallet") or 0
+#        lines = ["🧾 پیش‌فاکتور — %s" % ("تمدید سرویس" if renew else "خرید سرویس"), "",
+#                 "👤 نام کاربری: %s" % (u.get("username") or u.get("first_name") or "—"),
+#                 "📦 پلن: %s" % plan["name"],
+#                 "🔋 حجم: %s" % (size_fa(plan["quota_bytes"]) if plan.get("quota_bytes")
+#                                else "نامحدود"),
+#                 "📅 مدت: %d روز" % plan["days"]]
+#        if (plan.get("devices") or 1) > 1:
+#            lines.append("📱 دستگاه: %d" % plan["devices"])
+#        lines.append("")
+#        lines.append("💲 مبلغ قابل پرداخت: %s" % price)
+#        lines.append("💵 موجودی کیف پول شما: %s تومان" % money(wallet))
+#        text = "\n".join(lines) + self.plan_games(plan)
+#        if 0 < wallet < plan["price"]:
+#            text += ("\n\n💰 برای پرداخت از کیف پول %s تومان کم دارید."
+#                     % money(plan["price"] - wallet))
+#        if renew:
+#            text += ("\n\n⏳ پلن فعلی شما%s هنوز تمام نشده؛ این پلن رزرو می‌شود و بعد از تمام "
+#                     "شدن آن خودکار فعال می‌شود." % (" «%s»" % u["plan"]["name"]
+#                                                     if u.get("plan") else ""))
+#        tail = ("%d:%s" % (plan_id, code))[:58] if code else "%d" % plan_id
 #        rows = []
 #        if wallet >= plan["price"] > 0:
-#            rows.append([{"text": "💰 پرداخت از کیف پول (موجودی %s تومان)" % money(wallet),
-#                          "callback_data": ("wbuy:%d:%s" % (plan_id, code))[:64]
-#                          if code else "wbuy:%d" % plan_id}])
-#        elif wallet > 0:
-#            self.say(chat, "💰 موجودی کیف پولتان %s تومان است؛ برای این پلن %s تومان کم "
-#                     "دارید." % (money(wallet), money(plan["price"] - wallet)))
+#            rows.append([{"text": "💰 پرداخت از کیف پول", "callback_data": "wbuy:" + tail,
+#                          "style": "success"}])
+#        rows.append([{"text": "💳 کارت به کارت", "callback_data": "card:" + tail,
+#                      "style": "primary" if rows else "success"}])
 #        if not code:
-#            rows.append([{"text": "🏷 کد تخفیف دارم", "callback_data": "code:%d" % plan_id}])
-#        if rows:
-#            self.say(chat, "یا:", {"inline_keyboard": rows})
+#            rows.append([{"text": "🏷 اعمال کد تخفیف", "callback_data": "code:%d" % plan_id,
+#                          "style": "primary"}])
+#        rows.append([{"text": "❌ انصراف", "callback_data": "cancel", "style": "danger"}])
+#        self.say(chat, text, {"inline_keyboard": rows})
+#
+#    def pay_by_card(self, chat, sender, plan_id, code=""):
+#        """Card to card: where to send the money, with buttons that copy the
+#        card number and the sum, and then the receipt is waited for."""
+#        plan, sale = self.plan_offer(chat, sender, plan_id, code)
+#        if not plan:
+#            return None
+#        self.state[chat] = ("receipt", (plan_id, code) if code else plan_id)
+#        return self.card_message(chat, plan["price"], self.pay_text(sale),
+#                                 "پلن «%s»" % plan["name"])
+#
+#    def pay_text(self, sale):
+#        # What the admin panel says, first: changing the card there changes it
+#        # here at once. PAY_TEXT is only for a panel that has none set.
+#        return (sale.get("pay_text") or "").strip() or self.cfg["pay"]
+#
+#    def card_message(self, chat, toman, pay, what):
+#        """Where to pay this much, the receipt asked for, and buttons that
+#        copy the card number and the sum in toman and in rial."""
+#        text = ("💳 لطفاً دقیقاً %s تومان (%s ریال) برای %s به کارت زیر واریز کنید:\n\n%s\n\n"
+#                "📸 بعد از واریز، عکس رسید را همین‌جا بفرستید.\n"
+#                "⚠️ مسئولیت واریز اشتباه با شماست."
+#                % (money(toman), money(toman * 10), what,
+#                   pay or "برای روش پرداخت با پشتیبانی تماس بگیرید."))
+#        rows = []
+#        card = card_number(pay)
+#        if card:
+#            rows.append([{"text": "📝 کپی شماره کارت", "copy_text": {"text": card},
+#                          "style": "primary"}])
+#        rows.append([{"text": "📝 کپی مبلغ (ریال)", "copy_text": {"text": str(toman * 10)}},
+#                     {"text": "📝 کپی مبلغ (تومان)", "copy_text": {"text": str(toman)}}])
+#        rows.append([{"text": "❌ لغو", "callback_data": "cancel", "style": "danger"}])
+#        return self.say(chat, text, {"inline_keyboard": rows})
 #
 #    def show_wallet(self, chat, sender):
 #        cal = self.account(sender).get("calendar")
@@ -39398,11 +39457,8 @@ exit 0
 #        if amount is None or not least <= amount <= most:
 #            return self.say(chat, "⚠️ مبلغ را به تومان و با عدد بنویسید، بین %s و %s."
 #                            % (money(least), money(most)), CANCEL)
-#        pay = (sale.get("pay_text") or "").strip() or self.cfg["pay"]
 #        self.state[chat] = ("topup_receipt", amount)
-#        self.say(chat, "شارژ کیف پول — %s تومان\n\n%s\n\nبعد از واریز، عکس رسید را همین‌جا "
-#                 "بفرستید." % (money(amount), pay or "برای روش پرداخت با پشتیبانی تماس "
-#                                                     "بگیرید."), CANCEL)
+#        self.card_message(chat, amount, self.pay_text(sale), "شارژ کیف پول")
 #
 #    def got_receipt(self, chat, sender, msg, plan_id, topup=None, device=False):
 #        file_id = None
@@ -39535,6 +39591,12 @@ exit 0
 #            return self.ask_to_join(chat)
 #        if kind == "buy":
 #            return self.chose_plan(chat, sender, int(arg))
+#        if kind == "card":
+#            pid, _, code = arg.partition(":")
+#            return self.pay_by_card(chat, sender, int(pid), code)
+#        if kind == "cancel":
+#            self.state.pop(chat, None)
+#            return self.say(chat, "لغو شد.", MENU)
 #        if kind == "plans":
 #            return self.show_plans(chat, sender)
 #        if kind == "topup":
@@ -39549,12 +39611,9 @@ exit 0
 #            return self.say(chat, res["message"], MENU)
 #        if kind == "drc":
 #            sale = self.panel.call("GET", "/plans")
-#            pay = (sale.get("pay_text") or "").strip() or self.cfg["pay"]
 #            self.state[chat] = ("device_receipt", None)
-#            return self.say(chat, "📱 دستگاه اضافه — %s تومان\n\n%s\n\nبعد از واریز، عکس رسید "
-#                            "را همین‌جا بفرستید." % (money(sale.get("device_price")),
-#                                                   pay or "برای روش پرداخت با پشتیبانی تماس "
-#                                                          "بگیرید."), CANCEL)
+#            return self.card_message(chat, int(sale.get("device_price") or 0),
+#                                     self.pay_text(sale), "📱 دستگاه اضافه")
 #        if kind == "code":
 #            self.state[chat] = ("code", int(arg))
 #            return self.say(chat, "کد تخفیف را بنویسید:", CANCEL)
@@ -45481,7 +45540,6 @@ exit 0
 #"بعد از جدا کردن، می‌توانید تلگرام تازه را وصل کنید.": "After unlinking, you can link a new Telegram.",
 #"بعد از دانلود: تنظیمات ← پروفایل دانلودشده ← نصب.": "After downloading: Settings ← Profile Downloaded ← Install.",
 #"بعد از نصب هر دو سرور آزمایش می‌شود": "tested once both servers are installed",
-#"بعد از واریز، عکس رسید را همین‌جا بفرستید.": "After paying, send a photo of the receipt here.",
 #"بعد از ۲۰ دقیقه از آپدیتش خبری نداده؛ بقیهٔ سرورها آپدیت نشدند. لاگ آن سرور را ببینید.": "has not reported on its upgrade after 20 minutes; the other servers were not upgraded. See that server’s log.",
 #"بعد از ۲۰ دقیقه جوابی نداد": "gave no answer after 20 minutes",
 #"بعد تونل‌های «مستقیم» رله‌ها به این سرور را از ستون «تونل» دوباره ذخیره کنید.": "Then save the relays’ “direct” tunnels to this server again from the “Tunnel” column.",
@@ -45499,6 +45557,7 @@ exit 0
 #"به سقف": "You have reached the limit of",
 #"به سقف ماهانه‌اش رسید": "reached its monthly cap",
 #"به نسخهٔ": "to version",
+#"به کارت زیر واریز کنید:": "to the card below:",
 #"به کیف پول شما اضافه می‌شود.": "is added to your wallet.",
 #"به گروه دیگری رفت": "moved to another group",
 #"به‌روز": "updated",
@@ -45603,6 +45662,7 @@ exit 0
 #"تمام می‌شود.": ".",
 #"تمام می‌شود. برای قطع نشدن، زودتر تمدید کنید.": "ends. To avoid being cut off, renew early.",
 #"تمدید": "Renewal",
+#"تمدید سرویس": "renewal",
 #"تمدید شد.": "renewed.",
 #"تمدید گواهی HTTPS": "HTTPS certificate renewal",
 #"تمدید گواهی HTTPS — سرور خارج": "HTTPS certificate renewal — exit server",
@@ -45622,10 +45682,10 @@ exit 0
 #"توقف": "Stop",
 #"تومان": "Toman",
 #"تومان  |  ۷ روز:": "toman  |  7 days:",
+#"تومان (": "toman (",
 #"تومان (به‌جای": "Toman (instead of",
 #"تومان از کیف پول برداشته شد؛ موجودی:": "Toman taken from the wallet; balance:",
 #"تومان است —": "Toman —",
-#"تومان است؛ برای این پلن": "Toman; for this plan",
 #"تومان باشد": "Toman",
 #"تومان به کیف پول اضافه شد": "Toman added to the wallet",
 #"تومان به کیف پولتان اضافه شد.": "Toman has been added to your wallet.",
@@ -45797,6 +45857,7 @@ exit 0
 #"خروج کار می‌کند": "Going out works",
 #"خروجی": "exit",
 #"خرید با رسید": "Buy with a receipt",
+#"خرید سرویس": "new service",
 #"خرید پلن": "Buy a plan",
 #"خرید یا تمدید": "Buy or renew",
 #"خط resolver در nginx.conf پیدا نشد": "The resolver line was not found in nginx.conf",
@@ -46190,6 +46251,7 @@ exit 0
 #"رک روم": "Rec Room",
 #"رکورد A دامنه به این سرور (": "The domain’s A record does not point at this server (",
 #"رکورد DNS دامنهٔ پنل ادمین": "DNS record of the admin panel’s domain",
+#"ریال) برای": "rial) for",
 #"ریست خودکار مصرف این کاربر خاموش شد": "Automatic usage reset turned off for this customer",
 #"ریست خودکار مصرف هر": "Reset usage automatically every",
 #"ریست خودکار مصرف هر چند روز": "Reset usage automatically every … days",
@@ -46309,7 +46371,6 @@ exit 0
 #"شارژ کیف پول بسته شد": "Wallet top-ups closed",
 #"شارژ کیف پول فعلاً بسته است": "Wallet top-ups are closed for now",
 #"شارژ کیف پول فعلاً بسته است.": "Wallet top-ups are closed for now.",
-#"شارژ کیف پول —": "Wallet top-up —",
 #"شبکه": "Network",
 #"شبیه یک سایت HTTPS معمولی": "Looks like an ordinary HTTPS site",
 #"شدوگان": "Shadowgun",
@@ -47152,7 +47213,6 @@ exit 0
 #"یا آی‌پی را همین‌جا بفرستید.": "Or send the IP here.",
 #"یا تازه‌تر را دارند": "or newer",
 #"یا لینک اتصال — گزینهٔ ۵ نصب‌کننده": "Or the join link - installer option 5",
-#"یا:": "Or:",
 #"یادداشت": "Note",
 #"یادداشت (اختیاری)": "Note (optional)",
 #"یادداشت نسخه": "release notes",
@@ -47250,6 +47310,7 @@ exit 0
 #"⚠️ فروشنده": "⚠️ Seller",
 #"⚠️ فقط عکس (JPG، PNG، WEBP) یا PDF تا ۴ مگابایت.": "⚠️ Only a picture (JPG, PNG, WEBP) or PDF up to 4 MB.",
 #"⚠️ مبلغ را به تومان و با عدد بنویسید، بین": "⚠️ Write the amount in Toman, as a number, between",
+#"⚠️ مسئولیت واریز اشتباه با شماست.": "⚠️ A payment to the wrong card is your responsibility.",
 #"⚠️ هر قالبی که مشتری دارد، روی هر رله و تک‌سرور یک DNS جدا اجرا می‌کند که حدود": "⚠️ Every template that has customers runs its own DNS on each relay and single server, taking about",
 #"⚠️ هنوز آی‌پی ثبت نکرده‌اید؛ اول «ثبت آی‌پی» را بزنید.": "⚠️ You have not registered an IP yet; tap “Register IP” first.",
 #"⚠️ پردازندهٔ": "⚠️ Processor of",
@@ -47285,7 +47346,9 @@ exit 0
 #"✓ همه (": "✓ All (",
 #"✔️ بستن": "✔️ Close",
 #"✗ هیچ‌کدام (": "✗ None (",
+#"❌ انصراف": "❌ Cancel",
 #"❌ رد": "❌ Reject",
+#"❌ لغو": "❌ Cancel",
 #"❓ راهنما": "❓ Help",
 #"➕ تیکت تازه": "➕ New ticket",
 #"➕ شارژ کیف پول": "➕ Top up wallet",
@@ -47311,35 +47374,44 @@ exit 0
 #"🎫 پشتیبانی": "🎫 Support",
 #"🎫 پشتیبانی: تیکت و گفتگو با پشتیبانی": "🎫 Support: tickets and chat with support",
 #"🎮 شامل:": "🎮 Includes:",
+#"🏷 اعمال کد تخفیف": "🏷 Apply a discount code",
 #"🏷 با کد تخفیف": "🏷 With discount code",
 #"🏷 قیمت پلن:": "🏷 Plan price:",
-#"🏷 کد تخفیف دارم": "🏷 I have a discount code",
 #"🏷 کدهای تخفیف (": "🏷 Discount codes (",
 #"👁 پنل را همان‌طور می‌بینید که": "👁 You are seeing the panel as",
 #"👇 یکی از گزینه‌ها را انتخاب کنید": "👇 Pick one",
 #"👛 کیف پول الان:": "👛 Wallet now:",
 #"👤 مشتری:": "👤 Customer:",
+#"👤 نام کاربری:": "👤 Username:",
 #"👥 کاربرها:": "👥 Users:",
 #"💬 تیکت باز:": "💬 Open tickets:",
+#"💰 برای پرداخت از کیف پول": "💰 To pay from the wallet you are short",
 #"💰 خرید از کیف پول (موجودی": "💰 Buy from wallet (balance",
 #"💰 خرید از کیف پول:": "💰 Bought from the wallet:",
 #"💰 درآمد امروز:": "💰 Income today:",
 #"💰 دستگاه اضافه از کیف پول:": "💰 Extra device from the wallet:",
 #"💰 شارژ کیف پول · مبلغی که مشتری نوشته:": "💰 Wallet top-up · amount the customer wrote:",
-#"💰 موجودی کیف پولتان": "💰 Your wallet balance is",
 #"💰 پرداخت از کیف پول": "💰 Pay from wallet",
 #"💰 پرداخت از کیف پول (موجودی": "💰 Pay from wallet (balance",
 #"💰 کیف پول": "💰 Wallet",
 #"💰 کیف پول: موجودی و شارژ": "💰 Wallet: balance and top-up",
+#"💲 مبلغ قابل پرداخت:": "💲 To pay:",
+#"💳 لطفاً دقیقاً": "💳 Please send exactly",
 #"💳 مبلغ واریزی:": "💳 Amount paid:",
+#"💳 کارت به کارت": "💳 Card to card",
+#"💵 موجودی کیف پول شما:": "💵 Your wallet:",
 #"💻 آیفون، ویندوز، کروم و فایرفاکس — آدرس شخصی شما (DoH):": "💻 iPhone, Windows, Chrome and Firefox — your personal address (DoH):",
 #"💾 حجم:": "💾 Allowance:",
+#"📅 مدت:": "📅 Length:",
 #"📊 آمار کامل": "📊 Full stats",
 #"📊 حساب من": "📊 My account",
 #"📊 حساب من: وضعیت، حجم مانده و روزهای باقی‌مانده": "📊 My account: status, what is left and the days left",
 #"📊 نمودار مصرف و سرعت": "📊 Usage and speed charts",
 #"📌 پلن فعلی:": "📌 Current plan:",
 #"📌 پلن فعلی: ندارد": "📌 Current plan: none",
+#"📝 کپی شماره کارت": "📝 Copy card number",
+#"📝 کپی مبلغ (تومان)": "📝 Copy sum (toman)",
+#"📝 کپی مبلغ (ریال)": "📝 Copy sum (rial)",
 #"📝 یادداشت مشتری:": "📝 Customer's note:",
 #"📡 DNSها": "📡 DNS",
 #"📡 DNSها: آدرس DNS معمولی، DoH و DoT": "📡 DNS: the plain DNS address, DoH and DoT",
@@ -47360,11 +47432,13 @@ exit 0
 #"📱 دستگاه‌های الان:": "📱 Devices now:",
 #"📲 همهٔ کانفیگ‌ها و QR کدها": "📲 All configs and QR codes",
 #"📲 پروفایل آیفون": "📲 iPhone profile",
+#"📸 بعد از واریز، عکس رسید را همین‌جا بفرستید.": "📸 Once paid, send a photo of the receipt here.",
 #"🔄 آدرس DoH تازه": "🔄 New DoH address",
 #"🔄 آدرس تازه ساخته شد. آدرس قبلی تا یک دقیقه دیگر کار نمی‌کند؛ این را روی دستگاه‌هایتان بگذارید:": "🔄 A new address has been made. The old one stops working within a minute; put this one on your devices:",
 #"🔄 به‌روزرسانی": "🔄 Refresh",
 #"🔄 رمز تازه": "🔄 New password",
 #"🔄 رمز تازهٔ پنل:": "🔄 New panel password:",
+#"🔋 حجم:": "🔋 Data:",
 #"🔎 گزارش DNS برای پشتیبانی": "🔎 DNS report for support",
 #"🔑 پنل وب": "🔑 Web panel",
 #"🔑 پنل وب: نام کاربری، ورود با یک کلیک و رمز تازه": "🔑 Web panel: username, one-click sign-in and new password",
@@ -47399,7 +47473,8 @@ exit 0
 #"🧾 رسید #": "🧾 Receipt #",
 #"🧾 رسید در انتظار:": "🧾 Receipts waiting:",
 #"🧾 رسیدها (": "🧾 Receipts (",
-#"🧾 پرداخت با رسید": "🧾 Pay with a receipt"
+#"🧾 پرداخت با رسید": "🧾 Pay with a receipt",
+#"🧾 پیش‌فاکتور —": "🧾 Invoice -"
 #}
 #__END_I18N_EN__
 

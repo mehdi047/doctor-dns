@@ -165,6 +165,14 @@ _PREMIUM_RE = re.compile("|".join(
 _PREMIUM_LEAD = re.compile(r"^(%s)\s*" % _PREMIUM_RE.pattern)
 
 
+def card_number(text):
+    """The first card number in the payment text - 16 digits, Persian or not,
+    in groups or not - as plain digits, or ""."""
+    text = (text or "").translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+    m = re.search(r"(?<!\d)\d(?:[ \-]?\d){15}(?!\d)", text)
+    return re.sub(r"\D", "", m.group(0)) if m else ""
+
+
 def premium_html(text):
     """The text as Telegram HTML, each known emoji its premium one."""
     return _PREMIUM_RE.sub(
@@ -1243,7 +1251,9 @@ class Bot:
             line += " و %d بازی دیگر" % rest
         return "\n\n🎮 شامل: " + line
 
-    def chose_plan(self, chat, sender, plan_id, code=""):
+    def plan_offer(self, chat, sender, plan_id, code=""):
+        """The plan as sold to this customer - with the code's price if one
+        was given - and the panel's sale; None after saying why not."""
         sale = self.panel.call("GET", "/plans")
         plans = {p["id"]: p for p in sale["plans"]}
         if code:
@@ -1253,41 +1263,90 @@ class Bot:
                                         {"code": code})
                 plans = {p["id"]: p for p in found["plans"]}
             except ApiError as e:
-                return self.say(chat, "⚠️ %s" % e, MENU)
-        # What the admin panel says, first: changing the card there changes it
-        # here at once. PAY_TEXT is only for a panel that has none set.
-        pay = (sale.get("pay_text") or "").strip() or self.cfg["pay"]
+                self.say(chat, "⚠️ %s" % e, MENU)
+                return None, sale
         plan = plans.get(plan_id)
         if not plan:
-            return self.say(chat, "این پلن دیگر فروخته نمی‌شود.", MENU)
+            self.say(chat, "این پلن دیگر فروخته نمی‌شود.", MENU)
+        return plan, sale
+
+    def chose_plan(self, chat, sender, plan_id, code=""):
+        """The invoice: what is bought, for how much, and how to pay - the
+        wallet when it is enough, card to card, a discount code, or not."""
+        plan, sale = self.plan_offer(chat, sender, plan_id, code)
+        if not plan:
+            return None
         u = self.account(sender)
-        warn = ""
-        if u["status"] == "active" and u.get("expires_at"):
-            warn = ("\n\n⏳ پلن فعلی شما%s هنوز تمام نشده؛ این پلن رزرو می‌شود و بعد از تمام "
-                    "شدن آن خودکار فعال می‌شود." % (" «%s»" % u["plan"]["name"]
-                                                    if u["plan"] else ""))
-        self.state[chat] = ("receipt", (plan_id, code) if code else plan_id)
-        price = ("%s تومان (به‌جای %s، با کد %s)" % (format(plan["price"], ","),
-                                                  format(plan["list_price"], ","), code)
-                 if code and plan.get("list_price") else "%s تومان" % format(plan["price"], ","))
-        self.say(chat, "پلن «%s» — %s%s%s\n\n%s\n\nبعد از واریز، عکس رسید را همین‌جا "
-                 "بفرستید." % (plan["name"], price,
-                               self.plan_games(plan), warn,
-                               pay or "برای روش پرداخت با پشتیبانی تماس بگیرید."),
-                 CANCEL)
+        self.state.pop(chat, None)
+        renew = u["status"] == "active" and u.get("expires_at")
+        price = ("%s تومان (به‌جای %s، با کد %s)" % (money(plan["price"]),
+                                                  money(plan["list_price"]), code)
+                 if code and plan.get("list_price") else "%s تومان" % money(plan["price"]))
         wallet = u.get("wallet") or 0
+        lines = ["🧾 پیش‌فاکتور — %s" % ("تمدید سرویس" if renew else "خرید سرویس"), "",
+                 "👤 نام کاربری: %s" % (u.get("username") or u.get("first_name") or "—"),
+                 "📦 پلن: %s" % plan["name"],
+                 "🔋 حجم: %s" % (size_fa(plan["quota_bytes"]) if plan.get("quota_bytes")
+                                else "نامحدود"),
+                 "📅 مدت: %d روز" % plan["days"]]
+        if (plan.get("devices") or 1) > 1:
+            lines.append("📱 دستگاه: %d" % plan["devices"])
+        lines.append("")
+        lines.append("💲 مبلغ قابل پرداخت: %s" % price)
+        lines.append("💵 موجودی کیف پول شما: %s تومان" % money(wallet))
+        text = "\n".join(lines) + self.plan_games(plan)
+        if 0 < wallet < plan["price"]:
+            text += ("\n\n💰 برای پرداخت از کیف پول %s تومان کم دارید."
+                     % money(plan["price"] - wallet))
+        if renew:
+            text += ("\n\n⏳ پلن فعلی شما%s هنوز تمام نشده؛ این پلن رزرو می‌شود و بعد از تمام "
+                     "شدن آن خودکار فعال می‌شود." % (" «%s»" % u["plan"]["name"]
+                                                     if u.get("plan") else ""))
+        tail = ("%d:%s" % (plan_id, code))[:58] if code else "%d" % plan_id
         rows = []
         if wallet >= plan["price"] > 0:
-            rows.append([{"text": "💰 پرداخت از کیف پول (موجودی %s تومان)" % money(wallet),
-                          "callback_data": ("wbuy:%d:%s" % (plan_id, code))[:64]
-                          if code else "wbuy:%d" % plan_id}])
-        elif wallet > 0:
-            self.say(chat, "💰 موجودی کیف پولتان %s تومان است؛ برای این پلن %s تومان کم "
-                     "دارید." % (money(wallet), money(plan["price"] - wallet)))
+            rows.append([{"text": "💰 پرداخت از کیف پول", "callback_data": "wbuy:" + tail,
+                          "style": "success"}])
+        rows.append([{"text": "💳 کارت به کارت", "callback_data": "card:" + tail,
+                      "style": "primary" if rows else "success"}])
         if not code:
-            rows.append([{"text": "🏷 کد تخفیف دارم", "callback_data": "code:%d" % plan_id}])
-        if rows:
-            self.say(chat, "یا:", {"inline_keyboard": rows})
+            rows.append([{"text": "🏷 اعمال کد تخفیف", "callback_data": "code:%d" % plan_id,
+                          "style": "primary"}])
+        rows.append([{"text": "❌ انصراف", "callback_data": "cancel", "style": "danger"}])
+        self.say(chat, text, {"inline_keyboard": rows})
+
+    def pay_by_card(self, chat, sender, plan_id, code=""):
+        """Card to card: where to send the money, with buttons that copy the
+        card number and the sum, and then the receipt is waited for."""
+        plan, sale = self.plan_offer(chat, sender, plan_id, code)
+        if not plan:
+            return None
+        self.state[chat] = ("receipt", (plan_id, code) if code else plan_id)
+        return self.card_message(chat, plan["price"], self.pay_text(sale),
+                                 "پلن «%s»" % plan["name"])
+
+    def pay_text(self, sale):
+        # What the admin panel says, first: changing the card there changes it
+        # here at once. PAY_TEXT is only for a panel that has none set.
+        return (sale.get("pay_text") or "").strip() or self.cfg["pay"]
+
+    def card_message(self, chat, toman, pay, what):
+        """Where to pay this much, the receipt asked for, and buttons that
+        copy the card number and the sum in toman and in rial."""
+        text = ("💳 لطفاً دقیقاً %s تومان (%s ریال) برای %s به کارت زیر واریز کنید:\n\n%s\n\n"
+                "📸 بعد از واریز، عکس رسید را همین‌جا بفرستید.\n"
+                "⚠️ مسئولیت واریز اشتباه با شماست."
+                % (money(toman), money(toman * 10), what,
+                   pay or "برای روش پرداخت با پشتیبانی تماس بگیرید."))
+        rows = []
+        card = card_number(pay)
+        if card:
+            rows.append([{"text": "📝 کپی شماره کارت", "copy_text": {"text": card},
+                          "style": "primary"}])
+        rows.append([{"text": "📝 کپی مبلغ (ریال)", "copy_text": {"text": str(toman * 10)}},
+                     {"text": "📝 کپی مبلغ (تومان)", "copy_text": {"text": str(toman)}}])
+        rows.append([{"text": "❌ لغو", "callback_data": "cancel", "style": "danger"}])
+        return self.say(chat, text, {"inline_keyboard": rows})
 
     def show_wallet(self, chat, sender):
         cal = self.account(sender).get("calendar")
@@ -1341,11 +1400,8 @@ class Bot:
         if amount is None or not least <= amount <= most:
             return self.say(chat, "⚠️ مبلغ را به تومان و با عدد بنویسید، بین %s و %s."
                             % (money(least), money(most)), CANCEL)
-        pay = (sale.get("pay_text") or "").strip() or self.cfg["pay"]
         self.state[chat] = ("topup_receipt", amount)
-        self.say(chat, "شارژ کیف پول — %s تومان\n\n%s\n\nبعد از واریز، عکس رسید را همین‌جا "
-                 "بفرستید." % (money(amount), pay or "برای روش پرداخت با پشتیبانی تماس "
-                                                     "بگیرید."), CANCEL)
+        self.card_message(chat, amount, self.pay_text(sale), "شارژ کیف پول")
 
     def got_receipt(self, chat, sender, msg, plan_id, topup=None, device=False):
         file_id = None
@@ -1478,6 +1534,12 @@ class Bot:
             return self.ask_to_join(chat)
         if kind == "buy":
             return self.chose_plan(chat, sender, int(arg))
+        if kind == "card":
+            pid, _, code = arg.partition(":")
+            return self.pay_by_card(chat, sender, int(pid), code)
+        if kind == "cancel":
+            self.state.pop(chat, None)
+            return self.say(chat, "لغو شد.", MENU)
         if kind == "plans":
             return self.show_plans(chat, sender)
         if kind == "topup":
@@ -1492,12 +1554,9 @@ class Bot:
             return self.say(chat, res["message"], MENU)
         if kind == "drc":
             sale = self.panel.call("GET", "/plans")
-            pay = (sale.get("pay_text") or "").strip() or self.cfg["pay"]
             self.state[chat] = ("device_receipt", None)
-            return self.say(chat, "📱 دستگاه اضافه — %s تومان\n\n%s\n\nبعد از واریز، عکس رسید "
-                            "را همین‌جا بفرستید." % (money(sale.get("device_price")),
-                                                   pay or "برای روش پرداخت با پشتیبانی تماس "
-                                                          "بگیرید."), CANCEL)
+            return self.card_message(chat, int(sale.get("device_price") or 0),
+                                     self.pay_text(sale), "📱 دستگاه اضافه")
         if kind == "code":
             self.state[chat] = ("code", int(arg))
             return self.say(chat, "کد تخفیف را بنویسید:", CANCEL)
