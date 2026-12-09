@@ -4558,33 +4558,31 @@ def check_group_icon(blob):
 # somebody picks, the browser's own setting decides; the button in the corner
 # overrides it, and the choice is kept in that browser.
 DARK = """color-scheme:dark;
- --bg:#040706;--card:#0a0f0d;--line:#16211c;--line2:#223129;--row:#101814;
- --track:#0c1310;--fg:#ecfbf3;--head:#ffffff;--muted:#7b9488;--dim:#a6bcb1;
- --faint:#53665d;--accent:#2ff5a8;--accent2:#8b5cf6;--btn:#14cf8c;
- --btn-hover:#2ee8a4;--on-btn:#03140c;--danger:#6e2c2c;--warn:#fbbf24;
- --bad:#ff5a5f;--good-bg:#07241a;--err-bg:#2a1013;--warn-bg:#271f08;
+ --bg:#111113;--card:#18181b;--line:#26262b;--line2:#323238;--row:#1f1f23;
+ --track:#232328;--fg:#e6e6e9;--head:#fafafa;--muted:#8b8b94;--dim:#b3b3bb;
+ --faint:#5f5f68;--accent:#34c38f;--accent2:#8b8bf5;--btn:#2fb383;
+ --btn-hover:#38c792;--on-btn:#06140e;--danger:#6e2c2c;--warn:#e5b454;
+ --bad:#f0616d;--good-bg:#15251e;--err-bg:#2a1719;--warn-bg:#29230f;
  --warn-line:#6e5a2c;--sun:inline;--moon:none;
- --btn-grad:linear-gradient(180deg,#2bef9f,#0fb87d);
- --btn-grad-h:linear-gradient(180deg,#5dfbbb,#14cf8c);
- --glow:rgba(47,245,168,.42);--glow-bg:rgba(20,207,140,.16);
- --violet-bg:rgba(139,92,246,.13);--grid:rgba(255,255,255,.028);
- --sheen:rgba(255,255,255,.035);
- --shadow:inset 0 1px 0 rgba(255,255,255,.04),0 24px 48px -28px rgba(0,0,0,.9);
- --pop:0 24px 60px -12px rgba(0,0,0,.75)"""
+ --btn-grad:#2fb383;--btn-grad-h:#38c792;
+ --glow:rgba(0,0,0,.35);--glow-bg:transparent;
+ --violet-bg:rgba(139,139,245,.1);--grid:transparent;
+ --sheen:transparent;
+ --shadow:none;
+ --pop:0 12px 32px -8px rgba(0,0,0,.6)"""
 LIGHT = """color-scheme:light;
- --bg:#f3faf6;--card:#ffffff;--line:#d6eadf;--line2:#b6d8c5;--row:#e8f5ee;
- --track:#e0efe7;--fg:#0d2219;--head:#06170f;--muted:#537062;--dim:#47604f;
- --faint:#7c9487;--accent:#059669;--accent2:#7c3aed;--btn:#10b981;
- --btn-hover:#059669;--on-btn:#ffffff;--danger:#cf222e;--warn:#b45309;
- --bad:#dc2626;--good-bg:#d1fae5;--err-bg:#fee2e2;--warn-bg:#fef3c7;
+ --bg:#f5f5f7;--card:#ffffff;--line:#e4e4e8;--line2:#d4d4da;--row:#f0f0f3;
+ --track:#e8e8ec;--fg:#18181b;--head:#09090b;--muted:#6b6b74;--dim:#4a4a52;
+ --faint:#9a9aa3;--accent:#0e7350;--accent2:#5b5bd6;--btn:#11744f;
+ --btn-hover:#0d6545;--on-btn:#ffffff;--danger:#cf222e;--warn:#a35d07;
+ --bad:#d42a2a;--good-bg:#e3f4ec;--err-bg:#fde8e8;--warn-bg:#fdf3dc;
  --warn-line:#d4a72c;--sun:none;--moon:inline;
- --btn-grad:linear-gradient(180deg,#14c98b,#059669);
- --btn-grad-h:linear-gradient(180deg,#27dc9c,#068a60);
- --glow:rgba(16,185,129,.30);--glow-bg:rgba(16,185,129,.12);
- --violet-bg:rgba(124,58,237,.07);--grid:rgba(6,95,70,.05);
- --sheen:rgba(255,255,255,0);
- --shadow:0 1px 2px rgba(10,60,40,.05),0 10px 28px -14px rgba(10,60,40,.18);
- --pop:0 20px 50px -12px rgba(10,60,40,.25)"""
+ --btn-grad:#11744f;--btn-grad-h:#0d6545;
+ --glow:rgba(0,0,0,.12);--glow-bg:transparent;
+ --violet-bg:rgba(91,91,214,.07);--grid:transparent;
+ --sheen:transparent;
+ --shadow:none;
+ --pop:0 12px 32px -10px rgba(0,0,0,.18)"""
 THEME_CSS = (":root{%s}\n"
              "@media (prefers-color-scheme: light){:root:not([data-theme=dark]){%s}}\n"
              ":root[data-theme=light]{%s}\n" % (DARK, LIGHT, LIGHT))
@@ -5716,7 +5714,66 @@ html[dir=ltr] table.users details>form,html[dir=ltr] table.users details>.menu{t
  .grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
  .stat .n{font-size:18px}
 }
-""" + FX_CSS
+""" + FX_CSS + """
+/* Plain and quiet, last so it has the last word: flat cards with a thin
+   border, no glow, blur, sheen or floating, a side menu the full height of
+   the window in groups, and a page title with a line under it. */
+html *{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;text-shadow:none!important}
+body{background:var(--bg)!important;font-size:13.5px}
+.card,.srv,.qp,.qk-hero,.fleet-sec,.stat,.tile{box-shadow:none!important;animation:none!important}
+.card{border-radius:12px;border:1px solid var(--line);background:var(--card);padding:20px}
+.card h2{font-size:15px;font-weight:700;letter-spacing:0}
+.stat,.tile{border-radius:10px;background:var(--bg);border:1px solid var(--line)}
+.stat:hover,.tile:hover,a.tk:hover{transform:none;box-shadow:none}
+.stat .n{font-size:24px;font-weight:700;letter-spacing:-.2px}
+button,a.btn,a.dl{border-radius:8px;font-weight:600;box-shadow:none!important}
+button:hover,a.btn:hover,a.dl:hover{transform:none}
+button:active,a.btn:active,a.dl:active{transform:scale(.98)}
+input,select,textarea,html button.csel-btn{border-radius:8px}
+input:focus,select:focus,textarea:focus{box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 16%,transparent)}
+.msg{border-radius:10px}
+.msg.good{background:var(--good-bg)}
+.dot.on,.s-on .srv-st i{animation:none}
+.chip::before{box-shadow:none}
+.brand .mark{filter:none}
+.pill.ok{box-shadow:none}
+.app{grid-template-columns:232px minmax(0,1fr);gap:0;max-width:none;padding:0}
+.side{position:sticky;top:0;height:100vh;padding:18px 12px 12px;border:0;
+ border-inline-end:1px solid var(--line);border-radius:0;background:var(--card);animation:none}
+.side .brand{justify-content:flex-start;margin:0 0 10px;padding:0 8px 16px}
+.side .brand .name{font-size:18px;letter-spacing:.3px}
+.side .brand .mark{font-size:20px}
+.side nav{gap:1px}
+.side nav .nav-h{padding:14px 12px 6px;font-size:11px;font-weight:600;color:var(--faint)}
+.side nav .nav-h:first-child{padding-top:2px}
+.side nav a{padding:7px 12px;border-radius:8px;font-size:13px;color:var(--dim)}
+.side nav a .ic{width:17px;height:17px;opacity:.8}
+.side nav a:hover .ic{transform:none}
+.side nav a.on{background:var(--row);color:var(--head);font-weight:600;box-shadow:none}
+.side nav a.on .ic{filter:none;color:var(--accent)}
+.side nav a.on::before{display:none}
+.app>.wrap{padding:22px 30px 30px}
+.topbar{margin:0 0 22px;padding:0 0 18px;border-bottom:1px solid var(--line);align-items:flex-start}
+.topbar h1{font-size:21px;font-weight:700;letter-spacing:-.2px}
+.topbar .sub{display:block;margin-top:4px;font-size:12.5px;font-weight:400;color:var(--muted)}
+.top-tools button.theme{width:34px;height:34px;border-radius:8px;border:1px solid var(--line);
+ background:var(--card)}
+.top-tools button.theme:hover{transform:none;border-color:var(--line2)}
+.srv,.qp{border-radius:12px;background:var(--card)}
+.srv::before{display:none}
+.srv-kpi .k,.joinbox,html code.jb-code{border-radius:8px}
+.qk-hero{border-radius:12px;background:var(--card);border-color:var(--line)}
+.qk-steps b,.qs-done .qs-m,.qp-bar>i{background:var(--accent)}
+.login::before,.login .card::before,.login .card::after{display:none}
+.login .card{background:var(--card);border:1px solid var(--line)}
+@media (max-width:900px){
+ .app{padding:0}
+ .side{position:sticky;top:0;height:auto;border-inline-end:0;border-bottom:1px solid var(--line);
+  padding:6px 8px}
+ .side nav .nav-h{display:none}
+ .app>.wrap{padding:16px 12px}
+}
+"""
 
 # Where the installer writes the version it installed. Read per page rather
 # than once, so it can never disagree with what is on disk.
@@ -8603,23 +8660,32 @@ def me_card(p):
 def page(title, body, cfg, active="", msg=None, msg_kind="good"):
     nav = ""
     waiting = tickets_waiting()
-    for path, label in (("", "خانه"), ("users", "کاربران"), ("receipts", "رسیدها"),
-                        ("tickets", "تیکت‌ها (%d)" % waiting if waiting else "تیکت‌ها"),
-                        ("plans", "پلن‌ها"), ("pay", "پرداخت"), ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"),
-                        ("bot", "ربات"), ("api", "API"), ("nodes", "نود"),
-                        ("quick", "ساخت سریع"),
-                        ("wireguard", "وایرگارد"), ("settings", "تنظیمات"),
-                        ("logs", "لاگ"), ("diagnose", "عیب‌یابی"), ("admins", "ادمین‌ها"),
-                        ("me", "حساب من")):
-        # A single machine has no relays of its own to manage.
-        if path in ("nodes", "quick", "wireguard") and one_server():
-            continue
-        # Only what this admin may use; the owner has no "my account".
-        if not page_allowed(path) or (path == "me" and is_owner()):
-            continue
-        cls = " class='on'" if active == path else ""
-        nav += "<a href='/%s/%s'%s>%s<span>%s</span></a>" % (
-            cfg["ADMIN_PATH"], path, cls, svg_icon(NAV_ICONS.get(path, "dot")), label)
+    # The sections in groups, each under a small heading; a group this admin
+    # may see none of is left out, heading and all.
+    groups = (
+        ("اصلی", (("", "خانه"), ("users", "کاربران"), ("receipts", "رسیدها"),
+                  ("tickets", "تیکت‌ها (%d)" % waiting if waiting else "تیکت‌ها"))),
+        ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("templates", "قالب‌ها"),
+                  ("domains", "دامنه‌ها"))),
+        ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
+                    ("diagnose", "عیب‌یابی"))),
+        ("سیستم", (("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
+                   ("admins", "ادمین‌ها"), ("me", "حساب من"))))
+    for heading, items in groups:
+        links = ""
+        for path, label in items:
+            # A single machine has no relays of its own to manage.
+            if path in ("nodes", "quick", "wireguard") and one_server():
+                continue
+            # Only what this admin may use; the owner has no "my account".
+            if not page_allowed(path) or (path == "me" and is_owner()):
+                continue
+            cls = " class='on'" if active == path else ""
+            links += "<a href='/%s/%s'%s>%s<span>%s</span></a>" % (
+                cfg["ADMIN_PATH"], path, cls, svg_icon(NAV_ICONS.get(path, "dot")), label)
+        if links:
+            nav += "<div class='nav-h'>%s</div>%s" % (heading, links)
+    sub = PAGE_SUBTITLES.get(active, "")
     banner = ""
     if msg:
         banner = "<div class='msg %s'>%s</div>" % (msg_kind, html.escape(msg))
@@ -8640,12 +8706,36 @@ def page(title, body, cfg, active="", msg=None, msg_kind="good"):
 <link rel="icon" href="data:,">
 <title>%s</title>%s<style>%s</style></head><body class="has-side"><div class="app">
 <aside class="side">%s<nav>%s<a class='out' href='/%s/logout'>%s<span>خروج</span></a></nav></aside>
-<main class="wrap"><div class="topbar"><h1>%s</h1><div class="top-tools">%s</div></div>
+<main class="wrap"><div class="topbar"><div><h1>%s</h1>%s</div><div class="top-tools">%s</div></div>
 %s%s%s</main></div></body></html>""" % (html.escape(title), THEME_HEAD,
                                         font_face("/" + cfg["ADMIN_PATH"]) + CSS,
                                         brand_html(), nav, cfg["ADMIN_PATH"],
                                         svg_icon("logout"), html.escape(title),
+                                        "<span class='sub'>%s</span>" % sub if sub else "",
                                         THEME_BUTTON, banner, body, footer_html()))
+
+
+# The line under each page's title: what the page is for.
+PAGE_SUBTITLES = {
+    "": "خلاصهٔ امروز: مشتری‌ها، مصرف و حال سرورها",
+    "users": "مشتری‌ها، حجم و مدتشان، و آی‌پی‌های ثبت‌شده",
+    "receipts": "رسیدهای پرداخت که منتظر تأیید یا رد شده‌اند",
+    "tickets": "پیام‌های مشتری‌ها و جواب‌ها",
+    "plans": "پلن‌هایی که فروخته می‌شوند: حجم، مدت و قیمت",
+    "pay": "کارت و روش‌هایی که مشتری با آن پرداخت می‌کند",
+    "templates": "قالب‌ها: کدام سایت‌ها از سرور خارج بروند",
+    "domains": "دامنه‌هایی که هر قالب از سرور خارج می‌برد",
+    "nodes": "حال هر سرور، افزودن سرور تازه و تنظیم رله‌ها و تونل‌ها",
+    "quick": "یک رله و سرور خارجش با یک فرم، قدم‌به‌قدم",
+    "wireguard": "کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن",
+    "diagnose": "کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند",
+    "bot": "ربات تلگرام، پیام همگانی و تنظیمات آن",
+    "api": "کلیدهای API و وب‌هوک‌ها",
+    "settings": "تنظیمات کلی پنل و DNS",
+    "logs": "لاگ سرویس‌ها و رله‌ها",
+    "admins": "ادمین‌ها و فروشنده‌ها و دسترسی هر کدام",
+    "me": "حساب و رمز شما",
+}
 
 
 def login_page(cfg, error=None):

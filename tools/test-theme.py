@@ -66,8 +66,10 @@ admin, admin_src = load("smartdns-admin", "admin")
 sync, sync_src = load("smartdns-sync", "sync")
 
 print("the two panels are one product")
-check("the same dark palette on both", admin.DARK == sync.DARK)
-check("and the same light one", admin.LIGHT == sync.LIGHT)
+# The admin panel has a quieter palette of its own; the customer's page and
+# its subscription link keep theirs. Same names, same switch.
+check("the same names on both", set(palette(admin.DARK)) == set(palette(sync.DARK))
+      and set(palette(admin.LIGHT)) == set(palette(sync.LIGHT)))
 check("and the same switch", admin.THEME_BUTTON == sync.THEME_BUTTON and
       admin.THEME_HEAD == sync.THEME_HEAD)
 
@@ -82,9 +84,9 @@ for name, pal in (("dark", dark), ("light", light)):
     for a, b in PAIRS:
         c = contrast(pal[a], pal[b])
         check("%s: %s on %s is readable (%.1f)" % (name, a, b, c), c >= 4.5)
-check("the dark theme is the one it always was",
-      dark["bg"] == "#0f1115" and dark["card"] == "#171a21" and
-      dark["accent"] == "#7dd3a0")
+check("the admin's dark theme is the plain graphite one",
+      dark["bg"] == "#111113" and dark["card"] == "#18181b" and
+      dark["shadow"] == "none" and dark["sheen"] == "transparent")
 
 print("without a choice the browser decides, and a choice beats it")
 t = admin.THEME_CSS
@@ -102,16 +104,16 @@ check("and a browser that refuses storage still gets a page",
 check("the switch is not a submit button in any form",
       "type='button'" in admin.THEME_BUTTON)
 
-for label, css, src in (("admin", admin.CSS, admin_src),
-                        ("users", sync.USER_CSS, sync_src)):
+for label, mod, css, src in (("admin", admin, admin.CSS, admin_src),
+                             ("users", sync, sync.USER_CSS, sync_src)):
     print("the %s panel" % label)
-    rest = src.replace(admin.DARK, "").replace(admin.LIGHT, "")
+    rest = src.replace(mod.DARK, "").replace(mod.LIGHT, "")
     loose = re.findall(r"(?:color|background|border)[^;\"'{}\n]*#[0-9a-fA-F]{3,6}\b", rest)
     check("no colour outside the palettes", not loose, str(loose[:3]))
     used = set(re.findall(r"var\(--([\w-]+)\)", src))
     check("every name it uses is defined", used <= set(dark),
           str(sorted(used - set(dark))))
-    check("the stylesheet starts with the themes", css.startswith(admin.THEME_CSS))
+    check("the stylesheet starts with the themes", css.startswith(mod.THEME_CSS))
     ctrl = re.findall(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", src)
     check("no control characters in the source", not ctrl, repr(ctrl[:3]))
 

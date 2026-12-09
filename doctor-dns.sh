@@ -26191,33 +26191,31 @@ exit 0
 ## somebody picks, the browser's own setting decides; the button in the corner
 ## overrides it, and the choice is kept in that browser.
 #DARK = """color-scheme:dark;
-# --bg:#040706;--card:#0a0f0d;--line:#16211c;--line2:#223129;--row:#101814;
-# --track:#0c1310;--fg:#ecfbf3;--head:#ffffff;--muted:#7b9488;--dim:#a6bcb1;
-# --faint:#53665d;--accent:#2ff5a8;--accent2:#8b5cf6;--btn:#14cf8c;
-# --btn-hover:#2ee8a4;--on-btn:#03140c;--danger:#6e2c2c;--warn:#fbbf24;
-# --bad:#ff5a5f;--good-bg:#07241a;--err-bg:#2a1013;--warn-bg:#271f08;
+# --bg:#111113;--card:#18181b;--line:#26262b;--line2:#323238;--row:#1f1f23;
+# --track:#232328;--fg:#e6e6e9;--head:#fafafa;--muted:#8b8b94;--dim:#b3b3bb;
+# --faint:#5f5f68;--accent:#34c38f;--accent2:#8b8bf5;--btn:#2fb383;
+# --btn-hover:#38c792;--on-btn:#06140e;--danger:#6e2c2c;--warn:#e5b454;
+# --bad:#f0616d;--good-bg:#15251e;--err-bg:#2a1719;--warn-bg:#29230f;
 # --warn-line:#6e5a2c;--sun:inline;--moon:none;
-# --btn-grad:linear-gradient(180deg,#2bef9f,#0fb87d);
-# --btn-grad-h:linear-gradient(180deg,#5dfbbb,#14cf8c);
-# --glow:rgba(47,245,168,.42);--glow-bg:rgba(20,207,140,.16);
-# --violet-bg:rgba(139,92,246,.13);--grid:rgba(255,255,255,.028);
-# --sheen:rgba(255,255,255,.035);
-# --shadow:inset 0 1px 0 rgba(255,255,255,.04),0 24px 48px -28px rgba(0,0,0,.9);
-# --pop:0 24px 60px -12px rgba(0,0,0,.75)"""
+# --btn-grad:#2fb383;--btn-grad-h:#38c792;
+# --glow:rgba(0,0,0,.35);--glow-bg:transparent;
+# --violet-bg:rgba(139,139,245,.1);--grid:transparent;
+# --sheen:transparent;
+# --shadow:none;
+# --pop:0 12px 32px -8px rgba(0,0,0,.6)"""
 #LIGHT = """color-scheme:light;
-# --bg:#f3faf6;--card:#ffffff;--line:#d6eadf;--line2:#b6d8c5;--row:#e8f5ee;
-# --track:#e0efe7;--fg:#0d2219;--head:#06170f;--muted:#537062;--dim:#47604f;
-# --faint:#7c9487;--accent:#059669;--accent2:#7c3aed;--btn:#10b981;
-# --btn-hover:#059669;--on-btn:#ffffff;--danger:#cf222e;--warn:#b45309;
-# --bad:#dc2626;--good-bg:#d1fae5;--err-bg:#fee2e2;--warn-bg:#fef3c7;
+# --bg:#f5f5f7;--card:#ffffff;--line:#e4e4e8;--line2:#d4d4da;--row:#f0f0f3;
+# --track:#e8e8ec;--fg:#18181b;--head:#09090b;--muted:#6b6b74;--dim:#4a4a52;
+# --faint:#9a9aa3;--accent:#0e7350;--accent2:#5b5bd6;--btn:#11744f;
+# --btn-hover:#0d6545;--on-btn:#ffffff;--danger:#cf222e;--warn:#a35d07;
+# --bad:#d42a2a;--good-bg:#e3f4ec;--err-bg:#fde8e8;--warn-bg:#fdf3dc;
 # --warn-line:#d4a72c;--sun:none;--moon:inline;
-# --btn-grad:linear-gradient(180deg,#14c98b,#059669);
-# --btn-grad-h:linear-gradient(180deg,#27dc9c,#068a60);
-# --glow:rgba(16,185,129,.30);--glow-bg:rgba(16,185,129,.12);
-# --violet-bg:rgba(124,58,237,.07);--grid:rgba(6,95,70,.05);
-# --sheen:rgba(255,255,255,0);
-# --shadow:0 1px 2px rgba(10,60,40,.05),0 10px 28px -14px rgba(10,60,40,.18);
-# --pop:0 20px 50px -12px rgba(10,60,40,.25)"""
+# --btn-grad:#11744f;--btn-grad-h:#0d6545;
+# --glow:rgba(0,0,0,.12);--glow-bg:transparent;
+# --violet-bg:rgba(91,91,214,.07);--grid:transparent;
+# --sheen:transparent;
+# --shadow:none;
+# --pop:0 12px 32px -10px rgba(0,0,0,.18)"""
 #THEME_CSS = (":root{%s}\n"
 #             "@media (prefers-color-scheme: light){:root:not([data-theme=dark]){%s}}\n"
 #             ":root[data-theme=light]{%s}\n" % (DARK, LIGHT, LIGHT))
@@ -27349,7 +27347,66 @@ exit 0
 # .grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
 # .stat .n{font-size:18px}
 #}
-#""" + FX_CSS
+#""" + FX_CSS + """
+#/* Plain and quiet, last so it has the last word: flat cards with a thin
+#   border, no glow, blur, sheen or floating, a side menu the full height of
+#   the window in groups, and a page title with a line under it. */
+#html *{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;text-shadow:none!important}
+#body{background:var(--bg)!important;font-size:13.5px}
+#.card,.srv,.qp,.qk-hero,.fleet-sec,.stat,.tile{box-shadow:none!important;animation:none!important}
+#.card{border-radius:12px;border:1px solid var(--line);background:var(--card);padding:20px}
+#.card h2{font-size:15px;font-weight:700;letter-spacing:0}
+#.stat,.tile{border-radius:10px;background:var(--bg);border:1px solid var(--line)}
+#.stat:hover,.tile:hover,a.tk:hover{transform:none;box-shadow:none}
+#.stat .n{font-size:24px;font-weight:700;letter-spacing:-.2px}
+#button,a.btn,a.dl{border-radius:8px;font-weight:600;box-shadow:none!important}
+#button:hover,a.btn:hover,a.dl:hover{transform:none}
+#button:active,a.btn:active,a.dl:active{transform:scale(.98)}
+#input,select,textarea,html button.csel-btn{border-radius:8px}
+#input:focus,select:focus,textarea:focus{box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 16%,transparent)}
+#.msg{border-radius:10px}
+#.msg.good{background:var(--good-bg)}
+#.dot.on,.s-on .srv-st i{animation:none}
+#.chip::before{box-shadow:none}
+#.brand .mark{filter:none}
+#.pill.ok{box-shadow:none}
+#.app{grid-template-columns:232px minmax(0,1fr);gap:0;max-width:none;padding:0}
+#.side{position:sticky;top:0;height:100vh;padding:18px 12px 12px;border:0;
+# border-inline-end:1px solid var(--line);border-radius:0;background:var(--card);animation:none}
+#.side .brand{justify-content:flex-start;margin:0 0 10px;padding:0 8px 16px}
+#.side .brand .name{font-size:18px;letter-spacing:.3px}
+#.side .brand .mark{font-size:20px}
+#.side nav{gap:1px}
+#.side nav .nav-h{padding:14px 12px 6px;font-size:11px;font-weight:600;color:var(--faint)}
+#.side nav .nav-h:first-child{padding-top:2px}
+#.side nav a{padding:7px 12px;border-radius:8px;font-size:13px;color:var(--dim)}
+#.side nav a .ic{width:17px;height:17px;opacity:.8}
+#.side nav a:hover .ic{transform:none}
+#.side nav a.on{background:var(--row);color:var(--head);font-weight:600;box-shadow:none}
+#.side nav a.on .ic{filter:none;color:var(--accent)}
+#.side nav a.on::before{display:none}
+#.app>.wrap{padding:22px 30px 30px}
+#.topbar{margin:0 0 22px;padding:0 0 18px;border-bottom:1px solid var(--line);align-items:flex-start}
+#.topbar h1{font-size:21px;font-weight:700;letter-spacing:-.2px}
+#.topbar .sub{display:block;margin-top:4px;font-size:12.5px;font-weight:400;color:var(--muted)}
+#.top-tools button.theme{width:34px;height:34px;border-radius:8px;border:1px solid var(--line);
+# background:var(--card)}
+#.top-tools button.theme:hover{transform:none;border-color:var(--line2)}
+#.srv,.qp{border-radius:12px;background:var(--card)}
+#.srv::before{display:none}
+#.srv-kpi .k,.joinbox,html code.jb-code{border-radius:8px}
+#.qk-hero{border-radius:12px;background:var(--card);border-color:var(--line)}
+#.qk-steps b,.qs-done .qs-m,.qp-bar>i{background:var(--accent)}
+#.login::before,.login .card::before,.login .card::after{display:none}
+#.login .card{background:var(--card);border:1px solid var(--line)}
+#@media (max-width:900px){
+# .app{padding:0}
+# .side{position:sticky;top:0;height:auto;border-inline-end:0;border-bottom:1px solid var(--line);
+#  padding:6px 8px}
+# .side nav .nav-h{display:none}
+# .app>.wrap{padding:16px 12px}
+#}
+#"""
 #
 ## Where the installer writes the version it installed. Read per page rather
 ## than once, so it can never disagree with what is on disk.
@@ -30236,23 +30293,32 @@ exit 0
 #def page(title, body, cfg, active="", msg=None, msg_kind="good"):
 #    nav = ""
 #    waiting = tickets_waiting()
-#    for path, label in (("", "خانه"), ("users", "کاربران"), ("receipts", "رسیدها"),
-#                        ("tickets", "تیکت‌ها (%d)" % waiting if waiting else "تیکت‌ها"),
-#                        ("plans", "پلن‌ها"), ("pay", "پرداخت"), ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"),
-#                        ("bot", "ربات"), ("api", "API"), ("nodes", "نود"),
-#                        ("quick", "ساخت سریع"),
-#                        ("wireguard", "وایرگارد"), ("settings", "تنظیمات"),
-#                        ("logs", "لاگ"), ("diagnose", "عیب‌یابی"), ("admins", "ادمین‌ها"),
-#                        ("me", "حساب من")):
-#        # A single machine has no relays of its own to manage.
-#        if path in ("nodes", "quick", "wireguard") and one_server():
-#            continue
-#        # Only what this admin may use; the owner has no "my account".
-#        if not page_allowed(path) or (path == "me" and is_owner()):
-#            continue
-#        cls = " class='on'" if active == path else ""
-#        nav += "<a href='/%s/%s'%s>%s<span>%s</span></a>" % (
-#            cfg["ADMIN_PATH"], path, cls, svg_icon(NAV_ICONS.get(path, "dot")), label)
+#    # The sections in groups, each under a small heading; a group this admin
+#    # may see none of is left out, heading and all.
+#    groups = (
+#        ("اصلی", (("", "خانه"), ("users", "کاربران"), ("receipts", "رسیدها"),
+#                  ("tickets", "تیکت‌ها (%d)" % waiting if waiting else "تیکت‌ها"))),
+#        ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("templates", "قالب‌ها"),
+#                  ("domains", "دامنه‌ها"))),
+#        ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
+#                    ("diagnose", "عیب‌یابی"))),
+#        ("سیستم", (("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
+#                   ("admins", "ادمین‌ها"), ("me", "حساب من"))))
+#    for heading, items in groups:
+#        links = ""
+#        for path, label in items:
+#            # A single machine has no relays of its own to manage.
+#            if path in ("nodes", "quick", "wireguard") and one_server():
+#                continue
+#            # Only what this admin may use; the owner has no "my account".
+#            if not page_allowed(path) or (path == "me" and is_owner()):
+#                continue
+#            cls = " class='on'" if active == path else ""
+#            links += "<a href='/%s/%s'%s>%s<span>%s</span></a>" % (
+#                cfg["ADMIN_PATH"], path, cls, svg_icon(NAV_ICONS.get(path, "dot")), label)
+#        if links:
+#            nav += "<div class='nav-h'>%s</div>%s" % (heading, links)
+#    sub = PAGE_SUBTITLES.get(active, "")
 #    banner = ""
 #    if msg:
 #        banner = "<div class='msg %s'>%s</div>" % (msg_kind, html.escape(msg))
@@ -30273,12 +30339,36 @@ exit 0
 #<link rel="icon" href="data:,">
 #<title>%s</title>%s<style>%s</style></head><body class="has-side"><div class="app">
 #<aside class="side">%s<nav>%s<a class='out' href='/%s/logout'>%s<span>خروج</span></a></nav></aside>
-#<main class="wrap"><div class="topbar"><h1>%s</h1><div class="top-tools">%s</div></div>
+#<main class="wrap"><div class="topbar"><div><h1>%s</h1>%s</div><div class="top-tools">%s</div></div>
 #%s%s%s</main></div></body></html>""" % (html.escape(title), THEME_HEAD,
 #                                        font_face("/" + cfg["ADMIN_PATH"]) + CSS,
 #                                        brand_html(), nav, cfg["ADMIN_PATH"],
 #                                        svg_icon("logout"), html.escape(title),
+#                                        "<span class='sub'>%s</span>" % sub if sub else "",
 #                                        THEME_BUTTON, banner, body, footer_html()))
+#
+#
+## The line under each page's title: what the page is for.
+#PAGE_SUBTITLES = {
+#    "": "خلاصهٔ امروز: مشتری‌ها، مصرف و حال سرورها",
+#    "users": "مشتری‌ها، حجم و مدتشان، و آی‌پی‌های ثبت‌شده",
+#    "receipts": "رسیدهای پرداخت که منتظر تأیید یا رد شده‌اند",
+#    "tickets": "پیام‌های مشتری‌ها و جواب‌ها",
+#    "plans": "پلن‌هایی که فروخته می‌شوند: حجم، مدت و قیمت",
+#    "pay": "کارت و روش‌هایی که مشتری با آن پرداخت می‌کند",
+#    "templates": "قالب‌ها: کدام سایت‌ها از سرور خارج بروند",
+#    "domains": "دامنه‌هایی که هر قالب از سرور خارج می‌برد",
+#    "nodes": "حال هر سرور، افزودن سرور تازه و تنظیم رله‌ها و تونل‌ها",
+#    "quick": "یک رله و سرور خارجش با یک فرم، قدم‌به‌قدم",
+#    "wireguard": "کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن",
+#    "diagnose": "کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند",
+#    "bot": "ربات تلگرام، پیام همگانی و تنظیمات آن",
+#    "api": "کلیدهای API و وب‌هوک‌ها",
+#    "settings": "تنظیمات کلی پنل و DNS",
+#    "logs": "لاگ سرویس‌ها و رله‌ها",
+#    "admins": "ادمین‌ها و فروشنده‌ها و دسترسی هر کدام",
+#    "me": "حساب و رمز شما",
+#}
 #
 #
 #def login_page(cfg, error=None):
@@ -44479,6 +44569,7 @@ exit 0
 #"ادمینی با این نام کاربری هست": "An admin with this username exists",
 #"ادمین‌ها": "Admins",
 #"ادمین‌ها (": "Admins (",
+#"ادمین‌ها و فروشنده‌ها و دسترسی هر کدام": "Admins and sellers, and what each may do",
 #"ارسال آزمایشی": "Send test",
 #"ارسال پیام آزمایشی": "Send a test message",
 #"ارک": "ARK: Survival",
@@ -44940,6 +45031,7 @@ exit 0
 #"تنظیمات ذخیره شد ولی ربات روشن نشد؛ پیام‌های پایین صفحه را ببینید": "Settings saved but the bot did not start; see the messages below",
 #"تنظیمات ربات": "Bot settings",
 #"تنظیمات وایرگارد ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "WireGuard settings saved; the relays take them within a minute",
+#"تنظیمات کلی پنل و DNS": "The panel's and DNS's general settings",
 #"توضیح": "Description",
 #"توضیح برای مشتری": "Description for customers",
 #"توضیح سرورها برای مشتری‌های شما": "Server notes for your customers",
@@ -45043,6 +45135,7 @@ exit 0
 #"جواب نداد": "Did not answer",
 #"جوابی از رله‌ها نیامد. رله‌ها باید روی نسخهٔ تازه باشند.": "No answer from the relays. The relays must be on the new version.",
 #"جوابی نیامد": "No answer",
+#"حال هر سرور، افزودن سرور تازه و تنظیم رله‌ها و تونل‌ها": "Each server's health, adding servers, relays and tunnels",
 #"حالا اگر رمز پنل را فراموش کنید، کد بازیابی همین‌جا می‌آید.": "Now if you forget your panel password, the recovery code will come here.",
 #"حالت مستقیم فقط xdi، pck، sni، udp و quic را دارد": "Direct has xdi, pck, sni, udp and quic only",
 #"حجم": "Traffic",
@@ -45083,6 +45176,7 @@ exit 0
 #"حساب من": "My account",
 #"حساب من —": "My account —",
 #"حساب ندارید؟": "No account?",
+#"حساب و رمز شما": "Your account and password",
 #"حساب پنل وب دارید؟ در پنل «اتصال حساب به تلگرام» را بزنید و کد را همین‌جا بفرستید.": "Have a web panel account? In the panel press “Link account to Telegram” and send the code here.",
 #"حسابی که دیگر نیست": "An account that no longer exists",
 #"خالی = بی‌حد": "Empty = unlimited",
@@ -45125,6 +45219,7 @@ exit 0
 #"خطاهای nginx — اگر مشتری به سایتی وصل نمی‌شود، دلیلش معمولاً این‌جاست": "nginx errors — if a customer cannot reach a site, the reason is usually here",
 #"خطاهای nginx — سرور خارج": "nginx errors — exit server",
 #"خلاصه": "Summary",
+#"خلاصهٔ امروز: مشتری‌ها، مصرف و حال سرورها": "Today at a glance: customers, usage and the servers",
 #"خوب": "Good",
 #"خودش قالب بسازد، تا": "Makes their own templates, up to",
 #"خودکار": "Automatic",
@@ -45153,6 +45248,7 @@ exit 0
 #"دامنه‌های مسدود": "Blocked domains",
 #"دامنه‌های مشتری": "Customer’s domains",
 #"دامنه‌هایی که مشتری باز می‌کند": "Domains the customer opens",
+#"دامنه‌هایی که هر قالب از سرور خارج می‌برد": "The domains each template sends through the server abroad",
 #"دانلود": "Download",
 #"دانلود بازی": "Game downloads",
 #"دانلود فایل کانفیگ": "Download the config file",
@@ -45339,6 +45435,7 @@ exit 0
 #"ربات تازه را در تلگرام باز کنید و": "Open the new bot in Telegram and",
 #"ربات تلگرام": "Telegram bot",
 #"ربات تلگرام @": "Telegram bot @",
+#"ربات تلگرام، پیام همگانی و تنظیمات آن": "The Telegram bot, broadcasts and its settings",
 #"ربات جواب می‌دهد که حساب وصل شد. بعد از آن اگر رمز را فراموش کنید، از صفحهٔ ورود کد بازیابی به همین تلگرام می‌آید.": "The bot answers that the account is linked. After that, if you forget your password, the recovery code comes to this Telegram from the sign-in page.",
 #"ربات خاموش شد": "Bot turned off",
 #"ربات در این کانال ادمین نیست؛ اول ربات را ادمین کانال کنید": "The bot is not an admin of this channel; make it an admin there first",
@@ -45382,6 +45479,7 @@ exit 0
 #"رسیدها": "Receipts",
 #"رسیدها و کیف پول": "Receipts and wallets",
 #"رسیدهای در انتظار (": "Receipts waiting (",
+#"رسیدهای پرداخت که منتظر تأیید یا رد شده‌اند": "Payment receipts waiting for approval, or refused",
 #"رسیدی برای این پلن در انتظار است؛ اول آن را بررسی کنید": "A receipt for this plan is waiting; review it first",
 #"رسیدی در انتظار نیست.": "No receipts waiting.",
 #"رسیدی نرسیده.": "No receipts have come in.",
@@ -45610,6 +45708,7 @@ exit 0
 #"سهمیه تمام شده": "Quota used up",
 #"سهمیهٔ شما تمام شد.": "Your quota is used up.",
 #"سی آو ثیوز": "Sea of Thieves",
+#"سیستم": "System",
 #"سیمز": "The Sims",
 #"شارژ کیف پول": "Wallet top-up",
 #"شارژ کیف پول ·": "Wallet top-up ·",
@@ -45708,6 +45807,7 @@ exit 0
 #"فرستاده شد.": "sent.",
 #"فرستاده می‌شوند.": "are sent.",
 #"فرستاده‌شده‌ها": "Sent",
+#"فروش": "Sales",
 #"فروش این ماه (تومان)": "Sales this month (Toman)",
 #"فروش کل (تومان)": "All sales (Toman)",
 #"فروشنده": "seller",
@@ -45773,6 +45873,7 @@ exit 0
 #"قالبی با این نام هست": "A template with this name exists",
 #"قالب‌ها": "Templates",
 #"قالب‌ها و دامنه‌ها": "Templates and domains",
+#"قالب‌ها: کدام سایت‌ها از سرور خارج بروند": "Templates: which sites go through the server abroad",
 #"قبل": "Before",
 #"قدیمی‌ترین ثبت‌نام": "Oldest sign-up",
 #"قطع": "Down",
@@ -45787,6 +45888,7 @@ exit 0
 #"لاست لایت": "Lost Light",
 #"لاگ": "Logs",
 #"لاگ ربات —": "Bot log —",
+#"لاگ سرویس‌ها و رله‌ها": "The services' and relays' logs",
 #"لاگ و عیب‌یابی": "Logs and diagnosis",
 #"لاگش در صفحهٔ «نود» است": "its log is on the Nodes page",
 #"لغو رزرو": "Cancel reservation",
@@ -45873,6 +45975,7 @@ exit 0
 #"مشتری و همهٔ پلن‌ها، قالب‌ها و رباتش": "customers and all their plans, templates and bot",
 #"مشتری کد را موقع خرید (در پنل خودش یا ربات) وارد می‌کند و قیمت تخفیف‌خورده را می‌بیند؛ همان مبلغ را واریز می‌کند یا از کیف پول می‌پردازد. هر استفاده فقط وقتی شمرده می‌شود که خرید تأیید شود. پورسانت دعوت هم از مبلغی حساب می‌شود که واقعاً پرداخت شده.": "The customer enters the code when buying (in their panel or the bot) and sees the discounted price; they pay that or pay from the wallet. A use is counted only when the purchase is approved. Referral commission is also worked out from what was actually paid.",
 #"مشتری‌اش قطع می‌شود، چیزی از او فروخته نمی‌شود و رباتش خاموش می‌شود. با «فعال کردن» همه‌چیز برمی‌گردد.": "of their customers is cut, nothing of theirs is sold and their bot is turned off. “Enable” brings everything back.",
+#"مشتری‌ها، حجم و مدتشان، و آی‌پی‌های ثبت‌شده": "Customers, their quota and days, and registered IPs",
 #"مشتری‌های خودم": "My own customers",
 #"مشتری‌های فعال": "Active customers",
 #"مشتری‌های پلن «": "Customers of plan “",
@@ -46243,6 +46346,7 @@ exit 0
 #"پلن‌ها (": "Plans (",
 #"پلن‌ها و پرداخت": "Plans and payment",
 #"پلن‌هایی این قالب را می‌فروشند؛ اول آن‌ها را حذف کنید یا قالبشان را عوض کنید": "Plans sell this template; delete them or change their template first",
+#"پلن‌هایی که فروخته می‌شوند: حجم، مدت و قیمت": "The plans on sale: quota, days and price",
 #"پلن‌هایی که وایرگارد دارند": "Plans with WireGuard",
 #"پلی‌استیشن": "PlayStation Network",
 #"پنل": "panel",
@@ -46282,6 +46386,7 @@ exit 0
 #"پیام فرستاده شد": "Message sent",
 #"پیام فقط به مشتری‌هایی می‌رسد که تلگرامشان به ربات وصل است. ربات پیام‌ها را یکی‌یکی و با فاصله می‌فرستد تا تلگرام محدودش نکند؛ برای همین اگر مشتری زیاد باشد، چند دقیقه طول می‌کشد. عدد کنار هر گزینه، تعداد همین لحظه است.": "The message reaches only customers whose Telegram is linked to the bot. The bot sends them one by one, spaced out, so Telegram does not limit it; with many customers it takes a few minutes. The number beside each choice is the count right now.",
 #"پیامتان را بنویسید یا عکس بفرستید:": "Write your message or send a picture:",
+#"پیام‌های مشتری‌ها و جواب‌ها": "Customers' messages and the replies",
 #"پیام‌هایتان زیاد شده؛ کمی بعد دوباره بنویسید": "You have sent many messages; write again a little later",
 #"پیش از ذخیره از همین سرور آزموده می‌شوند — اگر جواب ندهند، همان قبلی می‌ماند.": "They are tested from this server before saving — if they do not answer, the previous ones stay.",
 #"پیش از ذخیره از همین سرور آزموده می‌شوند، و هر رله هم پیش از اعمال، خودش از ایران امتحان می‌کند — اگر جواب ندهد همان قبلی را نگه می‌دارد.": "They are tested from this server before saving, and each relay also tries them from Iran before applying — if they do not answer, it keeps the previous ones.",
@@ -46322,6 +46427,7 @@ exit 0
 #"کاربران (": "Users (",
 #"کاربران:": "Users:",
 #"کاربری با این آیدی تلگرام نیست": "No user with this Telegram ID",
+#"کارت و روش‌هایی که مشتری با آن پرداخت می‌کند": "The card and the ways customers pay",
 #"کارمند است و مشتری مال خودش ندارد؛ همهٔ مشتری‌ها را در بخش‌هایی که برایش تیک خورده می‌بیند. هر کاری که کرده با نام کاربری‌اش در صفحهٔ": "Staff, with no customers of their own; they see every customer in the parts ticked for them. Everything they did is recorded with their username on the",
 #"کارهای دیگر": "More actions",
 #"کال آو دیوتی": "Call of Duty",
@@ -46341,6 +46447,7 @@ exit 0
 #"کانفیگ،": "configs,",
 #"کانفیگ‌ها (": "Configs (",
 #"کانفیگ‌های وایرگارد": "WireGuard configs",
+#"کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن": "Customers' WireGuard configs and its settings",
 #"کجا رفت": "Where it went",
 #"کد": "Code",
 #"کد اتصال درست نیست": "The link code is not correct",
@@ -46359,6 +46466,7 @@ exit 0
 #"کد ۳ تا ۳۲ حرف انگلیسی یا عدد است (و - _)": "A code is 3 to 32 English letters or digits (and - _)",
 #"کدام رله‌ها به هر مشتری به‌عنوان DNS اول و دوم نشان داده شوند، از ستون «DNS» صفحهٔ کاربران.": "Which relays each customer is shown as DNS 1 and DNS 2 is set in the “DNS” column of the users page.",
 #"کدام سر وصل شود:": "Which end connects:",
+#"کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند": "Which services open from the server abroad and through each relay",
 #"کدام کاربرها؟": "Which customers?",
 #"کدی با این نام هست": "A code with this name exists",
 #"کسی با «": "Nobody found for “",
@@ -46377,6 +46485,7 @@ exit 0
 #"کلید رمزگذاری عکس‌ها": "Picture encryption key",
 #"کلید رمزگذاری عکس‌ها (": "Picture encryption key (",
 #"کلیدها": "Keys",
+#"کلیدهای API و وب‌هوک‌ها": "API keys and webhooks",
 #"کلیدی روی این سرور نیست": "There is no key on this server",
 #"کم آمدن حافظه، پر شدن جدول اتصال‌ها": "Running out of memory, the connection table filling up",
 #"کم شد": "taken away",
@@ -46450,6 +46559,7 @@ exit 0
 #"یک راه دیگر برای استفاده از سرویس، کنار DNS: برنامهٔ وایرگارد را روی گوشی نصب می‌کنید و کانفیگ را به آن می‌دهید. جایی که DNS کار نمی‌کند، این کار می‌کند.": "Another way to use the service, beside DNS: you install the WireGuard app on your phone and give it the config. Where DNS does not work, this does.",
 #"یک راه دیگر برای استفاده از سرویس، کنار DNS؛ جایی که DNS کار نمی‌کند، این کار می‌کند.": "Another way to use the service, beside DNS; where DNS does not work, this does.",
 #"یک ربات تلگرام برای مشتری‌ها و خودتان: خرید پلن و فرستادن رسید، ثبت آی‌پی، تیکت، و برای شما رسید تازه با دکمهٔ تأیید. همه‌چیز روی همین سرور است.": "A Telegram bot for your customers and yourself: buying a plan and sending a receipt, registering an IP, tickets, and for you new receipts with an approve button. Everything is on this server.",
+#"یک رله و سرور خارجش با یک فرم، قدم‌به‌قدم": "A relay and its exit from one form, step by step",
 #"یک سرور خارج که هم ورودی است هم خروجی": "One server abroad, entry and exit both",
 #"یک فایل sqlite با همهٔ کاربران، آی‌پی‌ها، قالب‌ها، تراکنش‌ها و تنظیمات. آمار سلامت سرورها داخلش نیست — حجم زیادی است و ارزشی در بازگردانی ندارد.": "An sqlite file with all users, IPs, templates, transactions and settings. The servers’ health stats are not in it — they are large and not worth restoring.",
 #"یک فایل، رمزگذاری‌شده با همین رمز: دیتابیس، کلید عکس‌ها، و آنچه برای بالا آوردن همین پنل روی سرور دیگری لازم است. رمز را جایی جدا نگه دارید؛ بدون آن فایل باز نمی‌شود و این‌جا هم نشان داده نمی‌شود. برای بازگردانی، فایل را با همین رمز در کارت «نسخهٔ پشتیبان» بفرستید؛ یا روی هر سیستمی با openssl:": "One file, encrypted with this password: the database, the picture key, and what is needed to bring this panel up on another server. Keep the password somewhere separate; without it the file does not open, and it is not shown here either. To restore, upload the file with this password in the “Backup” card; or on any system with openssl:",
