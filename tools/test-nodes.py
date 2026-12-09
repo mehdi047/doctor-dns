@@ -461,6 +461,18 @@ admin.pairing_token = real_token
 check("  the form asks for them, and the installer takes them from the link",
       "name='domain'" in admin.quick_page() and "form='quickf'" in admin.quick_page()
       and "SELF_IP|PANEL_DOMAIN|SWAP_GB|ENABLE_BBR|ASSUME_YES)" in logic)
+admin.remove_node, real_remove_node = (lambda ip: admin.set_nodes(
+    [n for n in admin.node_list() if n != ip])), admin.remove_node
+quick(relay="93.184.216.55", exit="93.184.216.60")
+check("an unbuilt setup can be taken back: its relay and the node it added leave the panel",
+      act("quick-del", ip="93.184.216.55").startswith("quick?m=برداشته شد")
+      and "93.184.216.55" not in admin.relay_list() and "93.184.216.60" not in admin.node_list()
+      and "93.184.216.55" not in [s["relay"] for s in admin.quick_setups()])
+check("  one that runs only leaves the list",
+      act("quick-del", ip="93.184.216.50").startswith("quick?m=از این فهرست")
+      and "93.184.216.50" in admin.relay_list())
+admin.remove_node = real_remove_node
+check("  and the page offers it", "action='/p/quick-del'" in admin.quick_page())
 check("  and the page is on the menu, for whoever may see the Node page",
       admin.PAGE_SECTION["quick"] == "nodes" and admin.ACTION_SECTION["quick-start"] == "nodes"
       and '("quick", "ساخت سریع")' in read("templates/smartdns-admin"))

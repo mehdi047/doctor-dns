@@ -24010,7 +24010,7 @@ exit 0
 #    gone = seen and (datetime.now(timezone.utc) - seen).total_seconds() > 120
 #    return ("<td>%s%%%s</td><td>%s</td><td>%s</td><td class='muted' dir='ltr'>"
 #            "↓%s/s ↑%s/s</td>"
-#            % (m["cpu"] if m["cpu"] is not None else "-",
+#            % ("%d" % round(m["cpu"]) if m["cpu"] is not None else "-",
 #               " <span class='bad'>قطع</span>" if gone else "",
 #               bar(m["mem_used"], m["mem_total"]), bar(m["disk_used"], m["disk_total"]),
 #               human(m["rx_bps"] or 0), human(m["tx_bps"] or 0)))
@@ -24916,7 +24916,7 @@ exit 0
 #    """A small line of the last day's traffic, with the area under it."""
 #    pts = [(i, v) for i, v in enumerate(values) if v is not None]
 #    if len(pts) < 2:
-#        return "<svg class='spk' viewBox='0 0 100 30' preserveAspectRatio='none'></svg>"
+#        return "<span class='spk-empty'>هنوز نموداری نیست — چند دقیقه بعد از اولین گزارش</span>"
 #    top = max(v for _, v in pts) or 1.0
 #    span = max(1, len(values) - 1)
 #    xy = ["%.1f,%.1f" % (100.0 * i / span, 28 - 24.0 * v / top) for i, v in pts]
@@ -24931,6 +24931,16 @@ exit 0
 #        return "%d روز %d ساعت" % (secs // 86400, secs % 86400 // 3600)
 #    if secs >= 3600:
 #        return "%d ساعت %d دقیقه" % (secs // 3600, secs % 3600 // 60)
+#    return "%d دقیقه" % (secs // 60)
+#
+#
+#def short_time(secs):
+#    """An uptime that fits a small tile: "۴۱ روز", "۱۳ ساعت", "۲۰ دقیقه"."""
+#    secs = int(secs or 0)
+#    if secs >= 86400:
+#        return "%d روز" % (secs // 86400)
+#    if secs >= 3600:
+#        return "%d ساعت" % (secs // 3600)
 #    return "%d دقیقه" % (secs // 60)
 #
 #
@@ -25026,7 +25036,7 @@ exit 0
 #
 #    kpis = (kpi("پردازنده · رم", "%s · %s" % (cpu, mem))
 #            + kpi("ترافیک ۲۴ساعت", human(moved) if last else "—")
-#            + kpi("روشن از", long_time(last["uptime"]) if last and last["uptime"] else "—",
+#            + kpi("روشن از", short_time(last["uptime"]) if last and last["uptime"] else "—",
 #                  ltr=False)
 #            + kpi("نسخه", html.escape(version or "—"), "old" if behind else ""))
 #    meta = []
@@ -25084,13 +25094,14 @@ exit 0
 #                    % (p, ip, svg_icon("trash")))
 #    return ("<article class='srv s-%s' id='srv-%s'>"
 #            "<div class='srv-top'><span class='srv-ic'>%s</span><div class='srv-id'>"
-#            "<b>%s</b><code dir='ltr'>%s</code></div><span class='srv-st'><i></i>%s</span></div>"
-#            "<div class='srv-tags'>%s</div>%s<div class='srv-meta'>%s</div>%s"
+#            "<b>%s</b><span class='srv-sub'><code dir='ltr'>%s</code>%s</span></div>"
+#            "<span class='srv-st'><i></i>%s</span></div>"
+#            "%s<div class='srv-meta'>%s</div>%s"
 #            "<div class='srv-act'><small>%s</small><span>%s</span></div></article>"
 #            % (state, (ip or "exit").replace(".", "-"), svg_icon("server"),
 #               html.escape(name or ("این سرور" if here else JOIN_WORDS.get(
 #                   "single" if "single" in roles else "node" if "node" in roles else "relay"))),
-#               html.escape(ip or "?"), word, tags,
+#               html.escape(ip or "?"), tags, word,
 #               "" if state == "wait" else "<div class='srv-kpi'>%s</div><div class='srv-spark'>%s"
 #               "</div>" % (kpis, sparkline(spark)),
 #               " · ".join(meta) or "<span class='muted'>%s</span>" % (
@@ -25235,6 +25246,91 @@ exit 0
 #        rows = []
 #    relays = relay_list()
 #    return [s for s in rows if isinstance(s, dict) and s.get("relay") in relays]
+#
+#
+#def remove_node(ip):
+#    """A node off the panel: its relays, customers and plans back to this
+#    exit, its tunnels and settings gone, the panel told."""
+#    drop_joins(ip)
+#    # Its relays go back to this exit first.
+#    STORE.run("DELETE FROM settings WHERE key LIKE 'relay_exit:%' AND value = ?", (ip,))
+#    STORE.run("UPDATE users SET exit = NULL WHERE exit = ?", (ip,))
+#    STORE.run("UPDATE plans SET exit = NULL WHERE exit = ?", (ip,))
+#    # A plan picked for it is on automatic again.
+#    STORE.run("UPDATE plans SET exit_pick = '' WHERE exit_pick = ?", (ip,))
+#    for pl in STORE.q("SELECT id, relay_exits FROM plans WHERE relay_exits LIKE ?",
+#                      ("%" + ip + "%",)):
+#        try:
+#            route = json.loads(pl["relay_exits"])
+#        except ValueError:
+#            continue
+#        route = {r: ("auto" if e == ip else e) for r, e in route.items()}
+#        STORE.run("UPDATE plans SET relay_exits = ? WHERE id = ?",
+#                  (json.dumps(route, sort_keys=True), pl["id"]))
+#    STORE.run("UPDATE settings SET value = '' WHERE key = 'standby' AND value = ?", (ip,))
+#    for u in STORE.q("SELECT id, relay_exits FROM users WHERE relay_exits LIKE ?",
+#                     ("%" + ip + "%",)):
+#        try:
+#            own = {r: e for r, e in json.loads(u["relay_exits"]).items() if e != ip}
+#        except (ValueError, AttributeError):
+#            own = {}
+#        STORE.run("UPDATE users SET relay_exits = ? WHERE id = ?",
+#                  (json.dumps(own, sort_keys=True) if own else None, u["id"]))
+#    STORE.run("DELETE FROM settings WHERE key IN (?, ?)",
+#              ("node_resolvers:" + ip, "resolver_bench:" + ip))
+#    STORE.run("DELETE FROM settings WHERE key LIKE ? OR key LIKE ? OR key LIKE ?"
+#              " OR key = ?", ("relay_tunnel:%%:" + ip, "relay_tunnel_state:%%:" + ip,
+#                              "node_tunnel_state:%s:%%" % ip, "node_slot:" + ip))
+#    set_nodes([n for n in node_list() if n != ip])
+#    forget_server(ip)
+#
+#
+#def remove_relay(ip):
+#    """A relay or single server off the panel - "" or why not. Never the
+#    last one."""
+#    ips = relay_list()
+#    if ip not in ips:
+#        return "این رله در فهرست نیست"
+#    if len(ips) < 2:
+#        return "آخرین رله را نمی‌شود برداشت"
+#    why = set_relays([x for x in ips if x != ip])
+#    if why:
+#        return why
+#    STORE.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?)",
+#              ("relay_tunnel:" + ip, "relay_tunnel_state:" + ip, "single:" + ip,
+#               "relay_exit:" + ip))
+#    STORE.run("DELETE FROM settings WHERE key LIKE ? OR key LIKE ?",
+#              ("relay_tunnel:%s:%%" % ip, "relay_tunnel_state:%s:%%" % ip))
+#    apply_exit_tunnel(ip)
+#    forget_server(ip)
+#    return ""
+#
+#
+#def quick_remove(ip):
+#    """A quick setup taken back: off the page, and what it added that was
+#    never installed off the panel too - its relay, and the node it added
+#    if no other relay goes out of it. Servers that are running stay."""
+#    setups = quick_setups()
+#    s = next((x for x in setups if x.get("relay") == ip), None)
+#    if not s:
+#        return "quick?m=!این مورد در فهرست نیست"
+#    put_setting("quick_setups", json.dumps([x for x in setups if x is not s]))
+#    gone, kept = [], []
+#    if ever_reported(ip):
+#        kept.append(ip)
+#    else:
+#        why = remove_relay(ip)
+#        (kept if why else gone).append(ip)
+#    to = s.get("exit") or exit_address()
+#    if to != exit_address() and to in node_list() and not ever_reported(to) and not STORE.one(
+#            "SELECT 1 FROM settings WHERE key LIKE 'relay_exit:%' AND value = ?", (to,)):
+#        remove_node(to)
+#        gone.append(to)
+#    log(INFO, "quick DNS taken back: %s" % (", ".join(gone) or "nothing removed"))
+#    if gone:
+#        return "quick?m=برداشته شد: %s%s" % ("، ".join(gone), "؛ %s نصب شده بود و ماند — از صفحهٔ "
+#                                                              "نود برش دارید" % kept[0] if kept else "")
+#    return ("quick?m=از این فهرست برداشته شد؛ %s نصب شده و کار می‌کند، پس روی پنل ماند" % ip)
 #
 #
 #def quick_extra(ip):
@@ -25413,12 +25509,26 @@ exit 0
 #            if ready else "")
 #    return ("<article class='qp%s' id='qp-%s'><div class='qp-h'><span class='srv-ic'>%s</span>"
 #            "<div><b dir='ltr'>%s → %s</b><small>%s</small></div>"
-#            "<span class='qp-n'>%d / %d</span></div>"
+#            "<span class='qp-n'>%d / %d</span>%s</div>"
 #            "<i class='qp-bar'><i style='width:%d%%'></i></i>%s%s<ol class='qs-list'>%s</ol>"
 #            "</article>"
 #            % (" qp-ok" if ready else "", relay.replace(".", "-"), svg_icon("sparkles"),
 #               relay, to, "ساخته شده " + ago(s.get("at")), done, len(steps),
+#               quick_del_button(relay, r_age is None),
 #               100 * done // len(steps), link, head, "".join(steps)))
+#
+#
+#def quick_del_button(relay, unbuilt):
+#    """Take a setup back: a server never installed is removed from the panel;
+#    one that runs only leaves this list."""
+#    ask = ("این راه‌اندازی برداشته می‌شود و سرورهایی که هنوز نصب نشده‌اند از پنل پاک "
+#           "می‌شوند. ادامه؟" if unbuilt else
+#           "فقط از این فهرست برداشته می‌شود؛ سرورها نصب شده‌اند و روی پنل می‌مانند. ادامه؟")
+#    return ("<form method='post' action='/%s/quick-del' onsubmit=\"return confirm('%s')\">"
+#            "<input type='hidden' name='ip' value='%s'><button class='ib del' title='%s'>%s"
+#            "</button></form>"
+#            % (CFG["ADMIN_PATH"], ask, relay, "پاک کردن" if unbuilt else "برداشتن از فهرست",
+#               svg_icon("trash")))
 #
 #
 #def quick_link(state, word, relay, to, panel):
@@ -26990,6 +27100,7 @@ exit 0
 #.qp-h b{font-size:14px;font-weight:800;text-align:start;unicode-bidi:isolate}
 #.qp-h small{font-size:11.5px;color:var(--muted)}
 #.qp-n{font-size:12px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums}
+#.qp-h form{margin:0}
 #.qp-bar{display:block;height:4px;border-radius:99px;background:var(--row);overflow:hidden}
 #.qp-bar>i{display:block;height:100%;border-radius:inherit;background:var(--btn-grad);
 # transition:width .6s cubic-bezier(.2,.8,.2,1)}
@@ -27698,6 +27809,27 @@ exit 0
 #.dusers .dcard .di{width:26px;height:26px;border-radius:6px;background:none}
 #.dusers .dcard .dv b{font-size:24px}
 #@media (max-width:700px){.dash{grid-template-columns:1fr}}
+#/* The Node page's server cards, tighter: four figures in one row, the
+#   roles beside the address, and a word where the chart is still empty. */
+#.fleet{grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:12px}
+#.srv{gap:10px;padding:14px 16px}
+#.srv-top{gap:10px}
+#.srv-ic{width:32px;height:32px;border-radius:8px}
+#.srv-id b{font-size:14px}
+#.srv-sub{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:2px}
+#.srv-sub code{font-size:12px;color:var(--dim);background:none;padding:0;direction:ltr}
+#.rb{padding:1px 7px;font-size:10px;border-radius:5px}
+#.srv-st{padding:3px 9px;border-radius:99px;background:color-mix(in srgb,currentColor 10%,transparent)}
+#.srv-kpi{grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+#.srv-kpi .k{padding:7px 9px;gap:2px;border-radius:7px}
+#.srv-kpi span{font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#.srv-kpi b{font-size:12.5px}
+#.srv-spark{height:36px;border-radius:7px;background:var(--bg);border:1px solid var(--line)}
+#.spk-empty{display:grid;place-items:center;height:100%;font-size:11px;color:var(--faint)}
+#.srv-meta{font-size:11.5px;min-height:0}
+#.srv-act{padding-top:8px}
+#.srv.s-wait .joinbox{margin-top:2px}
+#@media (max-width:420px){.srv-kpi{grid-template-columns:repeat(2,minmax(0,1fr))}}
 #@media (max-width:900px){
 # .app{padding:0}
 # .side{position:sticky;top:0;height:auto;border-inline-end:0;border-bottom:1px solid var(--line);
@@ -29748,7 +29880,7 @@ exit 0
 #    "broadcast-send": "bot", "api-key-new": "bot", "api-key-revoke": "bot",
 #    "api-webhook-save": "bot", "api-webhook-test": "bot",
 #    "node-add": "nodes", "node-del": "nodes", "relay-add": "nodes", "relay-del": "nodes",
-#    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "cap-save": "nodes",
+#    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "cap-save": "nodes",
 #    "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
 #    "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
@@ -34590,38 +34722,7 @@ exit 0
 #                                     "آماده است — روی خود آن سرور اجرا کنید" % ip)
 #            if ip not in nodes:
 #                return self.redirect("nodes?m=!این سرور در فهرست نیست")
-#            drop_joins(ip)
-#            # Its relays go back to this exit first.
-#            STORE.run("DELETE FROM settings WHERE key LIKE 'relay_exit:%' AND value = ?", (ip,))
-#            STORE.run("UPDATE users SET exit = NULL WHERE exit = ?", (ip,))
-#            STORE.run("UPDATE plans SET exit = NULL WHERE exit = ?", (ip,))
-#            # A plan picked for it is on automatic again.
-#            STORE.run("UPDATE plans SET exit_pick = '' WHERE exit_pick = ?", (ip,))
-#            for pl in STORE.q("SELECT id, relay_exits FROM plans WHERE relay_exits LIKE ?",
-#                              ("%" + ip + "%",)):
-#                try:
-#                    route = json.loads(pl["relay_exits"])
-#                except ValueError:
-#                    continue
-#                route = {r: ("auto" if e == ip else e) for r, e in route.items()}
-#                STORE.run("UPDATE plans SET relay_exits = ? WHERE id = ?",
-#                          (json.dumps(route, sort_keys=True), pl["id"]))
-#            STORE.run("UPDATE settings SET value = '' WHERE key = 'standby' AND value = ?", (ip,))
-#            for u in STORE.q("SELECT id, relay_exits FROM users WHERE relay_exits LIKE ?",
-#                             ("%" + ip + "%",)):
-#                try:
-#                    own = {r: e for r, e in json.loads(u["relay_exits"]).items() if e != ip}
-#                except (ValueError, AttributeError):
-#                    own = {}
-#                STORE.run("UPDATE users SET relay_exits = ? WHERE id = ?",
-#                          (json.dumps(own, sort_keys=True) if own else None, u["id"]))
-#            STORE.run("DELETE FROM settings WHERE key IN (?, ?)",
-#                      ("node_resolvers:" + ip, "resolver_bench:" + ip))
-#            STORE.run("DELETE FROM settings WHERE key LIKE ? OR key LIKE ? OR key LIKE ?"
-#                      " OR key = ?", ("relay_tunnel:%%:" + ip, "relay_tunnel_state:%%:" + ip,
-#                                      "node_tunnel_state:%s:%%" % ip, "node_slot:" + ip))
-#            set_nodes([n for n in nodes if n != ip])
-#            forget_server(ip)
+#            remove_node(ip)
 #            return self.redirect("nodes?m=سرور %s برداشته شد" % ip)
 #
 #        if rest == "standby-save":
@@ -34854,6 +34955,9 @@ exit 0
 #
 #        if rest == "quick-start":
 #            return self.redirect(quick_start(one))
+#
+#        if rest == "quick-del":
+#            return self.redirect(quick_remove(one("ip").strip()))
 #
 #        if rest == "server-name":
 #            ip = one("ip").strip()
@@ -44888,6 +44992,7 @@ exit 0
 #"از این رله جواب نداد؛ همان قبلی ماند": "did not answer from this relay; the previous one stayed",
 #"از این سرور جواب نداد": "did not answer from this server",
 #"از این سرور جواب نداد؛ چیزی عوض نشد": "did not answer from this server; nothing changed",
+#"از این فهرست برداشته شد؛": "Taken off this list;",
 #"از دکمه‌های پایین استفاده کنید.": "Use the buttons below.",
 #"از رله": "through the relay",
 #"از رلهٔ": "from relay",
@@ -45022,6 +45127,7 @@ exit 0
 #"این دامنه و همهٔ زیردامنه‌هایش برای مشتری‌های قالب‌های انتخاب‌شده از همین DNS پرسیده می‌شوند، نه از DNS بالادستی. اگر جزو دامنه‌هایی باشد که سرویس از رله می‌برد، دیگر از رله نمی‌رود و جواب همین DNS به مشتری داده می‌شود. چند DNS را با فاصله بنویسید؛ پورت غیر ۵۳ با #، مثل": "This domain and all its subdomains are asked of this DNS for customers of the chosen templates, not of the upstream DNS. If it is one of the domains the service routes through the relay, it no longer goes through the relay and the customer gets this DNS’s answer. Write several DNS servers separated by spaces; a port other than 53 with #, like",
 #"این را در تنظیمات شبکهٔ کنسول، گوشی یا مودم به‌عنوان": "Put this in the network settings of your console, phone or router as",
 #"این را نگه دارید؛ رمز را در پنل هر وقت خواستید عوض کنید.": "Keep this; you can change the password in the panel whenever you like.",
+#"این راه‌اندازی برداشته می‌شود و سرورهایی که هنوز نصب نشده‌اند از پنل پاک می‌شوند. ادامه؟": "This setup is taken back and servers not yet installed are removed from the panel. Continue?",
 #"این ربات برای حساب دیگری روی همین پنل کار می‌کند؛ یک ربات تازه از @BotFather بگیرید": "This bot already works for another account on this panel; get a new bot from @BotFather",
 #"این رزرو پیدا نشد": "Reservation not found",
 #"این رسید روی این سرور باز نمی‌شود": "This receipt cannot be opened on this server",
@@ -45064,6 +45170,7 @@ exit 0
 #"این ماه": "this month",
 #"این مشتری از سرور خارج هر رله می‌رود": "This customer goes through each relay’s exit server",
 #"این مشتری تا یک دقیقه دیگر روی همهٔ رله‌ها از": "Within a minute, on every relay, this customer goes through",
+#"این مورد در فهرست نیست": "This is not on the list",
 #"این نام کاربری قبلاً گرفته شده. یکی دیگر بنویسید یا وارد شوید": "This username is already taken. Write another one or sign in",
 #"این نام کاربری مال مالک است": "This username is the owner’s",
 #"این نام کاربری گرفته شده؛ یکی دیگر بنویسید": "This username is taken; write another one",
@@ -45186,7 +45293,9 @@ exit 0
 #"برای کدام خریدها": "For which purchases",
 #"برای گرفتن کانفیگ وایرگارد به پشتیبانی پیام بدهید.": "Message support for a WireGuard config.",
 #"برداشتن": "Remove",
+#"برداشتن از فهرست": "Remove from list",
 #"برداشته شد": "Removed",
+#"برداشته شد:": "Removed:",
 #"برده شوند؟": "?",
 #"بررسی دوباره": "Check again",
 #"بررسی فایل": "Check file",
@@ -46148,6 +46257,7 @@ exit 0
 #"فقط SVG یا PNG": "SVG or PNG only",
 #"فقط از آدرس": "Only from address",
 #"فقط از این آدرس‌ها (اختیاری، با ویرگول جدا)": "Only from these addresses (optional, separated by commas)",
+#"فقط از این فهرست برداشته می‌شود؛ سرورها نصب شده‌اند و روی پنل می‌مانند. ادامه؟": "It only leaves this list; the servers are installed and stay on the panel. Continue?",
 #"فقط از قالب‌های تیک‌خورده": "Only the ticked templates",
 #"فقط اولین خرید": "First purchase only",
 #"فقط این‌ها:": "Only these:",
@@ -46410,6 +46520,8 @@ exit 0
 #"نشست منقضی شده": "Session expired",
 #"نصب": "Installing",
 #"نصب دستی، بدون لینک": "Manual install, without the link",
+#"نصب شده بود و ماند — از صفحهٔ نود برش دارید": "was installed and stays - remove it from the Node page",
+#"نصب شده و کار می‌کند، پس روی پنل ماند": "is installed and running, so it stays on the panel",
 #"نصب و وصل شد": "installed and connected",
 #"نصب‌کننده": "Installer",
 #"نصب‌کننده این‌ها را دیگر روی سرور نمی‌پرسد؛ با دستور یک‌خطی همه‌اش با خودش می‌رود.": "The installer no longer asks these on the server; the one-line command carries them all.",
@@ -46525,6 +46637,7 @@ exit 0
 #"هنوز لاگی نفرستاده‌اند. هر سرور ایران لاگش را هر ۵ دقیقه یک بار می‌فرستد؛ سرورهای قدیمی‌تر بعد از ارتقا.": "They have not sent logs yet. Each Iran server sends its log every 5 minutes; older servers after they are upgraded.",
 #"هنوز مصرفی از این سرور ثبت نشده.": "No usage recorded from this server yet.",
 #"هنوز مصرفی ثبت نشده. نمودارها از اولین همگام‌سازی رله بعد از این نسخه پر می‌شوند.": "No usage recorded yet. The charts fill from the relays’ first sync after this version.",
+#"هنوز نموداری نیست — چند دقیقه بعد از اولین گزارش": "No chart yet - a few minutes after the first report",
 #"هنوز نه": "not yet",
 #"هنوز وصل نشده": "not connected yet",
 #"هنوز پلن نخریده‌اند": "Have not bought a plan yet",
@@ -46615,6 +46728,7 @@ exit 0
 #"پابجی موبایل": "PUBG Mobile",
 #"پال‌ورلد": "Palworld",
 #"پاپ‌آپ‌ها (سایت‌های دانلود)": "Pop-ups (download sites)",
+#"پاک کردن": "Delete",
 #"پاک کردن در انتظار پلن‌ها": "Delete those waiting for a plan",
 #"پاک کردن دسته‌جمعی:": "Delete many at once:",
 #"پاک کردن مسدودها": "Delete the blocked",
