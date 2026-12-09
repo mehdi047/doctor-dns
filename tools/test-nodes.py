@@ -424,6 +424,9 @@ check("  and once it reports, its tunnel is up and it gets out: the address to h
       "DNS آماده است" in admin.quick_page() and "data-copy='93.184.216.50'" in admin.quick_page())
 admin.put_setting("alert_state:exit:93.184.216.50:203.0.113.9", "down")
 check("  a relay that cannot get out is told so", "رله از سرور خارج جواب نمی‌گیرد" in admin.quick_page())
+check("  and the link between the two is drawn broken; up, it runs; new, it is coming up",
+      "qlink ql-bad" in admin.quick_page() and "ql-on" in admin.quick_link("on", "x", "1", "2", True)
+      and "ql-wait" in admin.quick_link("wait", "x", "1", "2", False))
 got = quick(relay="93.184.216.51", exit="93.184.216.20", tunnel="1")
 check("through a node: the relay goes out of it, with a tunnel to it",
       admin.setting("relay_exit:93.184.216.51") == "93.184.216.20"

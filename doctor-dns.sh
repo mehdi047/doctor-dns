@@ -25354,6 +25354,16 @@ exit 0
 #    steps.append(quick_step(*route))
 #    ready = r_on and x_on and route[0] == "done" and tun[0] in ("done", "off")
 #    done = sum(1 for st in steps if "qs-done" in st)
+#    if ready:
+#        link_state, link_word = "on", ("وصل — %s، درگاه %s" % (spec["transport"], spec["port"])
+#                                       if spec else "وصل — مستقیم، بدون تونل")
+#    elif any("qs-bad" in st for st in steps):
+#        link_state, link_word = "bad", "اتصال برقرار نیست"
+#    elif r_age is None or not x_on:
+#        link_state, link_word = "wait", "منتظر نصب"
+#    else:
+#        link_state, link_word = "wait", "در حال برقراری اتصال…"
+#    link = quick_link(link_state, link_word, relay, to, to == here)
 #    head = ("<div class='qp-ready'>%s<div><b>DNS آماده است</b><small>این آی‌پی را به مشتری‌ها "
 #            "بدهید، یا از ربات و پنل مشتری خودشان می‌گیرند</small></div>"
 #            "<code dir='ltr'>%s</code>%s</div>"
@@ -25362,11 +25372,24 @@ exit 0
 #    return ("<article class='qp%s' id='qp-%s'><div class='qp-h'><span class='srv-ic'>%s</span>"
 #            "<div><b dir='ltr'>%s → %s</b><small>%s</small></div>"
 #            "<span class='qp-n'>%d / %d</span></div>"
-#            "<i class='qp-bar'><i style='width:%d%%'></i></i>%s<ol class='qs-list'>%s</ol>"
+#            "<i class='qp-bar'><i style='width:%d%%'></i></i>%s%s<ol class='qs-list'>%s</ol>"
 #            "</article>"
 #            % (" qp-ok" if ready else "", relay.replace(".", "-"), svg_icon("sparkles"),
 #               relay, to, "ساخته شده " + ago(s.get("at")), done, len(steps),
-#               100 * done // len(steps), head, "".join(steps)))
+#               100 * done // len(steps), link, head, "".join(steps)))
+#
+#
+#def quick_link(state, word, relay, to, panel):
+#    """The two servers and the line between them: packets running along it
+#    while it comes up, a steady line once it is up, a broken one if not."""
+#    def end(cls, title, ip):
+#        return ("<div class='qn %s'><span class='qn-ic'>%s</span><b>%s</b>"
+#                "<code dir='ltr'>%s</code></div>" % (cls, svg_icon("server"), title, ip))
+#    return ("<div class='qlink ql-%s' role='img' aria-label='%s'>%s"
+#            "<div class='ql-wire'><i class='ql-line'></i><i class='ql-p'></i><i class='ql-p'></i>"
+#            "<i class='ql-p'></i><i class='ql-p back'></i><span class='ql-tag'>%s</span></div>%s</div>"
+#            % (state, word, end("qn-ir", "ایران", relay), word,
+#               end("qn-out", "خارج — پنل" if panel else "خارج", to)))
 #
 #
 #def quick_page():
@@ -26910,6 +26933,57 @@ exit 0
 #html .qp-ready code{flex:1 1 100%;order:3;padding:8px 12px;border-radius:10px;font-size:17px;
 # font-weight:800;color:var(--fg);background:var(--bg);text-align:center;letter-spacing:.5px}
 #.qp-ready .ib{order:2}
+#/* The two servers and the link between them. */
+#.qlink{display:flex;align-items:center;gap:10px;padding:16px 14px;border-radius:10px;
+# border:1px solid var(--line);background:var(--bg)}
+#.qn{flex:none;display:flex;flex-direction:column;align-items:center;gap:4px;width:92px;text-align:center}
+#.qn b{font-size:12px;font-weight:700;color:var(--fg)}
+#.qn code{font-size:10.5px;color:var(--muted);background:none;padding:0}
+#.qn-ic{position:relative;display:grid;place-items:center;width:42px;height:42px;border-radius:10px;
+# color:var(--muted);background:var(--card);border:1px solid var(--line2)}
+#html .qn-ic .ic{width:20px;height:20px;margin:0;color:inherit}
+#.ql-wire{position:relative;flex:1;height:44px;min-width:60px}
+#.ql-line{position:absolute;inset-inline:0;top:50%;height:2px;margin-top:-1px;border-radius:2px;
+# background:repeating-linear-gradient(90deg,var(--line2) 0 8px,transparent 8px 14px);
+# background-size:14px 2px}
+#.ql-p{position:absolute;top:50%;width:7px;height:7px;margin:-3.5px 0 0 -3.5px;border-radius:50%;
+# background:var(--accent);opacity:0;inset-inline-start:0}
+#.ql-tag{position:absolute;left:50%;top:0;transform:translate(-50%,-62%);white-space:nowrap;
+# padding:2px 9px;border-radius:99px;font-size:11px;font-weight:600;color:var(--dim);
+# background:var(--card);border:1px solid var(--line)}
+#/* Coming up: the line marches, packets go out slowly and fade, Iran pulses. */
+#.ql-wait .ql-line{animation:ql-march .9s linear infinite}
+#.ql-wait .ql-p:not(.back){animation:ql-go 2.4s ease-in-out infinite}
+#.ql-wait .ql-p:nth-of-type(3){animation-delay:.8s}
+#.ql-wait .ql-p:nth-of-type(4){animation-delay:1.6s}
+#.ql-wait .qn-ir .qn-ic{color:var(--accent);animation:ql-ping 1.8s ease-out infinite}
+#.ql-wait .ql-tag::before{content:'';display:inline-block;width:8px;height:8px;margin-inline-end:6px;
+# vertical-align:-1px;border-radius:50%;border:1.5px solid var(--muted);border-top-color:transparent;
+# animation:fx-spin .8s linear infinite}
+#/* Up: a steady green line with traffic both ways. */
+#.ql-on .ql-line{background:var(--accent);opacity:.75}
+#.ql-on .ql-p{animation:ql-go 1.6s linear infinite}
+#.ql-on .ql-p:nth-of-type(3){animation-delay:.53s}
+#.ql-on .ql-p:nth-of-type(4){animation-delay:1.06s}
+#.ql-on .ql-p.back{background:var(--accent2);animation:ql-back 2.1s linear infinite .3s}
+#.ql-on .qn-ic{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,var(--line2));
+# background:color-mix(in srgb,var(--accent) 10%,var(--card))}
+#.ql-on .ql-tag{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
+#/* Down: a broken red line, the far end greyed out. */
+#.ql-bad .ql-line{background:repeating-linear-gradient(90deg,var(--bad) 0 6px,transparent 6px 14px);
+# opacity:.7;-webkit-mask:linear-gradient(90deg,#000 42%,transparent 42% 58%,#000 58%);
+# mask:linear-gradient(90deg,#000 42%,transparent 42% 58%,#000 58%)}
+#.ql-bad .ql-tag{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,var(--line))}
+#.ql-bad .qn-out{opacity:.45}
+#.ql-bad .qn-ir .qn-ic{color:var(--bad)}
+#@keyframes ql-go{0%{inset-inline-start:0;opacity:0}12%{opacity:1}88%{opacity:1}
+# 100%{inset-inline-start:100%;opacity:0}}
+#@keyframes ql-back{0%{inset-inline-start:100%;opacity:0}12%{opacity:.9}88%{opacity:.9}
+# 100%{inset-inline-start:0;opacity:0}}
+#@keyframes ql-march{to{background-position:-14px 0}}
+#@keyframes ql-ping{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 40%,transparent)}
+# 100%{box-shadow:0 0 0 10px transparent}}
+#@media (max-width:420px){.qn{width:70px}.qn code{font-size:9.5px}}
 #.qs-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
 #.qs{position:relative;display:flex;gap:12px;padding:0 0 14px}
 #.qs:last-child{padding-bottom:0}
@@ -44714,6 +44788,7 @@ exit 0
 #"آی‌پی‌ها": "IPs",
 #"آی‌پی‌های ثبت‌شده": "Registered IPs",
 #"اتصال امن برقرار نشد": "A secure connection could not be made",
+#"اتصال برقرار نیست": "Not connected",
 #"اتصال به تلگرام": "Link to Telegram",
 #"اتصال به تلگرام فعلاً راه نیفتاده": "Linking to Telegram is not set up yet",
 #"اتصال حساب به تلگرام": "Link account to Telegram",
@@ -44837,6 +44912,7 @@ exit 0
 #"اگر حسابتان به تلگرام وصل باشد، یک کد شش‌رقمی به تلگرامتان می‌فرستیم.": "If your account is linked to Telegram, we send a six-digit code to your Telegram.",
 #"اگر کانال بنویسید، هر مشتری اول باید عضو آن شود تا ربات برایش کار کند. ربات را در کانال": "With a channel here, every customer has to join it before the bot works for them. Make the bot an",
 #"ایج آو امپایرز": "Age of Empires",
+#"ایران": "Iran",
 #"این Idempotency-Key قبلاً برای درخواست دیگری به کار رفته": "This Idempotency-Key was already used for another request",
 #"این PNG خراب است": "this PNG is damaged",
 #"این آدرس معتبر نیست": "This address is not valid",
@@ -45340,6 +45416,8 @@ exit 0
 #"حساب و رمز شما": "Your account and password",
 #"حساب پنل وب دارید؟ در پنل «اتصال حساب به تلگرام» را بزنید و کد را همین‌جا بفرستید.": "Have a web panel account? In the panel press “Link account to Telegram” and send the code here.",
 #"حسابی که دیگر نیست": "An account that no longer exists",
+#"خارج": "Abroad",
+#"خارج — پنل": "Abroad - panel",
 #"خالی = بی‌حد": "Empty = unlimited",
 #"خالی = بی‌سقف": "Empty = no cap",
 #"خالی = بی‌مهلت": "Empty = no end date",
@@ -45438,6 +45516,7 @@ exit 0
 #"در حال آپدیت…": "Upgrading…",
 #"در حال استفاده": "In use",
 #"در حال اندازه‌گیری…": "Measuring…",
+#"در حال برقراری اتصال…": "Connecting…",
 #"در حال تست…": "Testing…",
 #"در حال دریافت…": "Fetching…",
 #"در حال ضبط؛ این صفحه خودش تازه می‌شود": "Recording; this page refreshes itself",
@@ -46099,7 +46178,6 @@ exit 0
 #"مثلاً 203.0.113.7": "e.g. 203.0.113.7",
 #"مثلاً مخصوص ایرانسل": "e.g. for Irancell",
 #"مثلاً گیمینگ ماهانه": "e.g. Gaming monthly",
-#"مجموع مصرف": "Total usage",
 #"محدودیت‌ها": "Limits",
 #"مدت باید عدد درستِ روز باشد، از ۱ تا ۳۶۵۰": "The length must be a whole number of days, from 1 to 3650",
 #"مرتب‌سازی:": "Sort:",
@@ -46427,6 +46505,7 @@ exit 0
 #"وصل شوید و اجرا کنید:": "connect and run:",
 #"وصل کردن تلگرام دیگر اجباری نیست": "Linking Telegram is no longer required",
 #"وصل —": "Connected —",
+#"وصل — مستقیم، بدون تونل": "Connected - direct, no tunnel",
 #"وضعیت": "Status",
 #"وضعیت نامعتبر": "Invalid status",
 #"وضعیت:": "Status:",
@@ -46943,7 +47022,6 @@ exit 0
 #"🛒 خرید پلن": "🛒 Buy a plan",
 #"🛡 تنظیمات وایرگارد": "🛡 WireGuard settings",
 #"🛡 وایرگارد": "🛡 WireGuard",
-#"🛡 وایرگارد آنلاین": "🛡 WireGuard online",
 #"🛡 کانفیگ وایرگارد": "🛡 WireGuard config",
 #"🛡 کانفیگ وایرگارد:": "🛡 WireGuard configs:",
 #"🛡 کانفیگ‌های وایرگارد": "🛡 WireGuard configs of",
