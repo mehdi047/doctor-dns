@@ -25486,6 +25486,66 @@ exit 0
 #QUICK_LIVE_JS = HOME_LIVE_JS.replace("['live-sum','online','live-servers']", "['quick-live']")
 #
 #
+#def ring(pct):
+#    """A small round gauge of a percentage."""
+#    pct = max(0.0, min(100.0, float(pct or 0)))
+#    c = 2 * math.pi * 15
+#    return ("<svg class='ring%s' viewBox='0 0 36 36' aria-hidden='true'><circle cx='18' cy='18' "
+#            "r='15'/><circle class='rv' cx='18' cy='18' r='15' stroke-dasharray='%.1f %.1f'/></svg>"
+#            % (" hot" if pct >= 90 else " warm" if pct >= 75 else "", c * pct / 100, c))
+#
+#
+#def dash_card(icon, label, value, side="", foot="", cls="", ltr=True):
+#    """One figure of the home page: an icon, what it is, the number, and on
+#    the far side a gauge or a note."""
+#    return ("<div class='dcard%s'><div class='dh'><span class='di'>%s</span><span>%s</span>"
+#            "<span class='ds'>%s</span></div><div class='dv'><b%s>%s</b>%s</div></div>"
+#            % (" " + cls if cls else "", svg_icon(icon), label, side,
+#               " dir='ltr'" if ltr else "", value,
+#               "<span class='df'>%s</span>" % foot if foot else ""))
+#
+#
+#def dashboard_cards(health, moved, users, active, online, wg, ips):
+#    """The home page's figures: this server's CPU, memory, disk, traffic and
+#    uptime, then the customers - all, active, online."""
+#    out = []
+#    if health:
+#        cpu = health["cpu"] or 0
+#        mem = 100.0 * (health["mem_used"] or 0) / health["mem_total"] if health["mem_total"] else 0
+#        disk = (100.0 * (health["disk_used"] or 0) / health["disk_total"]
+#                if health["disk_total"] else 0)
+#        gb = lambda n: "%.1f" % ((n or 0) / 1e9)
+#        out.append("<div class='dash'>")
+#        out.append(dash_card("cpu", "پردازنده", "%.1f%%" % cpu, ring(cpu),
+#                             "بار %.2f" % health["load"] if health["load"] is not None else ""))
+#        out.append(dash_card("memory", "رم", "%s/%s GB" % (gb(health["mem_used"]),
+#                                                          gb(health["mem_total"])), ring(mem),
+#                             "<span dir='ltr'>%.1f%%</span>" % mem))
+#        out.append(dash_card("disk", "دیسک", "%s/%s GB" % (gb(health["disk_used"]),
+#                                                          gb(health["disk_total"])), ring(disk),
+#                             "<span dir='ltr'>%.1f%%</span>" % disk))
+#        out.append(dash_card("database", "ترافیک ۳۰ روز", human(moved["d"] + moved["up"]), "",
+#                             "<span class='dn' dir='ltr'>↓ %s</span><span class='up' dir='ltr'>"
+#                             "↑ %s</span>" % (human(moved["d"]), human(moved["up"]))))
+#        up = health["uptime"] or 0
+#        out.append(dash_card("clock", "روشن از", "%d روز و %d ساعت" % (up // 86400,
+#                                                                     up % 86400 // 3600),
+#                             cls="wide", ltr=False))
+#        out.append("</div>")
+#    total = users["c"] or 0
+#    pct = lambda n: "<span dir='ltr'>%.1f%%</span>" % (100.0 * n / total) if total else ""
+#    boxes = [dash_card("users", "کاربرها", str(total), "", "مصرف کل %s" % human(users["b"]))]
+#    boxes.append(dash_card("user-check", "فعال", str(active), "", pct(active)))
+#    if online is not None:
+#        boxes.append(dash_card("wifi", "آنلاین", str(len(online)), "", pct(len(online))))
+#    if wg is not None:
+#        boxes.append(dash_card("shield", "وایرگارد آنلاین", str(wg)))
+#    boxes.append(dash_card("pin", "آی‌پی ثبت‌شده", str(ips)))
+#    out.append("<div class='dgroup'><div class='dh'><span class='di'>%s</span><span>کاربرها</span>"
+#               "</div><div class='dusers'>%s</div></div>" % (svg_icon("users"), "".join(boxes)))
+#    return "".join(out)
+#
+#
 #def online_card(p, rows, show_seller=False, most=100):
 #    """The home page's customers online now."""
 #    out = ["<div class='card' id='online'><h2>🟢 آنلاین الان (%d)</h2>" % len(rows)]
@@ -27056,6 +27116,19 @@ exit 0
 #    "refresh": "<path d='M21 12a9 9 0 1 1-2.6-6.4L21 8'/><path d='M21 3v5h-5'/>",
 #    "terminal": "<path d='m4 17 6-6-6-6M12 19h8'/>",
 #    "plus": "<path d='M12 5v14M5 12h14'/>",
+#    "cpu": "<rect x='5' y='5' width='14' height='14' rx='2'/><rect x='9' y='9' width='6' "
+#           "height='6' rx='1'/><path d='M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3'/>",
+#    "memory": "<rect x='2' y='7' width='20' height='10' rx='2'/><path d='M6 11v2M10 11v2M14 "
+#              "11v2M18 11v2M6 17v3M18 17v3'/>",
+#    "disk": "<path d='M22 12H2'/><path d='M5.5 5h13l3.5 7v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-6z'/>"
+#            "<path d='M6 16h.01M10 16h.01'/>",
+#    "database": "<ellipse cx='12' cy='5' rx='9' ry='3'/><path d='M3 5v14c0 1.7 4 3 9 3s9-1.3 "
+#                "9-3V5M3 12c0 1.7 4 3 9 3s9-1.3 9-3'/>",
+#    "clock": "<circle cx='12' cy='12' r='10'/><path d='M12 6v6l4 2'/>",
+#    "user-check": "<path d='M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/><circle cx='9' cy='7' "
+#                  "r='4'/><path d='m16 11 2 2 4-4'/>",
+#    "wifi": "<path d='M5 13a10 10 0 0 1 14 0M8.5 16.5a5 5 0 0 1 7 0M2 9.5a15 15 0 0 1 20 0'/>"
+#            "<path d='M12 20h.01'/>",
 #})
 #
 #
@@ -27399,6 +27472,35 @@ exit 0
 #.qk-steps b,.qs-done .qs-m,.qp-bar>i{background:var(--accent)}
 #.login::before,.login .card::before,.login .card::after{display:none}
 #.login .card{background:var(--card);border:1px solid var(--line)}
+#/* The home page's figures. */
+#.dash{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px}
+#.dcard{display:flex;flex-direction:column;gap:16px;padding:20px 22px;border-radius:12px;
+# border:1px solid var(--line);background:var(--card);min-width:0}
+#.dcard.wide{grid-column:1 / -1}
+#.dh{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--dim)}
+#.di{flex:none;display:grid;place-items:center;width:34px;height:34px;border-radius:8px;
+# color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent)}
+#html .di .ic{width:17px;height:17px;margin:0;color:inherit}
+#.ds{margin-inline-start:auto;display:flex}
+#.dv{display:flex;align-items:flex-end;justify-content:space-between;gap:10px;flex-wrap:wrap}
+#.dv b{font-size:26px;font-weight:700;letter-spacing:-.3px;color:var(--head);
+# font-variant-numeric:tabular-nums}
+#.df{display:inline-flex;gap:10px;padding:3px 8px;border-radius:6px;font-size:11.5px;
+# color:var(--dim);background:var(--row)}
+#.df .dn{color:var(--accent)}
+#.df .up{color:var(--accent2)}
+#.ring{width:38px;height:38px;transform:rotate(-90deg)}
+#.ring circle{fill:none;stroke:var(--track);stroke-width:3.5}
+#.ring .rv{stroke:var(--accent);stroke-linecap:round}
+#.ring.warm .rv{stroke:var(--warn)}
+#.ring.hot .rv{stroke:var(--bad)}
+#.dgroup{display:flex;flex-direction:column;gap:16px;padding:20px 22px;margin-bottom:14px;
+# border-radius:12px;border:1px solid var(--line);background:var(--card)}
+#.dusers{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
+#.dusers .dcard{background:var(--bg);padding:16px 18px;gap:10px}
+#.dusers .dcard .di{width:26px;height:26px;border-radius:6px;background:none}
+#.dusers .dcard .dv b{font-size:24px}
+#@media (max-width:700px){.dash{grid-template-columns:1fr}}
 #@media (max-width:900px){
 # .app{padding:0}
 # .side{position:sticky;top:0;height:auto;border-inline-end:0;border-bottom:1px solid var(--line);
@@ -31460,21 +31562,23 @@ exit 0
 #        ips = STORE.one("SELECT count(*) c FROM ips i JOIN users u ON u.id = i.user_id"
 #                        " WHERE i.wg = 0" + extra, args)
 #        online = online_rows(extra, args) if may("users") else None
-#        out = ["<div class='card' id='live-sum'><h2>خلاصه</h2><div class='grid'>"]
-#        stats = [(u["c"], "کاربر"), (act["c"], "فعال")]
-#        if online is not None:
-#            stats.append((len(online), "آنلاین"))
-#            if wg_on():
-#                stats.append((STORE.one(
-#                    "SELECT count(*) c FROM wg_devices d JOIN users u ON u.id = d.user_id"
-#                    " WHERE d.last_handshake >= ?" + extra,
-#                    ((datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(
-#                        timespec="seconds"),) + args)["c"], "🛡 وایرگارد آنلاین"))
-#        stats += [(ips["c"], "آی‌پی ثبت‌شده"), (human(u["b"]), "مجموع مصرف")]
-#        for n, l in stats:
-#            out.append("<div class='stat'><div class='n'>%s</div>"
-#                       "<div class='l'>%s</div></div>" % (html.escape(str(n)), l))
-#        out.append("</div></div>")
+#        wg = None
+#        if online is not None and wg_on():
+#            wg = STORE.one(
+#                "SELECT count(*) c FROM wg_devices d JOIN users u ON u.id = d.user_id"
+#                " WHERE d.last_handshake >= ?" + extra,
+#                ((datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(
+#                    timespec="seconds"),) + args)["c"]
+#        since = (datetime.now(TEHRAN) - timedelta(days=29)).strftime("%Y-%m-%d")
+#        moved = STORE.one("SELECT COALESCE(SUM(g.down),0) d, COALESCE(SUM(g.up),0) up"
+#                          " FROM usage g JOIN users u ON u.id = g.user_id"
+#                          " WHERE g.grain = '1d' AND g.bucket >= ?" + extra, (since,) + args)
+#        # This server's health only for whoever may see the servers.
+#        health = None
+#        if seller() is None and (me() is None or may("nodes")):
+#            health = STORE.one("SELECT * FROM metrics WHERE host = 'exit' ORDER BY at DESC LIMIT 1")
+#        out = ["<div id='live-sum'>", dashboard_cards(health, moved, u, act["c"], online, wg,
+#                                                       ips["c"]), "</div>"]
 #        if online is not None:
 #            out.append(online_card(CFG["ADMIN_PATH"], online,
 #                                   show_seller=seller() is None
@@ -44974,6 +45078,7 @@ exit 0
 #"ترابایت": "TB",
 #"ترافیک این ماه": "This month’s traffic",
 #"ترافیک ۲۴ساعت": "Traffic 24h",
+#"ترافیک ۳۰ روز": "Traffic, 30 days",
 #"تراکنش‌ها": "Transactions",
 #"ترتیب": "Order",
 #"ترراریا": "Terraria",
@@ -45502,6 +45607,7 @@ exit 0
 #"رله‌ها و نودها ظرف یک دقیقه خودشان پنل تازه را پیدا می‌کنند و از آن به بعد فقط با آن حرف می‌زنند؛ این سرور اگر برگردد، دیگر کسی سراغش نمی‌آید.": "The relays and nodes find the new panel by themselves within a minute and from then on only talk to it; if this server comes back, nobody goes to it any more.",
 #"رله‌هایی که از آن می‌روند": "Relays that go through it",
 #"رله‌هایی که وایرگارد دارند": "Relays with WireGuard",
+#"رم": "RAM",
 #"رمز": "Password",
 #"رمز امضای webhook": "Webhook signing secret",
 #"رمز امضای webhook «": "Webhook signing secret “",
@@ -45549,6 +45655,7 @@ exit 0
 #"روز دیگر منقضی می‌شود و هنوز تمدید نشده؛ لاگ «تمدید گواهی» را ببینید.": "days and has not been renewed; see the “certificate renewal” log.",
 #"روز قبل از پایان دوره": "days before the period ends",
 #"روز مانده": "Days left",
+#"روز و": "days,",
 #"روز و ساعت به وقت تهران. روی نام هر مشتری بزنید تا نمودار خودش را ببینید.": "Day and hour in Tehran time. Click a customer’s name to see their own chart.",
 #"روز و سقف استفاده را با عدد بنویسید": "Write the days and the use limit as numbers",
 #"روز پیش": "days ago",
@@ -45998,6 +46105,7 @@ exit 0
 #"مصرف مشتری‌های من": "My customers’ usage",
 #"مصرف و آمار هر سرور": "Usage and stats per server",
 #"مصرف کاربر": "User usage",
+#"مصرف کل": "Total used",
 #"مصرف کل — مشتری‌های شما و فروشنده‌ها": "Total usage — your customers and the sellers’",
 #"مصرف کل — همهٔ مشتری‌ها": "Total usage — all customers",
 #"مصرف —": "Usage —",
@@ -46236,6 +46344,7 @@ exit 0
 #"والورانت": "Valorant",
 #"وانس هیومن": "Once Human",
 #"وایرگارد": "WireGuard",
+#"وایرگارد آنلاین": "WireGuard online",
 #"وایرگارد خاموش است؛ اول در تنظیمات روشنش کنید": "WireGuard is off; turn it on in Settings first",
 #"وایرگارد خاموش شد": "WireGuard is off",
 #"وایرگارد روی این سرویس روشن نیست": "WireGuard is not on for this service",
@@ -46301,6 +46410,7 @@ exit 0
 #"پر شده است:": "is full:",
 #"پراکسی": "Proxy",
 #"پرداخت": "Payment",
+#"پردازنده": "CPU",
 #"پردازنده · رم": "CPU · RAM",
 #"پرسیده می‌شود": "is asked",
 #"پرش به:": "Jump to:",
@@ -46426,6 +46536,7 @@ exit 0
 #"کاربران": "Users",
 #"کاربران (": "Users (",
 #"کاربران:": "Users:",
+#"کاربرها": "Users",
 #"کاربری با این آیدی تلگرام نیست": "No user with this Telegram ID",
 #"کارت و روش‌هایی که مشتری با آن پرداخت می‌کند": "The card and the ways customers pay",
 #"کارمند است و مشتری مال خودش ندارد؛ همهٔ مشتری‌ها را در بخش‌هایی که برایش تیک خورده می‌بیند. هر کاری که کرده با نام کاربری‌اش در صفحهٔ": "Staff, with no customers of their own; they see every customer in the parts ticked for them. Everything they did is recorded with their username on the",

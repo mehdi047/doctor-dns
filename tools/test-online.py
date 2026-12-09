@@ -103,7 +103,8 @@ check("nobody online says so", "کسی آنلاین نیست" in admin.online_ca
 src = open(os.path.join(HERE, "..", "templates", "smartdns-admin"), encoding="utf-8").read()
 home = src[src.index("    def home(self):"):src.index("    def user_usage_page(self):")]
 check("the home page counts them in the summary and shows the card",
-      '"آنلاین"' in home and "online_rows(extra, args)" in home and "online_card(" in home)
+      "dashboard_cards(" in home and "online_rows(extra, args)" in home and "online_card(" in home
+      and '"آنلاین", str(len(online))' in src)
 check("  for an admin who may see the customers", 'if may("users") else None' in home)
 
 print("the users table")
