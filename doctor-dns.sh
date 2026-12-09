@@ -15283,7 +15283,11 @@ exit 0
 #    node = carried is not None
 #    if carried is None:
 #        carried = list(TUNNEL_PORTS[:2]) + [("api", API_TUNNEL_PORT, API_PORT)] + list(TUNNEL_PORTS[2:])
-#    ports = ", ".join('"127.0.0.1:%d=%d"' % (local, port) for _, local, port in carried)
+#    ports = ", ".join(['"127.0.0.1:%d=%d"' % (local, port) for _, local, port in carried]
+#                      + ['"%s"' % c for c in spec.get("custom") or []])
+#    # UDP on the admin's custom ports too, where the transport does not
+#    # carry UDP of itself.
+#    udp = 'accept_udp = true\n' if spec.get("custom_udp") and spec["transport"] != "udp" else ""
 #    out = ["# written by doctor dns: the installer, or the admin panel's relays card\n"]
 #    me = (CFG or {}).get("SELF_IP") or ""
 #    token = tunnel_token(secret, spec, me, exit_ip)
@@ -15296,12 +15300,13 @@ exit 0
 #        out.append(tunnel_tuning(spec, "l3"))
 #        return "".join(out)
 #    if spec["direction"] == "reverse":
-#        out.append('[server]\nbind_addr = "0.0.0.0:%d"\nports = [%s]\n' % (spec["port"], ports))
+#        out.append('[server]\nbind_addr = "0.0.0.0:%d"\nports = [%s]\n%s'
+#                   % (spec["port"], ports, udp))
 #        if spec["transport"] in ("wss", "wssmux"):
 #            out.append('tls_cert = "%s"\ntls_key = "%s"\n' % tunnel_cert())
 #    else:
-#        out.append('[direct]\nrole = "iran"\naddr = "%s:%d"\nports = [%s]\n'
-#                   % (exit_ip, spec["port"], ports))
+#        out.append('[direct]\nrole = "iran"\naddr = "%s:%d"\nports = [%s]\n%s'
+#                   % (exit_ip, spec["port"], ports, udp))
 #    out.append('transport = "%s"\ntoken = "%s"\n' % (spec["transport"], token))
 #    out.append(tunnel_tuning(spec, "server" if spec["direction"] == "reverse" else "direct"))
 #    if spec["direction"] == "reverse":
@@ -15331,7 +15336,39 @@ exit 0
 #    out = {"direction": direction, "transport": transport, "port": port}
 #    if preset:
 #        out["preset"] = preset
+#    # The admin's own ports, carried beside the service's (the admin panel's
+#    # custom tunnel): only entries of the one shape, and never the tunnel's
+#    # own port or one this relay serves on itself.
+#    custom = spec.get("custom")
+#    if isinstance(custom, list):
+#        good = [c for c in custom[:CUSTOM_PORTS_MAX]
+#                if isinstance(c, str) and custom_ok(c, port)]
+#        if good:
+#            out["custom"] = good
+#            if spec.get("custom_udp") and direction != "l3":
+#                out["custom_udp"] = True
 #    return out
+#
+#
+#CUSTOM_PORT_RE = re.compile(
+#    r"^(\d{1,5})(?:-(\d{1,5}))?(?:=(?:((?:\d{1,3}\.){3}\d{1,3}):)?(\d{1,5}))?$")
+#CUSTOM_PORTS_MAX = 20
+## The ports this relay serves on, or its tunnels' ends take.
+#CUSTOM_NEVER = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 1119, 4070, 3478, 18119,
+#                18443, 18080, 18843, 14070, 11119}
+#
+#
+#def custom_ok(entry, tunnel_port):
+#    m = CUSTOM_PORT_RE.match(entry)
+#    if not m:
+#        return False
+#    a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+#    if not 1 <= a <= b <= 65535 or b - a >= 1000 or (m.group(2) and m.group(4)):
+#        return False
+#    if m.group(4) and not 1 <= int(m.group(4)) <= 65535:
+#        return False
+#    return not any(p in CUSTOM_NEVER or p == tunnel_port or 5299 <= p <= 5999
+#                   or NODE_TUNNEL_BASE <= p < NODE_TUNNEL_BASE + 1000 for p in range(a, b + 1))
 #
 #
 #def write_if_changed(path, text, mode=0o644):
@@ -23573,6 +23610,95 @@ exit 0
 #    return ""
 #
 #
+## A custom tunnel: the admin's own ports carried by a relay's tunnel beside
+## the service's - each "P", "A-B", "P=Q" or "P=host:Q": listened on at the
+## relay, sent through the tunnel to that port (or Q, or host:Q) at the far end.
+#CUSTOM_PORT_RE = re.compile(
+#    r"^(\d{1,5})(?:-(\d{1,5}))?(?:=(?:((?:\d{1,3}\.){3}\d{1,3}):)?(\d{1,5}))?$")
+#CUSTOM_PORTS_MAX = 20
+#CUSTOM_RANGE_MAX = 1000
+#
+#
+#def custom_ports(text, ip, to=None, tunnel_port=None):
+#    """The custom tunnel's ports as typed - separated by spaces, commas or
+#    lines - checked: (the list, "") or (None, why not)."""
+#    items = [x for x in re.split(r"[\s,،]+", text or "") if x]
+#    if len(items) > CUSTOM_PORTS_MAX:
+#        return None, "حداکثر %d مورد" % CUSTOM_PORTS_MAX
+#    to = to or exit_address()
+#    taken = {}
+#    for relay, exit_, spec in all_tunnels():
+#        if relay == ip and exit_ != to:
+#            for c in spec.get("custom") or []:
+#                for p in custom_span(c):
+#                    taken[p] = "تونل دلخواه به %s" % exit_
+#    out, mine = [], set()
+#    for it in items:
+#        m = CUSTOM_PORT_RE.match(it)
+#        if not m:
+#            return None, ("«%s» درست نیست؛ مثل 2083، 2000-2010، 8080=80 یا 2096=1.2.3.4:443 "
+#                          "بنویسید" % it)
+#        a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+#        if not 1 <= a <= b <= 65535 or b - a >= CUSTOM_RANGE_MAX:
+#            return None, "بازهٔ «%s» درست نیست (حداکثر %d درگاه)" % (it, CUSTOM_RANGE_MAX)
+#        if m.group(2) and m.group(4):
+#            return None, "یک بازه را نمی‌شود به درگاه دیگری برد: «%s»" % it
+#        if m.group(4) and not 1 <= int(m.group(4)) <= 65535:
+#            return None, "درگاه مقصد «%s» درست نیست" % it
+#        for p in range(a, b + 1):
+#            why = (TUNNEL_RESERVED.get(p) or ("DNS قالب‌ها" if 5299 <= p <= 5999 else "")
+#                   or ("سر تونل نودها" if NODE_TUNNEL_BASE <= p < NODE_TUNNEL_BASE + 1000
+#                       else "") or ("خود تونل" if p == tunnel_port else "")
+#                   or taken.get(p) or ("دو بار آمده" if p in mine else ""))
+#            if why:
+#                return None, "درگاه %d روی رله گرفته است: %s" % (p, why)
+#            mine.add(p)
+#        out.append(it)
+#    return out, ""
+#
+#
+#def custom_span(entry):
+#    """The relay's ports one custom entry listens on."""
+#    m = CUSTOM_PORT_RE.match(str(entry))
+#    if not m:
+#        return range(0)
+#    return range(int(m.group(1)), int(m.group(2) or m.group(1)) + 1)
+#
+#
+#def custom_spec(one, ip, to, direction, tunnel_port):
+#    """The custom tunnel from a tunnel form: ({} for none, or its ports and
+#    whether UDP rides too), "") or (None, why not)."""
+#    if one("custom_on") != "1":
+#        return {}, ""
+#    ports, why = custom_ports(one("custom_ports") or "", ip, to, tunnel_port)
+#    if why:
+#        return None, why
+#    if not ports:
+#        return None, "درگاه‌های تونل دلخواه را بنویسید"
+#    udp = one("custom_proto") == "both"
+#    if udp and direction == "l3":
+#        return None, "UDP در تونل دلخواه فقط در حالت معکوس است"
+#    return dict({"custom": ports}, **({"custom_udp": True} if udp else {})), ""
+#
+#
+#def custom_fields(spec):
+#    """The custom tunnel's part of a tunnel form."""
+#    on = bool(spec.get("custom"))
+#    return ("<label class='tick tun-custom-on'><input type='checkbox' name='custom_on' value='1'%s> "
+#            "تونل دلخواه — درگاه‌های خودتان را هم از همین تونل رد کنید</label>"
+#            "<div class='tun-custom'><label>درگاه‌ها<textarea name='custom_ports' dir='ltr' "
+#            "rows='2' placeholder='2083, 2000-2010, 8080=80, 2096=1.2.3.4:443'>%s</textarea>"
+#            "</label><label>پروتکل<select name='custom_proto'><option value='tcp'%s>TCP</option>"
+#            "<option value='both'%s>TCP و UDP</option></select></label>"
+#            "<p class='muted'>هر درگاه روی رله باز می‌شود و از تونل به همان درگاه روی سرور "
+#            "خارج می‌رود؛ با = مقصد دیگری بدهید (8080=80 یا 2096=1.2.3.4:443). درگاه‌هایی که "
+#            "خود سرویس روی رله دارد (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳ و…) را نمی‌شود گرفت. UDP فقط در "
+#            "حالت معکوس.</p></div>"
+#            % (" checked" if on else "", html.escape(", ".join(spec.get("custom") or [])),
+#               "" if spec.get("custom_udp") else " selected",
+#               " selected" if spec.get("custom_udp") else ""))
+#
+#
 #def tunnel_token(secret, spec=None, relay="", far=""):
 #    """The tunnel's token, from the secret both ends share. An xdi tunnel's
 #    is its pair's own - the relay's address and the far end's in it - since
@@ -23872,6 +23998,9 @@ exit 0
 #        else:
 #            state = "<span class='warn'>%s</span>" % (
 #                "سرویس روی سرور خارج کار نمی‌کند" if not there else "سرویس روی رله کار نمی‌کند")
+#        if spec.get("custom"):
+#            summary += " + دلخواه: %s (%s)" % (", ".join(spec["custom"]),
+#                                                "TCP و UDP" if spec.get("custom_udp") else "TCP")
 #        summary = "%s — %s" % (html.escape(summary), state)
 #    else:
 #        summary = "خاموش — مستقیم" + (
@@ -23915,7 +24044,7 @@ exit 0
 #        "می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck، sni، udp و quic را "
 #        "دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی "
 #        "رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش "
-#        "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>"
+#        "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>%s"
 #        "<button class='ghost'>ذخیرهٔ تونل</button></form>%s</details>"
 #        % (label, summary, p, ip, html.escape(to), "" if spec else " checked",
 #           " checked" if spec else "",
@@ -23925,7 +24054,7 @@ exit 0
 #           # The old direct, only for a tunnel that already has it.
 #           "<option value='direct' selected>مستقیم قدیمی — دیگر انتخاب نمی‌شود</option>"
 #           if direction == "direct" else "", options,
-#           spec.get("port") or 8444, presets, TUNNEL_PICK))
+#           spec.get("port") or 8444, presets, custom_fields(spec), TUNNEL_PICK))
 #
 #def preset_problem(direction, transport, preset):
 #    """Why this tunnel cannot have this preset, or "" when it can."""
@@ -23972,8 +24101,12 @@ exit 0
 #            if version_key(row["value"] if row else "") < version_key(NODE_L3_SINCE):
 #                return ("nodes?m=!مستقیم تا نود از نسخهٔ %s است؛ اول %s را آپدیت کنید"
 #                        % (NODE_L3_SINCE, h))
+#    custom, why = custom_spec(one, ip, to, direction, port)
+#    if why:
+#        return "nodes?m=!%s" % why
 #    spec = {"transport": transport, "direction": direction, "port": port, "exit": to,
 #            "slot": node_slot(to)}
+#    spec.update(custom)
 #    if one("preset"):
 #        spec["preset"] = one("preset")
 #    STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
@@ -25172,9 +25305,16 @@ exit 0
 #    return bool(STORE.one("SELECT 1 FROM metrics WHERE host = ? LIMIT 1", (host,)))
 #
 #
-#def quick_tunnel(ip, to, direction="reverse", transport="stealth", port="", preset=""):
+#def quick_tunnel(ip, to, direction="reverse", transport="stealth", port="", preset="",
+#                 form=None):
 #    """The tunnel from relay `ip` to exit `to` as the form picked it - by
-#    default reverse stealth, on the first free port from 8444 - "" or why not."""
+#    default reverse stealth, on the first free port from 8444 - with the
+#    form's custom tunnel if it asked for one; "" or why not."""
+#    form = form or (lambda k: "")
+#    custom, why = custom_spec(form, ip, to, direction, None)
+#    if why:
+#        return why
+#    spans = {p for c in custom.get("custom", []) for p in custom_span(c)}
 #    if direction not in ("reverse", "l3"):
 #        return "جهت تونل را انتخاب کنید"
 #    if transport not in TUNNEL_TRANSPORTS[direction]:
@@ -25187,24 +25327,26 @@ exit 0
 #            port = int(str(port).strip())
 #        except ValueError:
 #            return "درگاه را عددی بنویسید"
-#        why = tunnel_port_problem(port, ip, direction, to)
+#        why = tunnel_port_problem(port, ip, direction, to) or (
+#            "درگاه تونل جزو درگاه‌های تونل دلخواه است" if port in spans else "")
 #        if why:
 #            return why
 #    else:
 #        for port in QUICK_PORTS:
-#            if not tunnel_port_problem(port, ip, direction, to):
+#            if port not in spans and not tunnel_port_problem(port, ip, direction, to):
 #                break
 #        else:
 #            return "درگاه آزادی برای تونل پیدا نشد"
 #    if to != exit_address():
-#        where = save_node_tunnel(ip, to, {"on": "1", "direction": direction,
-#                                          "transport": transport, "port": str(port),
-#                                          "preset": preset}.get)
+#        fields = {"on": "1", "direction": direction, "transport": transport,
+#                  "port": str(port), "preset": preset}
+#        where = save_node_tunnel(ip, to, lambda k: fields[k] if k in fields else form(k))
 #        return where[len("nodes?m=!"):] if where.startswith("nodes?m=!") else ""
 #    mine = installer_tunnel()
 #    if mine and ip == mine["relay"]:
 #        return ""                   # the installer's own tunnel is already there
 #    spec = {"transport": transport, "direction": direction, "port": port, "exit": to}
+#    spec.update(custom)
 #    if preset:
 #        spec["preset"] = preset
 #    STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
@@ -25235,7 +25377,8 @@ exit 0
 #            "<label><span>درگاه</span><input name='port' dir='ltr' inputmode='numeric' "
 #            "placeholder='خالی = خودکار از ۸۴۴۴'></label>"
 #            "<label><span>پروفایل سرعت</span><select name='preset'>%s</select></label>"
-#            "</div>" % (transports, presets))
+#            "<div class='qk-custom'>%s</div>"
+#            "</div>" % (transports, presets, custom_fields({})))
 #
 #
 #def quick_setups():
@@ -25399,7 +25542,7 @@ exit 0
 #    note = ""
 #    if one("tunnel") == "1":
 #        why = quick_tunnel(ip, to, one("direction") or "reverse", one("transport") or "stealth",
-#                           one("port") or "", one("preset") or "")
+#                           one("port") or "", one("preset") or "", form=one)
 #        if why:
 #            note = "؛ تونل روشن نشد: %s — از صفحهٔ نود تنظیمش کنید" % why
 #    setups = [s for s in quick_setups() if s.get("relay") != ip]
@@ -27087,6 +27230,16 @@ exit 0
 #.qk-tun label{display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;color:var(--muted)}
 #.qk-tun select,.qk-tun .csel{width:100%}
 #.qk-form:has(input[name=tunnel]:not(:checked)) .qk-tun{display:none}
+#.qk-custom{grid-column:1 / -1;display:flex;flex-direction:column;gap:8px}
+#form:has(input[name=custom_on]:not(:checked)) .tun-custom{display:none}
+#.tun-custom{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:10px;
+# border:1px dashed var(--line2);background:color-mix(in srgb,var(--accent) 3%,transparent)}
+#.tun-custom label{display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;color:var(--muted)}
+#.tun-custom textarea{direction:ltr;text-align:left;font:12px/1.6 ui-monospace,Consolas,monospace;
+# min-height:52px;resize:vertical;width:100%;box-sizing:border-box}
+#.tun-custom select,.tun-custom .csel{width:100%;max-width:220px}
+#.tun-custom p{margin:0;font-size:11.5px;line-height:1.8}
+#label.tun-custom-on{margin:8px 0 4px}
 #@media (max-width:640px){.qk-tun{grid-template-columns:1fr}}
 #.qk-form button{height:44px}
 #.qk-note{grid-column:1 / -1;margin:0;font-size:12px}
@@ -27853,6 +28006,8 @@ exit 0
 #.srv-meta{font-size:11.5px;min-height:0}
 #.srv-act{padding-top:8px}
 #.srv.s-wait .joinbox{margin-top:2px}
+#.srv{container-type:inline-size}
+#@container (max-width:400px){.srv-kpi{grid-template-columns:repeat(2,minmax(0,1fr))}}
 #@media (max-width:420px){.srv-kpi{grid-template-columns:repeat(2,minmax(0,1fr))}}
 #@media (max-width:900px){
 # .app{padding:0}
@@ -34956,8 +35111,12 @@ exit 0
 #                or preset_problem(direction, transport, one("preset"))
 #            if why:
 #                return self.redirect("nodes?m=!%s" % why)
+#            custom, why = custom_spec(one, ip, exit_address(), direction, port)
+#            if why:
+#                return self.redirect("nodes?m=!%s" % why)
 #            spec = {"transport": transport, "direction": direction, "port": port,
 #                    "exit": exit_address()}
+#            spec.update(custom)
 #            if one("preset"):
 #                spec["preset"] = one("preset")
 #            STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
@@ -43011,6 +43170,16 @@ exit 0
 #          ]
 #        },
 #        {
+#          "key": "psn-stun",
+#          "label": "PlayStation — STUN",
+#          "opt_in": true,
+#          "locked": true,
+#          "note": "STUN کنسول روی UDP است و از رله رد نمی‌شود؛ همیشه مستقیم می‌رود تا تشخیص NAT درست بماند",
+#          "domains": [
+#            "stun.playstation.net"
+#          ]
+#        },
+#        {
 #          "key": "playstation",
 #          "label": "PlayStation — STUN و API",
 #          "opt_in": true,
@@ -44975,6 +45144,7 @@ exit 0
 #") با رمز بکاپش باز می‌شود.": ") opens with its backup password.",
 #") روی این سرور نیست، ولی": ") is not on this server, but",
 #"). با رمز بکاپ باز می‌شود؛ برای بازگردانی در صفحهٔ «تنظیمات» بفرستیدش.": "). It opens with the backup password; to restore, upload it on the “Settings” page.",
+#"+ دلخواه:": "+ custom:",
 #"+ کانفیگ تازه": "+ New config",
 #". با موجودی کیف پول، پلن را از بخش «خرید یا تمدید» بدون رسید و فوری بخرید.": ". With your wallet balance, buy a plan instantly and with no receipt from “Buy or renew”.",
 #". جدول هر بار که صفحه را باز کنید تازه می‌شود؛ تا یک دقیقه طول می‌کشد اسم تازه برسد.": ". The table refreshes every time you open the page; a new name takes up to a minute to arrive.",
@@ -45034,11 +45204,14 @@ exit 0
 #"PlayStation — STUN و API": "PlayStation — STUN and API",
 #"PowerShell را با Run as administrator باز کنید و این را بزنید:": "Open PowerShell with Run as administrator and enter this:",
 #"RedTube، YouPorn و Tube8": "RedTube, YouPorn and Tube8",
+#"STUN کنسول روی UDP است و از رله رد نمی‌شود؛ همیشه مستقیم می‌رود تا تشخیص NAT درست بماند": "The console's STUN is UDP and does not pass the relay; it always goes direct so NAT detection stays right",
 #"SVG اسکریپت یا چیز فعال دارد؛ یک SVG ساده بدهید": "the SVG has a script or something active in it; give a plain SVG",
 #"SVG بیشتر از ۱۶ کیلوبایت است": "the SVG is over 16 KB",
 #"SYNC_SECRET در panel.env نیست": "SYNC_SECRET is missing from panel.env",
 #"Security ← DNS over HTTPS ← Max Protection ← Custom، و آدرس DoH.": "Security ← DNS over HTTPS ← Max Protection ← Custom, and the DoH address.",
+#"TCP و UDP": "TCP and UDP",
 #"Taboola و Outbrain": "Taboola and Outbrain",
+#"UDP در تونل دلخواه فقط در حالت معکوس است": "UDP in a custom tunnel is for reverse only",
 #"Vungle و Liftoff": "Vungle and Liftoff",
 #"XVideos و XNXX": "XVideos and XNXX",
 #"aggressive — بیشترین حافظه و سرعت": "aggressive - the most memory and speed",
@@ -45075,6 +45248,9 @@ exit 0
 #"» جدا شود؟ بعد از آن بازیابی رمز با تلگرام کار نمی‌کند تا دوباره وصل کند.": "” be unlinked? After that, password recovery by Telegram will not work until they link again.",
 #"» جواب داد:": "” answered:",
 #"» حذف شود؟": "” be deleted?",
+#"» درست نیست": "” is not right",
+#"» درست نیست (حداکثر": "” is not right (at most",
+#"» درست نیست؛ مثل 2083، 2000-2010، 8080=80 یا 2096=1.2.3.4:443 بنویسید": "” is not right; write it like 2083, 2000-2010, 8080=80 or 2096=1.2.3.4:443",
 #"» رزرو شد؛ بعد از تمام شدن پلن فعلی خودکار فعال می‌شود": "” is reserved; it starts by itself when the current plan ends",
 #"» رمز تازه ساخته شود؟ از همهٔ دستگاه‌ها بیرون می‌آید.": "” get a new password? They will be signed out of every device.",
 #"» روی خود رله است، نه یک DNS": "” is on the relay itself, not a DNS server",
@@ -45476,6 +45652,7 @@ exit 0
 #"باز کردن خودکار پنل مشتری برای کسی که سرویس ندارد": "Open the customer panel by itself for those without service",
 #"باز کردن دوباره": "Reopen",
 #"باز کردن ربات و اتصال": "Open the bot and link",
+#"بازهٔ «": "The range “",
 #"بازگردانی": "Restore",
 #"بازگردانی شد": "Restored",
 #"بازگردانی لغو شد": "Restore cancelled",
@@ -45732,6 +45909,8 @@ exit 0
 #"تونل BackPack بین دو سرور (پیشنهادی)": "BackPack tunnel between the two (recommended)",
 #"تونل این رله مال نصب‌کننده است؛ با --tunnel عوضش کنید": "This relay’s tunnel belongs to the installer; change it with --tunnel",
 #"تونل خطا دارد": "The tunnel has an error",
+#"تونل دلخواه به": "the custom tunnel to",
+#"تونل دلخواه — درگاه‌های خودتان را هم از همین تونل رد کنید": "Custom tunnel - carry your own ports through this tunnel too",
 #"تونل رلهٔ": "Tunnel of relay",
 #"تونل رله‌ها — سرور خارج": "Relays’ tunnels — exit server",
 #"تونل روشن است": "The tunnel is up",
@@ -45893,6 +46072,7 @@ exit 0
 #"خلاصه": "Summary",
 #"خلاصهٔ امروز: مشتری‌ها، مصرف و حال سرورها": "Today at a glance: customers, usage and the servers",
 #"خوب": "Good",
+#"خود تونل": "the tunnel itself",
 #"خودش قالب بسازد، تا": "Makes their own templates, up to",
 #"خودکار": "Automatic",
 #"خیلی کلی است - دامنهٔ کامل بدهید": "too broad - give a full domain",
@@ -45981,8 +46161,13 @@ exit 0
 #"درگاه": "Port",
 #"درگاه آزادی برای تونل پیدا نشد": "no free port found for the tunnel",
 #"درگاه باید عددی بین ۱ و ۶۵۵۳۵ باشد": "The port must be a number between 1 and 65535",
+#"درگاه تونل جزو درگاه‌های تونل دلخواه است": "The tunnel's port is one of the custom tunnel's ports",
 #"درگاه را عددی بنویسید": "Write the port as a number",
+#"درگاه مقصد «": "The destination port “",
+#"درگاه)": "ports)",
 #"درگاه:": "Port:",
+#"درگاه‌ها": "Ports",
+#"درگاه‌های تونل دلخواه را بنویسید": "Write the custom tunnel's ports",
 #"درگاه‌های ۲۰۰۰۰ تا ۲۰۹۹۹ مال سر تونل نودها روی رله است": "Ports 20000 to 20999 are for the nodes’ tunnel ends on the relay",
 #"درگاه‌های ۵۲۹۹ تا ۵۹۹۹ مال DNS قالب‌ها روی رله است": "Ports 5299 to 5999 are for the templates’ DNS on the relay",
 #"دریافت تست رایگان": "Get the free trial",
@@ -46036,6 +46221,7 @@ exit 0
 #"دلخواه": "Custom",
 #"دلیل (به مشتری هم گفته می‌شود)": "Reason (the customer is told too)",
 #"ده دقیقه است به‌طور میانگین": "for ten minutes, on average",
+#"دو بار آمده": "given twice",
 #"دو رمز تازه یکی نیستند": "The two new passwords do not match",
 #"دو رمز یکی نیستند": "The two passwords do not match",
 #"دوباره": "Again",
@@ -46263,6 +46449,7 @@ exit 0
 #"روی این رله وایرگارد آماده نیست": "WireGuard is not ready on that relay",
 #"روی این سرور وایرگارد نیست؛ سرور دیگری را انتخاب کنید": "That server has no WireGuard; choose another",
 #"روی خود سرور اجرا کنید": "Run it on the server itself",
+#"روی رله گرفته است:": "is taken on the relay:",
 #"روی رله.": "on the relay.",
 #"روی سرور": "On server",
 #"روی سرور هم:": "On the server too:",
@@ -46323,6 +46510,7 @@ exit 0
 #"سایت‌های دیگر ویدیو": "Other video sites",
 #"سایر": "Other",
 #"سر تونل روی رله": "Tunnel end on the relay",
+#"سر تونل نودها": "the nodes' tunnel ends",
 #"سرعت": "Speed",
 #"سرعت Mb": "Speed Mb",
 #"سرعت Mb/s": "Speed Mb/s",
@@ -46703,6 +46891,7 @@ exit 0
 #"موجودی کیف پول کمتر از این مبلغ است": "The wallet balance is less than this amount",
 #"موجودی:": "Balance:",
 #"مورتال کامبت": "Mortal Kombat",
+#"مورد": "items",
 #"مورد دیگر": "more",
 #"موضوع": "Subject",
 #"موضوع تیکت را بنویسید": "Write the ticket subject",
@@ -46811,6 +47000,7 @@ exit 0
 #"هر خرید": "every purchase",
 #"هر خرید و تمدیدش": "every purchase and renewal",
 #"هر خریدش": "every purchase",
+#"هر درگاه روی رله باز می‌شود و از تونل به همان درگاه روی سرور خارج می‌رود؛ با = مقصد دیگری بدهید (8080=80 یا 2096=1.2.3.4:443). درگاه‌هایی که خود سرویس روی رله دارد (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳ و…) را نمی‌شود گرفت. UDP فقط در حالت معکوس.": "Each port opens on the relay and goes through the tunnel to the same port on the server abroad; give another destination with = (8080=80 or 2096=1.2.3.4:443). The ports the service itself uses on the relay (53, 80, 443, 853, 8443 and so on) cannot be taken. UDP in reverse only.",
 #"هر ردیف یک تیک دارد: زدنش یعنی همهٔ دامنه‌های آن از رله می‌رود، از جمله دامنه‌هایی که بعداً اضافه شوند. کشو را باز کنید تا خود دامنه‌ها را ببینید و یکی‌یکی انتخاب کنید.": "Each row has one tick: ticking it means all its domains go through the relay, including domains added later. Open the drawer to see the domains themselves and pick them one by one.",
 #"هر رله از سرور خارجی که برایش انتخاب شده می‌رود؛ اگر آن سرور در دسترس نباشد، خودکار از بقیه می‌رود. مشتری‌ها و حجمشان بین همه مشترک است. سرور خارج تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، از ستون «سرور خارج» جدول رله‌ها رله‌هایی را که باید از آن بروند انتخاب کنید.": "Each relay goes out through the server abroad picked for it; if that one is down, through the others. Customers and their quota are shared by all. Add a new server abroad from the Add server card at the top; once it is connected, pick in the relays table's Exit column which relays go through it.",
 #"هر رله هر نیم دقیقه از راه هر سرور خارج یک سایت را امتحان می‌کند؛ اگر دو بار پشت هم جواب نگیرد، آن سرور را برای مشتری‌هایش آخر صف می‌گذارد تا وقتی دوباره جواب بدهد. این‌ها هم این‌جا می‌آیند: سروری که ۳ دقیقه گزارش ندهد، دیسک بالای ۹۰٪، جدول اتصال‌ها بالای ۸۰٪، گواهی HTTPS که کمتر از ۱۴ روز مانده و تمدید نشده، و رم یا پردازندهٔ بالای ۹۰٪ در ۱۰ دقیقه. هر تغییر یک بار به ادمین‌های ربات هم فرستاده می‌شود.": "Every half minute each relay tries a site through each exit server; if it gets no answer twice in a row, it puts that server last for its customers until it answers again. These also show here: a server silent for 3 minutes, a disk over 90%, a connection table over 80%, an HTTPS certificate with less than 14 days left and not renewed, and RAM or CPU over 90% for 10 minutes. Each change is also sent once to the bot’s admins.",
@@ -46995,6 +47185,7 @@ exit 0
 #"پرش به:": "Jump to:",
 #"پرفکت ورلد": "Perfect World",
 #"پرمصرف‌ترین‌ها — ۷ روز اخیر": "Top users — last 7 days",
+#"پروتکل": "Protocol",
 #"پروفایل آیفون این سرور": "iPhone profile for this server",
 #"پروفایل را از فهرست انتخاب کنید": "Pick a preset from the list",
 #"پروفایل سرعت": "Speed profile",
@@ -47245,6 +47436,7 @@ exit 0
 #"یک ادمین این نام کاربری را دارد": "An admin has this username",
 #"یک استثنا: گروه‌هایی که «پیش‌فرض خاموش» علامت خورده‌اند، حتی در این قالب هم مسیریابی نمی‌شوند. برای روشن کردنشان یک قالب تازه بسازید و آنجا تیکشان بزنید.": "One exception: groups marked “off by default” are not routed even in this template. To turn them on, make a new template and tick them there.",
 #"یک بار": "Once",
+#"یک بازه را نمی‌شود به درگاه دیگری برد: «": "A range cannot go to another port: “",
 #"یک دستور روی هر سرور": "One command on each server",
 #"یک راه دیگر برای استفاده از سرویس، کنار DNS: برنامهٔ وایرگارد را روی گوشی نصب می‌کنید و کانفیگ را به آن می‌دهید. جایی که DNS کار نمی‌کند، این کار می‌کند.": "Another way to use the service, beside DNS: you install the WireGuard app on your phone and give it the config. Where DNS does not work, this does.",
 #"یک راه دیگر برای استفاده از سرویس، کنار DNS؛ جایی که DNS کار نمی‌کند، این کار می‌کند.": "Another way to use the service, beside DNS; where DNS does not work, this does.",

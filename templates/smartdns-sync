@@ -2239,7 +2239,11 @@ def tunnel_toml_text(spec, exit_ip, secret, carried=None):
     node = carried is not None
     if carried is None:
         carried = list(TUNNEL_PORTS[:2]) + [("api", API_TUNNEL_PORT, API_PORT)] + list(TUNNEL_PORTS[2:])
-    ports = ", ".join('"127.0.0.1:%d=%d"' % (local, port) for _, local, port in carried)
+    ports = ", ".join(['"127.0.0.1:%d=%d"' % (local, port) for _, local, port in carried]
+                      + ['"%s"' % c for c in spec.get("custom") or []])
+    # UDP on the admin's custom ports too, where the transport does not
+    # carry UDP of itself.
+    udp = 'accept_udp = true\n' if spec.get("custom_udp") and spec["transport"] != "udp" else ""
     out = ["# written by doctor dns: the installer, or the admin panel's relays card\n"]
     me = (CFG or {}).get("SELF_IP") or ""
     token = tunnel_token(secret, spec, me, exit_ip)
@@ -2252,12 +2256,13 @@ def tunnel_toml_text(spec, exit_ip, secret, carried=None):
         out.append(tunnel_tuning(spec, "l3"))
         return "".join(out)
     if spec["direction"] == "reverse":
-        out.append('[server]\nbind_addr = "0.0.0.0:%d"\nports = [%s]\n' % (spec["port"], ports))
+        out.append('[server]\nbind_addr = "0.0.0.0:%d"\nports = [%s]\n%s'
+                   % (spec["port"], ports, udp))
         if spec["transport"] in ("wss", "wssmux"):
             out.append('tls_cert = "%s"\ntls_key = "%s"\n' % tunnel_cert())
     else:
-        out.append('[direct]\nrole = "iran"\naddr = "%s:%d"\nports = [%s]\n'
-                   % (exit_ip, spec["port"], ports))
+        out.append('[direct]\nrole = "iran"\naddr = "%s:%d"\nports = [%s]\n%s'
+                   % (exit_ip, spec["port"], ports, udp))
     out.append('transport = "%s"\ntoken = "%s"\n' % (spec["transport"], token))
     out.append(tunnel_tuning(spec, "server" if spec["direction"] == "reverse" else "direct"))
     if spec["direction"] == "reverse":
@@ -2287,7 +2292,39 @@ def clean_tunnel(spec):
     out = {"direction": direction, "transport": transport, "port": port}
     if preset:
         out["preset"] = preset
+    # The admin's own ports, carried beside the service's (the admin panel's
+    # custom tunnel): only entries of the one shape, and never the tunnel's
+    # own port or one this relay serves on itself.
+    custom = spec.get("custom")
+    if isinstance(custom, list):
+        good = [c for c in custom[:CUSTOM_PORTS_MAX]
+                if isinstance(c, str) and custom_ok(c, port)]
+        if good:
+            out["custom"] = good
+            if spec.get("custom_udp") and direction != "l3":
+                out["custom_udp"] = True
     return out
+
+
+CUSTOM_PORT_RE = re.compile(
+    r"^(\d{1,5})(?:-(\d{1,5}))?(?:=(?:((?:\d{1,3}\.){3}\d{1,3}):)?(\d{1,5}))?$")
+CUSTOM_PORTS_MAX = 20
+# The ports this relay serves on, or its tunnels' ends take.
+CUSTOM_NEVER = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 1119, 4070, 3478, 18119,
+                18443, 18080, 18843, 14070, 11119}
+
+
+def custom_ok(entry, tunnel_port):
+    m = CUSTOM_PORT_RE.match(entry)
+    if not m:
+        return False
+    a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+    if not 1 <= a <= b <= 65535 or b - a >= 1000 or (m.group(2) and m.group(4)):
+        return False
+    if m.group(4) and not 1 <= int(m.group(4)) <= 65535:
+        return False
+    return not any(p in CUSTOM_NEVER or p == tunnel_port or 5299 <= p <= 5999
+                   or NODE_TUNNEL_BASE <= p < NODE_TUNNEL_BASE + 1000 for p in range(a, b + 1))
 
 
 def write_if_changed(path, text, mode=0o644):

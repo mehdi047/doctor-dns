@@ -1981,6 +1981,16 @@
           ]
         },
         {
+          "key": "psn-stun",
+          "label": "PlayStation — STUN",
+          "opt_in": true,
+          "locked": true,
+          "note": "STUN کنسول روی UDP است و از رله رد نمی‌شود؛ همیشه مستقیم می‌رود تا تشخیص NAT درست بماند",
+          "domains": [
+            "stun.playstation.net"
+          ]
+        },
+        {
           "key": "playstation",
           "label": "PlayStation — STUN و API",
           "opt_in": true,
