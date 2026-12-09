@@ -72,6 +72,8 @@ def settings(env=os.environ):
         "lang": "en" if env.get("BOT_LANG", "").strip() == "en" else "fa",
         "channel": env.get("JOIN_CHANNEL", "").strip(),
         "channel_title": env.get("JOIN_TITLE", "").strip(),
+        # Premium emoji in messages and on buttons, unless switched off.
+        "premium": env.get("PREMIUM_EMOJI", "1").strip() != "0",
     }
     cfg["channel_link"] = env.get("JOIN_LINK", "").strip() or (
         "https://t.me/" + cfg["channel"][1:] if cfg["channel"].startswith("@") else "")
@@ -98,9 +100,13 @@ B_DNS = "📡 DNSها"
 B_WALLET = "💰 کیف پول"
 B_INVITE = "🎁 دعوت از دوستان"
 B_CANCEL = "انصراف"
+B_ADMIN = "🤖 پنل مدیریت"
 MENU = {"keyboard": [[B_ACCOUNT, B_BUY], [B_WALLET, B_INVITE], [B_IP, B_DNS],
                      [B_SUPPORT, B_WEB], [B_HELP]],
         "resize_keyboard": True}
+# An admin's keyboard: the customer's, and a way to the admin panel.
+ADMIN_MENU = {"keyboard": MENU["keyboard"][:-1] + [[B_HELP, B_ADMIN]],
+              "resize_keyboard": True}
 CANCEL = {"keyboard": [[B_CANCEL]], "resize_keyboard": True}
 STATUS = {"pending": "در انتظار خرید پلن", "active": "فعال ✅",
           "over_quota": "حجم تمام شده ⛔", "expired": "دوره تمام شده ⛔",
@@ -112,6 +118,94 @@ TICKET_IMAGES = ("image/jpeg", "image/png", "image/webp")
 CAPTION_MAX = 1024
 # How long "is in the channel" is believed before Telegram is asked again.
 MEMBER_FRESH = 600
+
+# Premium (custom) emoji: each ordinary emoji the bot writes, and the id of
+# the animated one Telegram shows in its place - in a message's text, and as
+# a button's icon. The ordinary emoji stays in the text underneath, so a
+# client or bot that cannot show the premium one shows that instead.
+PREMIUM_EMOJI = {
+    "🛒": "5258024802010026053", "🧪": "5350624713523608041", "📦": "5278546258829533878",
+    "♻️": "5987636855363867398", "💰": "5348418461838098123", "🎁": "5987873465112204157",
+    "👥": "5256143829672672750", "💬": "5938359183748370657", "📱": "5407025283456835913",
+    "⚙️": "5348412779596365405", "🧾": "5444856076954520455", "👤": "5348136664738839786",
+    "🌐": "5447410659077661506", "📅": "5861743654451810275", "💵": "5938026800524301051",
+    "💳": "5445353829304387411", "❌": "5990179501772903662", "✅": "5987885383646451415",
+    "ℹ️": "5334544901428229844", "🎉": "5436040291507247633", "⚠️": "5447644880824181073",
+    "🔗": "5215391376081954505", "📊": "5231200819986047254", "🔋": "5391118489824015979",
+    "⏳": "5215327832040811010", "🔌": "5816625186216090280", "🟢": "5416081784641168838",
+    "🔴": "5411225014148014586", "🔄": "5292226786229236118", "📷": "5350579856885171291",
+    "🔁": "5803057229909202251", "🔙": "5352759161945867747", "🆔": "6035239240625820254",
+    "🤖": "5188678912883827293", "📚": "5373098009640836781", "💲": "5987758377168540855",
+    "🔐": "5472308992514464048", "🎡": "5217914742382809943", "🤝": "5274135855697508674",
+    "🏠": "5395831812704452001", "⏰": "5348090777308251395", "💾": "5373342633798167891",
+    "🕓": "5256110612395605858", "🆕": "5987621672654476275", "📖": "5874978802332865390",
+    "👇": "5231102735817918643", "1️⃣": "5465641506759003488", "2️⃣": "5465255496573275586",
+    "3️⃣": "5463151508059083436", "⛔️": "5350470691701407492", "🔑": "5454386656628991407",
+    "🏷": "5875149784980918007", "📸": "5348104929225489792", "⏸": "5359543311897998264",
+    "🖥": "5424753383741346604", "🛍": "5348181001686235664", "⏱": "5348236797606379943",
+    "🌟": "5350835008007324644", "🛡": "5278413711843814541", "📞": "5987570824536658276",
+    "🌍": "5415699506782027275", "🎲": "5235588635885054955", "➕": "4956507094124594921",
+    "📛": "5256054975389247793", "⚡️": "5219943216781995020", "📉": "5348354617149240696",
+    "📈": "5350723128404228854", "🔔": "5334558190057060053", "👋": "5987570781586985273",
+    "📢": "5780405967527089720", "📣": "5215668805199473901", "📲": "5406809207947142040",
+    "🎯": "5350460637182993292", "✏️": "5361905569680605959", "🎫": "5217954011268797485",
+    "🔤": "5368489054465725775", "🗑": "5408832111773757273", "📝": "5334882760735598374",
+    "🇩🇪": "5409360418520967565", "🚀": "5372917041193828849", "🔎": "5258396243666681152",
+    "🚫": "5987863552327684435", "➖": "5255775038010829248", "✉️": "5253742260054409879",
+    "📩": "5472239203590888751", "4️⃣": "5463388014728203394", "5️⃣": "5465457536129847118",
+    "❓": "5220053623211305785", "⏭": "5253767677670862169", "📜": "6323096332579899122",
+    "❔": "5467461928647399673", "😅": "5393596088953349309",
+}
+# Each written with or without the variation selector (U+FE0F) after any of
+# its characters - "⛔" and "⛔️" are the same emoji - longest first.
+_PREMIUM_IDS = {k.replace("️", ""): v for k, v in PREMIUM_EMOJI.items()}
+_PREMIUM_RE = re.compile("|".join(
+    "".join(re.escape(c) + "️?" for c in bare)
+    for bare in sorted(_PREMIUM_IDS, key=len, reverse=True)))
+_PREMIUM_LEAD = re.compile(r"^(%s)\s*" % _PREMIUM_RE.pattern)
+
+
+def premium_html(text):
+    """The text as Telegram HTML, each known emoji its premium one."""
+    return _PREMIUM_RE.sub(
+        lambda m: '<tg-emoji emoji-id="%s">%s</tg-emoji>' % (
+            _PREMIUM_IDS[m.group(0).replace("️", "")], m.group(0)),
+        html.escape(text, quote=False))
+
+
+def premium_split(label):
+    """A button's words without the known emoji in front, and that emoji's
+    premium id - or the words as they are and None."""
+    m = _PREMIUM_LEAD.match(label or "")
+    rest = label[m.end():] if m else ""
+    if not m or not rest.strip():
+        return label, None
+    return rest, _PREMIUM_IDS[m.group(1).replace("️", "")]
+
+
+def premium_markup(markup):
+    """A keyboard whose buttons carry their emoji as a premium icon."""
+    if not markup:
+        return markup
+    out = dict(markup)
+    for key in ("keyboard", "inline_keyboard"):
+        if key not in out:
+            continue
+        rows = []
+        for row in out[key]:
+            new = []
+            for b in row:
+                label = b["text"] if isinstance(b, dict) else b
+                rest, icon = premium_split(label)
+                if icon is None:
+                    new.append(b)
+                    continue
+                b = dict(b) if isinstance(b, dict) else {}
+                b.update(text=rest, icon_custom_emoji_id=icon)
+                new.append(b)
+            rows.append(new)
+        out[key] = rows
+    return out
 
 
 def size_fa(n):
@@ -394,6 +488,7 @@ class Telegram:
         self.files = "%s/file/bot%s/" % (cfg["telegram"], cfg["token"])
         self.wire = Wire(self.base)
         self.file_wire = Wire(self.files)
+        self.premium = cfg.get("premium", True)
 
     def call(self, method, http_timeout=30, **params):
         data = json.dumps({k: v for k, v in params.items() if v is not None}).encode()
@@ -408,7 +503,20 @@ class Telegram:
         return res.get("result")
 
     def send(self, chat, text, markup=None):
-        return self.call("sendMessage", chat_id=chat, text=text[:4000], reply_markup=markup,
+        text = text[:4000]
+        if self.premium:
+            try:
+                return self.call("sendMessage", chat_id=chat, text=premium_html(text),
+                                 parse_mode="HTML", reply_markup=premium_markup(markup),
+                                 link_preview_options={"is_disabled": True})
+            except RuntimeError as e:
+                # Refused for the emoji, the markup or a button's icon: the
+                # plain way from now on, rather than every message failing.
+                if not re.search(r"emoji|entit|pars|icon|button|tag", str(e), re.I):
+                    raise
+                log("premium emoji refused (%s) - ordinary emoji from now on" % e)
+                self.premium = False
+        return self.call("sendMessage", chat_id=chat, text=text, reply_markup=markup,
                          link_preview_options={"is_disabled": True})
 
     def upload(self, method, files, **fields):
@@ -594,6 +702,14 @@ class Bot:
                           B_DNS,
                           B_CANCEL):
                 self.back[to_english(label)] = label
+        # With premium emoji a keyboard button's emoji is its icon, so a
+        # press comes back as the words alone: those lead back too.
+        for label in (B_ACCOUNT, B_BUY, B_WALLET, B_INVITE, B_IP, B_SUPPORT, B_HELP, B_WEB,
+                      B_DNS, B_CANCEL, B_ADMIN):
+            for shown in (label, to_english(label)):
+                rest, icon = premium_split(shown)
+                if icon:
+                    self.back[rest] = label
         self.known = set()       # telegram ids the panel already has an account for
         self.seen = []           # recent webhook ids, so a repeat is dropped
         self.lock = threading.Lock()
@@ -621,6 +737,8 @@ class Bot:
         return out
 
     def say(self, chat, text, markup=None):
+        if markup is MENU and self.is_admin(chat):
+            markup = ADMIN_MENU     # the same, with the way to the admin panel
         text, markup = self.t(text), self.t_markup(markup)
         try:
             self.tg.send(chat, text, markup)
@@ -674,6 +792,8 @@ class Bot:
             return self.ask_to_join(chat)
         if self.is_admin(sender["id"]) and text in ("/stats", "/receipts"):
             return self.admin_command(chat, text)
+        if self.is_admin(sender["id"]) and text in ("/admin", "/panel", B_ADMIN):
+            return self.admin_menu(chat)
 
         waiting, extra = self.state.get(chat, (None, None))
         if waiting == "onb_name":
@@ -1340,6 +1460,14 @@ class Bot:
             if not self.is_admin(sender["id"]):
                 return
             return self.admin_button(chat, q, kind, int(arg))
+        if kind == "adm":
+            if not self.is_admin(sender["id"]):
+                return
+            if arg == "stats":
+                return self.admin_command(chat, "/stats")
+            if arg == "receipts":
+                return self.admin_command(chat, "/receipts")
+            return self.admin_menu(chat)
         if kind == "joined":
             self.members.pop(sender["id"], None)
             if not self.in_channel(sender["id"]):
@@ -1443,6 +1571,30 @@ class Bot:
             return self.say(chat, "✔️ " + res["message"], MENU)
 
     # -- the operator -------------------------------------------------------
+    def admin_menu(self, chat):
+        """The admin's panel in the bot: today's figures at a glance, and
+        buttons for what is waiting."""
+        try:
+            st = self.panel.call("GET", "/admin/stats")
+        except ApiError:
+            st = {}
+        by = st.get("by_status") or {}
+        pending = st.get("receipts_pending") or 0
+        lines = ["🤖 پنل مدیریت", "",
+                 "👥 کاربرها: %d  (فعال: %d)" % (st.get("users") or 0, by.get("active") or 0),
+                 "🆕 ثبت‌نام امروز: %d  |  🧪 تست امروز: %d"
+                 % (st.get("new_today") or 0, st.get("trials_today") or 0),
+                 "🧾 رسید در انتظار: %d  |  ✅ تأیید امروز: %d"
+                 % (pending, st.get("approved_today") or 0),
+                 "💰 درآمد امروز: %s تومان  |  ۷ روز: %s تومان"
+                 % (money(st.get("income_today")), money(st.get("income_7d"))),
+                 "💬 تیکت باز: %d" % (st.get("tickets_open") or 0),
+                 "", "👇 یکی از گزینه‌ها را انتخاب کنید"]
+        rows = [[{"text": "🧾 رسیدها (%d)" % pending, "callback_data": "adm:receipts"},
+                 {"text": "📊 آمار کامل", "callback_data": "adm:stats"}],
+                [{"text": "🔄 به‌روزرسانی", "callback_data": "adm:menu"}]]
+        return self.say(chat, "\n".join(lines), {"inline_keyboard": rows})
+
     def admin_command(self, chat, text):
         if text == "/stats":
             return self.say(chat, self.panel.call("GET", "/admin/stats")["text"])

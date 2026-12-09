@@ -10859,6 +10859,9 @@ class Admin(http.server.BaseHTTPRequestHandler):
             "<div class='f'><label>زبان ربات</label><select name='lang'>"
             "<option value='fa'%s>فارسی</option><option value='en'%s>English</option>"
             "</select></div>"
+            "<div class='f'><label>ایموجی پرمیوم</label><select name='premium'>"
+            "<option value='1'%s>روشن — ایموجی‌های متحرک در پیام‌ها و روی دکمه‌ها</option>"
+            "<option value='0'%s>خاموش — ایموجی معمولی</option></select></div>"
             "<div class='f'><label>عضویت اجباری در کانال (اختیاری)</label>"
             "<input name='channel' dir='ltr' value='%s' placeholder='@my_channel'"
             " style='width:100%%'></div>"
@@ -10881,6 +10884,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
                html.escape(env.get("SUPPORT_TEXT", "").replace("\\n", " "), quote=True),
                "" if env.get("BOT_LANG") == "en" else " selected",
                " selected" if env.get("BOT_LANG") == "en" else "",
+               "" if env.get("PREMIUM_EMOJI") == "0" else " selected",
+               " selected" if env.get("PREMIUM_EMOJI") == "0" else "",
                html.escape(env.get("JOIN_CHANNEL", ""), quote=True),
                html.escape(env.get("JOIN_LINK", "") if env.get("JOIN_CHANNEL", "")
                            .startswith("-") else "", quote=True),
@@ -12080,6 +12085,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 "WEBHOOK_SECRET": secret, "LISTEN": listen, "ADMIN_IDS": admins,
                 "PAY_TEXT": "", "SUPPORT_TEXT": " ".join(one("support").split())[:200],
                 "BOT_LANG": "en" if one("lang") == "en" else "fa",
+                "PREMIUM_EMOJI": "0" if one("premium") == "0" else "1",
                 "JOIN_CHANNEL": channel, "JOIN_LINK": channel_link,
                 "JOIN_TITLE": " ".join(channel_title.split())[:80]})
             systemctl("enable", unit)

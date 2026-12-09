@@ -32495,6 +32495,9 @@ exit 0
 #            "<div class='f'><label>زبان ربات</label><select name='lang'>"
 #            "<option value='fa'%s>فارسی</option><option value='en'%s>English</option>"
 #            "</select></div>"
+#            "<div class='f'><label>ایموجی پرمیوم</label><select name='premium'>"
+#            "<option value='1'%s>روشن — ایموجی‌های متحرک در پیام‌ها و روی دکمه‌ها</option>"
+#            "<option value='0'%s>خاموش — ایموجی معمولی</option></select></div>"
 #            "<div class='f'><label>عضویت اجباری در کانال (اختیاری)</label>"
 #            "<input name='channel' dir='ltr' value='%s' placeholder='@my_channel'"
 #            " style='width:100%%'></div>"
@@ -32517,6 +32520,8 @@ exit 0
 #               html.escape(env.get("SUPPORT_TEXT", "").replace("\\n", " "), quote=True),
 #               "" if env.get("BOT_LANG") == "en" else " selected",
 #               " selected" if env.get("BOT_LANG") == "en" else "",
+#               "" if env.get("PREMIUM_EMOJI") == "0" else " selected",
+#               " selected" if env.get("PREMIUM_EMOJI") == "0" else "",
 #               html.escape(env.get("JOIN_CHANNEL", ""), quote=True),
 #               html.escape(env.get("JOIN_LINK", "") if env.get("JOIN_CHANNEL", "")
 #                           .startswith("-") else "", quote=True),
@@ -33716,6 +33721,7 @@ exit 0
 #                "WEBHOOK_SECRET": secret, "LISTEN": listen, "ADMIN_IDS": admins,
 #                "PAY_TEXT": "", "SUPPORT_TEXT": " ".join(one("support").split())[:200],
 #                "BOT_LANG": "en" if one("lang") == "en" else "fa",
+#                "PREMIUM_EMOJI": "0" if one("premium") == "0" else "1",
 #                "JOIN_CHANNEL": channel, "JOIN_LINK": channel_link,
 #                "JOIN_TITLE": " ".join(channel_title.split())[:80]})
 #            systemctl("enable", unit)
@@ -38123,6 +38129,8 @@ exit 0
 #        "lang": "en" if env.get("BOT_LANG", "").strip() == "en" else "fa",
 #        "channel": env.get("JOIN_CHANNEL", "").strip(),
 #        "channel_title": env.get("JOIN_TITLE", "").strip(),
+#        # Premium emoji in messages and on buttons, unless switched off.
+#        "premium": env.get("PREMIUM_EMOJI", "1").strip() != "0",
 #    }
 #    cfg["channel_link"] = env.get("JOIN_LINK", "").strip() or (
 #        "https://t.me/" + cfg["channel"][1:] if cfg["channel"].startswith("@") else "")
@@ -38149,9 +38157,13 @@ exit 0
 #B_WALLET = "💰 کیف پول"
 #B_INVITE = "🎁 دعوت از دوستان"
 #B_CANCEL = "انصراف"
+#B_ADMIN = "🤖 پنل مدیریت"
 #MENU = {"keyboard": [[B_ACCOUNT, B_BUY], [B_WALLET, B_INVITE], [B_IP, B_DNS],
 #                     [B_SUPPORT, B_WEB], [B_HELP]],
 #        "resize_keyboard": True}
+## An admin's keyboard: the customer's, and a way to the admin panel.
+#ADMIN_MENU = {"keyboard": MENU["keyboard"][:-1] + [[B_HELP, B_ADMIN]],
+#              "resize_keyboard": True}
 #CANCEL = {"keyboard": [[B_CANCEL]], "resize_keyboard": True}
 #STATUS = {"pending": "در انتظار خرید پلن", "active": "فعال ✅",
 #          "over_quota": "حجم تمام شده ⛔", "expired": "دوره تمام شده ⛔",
@@ -38163,6 +38175,94 @@ exit 0
 #CAPTION_MAX = 1024
 ## How long "is in the channel" is believed before Telegram is asked again.
 #MEMBER_FRESH = 600
+#
+## Premium (custom) emoji: each ordinary emoji the bot writes, and the id of
+## the animated one Telegram shows in its place - in a message's text, and as
+## a button's icon. The ordinary emoji stays in the text underneath, so a
+## client or bot that cannot show the premium one shows that instead.
+#PREMIUM_EMOJI = {
+#    "🛒": "5258024802010026053", "🧪": "5350624713523608041", "📦": "5278546258829533878",
+#    "♻️": "5987636855363867398", "💰": "5348418461838098123", "🎁": "5987873465112204157",
+#    "👥": "5256143829672672750", "💬": "5938359183748370657", "📱": "5407025283456835913",
+#    "⚙️": "5348412779596365405", "🧾": "5444856076954520455", "👤": "5348136664738839786",
+#    "🌐": "5447410659077661506", "📅": "5861743654451810275", "💵": "5938026800524301051",
+#    "💳": "5445353829304387411", "❌": "5990179501772903662", "✅": "5987885383646451415",
+#    "ℹ️": "5334544901428229844", "🎉": "5436040291507247633", "⚠️": "5447644880824181073",
+#    "🔗": "5215391376081954505", "📊": "5231200819986047254", "🔋": "5391118489824015979",
+#    "⏳": "5215327832040811010", "🔌": "5816625186216090280", "🟢": "5416081784641168838",
+#    "🔴": "5411225014148014586", "🔄": "5292226786229236118", "📷": "5350579856885171291",
+#    "🔁": "5803057229909202251", "🔙": "5352759161945867747", "🆔": "6035239240625820254",
+#    "🤖": "5188678912883827293", "📚": "5373098009640836781", "💲": "5987758377168540855",
+#    "🔐": "5472308992514464048", "🎡": "5217914742382809943", "🤝": "5274135855697508674",
+#    "🏠": "5395831812704452001", "⏰": "5348090777308251395", "💾": "5373342633798167891",
+#    "🕓": "5256110612395605858", "🆕": "5987621672654476275", "📖": "5874978802332865390",
+#    "👇": "5231102735817918643", "1️⃣": "5465641506759003488", "2️⃣": "5465255496573275586",
+#    "3️⃣": "5463151508059083436", "⛔️": "5350470691701407492", "🔑": "5454386656628991407",
+#    "🏷": "5875149784980918007", "📸": "5348104929225489792", "⏸": "5359543311897998264",
+#    "🖥": "5424753383741346604", "🛍": "5348181001686235664", "⏱": "5348236797606379943",
+#    "🌟": "5350835008007324644", "🛡": "5278413711843814541", "📞": "5987570824536658276",
+#    "🌍": "5415699506782027275", "🎲": "5235588635885054955", "➕": "4956507094124594921",
+#    "📛": "5256054975389247793", "⚡️": "5219943216781995020", "📉": "5348354617149240696",
+#    "📈": "5350723128404228854", "🔔": "5334558190057060053", "👋": "5987570781586985273",
+#    "📢": "5780405967527089720", "📣": "5215668805199473901", "📲": "5406809207947142040",
+#    "🎯": "5350460637182993292", "✏️": "5361905569680605959", "🎫": "5217954011268797485",
+#    "🔤": "5368489054465725775", "🗑": "5408832111773757273", "📝": "5334882760735598374",
+#    "🇩🇪": "5409360418520967565", "🚀": "5372917041193828849", "🔎": "5258396243666681152",
+#    "🚫": "5987863552327684435", "➖": "5255775038010829248", "✉️": "5253742260054409879",
+#    "📩": "5472239203590888751", "4️⃣": "5463388014728203394", "5️⃣": "5465457536129847118",
+#    "❓": "5220053623211305785", "⏭": "5253767677670862169", "📜": "6323096332579899122",
+#    "❔": "5467461928647399673", "😅": "5393596088953349309",
+#}
+## Each written with or without the variation selector (U+FE0F) after any of
+## its characters - "⛔" and "⛔️" are the same emoji - longest first.
+#_PREMIUM_IDS = {k.replace("️", ""): v for k, v in PREMIUM_EMOJI.items()}
+#_PREMIUM_RE = re.compile("|".join(
+#    "".join(re.escape(c) + "️?" for c in bare)
+#    for bare in sorted(_PREMIUM_IDS, key=len, reverse=True)))
+#_PREMIUM_LEAD = re.compile(r"^(%s)\s*" % _PREMIUM_RE.pattern)
+#
+#
+#def premium_html(text):
+#    """The text as Telegram HTML, each known emoji its premium one."""
+#    return _PREMIUM_RE.sub(
+#        lambda m: '<tg-emoji emoji-id="%s">%s</tg-emoji>' % (
+#            _PREMIUM_IDS[m.group(0).replace("️", "")], m.group(0)),
+#        html.escape(text, quote=False))
+#
+#
+#def premium_split(label):
+#    """A button's words without the known emoji in front, and that emoji's
+#    premium id - or the words as they are and None."""
+#    m = _PREMIUM_LEAD.match(label or "")
+#    rest = label[m.end():] if m else ""
+#    if not m or not rest.strip():
+#        return label, None
+#    return rest, _PREMIUM_IDS[m.group(1).replace("️", "")]
+#
+#
+#def premium_markup(markup):
+#    """A keyboard whose buttons carry their emoji as a premium icon."""
+#    if not markup:
+#        return markup
+#    out = dict(markup)
+#    for key in ("keyboard", "inline_keyboard"):
+#        if key not in out:
+#            continue
+#        rows = []
+#        for row in out[key]:
+#            new = []
+#            for b in row:
+#                label = b["text"] if isinstance(b, dict) else b
+#                rest, icon = premium_split(label)
+#                if icon is None:
+#                    new.append(b)
+#                    continue
+#                b = dict(b) if isinstance(b, dict) else {}
+#                b.update(text=rest, icon_custom_emoji_id=icon)
+#                new.append(b)
+#            rows.append(new)
+#        out[key] = rows
+#    return out
 #
 #
 #def size_fa(n):
@@ -38445,6 +38545,7 @@ exit 0
 #        self.files = "%s/file/bot%s/" % (cfg["telegram"], cfg["token"])
 #        self.wire = Wire(self.base)
 #        self.file_wire = Wire(self.files)
+#        self.premium = cfg.get("premium", True)
 #
 #    def call(self, method, http_timeout=30, **params):
 #        data = json.dumps({k: v for k, v in params.items() if v is not None}).encode()
@@ -38459,7 +38560,20 @@ exit 0
 #        return res.get("result")
 #
 #    def send(self, chat, text, markup=None):
-#        return self.call("sendMessage", chat_id=chat, text=text[:4000], reply_markup=markup,
+#        text = text[:4000]
+#        if self.premium:
+#            try:
+#                return self.call("sendMessage", chat_id=chat, text=premium_html(text),
+#                                 parse_mode="HTML", reply_markup=premium_markup(markup),
+#                                 link_preview_options={"is_disabled": True})
+#            except RuntimeError as e:
+#                # Refused for the emoji, the markup or a button's icon: the
+#                # plain way from now on, rather than every message failing.
+#                if not re.search(r"emoji|entit|pars|icon|button|tag", str(e), re.I):
+#                    raise
+#                log("premium emoji refused (%s) - ordinary emoji from now on" % e)
+#                self.premium = False
+#        return self.call("sendMessage", chat_id=chat, text=text, reply_markup=markup,
 #                         link_preview_options={"is_disabled": True})
 #
 #    def upload(self, method, files, **fields):
@@ -38645,6 +38759,14 @@ exit 0
 #                          B_DNS,
 #                          B_CANCEL):
 #                self.back[to_english(label)] = label
+#        # With premium emoji a keyboard button's emoji is its icon, so a
+#        # press comes back as the words alone: those lead back too.
+#        for label in (B_ACCOUNT, B_BUY, B_WALLET, B_INVITE, B_IP, B_SUPPORT, B_HELP, B_WEB,
+#                      B_DNS, B_CANCEL, B_ADMIN):
+#            for shown in (label, to_english(label)):
+#                rest, icon = premium_split(shown)
+#                if icon:
+#                    self.back[rest] = label
 #        self.known = set()       # telegram ids the panel already has an account for
 #        self.seen = []           # recent webhook ids, so a repeat is dropped
 #        self.lock = threading.Lock()
@@ -38672,6 +38794,8 @@ exit 0
 #        return out
 #
 #    def say(self, chat, text, markup=None):
+#        if markup is MENU and self.is_admin(chat):
+#            markup = ADMIN_MENU     # the same, with the way to the admin panel
 #        text, markup = self.t(text), self.t_markup(markup)
 #        try:
 #            self.tg.send(chat, text, markup)
@@ -38725,6 +38849,8 @@ exit 0
 #            return self.ask_to_join(chat)
 #        if self.is_admin(sender["id"]) and text in ("/stats", "/receipts"):
 #            return self.admin_command(chat, text)
+#        if self.is_admin(sender["id"]) and text in ("/admin", "/panel", B_ADMIN):
+#            return self.admin_menu(chat)
 #
 #        waiting, extra = self.state.get(chat, (None, None))
 #        if waiting == "onb_name":
@@ -39391,6 +39517,14 @@ exit 0
 #            if not self.is_admin(sender["id"]):
 #                return
 #            return self.admin_button(chat, q, kind, int(arg))
+#        if kind == "adm":
+#            if not self.is_admin(sender["id"]):
+#                return
+#            if arg == "stats":
+#                return self.admin_command(chat, "/stats")
+#            if arg == "receipts":
+#                return self.admin_command(chat, "/receipts")
+#            return self.admin_menu(chat)
 #        if kind == "joined":
 #            self.members.pop(sender["id"], None)
 #            if not self.in_channel(sender["id"]):
@@ -39494,6 +39628,30 @@ exit 0
 #            return self.say(chat, "✔️ " + res["message"], MENU)
 #
 #    # -- the operator -------------------------------------------------------
+#    def admin_menu(self, chat):
+#        """The admin's panel in the bot: today's figures at a glance, and
+#        buttons for what is waiting."""
+#        try:
+#            st = self.panel.call("GET", "/admin/stats")
+#        except ApiError:
+#            st = {}
+#        by = st.get("by_status") or {}
+#        pending = st.get("receipts_pending") or 0
+#        lines = ["🤖 پنل مدیریت", "",
+#                 "👥 کاربرها: %d  (فعال: %d)" % (st.get("users") or 0, by.get("active") or 0),
+#                 "🆕 ثبت‌نام امروز: %d  |  🧪 تست امروز: %d"
+#                 % (st.get("new_today") or 0, st.get("trials_today") or 0),
+#                 "🧾 رسید در انتظار: %d  |  ✅ تأیید امروز: %d"
+#                 % (pending, st.get("approved_today") or 0),
+#                 "💰 درآمد امروز: %s تومان  |  ۷ روز: %s تومان"
+#                 % (money(st.get("income_today")), money(st.get("income_7d"))),
+#                 "💬 تیکت باز: %d" % (st.get("tickets_open") or 0),
+#                 "", "👇 یکی از گزینه‌ها را انتخاب کنید"]
+#        rows = [[{"text": "🧾 رسیدها (%d)" % pending, "callback_data": "adm:receipts"},
+#                 {"text": "📊 آمار کامل", "callback_data": "adm:stats"}],
+#                [{"text": "🔄 به‌روزرسانی", "callback_data": "adm:menu"}]]
+#        return self.say(chat, "\n".join(lines), {"inline_keyboard": rows})
+#
 #    def admin_command(self, chat, text):
 #        if text == "/stats":
 #            return self.say(chat, self.panel.call("GET", "/admin/stats")["text"])
@@ -44723,6 +44881,7 @@ exit 0
 #"(صفحهٔ API)": "(the API page)",
 #"(فایل رسید عکس نبود؛ در پنل ببینید)": "(The receipt file was not a picture; see it in the panel)",
 #"(فعال": "(active",
+#"(فعال:": "(active:",
 #"(فعلی: ...": "(current: ...",
 #"(نوبت": "(turn",
 #"(پلن فعلی)": "(current plan)",
@@ -44818,6 +44977,8 @@ exit 0
 #"turbo — پیشنهاد BackPack برای بیشتر مسیرها": "turbo - BackPack's choice for most routes",
 #"wg0 ساخته نشد:": "wg0 was not made:",
 #"wireguard-tools روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "wireguard-tools is not installed on this relay; run the installer on it once more",
+#"|  ✅ تأیید امروز:": "|  ✅ Approved today:",
+#"|  🧪 تست امروز:": "|  🧪 Trials today:",
 #"«ترافیک این ماه» از شمارندهٔ کارت شبکهٔ خود سرور است، همان چیزی که سرویس‌دهنده حساب می‌کند؛ رویش بزنید تا سقف ماهانه، روز شروع دوره و کاری که با رسیدن به سقف بشود را تعیین کنید. هشدار در ۸۰ و ۹۵ و ۱۰۰ درصد می‌آید.": "“This month’s traffic” comes from the server’s own network card counter, the same thing the provider bills; click it to set the monthly cap, the day the period starts and what happens when the cap is reached. Alerts come at 80, 95 and 100 percent.",
 #"· آخرین نسخه در گیت‌هاب:": "· latest on GitHub:",
 #"· از کیف پول": "· from wallet",
@@ -45090,6 +45251,7 @@ exit 0
 #"اگر کانال بنویسید، هر مشتری اول باید عضو آن شود تا ربات برایش کار کند. ربات را در کانال": "With a channel here, every customer has to join it before the bot works for them. Make the bot an",
 #"ایج آو امپایرز": "Age of Empires",
 #"ایران": "Iran",
+#"ایموجی پرمیوم": "Premium emoji",
 #"این Idempotency-Key قبلاً برای درخواست دیگری به کار رفته": "This Idempotency-Key was already used for another request",
 #"این PNG خراب است": "this PNG is damaged",
 #"این آدرس معتبر نیست": "This address is not valid",
@@ -45459,6 +45621,7 @@ exit 0
 #"توضیح کنار هر آدرس می‌گوید کدام برای شما بهتر است. همان را در تنظیمات شبکهٔ کنسول، گوشی یا مودم، هم به‌عنوان": "The note beside each address says which suits you best. Put that one in your console, phone or modem’s network settings as both",
 #"توقف": "Stop",
 #"تومان": "Toman",
+#"تومان  |  ۷ روز:": "toman  |  7 days:",
 #"تومان (به‌جای": "Toman (instead of",
 #"تومان از کیف پول برداشته شد؛ موجودی:": "Toman taken from the wallet; balance:",
 #"تومان است —": "Toman —",
@@ -45619,6 +45782,7 @@ exit 0
 #"خاموش کردن": "Turn off",
 #"خاموش کردن DNS عمومی": "Turn public DNS off",
 #"خاموش کردن و پاک کردن": "Turn off and clear",
+#"خاموش — ایموجی معمولی": "Off - ordinary emoji",
 #"خاموش — رله مستقیم به سرور خارج وصل شود": "Off — the relay connects straight to the exit server",
 #"خاموش — مستقیم": "Off — direct",
 #"خانه": "Home",
@@ -46006,6 +46170,7 @@ exit 0
 #"روشن کردنش چت و دوستان لیگ و والورانت را قطع می‌کند — این‌ها روی ۵۲۲۲ و ۵۲۲۳ و ۲۰۹۹ هستند و رله فقط ۸۰ و ۴۴۳ را می‌برد. اگر روزی این پورت‌ها روی رله باز شوند، این گروه می‌تواند روشن شود": "turning it on cuts League and Valorant chat and friends — these are on 5222, 5223 and 2099 and the relay only carries 80 and 443. If those ports are ever opened on the relay, this group can be turned on",
 #"روشن کردنش چیزی را می‌شکند": "turning it on breaks something",
 #"روشن کردنش کالاف و وارزون را از سرور جدا می‌کند — این‌ها روی ۴۴۳ نیستند": "turning it on cuts CoD and Warzone off from their servers — these are not on 443",
+#"روشن — ایموجی‌های متحرک در پیام‌ها و روی دکمه‌ها": "On - animated emoji in messages and on buttons",
 #"روشن: کسی که پلنش تمام شده، آی‌پی‌اش ثبت نیست یا عوض شده، هر سایتی باز کند پنل مشتری برایش باز می‌شود. خاموش: اینترنتش از راه رله فقط کار نمی‌کند و صفحه‌ای خودش باز نمی‌شود؛ اگر خودش آدرس پنل مشتری را باز کند، هنوز وارد می‌شود. برای همهٔ سرورها، تا یک دقیقه دیگر.": "On: someone whose plan ended, whose IP is not registered or has changed, gets the customer panel whatever site they open. Off: their internet simply does not work through the relay and no page opens by itself; if they open the customer panel's address themselves, they still get in. For every server, within a minute.",
 #"روی": "on",
 #"روی UDP — در آزمایش ما وصل نشد": "Over UDP — did not connect in our test",
@@ -47124,6 +47289,7 @@ exit 0
 #"❓ راهنما": "❓ Help",
 #"➕ تیکت تازه": "➕ New ticket",
 #"➕ شارژ کیف پول": "➕ Top up wallet",
+#"🆕 ثبت‌نام امروز:": "🆕 Signed up today:",
 #"🆕 نسخهٔ تازه از گیت‌هاب": "🆕 New version from GitHub",
 #"🌍 DNS عمومی روشن است: هر کسی آدرس رله را بگذارد، بدون ثبت‌نام و ثبت آی‌پی سرویس می‌گیرد.": "🌍 Public DNS is on: anyone who sets the relay’s address gets the service, with no sign-up and no registered IP.",
 #"🌐 DNS معمولی — در کنسول، مودم یا گوشی، هم DNS اول و هم دوم را روی یکی از این‌ها بگذارید:": "🌐 Plain DNS — on a console, modem or phone, set both the first and the second DNS to one of these:",
@@ -47150,10 +47316,14 @@ exit 0
 #"🏷 کد تخفیف دارم": "🏷 I have a discount code",
 #"🏷 کدهای تخفیف (": "🏷 Discount codes (",
 #"👁 پنل را همان‌طور می‌بینید که": "👁 You are seeing the panel as",
+#"👇 یکی از گزینه‌ها را انتخاب کنید": "👇 Pick one",
 #"👛 کیف پول الان:": "👛 Wallet now:",
 #"👤 مشتری:": "👤 Customer:",
+#"👥 کاربرها:": "👥 Users:",
+#"💬 تیکت باز:": "💬 Open tickets:",
 #"💰 خرید از کیف پول (موجودی": "💰 Buy from wallet (balance",
 #"💰 خرید از کیف پول:": "💰 Bought from the wallet:",
+#"💰 درآمد امروز:": "💰 Income today:",
 #"💰 دستگاه اضافه از کیف پول:": "💰 Extra device from the wallet:",
 #"💰 شارژ کیف پول · مبلغی که مشتری نوشته:": "💰 Wallet top-up · amount the customer wrote:",
 #"💰 موجودی کیف پولتان": "💰 Your wallet balance is",
@@ -47164,6 +47334,7 @@ exit 0
 #"💳 مبلغ واریزی:": "💳 Amount paid:",
 #"💻 آیفون، ویندوز، کروم و فایرفاکس — آدرس شخصی شما (DoH):": "💻 iPhone, Windows, Chrome and Firefox — your personal address (DoH):",
 #"💾 حجم:": "💾 Allowance:",
+#"📊 آمار کامل": "📊 Full stats",
 #"📊 حساب من": "📊 My account",
 #"📊 حساب من: وضعیت، حجم مانده و روزهای باقی‌مانده": "📊 My account: status, what is left and the days left",
 #"📊 نمودار مصرف و سرعت": "📊 Usage and speed charts",
@@ -47191,6 +47362,7 @@ exit 0
 #"📲 پروفایل آیفون": "📲 iPhone profile",
 #"🔄 آدرس DoH تازه": "🔄 New DoH address",
 #"🔄 آدرس تازه ساخته شد. آدرس قبلی تا یک دقیقه دیگر کار نمی‌کند؛ این را روی دستگاه‌هایتان بگذارید:": "🔄 A new address has been made. The old one stops working within a minute; put this one on your devices:",
+#"🔄 به‌روزرسانی": "🔄 Refresh",
 #"🔄 رمز تازه": "🔄 New password",
 #"🔄 رمز تازهٔ پنل:": "🔄 New panel password:",
 #"🔎 گزارش DNS برای پشتیبانی": "🔎 DNS report for support",
@@ -47223,7 +47395,10 @@ exit 0
 #"🟢 آنلاین": "🟢 online",
 #"🟢 آنلاین الان (": "🟢 Online now (",
 #"🤖 لینک ربات:": "🤖 Bot link:",
+#"🤖 پنل مدیریت": "🤖 Admin panel",
 #"🧾 رسید #": "🧾 Receipt #",
+#"🧾 رسید در انتظار:": "🧾 Receipts waiting:",
+#"🧾 رسیدها (": "🧾 Receipts (",
 #"🧾 پرداخت با رسید": "🧾 Pay with a receipt"
 #}
 #__END_I18N_EN__
