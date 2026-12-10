@@ -4199,6 +4199,193 @@ def quick_page():
             + QUICK_LIVE_JS)
 
 
+# --------------------------------------------------------- the admin's site
+# The name and logo the customer pages carry, and the admin's own HTML and
+# CSS for the front page (the sales page) and the page the subscription link
+# opens. The relays draw them, with the {{tags}} filled in; a page left empty
+# is the panel's own.
+SITE_HTML_MAX = 128 * 1024
+SITE_CSS_MAX = 64 * 1024
+SITE_TAGS = (
+    ("همه", (("brand", "نام سرویس"), ("logo", "لوگو، به‌صورت <img>"),
+             ("logo_url", "آدرس فایل لوگو، برای src یا CSS"),
+             ("domain", "دامنهٔ پنل مشتری"), ("login_url", "صفحهٔ ورود"),
+             ("signup_url", "صفحهٔ ثبت‌نام"), ("account_url", "حساب مشتری"),
+             ("year", "سال جاری، برای پانویس"),
+             ("panel_css", "استایل خود پنل، اگر می‌خواهید {{setup}} مثل پنل دیده شود"))),
+    ("صفحهٔ فروش", (("plans", "پلن‌های در فروش، با کلاس‌های dd-plans، dd-plan، dd-plan-name، "
+                               "dd-plan-size، dd-plan-days، dd-plan-price، dd-plan-buy"),
+                     ("plans_count", "تعداد پلن‌ها"), ("min_price", "ارزان‌ترین قیمت (تومان)"),
+                     ("trial", "متن تست رایگان، اگر هست"))),
+    ("صفحهٔ ساب", (("setup", "جعبهٔ آمادهٔ DNS امن و پروفایل iOS، همان پنل"),
+                   ("doh_url", "آدرس DoH شخصی مشتری"), ("dot_host", "نام DoT"),
+                   ("profile_url", "دانلود پروفایل iOS/macOS"),
+                   ("username", "نام کاربری"), ("name", "اسم مشتری"), ("status", "وضعیت"),
+                   ("used", "مصرف"), ("quota", "حجم کل"), ("remaining", "حجم باقی‌مانده"),
+                   ("expires", "تاریخ پایان"), ("days_left", "روزهای باقی‌مانده"),
+                   ("percent", "درصد مصرف، عدد"))),
+)
+SITE_SAMPLE_CSS = """*{box-sizing:border-box}body{margin:0;font-family:Vazirmatn,Tahoma,sans-serif;
+background:#0b0f0d;color:#e8f0ec;line-height:1.8}
+.wrap{max-width:960px;margin:0 auto;padding:24px 18px}
+header{display:flex;align-items:center;gap:12px;justify-content:space-between}
+.logo img{height:40px;border-radius:10px}.logo{display:flex;align-items:center;gap:10px;font-weight:800}
+.btn{display:inline-block;padding:10px 20px;border-radius:12px;background:#22c387;color:#04150e;
+font-weight:700;text-decoration:none}.btn.ghost{background:none;color:#e8f0ec;border:1px solid #2b3630}
+.hero{text-align:center;padding:48px 0 32px}.hero h1{font-size:32px;margin:0 0 8px}
+.dd-plans{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
+.dd-plan{padding:18px;border:1px solid #1f2823;border-radius:16px;background:#131816;
+display:flex;flex-direction:column;gap:4px}
+.dd-plan-name{font-weight:800;font-size:18px}.dd-plan-price{font-size:20px;color:#3ee0a0;font-weight:800}
+.dd-plan-buy{margin-top:10px;text-align:center;padding:9px;border-radius:10px;background:#22c387;
+color:#04150e;font-weight:700;text-decoration:none}
+.card{padding:20px;border:1px solid #1f2823;border-radius:16px;background:#131816;margin:14px 0}
+.bar{height:10px;border-radius:99px;background:#1c2420;overflow:hidden}
+.bar i{display:block;height:100%;background:#3ee0a0}
+code{direction:ltr;display:block;padding:10px;border-radius:10px;background:#0b0f0d;word-break:break-all}
+footer{text-align:center;color:#859389;font-size:13px;padding:30px 0}"""
+SITE_SAMPLE_LANDING = """<div class="wrap">
+  <header>
+    <div class="logo">{{logo}}<span>{{brand}}</span></div>
+    <div><a class="btn ghost" href="{{login_url}}">ورود</a>
+         <a class="btn" href="{{signup_url}}">ثبت‌نام</a></div>
+  </header>
+  <section class="hero">
+    <h1>اینترنت آزاد، بدون فیلترشکن</h1>
+    <p>فقط DNS گوشی یا مودم را عوض کنید. از {{min_price}} تومان.</p>
+    <p>{{trial}}</p>
+  </section>
+  {{plans}}
+  <footer>© {{year}} {{brand}}</footer>
+</div>"""
+SITE_SAMPLE_SUB = """<div class="wrap">
+  <header><div class="logo">{{logo}}<span>{{brand}}</span></div>
+    <a class="btn ghost" href="{{account_url}}">حساب من</a></header>
+  <div class="card">
+    <h2>سلام {{name}}</h2>
+    <p>وضعیت: <b>{{status}}</b> — {{days_left}} روز باقی مانده (تا {{expires}})</p>
+    <p>مصرف: {{used}} از {{quota}} — باقی‌مانده {{remaining}}</p>
+    <div class="bar"><i style="width:{{percent}}%"></i></div>
+  </div>
+  <div class="card">
+    <h3>آدرس DNS امن شما</h3><code>{{doh_url}}</code>
+    <p><a class="btn" href="{{profile_url}}">نصب پروفایل روی آیفون</a></p>
+  </div>
+  <footer>© {{year}} {{brand}}</footer>
+</div>"""
+SITE_SAMPLE_VALUES = {
+    "brand": "سرویس من", "domain": "panel.example.com", "login_url": "#", "signup_url": "#",
+    "account_url": "#", "year": "2026", "plans_count": "3", "min_price": "120,000",
+    "trial": "تست رایگان: ۱ گیگابایت، ۱ روز",
+    "doh_url": "https://dns.example.com/dns-query/AbCdEf123456", "dot_host": "dns.example.com",
+    "profile_url": "#", "username": "ali_reza", "name": "علی", "status": "فعال",
+    "used": "۱۲٫۴ گیگابایت", "quota": "۵۰ گیگابایت", "remaining": "۳۷٫۶ گیگابایت",
+    "expires": "1405/10/20", "days_left": "21", "percent": "25",
+    "setup": "<p>(جعبهٔ DNS امن پنل اینجا می‌آید)</p>", "panel_css": "",
+}
+
+
+def site_preview(kind):
+    """The saved template with sample figures, for the admin to look at."""
+    tpl = setting("site_tpl_" + kind) or ""
+    if not tpl:
+        return ("<p style='font-family:sans-serif;padding:20px'>این صفحه هنوز قالب ندارد؛ "
+                "پنل صفحهٔ خودش را نشان می‌دهد.</p>")
+    logo = setting("site_logo")
+    values = dict(SITE_SAMPLE_VALUES, brand=html.escape(setting("site_brand") or "سرویس من"),
+                  logo="<img src='data:%s;base64,%s' alt=''>"
+                       % (setting("site_logo_type") or "image/png", logo) if logo else "",
+                  logo_url="data:%s;base64,%s" % (setting("site_logo_type") or "image/png", logo)
+                  if logo else "")
+    rows = STORE.q("SELECT name, days, quota_bytes, price FROM plans WHERE active = 1"
+                   " AND is_trial = 0 AND owner_admin IS NULL ORDER BY price LIMIT 12")
+    cards = "".join(
+        "<div class='dd-plan'><div class='dd-plan-name'>%s</div><div class='dd-plan-size'>%s"
+        "</div><div class='dd-plan-days'>%d روز</div><div class='dd-plan-price'>%s تومان</div>"
+        "<a class='dd-plan-buy' href='#'>خرید</a></div>"
+        % (html.escape(r["name"]), "%g گیگابایت" % round(r["quota_bytes"] / 1e9, 1)
+           if r["quota_bytes"] else "نامحدود", r["days"], format(r["price"], ","))
+        for r in rows)
+    values["plans"] = "<div class='dd-plans'>%s</div>" % (
+        cards or "<div class='dd-plan'><div class='dd-plan-name'>پلن نمونه</div></div>")
+    body = re.sub(r"\{\{\s*([a-z_]+)\s*\}\}", lambda m: values.get(m.group(1), ""), tpl)
+    css = "<style>%s</style>" % (setting("site_css") or "").replace("</", "<\\/")
+    if re.search(r"<html[\s>]", body, re.I):
+        return re.sub(r"</head>", lambda m: css + m.group(0), body, count=1, flags=re.I)
+    return ("<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>%s</head>"
+            "<body>%s</body></html>" % (css, body))
+
+
+def site_admin_page(p):
+    """The site page: the name and logo, the two templates and the stylesheet,
+    and the tags each may use."""
+    logo = setting("site_logo")
+    logo_img = ("<img class='site-logo-big' src='data:%s;base64,%s' alt=''>"
+                % (setting("site_logo_type") or "image/png", logo) if logo else
+                "<span class='muted'>لوگویی نگذاشته‌اید</span>")
+    brand_card = (
+        "<div class='card'><h2>نام و لوگو</h2>"
+        "<form method='post' action='/%s/site-brand' enctype='multipart/form-data' "
+        "class='site-brand'><div class='site-logo-box'>%s</div><div class='site-brand-f'>"
+        "<label>نام سرویس<input name='brand' maxlength='40' value='%s' "
+        "placeholder='خالی = دامنهٔ پنل مشتری'></label>"
+        "<label>لوگو (SVG تا ۱۶ کیلوبایت یا PNG تا ۶۴ کیلوبایت و ۵۱۲×۵۱۲)"
+        "<input type='file' name='logo' accept='image/svg+xml,image/png'></label>%s"
+        "<button>ذخیره</button></div></form>"
+        "<p class='muted'>نام و لوگو بالای همهٔ صفحه‌های مشتری می‌آید: پنل مشتری، صفحهٔ ساب، "
+        "و قالب‌های شما با {{brand}} و {{logo}}.</p></div>"
+        % (p, logo_img, html.escape(setting("site_brand") or "", quote=True),
+           "<label class='tick'><input type='checkbox' name='drop' value='1'> برداشتن لوگو"
+           "</label>" if logo else ""))
+
+    def box(key, title, hint, sample, preview=True):
+        value = setting(key) or ""
+        return ("<div class='site-tpl'><div class='site-tpl-h'><b>%s</b><span>%s</span>"
+                "<span class='site-tpl-acts'>"
+                "<button type='button' class='ghost' data-sample='%s'>نمونه</button>%s"
+                "</span></div><textarea name='%s' dir='ltr' spellcheck='false' rows='14' "
+                "placeholder='خالی = صفحهٔ خود پنل'>%s</textarea>"
+                "<template id='sample-%s'>%s</template></div>"
+                % (title, hint, key,
+                   "<a class='btn ghost' target='_blank' rel='noopener' href='/%s/site-preview?k=%s'>"
+                   "پیش‌نمایش</a>" % (p, key.split("_")[-1]) if preview and value else "",
+                   key, html.escape(value), key, html.escape(sample)))
+
+    tpl_card = (
+        "<div class='card'><h2>قالب‌ها</h2><form method='post' action='/%s/site-save' "
+        "class='site-form'>%s%s%s<div class='row'><button>ذخیرهٔ قالب‌ها</button></div></form>"
+        "<p class='muted'>HTML شما همان‌طور که نوشته‌اید نشان داده می‌شود (اسکریپت هم اجرا "
+        "می‌شود)؛ فقط کدی بگذارید که به آن اعتماد دارید. می‌توانید یک صفحهٔ کامل با "
+        "&lt;html&gt; بنویسید یا فقط تکه‌ای از بدنه را؛ CSS در هر دو حالت در head گذاشته "
+        "می‌شود. هر قالبی که خالی بماند، صفحهٔ خود پنل نشان داده می‌شود. ورود، ثبت‌نام "
+        "و حساب مشتری همان صفحه‌های پنل‌اند.</p></div>"
+        % (p, box("site_tpl_landing", "صفحهٔ فروش", "صفحهٔ اول، برای کسی که وارد نشده",
+                  SITE_SAMPLE_LANDING),
+           box("site_tpl_sub", "صفحهٔ ساب", "صفحه‌ای که لینک ساب در مرورگر باز می‌کند",
+               SITE_SAMPLE_SUB),
+           box("site_css", "CSS مشترک", "برای هر دو قالب", SITE_SAMPLE_CSS, preview=False)))
+    rows = []
+    for group, tags in SITE_TAGS:
+        rows.append("<tr><th colspan='2'>%s</th></tr>" % group)
+        rows.extend("<tr><td><code dir='ltr'>{{%s}}</code></td><td>%s</td></tr>"
+                    % (t, html.escape(d)) for t, d in tags)
+    guide = ("<div class='card'><h2>تگ‌ها</h2><p class='muted'>هر تگ جای خودش با مقدارش "
+             "پر می‌شود؛ مقدارها امن‌اند و HTML در آن‌ها اجرا نمی‌شود، جز {{logo}}، {{plans}}، "
+             "{{setup}} و {{panel_css}} که خودشان HTML‌اند. تگ ناشناخته خالی می‌شود.</p>"
+             "<table class='site-tags'>%s</table></div>" % "".join(rows))
+    return brand_card + tpl_card + guide + SITE_JS
+
+
+SITE_JS = """<script>(function(){document.addEventListener('click',function(e){
+var b=e.target.closest&&e.target.closest('[data-sample]');if(!b)return;
+var k=b.getAttribute('data-sample'),t=document.querySelector('textarea[name='+k+']'),
+s=document.getElementById('sample-'+k);if(!t||!s)return;
+if(t.value.trim()&&!confirm('متن فعلی با نمونه عوض شود؟'))return;
+t.value=s.innerHTML.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"')
+.replace(/&#x27;/g,"'").replace(/&amp;/g,'&');t.focus()})})()</script>"""
+
+
 class _ReqHost(threading.local):
     """The Host the admin's browser sent, for the page being drawn."""
     value = ""
@@ -6034,6 +6221,7 @@ ICON_PATHS.update({
 NAV_ICONS = {"": "home", "users": "users", "receipts": "receipt", "tickets": "ticket",
              "plans": "layers", "pay": "card", "templates": "file", "domains": "globe",
              "bot": "bot", "api": "code", "nodes": "server", "quick": "sparkles",
+             "site": "image",
              "wireguard": "shield",
              "settings": "settings", "logs": "list", "diagnose": "activity",
              "admins": "user-cog", "me": "user"}
@@ -6545,6 +6733,26 @@ html .srow .ic{width:17px;height:17px;margin:0;color:var(--dim)}
  .top-tools{margin-inline-start:auto}
 }
 #live-servers td{white-space:nowrap}
+/* The site page. */
+.site-brand{display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap}
+.site-logo-box{display:grid;place-items:center;width:112px;height:112px;border-radius:14px;
+ border:1px dashed var(--line2);background:var(--bg);text-align:center;font-size:12px}
+.site-logo-big{max-width:96px;max-height:96px;border-radius:10px}
+.site-brand-f{display:flex;flex-direction:column;gap:10px;flex:1;min-width:240px}
+.site-brand-f label:not(.tick){display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;
+ color:var(--muted)}
+.site-brand-f button{align-self:flex-start}
+.site-form{display:flex;flex-direction:column;gap:16px}
+.site-tpl{display:flex;flex-direction:column;gap:8px}
+.site-tpl-h{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.site-tpl-h b{font-size:14px;color:var(--head)}
+.site-tpl-h>span{font-size:12px;color:var(--muted)}
+.site-tpl-acts{margin-inline-start:auto;display:flex;gap:6px}
+.site-tpl-acts button,.site-tpl-acts .btn{min-height:32px;padding:0 12px;font-size:12px}
+.site-tpl textarea{width:100%;min-height:220px;direction:ltr;text-align:left;
+ font:12.5px/1.65 ui-monospace,'Cascadia Code',Consolas,monospace;tab-size:2}
+table.site-tags th{text-align:start;color:var(--accent);background:none;padding-top:14px}
+table.site-tags code{white-space:nowrap}
 /* The customers on a phone: each a card of its own instead of a row of a
    table wider than the screen - every field under its column's name, which
    FX_JS copies onto the cells, and the buttons along the bottom. */
@@ -9497,8 +9705,8 @@ def page(title, body, cfg, active="", msg=None, msg_kind="good"):
     groups = (
         ("اصلی", (("", "خانه"), ("users", "کاربران"), ("receipts", "رسیدها"),
                   ("tickets", "تیکت‌ها (%d)" % waiting if waiting else "تیکت‌ها"))),
-        ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("templates", "قالب‌ها"),
-                  ("domains", "دامنه‌ها"))),
+        ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
+                  ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
         ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
                     ("diagnose", "عیب‌یابی"))),
         ("سیستم", (("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
@@ -9568,6 +9776,7 @@ PAGE_SUBTITLES = {
     "logs": "لاگ سرویس‌ها و رله‌ها",
     "admins": "ادمین‌ها و فروشنده‌ها و دسترسی هر کدام",
     "me": "حساب و رمز شما",
+    "site": "نام، لوگو و قالب HTML صفحهٔ فروش و صفحهٔ ساب",
 }
 
 
@@ -10520,6 +10729,16 @@ class Admin(http.server.BaseHTTPRequestHandler):
             return self.send_ticket_image(rest.split("/", 1)[1])
         if rest == "users-rows":
             return self.send(self.users(rows_only=True))
+        if rest == "site-preview":
+            kind = (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("k")
+                    or [""])[0]
+            if kind not in ("landing", "sub"):
+                return self.send("<h1>404</h1>", 404)
+            # The admin's own HTML, run in a sandbox: an origin of its own, so
+            # nothing in it can reach this panel or its session.
+            return self.send(site_preview(kind).encode("utf-8"), 200, {
+                "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+                "Content-Security-Policy": "sandbox allow-scripts"})
         try:
             return self.view(rest)
         except Exception as e:
@@ -10621,6 +10840,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                  "diagnose": ("عیب‌یابی", diagnose_page),
                  "nodes": ("نود", nodes_page),
                  "quick": ("ساخت سریع", quick_page),
+                 "site": ("سایت و ساب", lambda: site_admin_page(CFG["ADMIN_PATH"])),
                  "server": ("آمار سرور", self.server_page),
                  "usage": ("مصرف کاربر", self.user_usage_page),
                  "wallet": ("کیف پول کاربر", self.wallet_page),
@@ -13738,6 +13958,54 @@ class Admin(http.server.BaseHTTPRequestHandler):
 
         if rest == "quick-del":
             return self.redirect(quick_remove(one("ip").strip()))
+
+        if rest == "site-brand":
+            raw = getattr(self, "raw_body", None)
+            ctype = self.headers.get("Content-Type") if raw is not None else None
+
+            def field(name):
+                if raw is None:
+                    return one(name)
+                try:
+                    return parse_upload(raw, ctype, name).decode("utf-8", "replace").strip()
+                except ValueError:
+                    return ""
+
+            name = " ".join(field("brand").split())
+            if len(name) > 40:
+                return self.redirect("site?m=!نام حداکثر ۴۰ نویسه")
+            if name:
+                put_setting("site_brand", name)
+            else:
+                STORE.run("DELETE FROM settings WHERE key = 'site_brand'")
+            blobs = parse_uploads(raw, ctype, "logo") if raw is not None else []
+            if blobs:
+                try:
+                    kind, blob = check_group_icon(blobs[0])
+                except ValueError as e:
+                    return self.redirect("site?m=!لوگو: %s" % e)
+                put_setting("site_logo", base64.b64encode(blob).decode())
+                put_setting("site_logo_type", kind)
+            elif field("drop") == "1":
+                STORE.run("DELETE FROM settings WHERE key IN ('site_logo', 'site_logo_type')")
+            return self.redirect("site?m=ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش می‌دهند")
+
+        if rest == "site-save":
+            for key, most in (("site_tpl_landing", SITE_HTML_MAX), ("site_tpl_sub", SITE_HTML_MAX),
+                              ("site_css", SITE_CSS_MAX)):
+                text = (one(key) or "").replace("\r\n", "\n")
+                if len(text.encode("utf-8")) > most:
+                    return self.redirect("site?m=!%s بیشتر از %d کیلوبایت است"
+                                         % (key, most // 1024))
+            for key in ("site_tpl_landing", "site_tpl_sub", "site_css"):
+                text = (one(key) or "").replace("\r\n", "\n")
+                if text.strip():
+                    put_setting(key, text)
+                else:
+                    STORE.run("DELETE FROM settings WHERE key = ?", (key,))
+            log(INFO, "the customer site's templates saved")
+            return self.redirect("site?m=قالب‌ها ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش "
+                                 "می‌دهند")
 
         if rest == "server-name":
             ip = one("ip").strip()

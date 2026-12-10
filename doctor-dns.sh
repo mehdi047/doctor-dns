@@ -10429,6 +10429,48 @@ exit 0
 #    return out
 #
 #
+## The admin's own site: the name and logo the customer pages carry, and
+## their own HTML for the front page (the sales page) and the page the
+## subscription link opens, with one stylesheet - the relays fetch it when
+## its version changes, with the plans on sale for the front page's {{plans}}.
+#SITE_KEYS = ("site_brand", "site_logo", "site_logo_type", "site_css", "site_tpl_landing",
+#             "site_tpl_sub")
+#
+#
+#def site_bundle(store):
+#    """The site as the relays draw it, or None while nothing is set."""
+#    out = {k: store.setting(k) or "" for k in SITE_KEYS}
+#    if not any(out.values()):
+#        return None
+#    out["plans"] = [{k: p.get(k) for k in ("name", "days", "quota_bytes", "price", "devices",
+#                                           "note", "games")} for p in store.plans_for_sale()]
+#    trial = store.trial_plan()
+#    out["trial"] = ({k: trial.get(k) for k in ("name", "days", "quota_bytes")}
+#                    if trial else None)
+#    return out
+#
+#
+#def site_version(store):
+#    """A short hash of the site, so a relay asks for it only when it changed."""
+#    bundle = site_bundle(store)
+#    if not bundle:
+#        return ""
+#    return hashlib.sha256(json.dumps(bundle, sort_keys=True, ensure_ascii=False)
+#                          .encode("utf-8")).hexdigest()[:16]
+#
+#
+#def sub_info(store, token):
+#    """What the subscription page may show of its customer: found by the
+#    token the link itself carries, which is all that opened the page."""
+#    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", token):
+#        return {"ok": False}
+#    u = store.one("SELECT username, first_name, status, used_bytes, quota_bytes, expires_at"
+#                  " FROM users WHERE doh_token = ?", (token,))
+#    if not u:
+#        return {"ok": False}
+#    return dict(dict(u), ok=True)
+#
+#
 #def relay_tunnel(store, relay, relays, installer_tunnel):
 #    """What the admin panel set for this relay's tunnel, for its sync: None
 #    for the first relay while the exit's installer tunnels to it - that one
@@ -11034,6 +11076,8 @@ exit 0
 #                                    # opens only for somebody who goes to it.
 #                                    # How dates are shown on its pages.
 #                                    "calendar": calendar_of(self.store),
+#                                    # The admin's own site, by its version.
+#                                    "site": site_version(self.store),
 #                                    "portal_open": self.store.setting("portal_open")
 #                                    != "0",
 #                                    # Its tunnels to the nodes, by node.
@@ -11054,6 +11098,10 @@ exit 0
 #        # ---- user panel, served by the relay on the customer's behalf ----
 #        if self.path == "/user-info":
 #            return self.reply(200, self.do_user_info(body))
+#        if self.path == "/site-bundle":
+#            return self.reply(200, site_bundle(self.store) or {})
+#        if self.path == "/sub-info":
+#            return self.reply(200, sub_info(self.store, body.get("token")))
 #        if self.path == "/user-claim":
 #            return self.reply(200, self.do_user_claim(body))
 #        if self.path == "/user-signup":
@@ -16495,6 +16543,11 @@ exit 0
 #        log(INFO, "addresses not let in are sent to %s" % (target or "nowhere"))
 #        PORTAL["url"] = target
 #    CALENDAR["v"] = "jalali" if answer.get("calendar") == "jalali" else "gregorian"
+#    if "site" in answer:
+#        try:
+#            site_heard(answer.get("site"))
+#        except Exception as e:
+#            log(WARN, "the admin's site not fetched: %s" % e)
 #    # A panel from before says nothing, and meant open.
 #    opened = answer.get("portal_open") is not False
 #    if opened != PORTAL["open"]:
@@ -17695,6 +17748,10 @@ exit 0
 #
 #
 #def brand_html():
+#    if site().get("site_brand") or site().get("site_logo"):
+#        return ("<div class='brand'>%s<span class='name'>%s</span></div>"
+#                % (site_logo_html() or "<span class='mark'>🩺</span>",
+#                   html.escape(site().get("site_brand") or "doctor dns")))
 #    return ("<div class='brand'><span class='mark'>🩺</span>"
 #            "<span class='name'>doctor dns</span></div>")
 #
@@ -17705,13 +17762,183 @@ exit 0
 #
 #
 #def brand():
-#    """What to call the service on the customer's pages.
+#    """What to call the service on the customer's pages: the name the admin
+#    gave it on the panel's site page, or else the domain they typed to get
+#    here."""
+#    return site().get("site_brand") or (CFG or {}).get("PANEL_DOMAIN") or "سرویس"
 #
-#    The domain they typed to get here. Nothing to configure, nothing that can
-#    disagree with the address in the browser bar, and no second place to
-#    rename the service and forget.
-#    """
-#    return (CFG or {}).get("PANEL_DOMAIN") or "سرویس"
+#
+## ------------------------------------------------------------ the admin's site
+## The name, logo, stylesheet and HTML the admin panel's site page keeps: the
+## front page (the sales page) and the page the subscription link opens, drawn
+## from the admin's own HTML with its {{tags}} filled in. Fetched from the panel
+## when the version it sends changes, and kept on disk for a restart.
+#SITE_FILE = "/var/lib/smart-dns/site.json"
+#SITE = {}
+#SITE_LIMITS = {"site_brand": 60, "site_logo": 120 * 1024, "site_logo_type": 20,
+#               "site_css": 64 * 1024, "site_tpl_landing": 128 * 1024,
+#               "site_tpl_sub": 128 * 1024}
+#SITE_TAG = re.compile(r"\{\{\s*([a-z_]+)\s*\}\}")
+#SUB_USER_TAGS = ("username", "name", "status", "used", "quota", "remaining", "expires",
+#                 "days_left", "percent")
+#
+#
+#def site():
+#    if "ver" not in SITE:
+#        try:
+#            with open(SITE_FILE, encoding="utf-8") as fh:
+#                got = json.load(fh)
+#            SITE.update(got if isinstance(got, dict) else {})
+#        except (OSError, ValueError):
+#            pass
+#        SITE.setdefault("ver", "")
+#    return SITE
+#
+#
+#def site_clean(bundle, ver):
+#    """What the panel sent, each field cut to its size, the plans to theirs."""
+#    out = {k: str(bundle.get(k) or "")[:n] for k, n in SITE_LIMITS.items()}
+#    plans = []
+#    for p in bundle.get("plans") or []:
+#        if isinstance(p, dict):
+#            plans.append({"name": str(p.get("name") or "")[:60],
+#                          "days": int(p.get("days") or 0),
+#                          "quota_bytes": int(p.get("quota_bytes") or 0),
+#                          "price": int(p.get("price") or 0),
+#                          "devices": int(p.get("devices") or 1),
+#                          "note": str(p.get("note") or "")[:200],
+#                          "games": [str(g)[:40] for g in (p.get("games") or [])][:30]})
+#    out["plans"] = plans[:40]
+#    t = bundle.get("trial")
+#    out["trial"] = ({"name": str(t.get("name") or "")[:60], "days": int(t.get("days") or 0),
+#                     "quota_bytes": int(t.get("quota_bytes") or 0)}
+#                    if isinstance(t, dict) else None)
+#    out["ver"] = ver
+#    return out
+#
+#
+#def site_heard(ver):
+#    """The panel's word on the site: fetch it when its version changed."""
+#    ver = ver if isinstance(ver, str) and re.fullmatch(r"[0-9a-f]{0,16}", ver) else ""
+#    if ver == site().get("ver"):
+#        return
+#    if not ver:
+#        SITE.clear()
+#        SITE["ver"] = ""
+#        try:
+#            os.remove(SITE_FILE)
+#        except OSError:
+#            pass
+#        log(INFO, "the customer pages are the panel's own again")
+#        return
+#    bundle = post("/site-bundle", {})
+#    if not isinstance(bundle, dict) or not bundle:
+#        return
+#    fresh = site_clean(bundle, ver)
+#    SITE.clear()
+#    SITE.update(fresh)
+#    tmp = SITE_FILE + ".tmp"
+#    with open(tmp, "w", encoding="utf-8") as fh:
+#        json.dump(fresh, fh, ensure_ascii=False)
+#    os.replace(tmp, SITE_FILE)
+#    log(INFO, "the admin's site, version %s" % ver)
+#
+#
+#def site_logo_html():
+#    if not site().get("site_logo"):
+#        return ""
+#    return "<img class='site-logo' src='/site-logo' alt='%s'>" % html.escape(brand(), quote=True)
+#
+#
+#def site_plans_html():
+#    """The plans on sale, for {{plans}}: plain markup with classes to style."""
+#    out = ["<div class='dd-plans'>"]
+#    for p in site().get("plans") or []:
+#        size = ("%g گیگابایت" % round(p["quota_bytes"] / 1e9, 1)) if p["quota_bytes"] \
+#            else "نامحدود"
+#        out.append(
+#            "<div class='dd-plan'><div class='dd-plan-name'>%s</div>"
+#            "<div class='dd-plan-size'>%s</div><div class='dd-plan-days'>%d روز</div>%s"
+#            "<div class='dd-plan-price'>%s تومان</div>%s"
+#            "<a class='dd-plan-buy' href='/signup'>خرید</a></div>"
+#            % (html.escape(p["name"]), size, p["days"],
+#               "<div class='dd-plan-devices'>%d دستگاه</div>" % p["devices"]
+#               if p["devices"] > 1 else "", money(p["price"]),
+#               "<div class='dd-plan-note'>%s</div>" % html.escape(p["note"])
+#               if p["note"] else ""))
+#    out.append("</div>")
+#    return "".join(out)
+#
+#
+#def site_common():
+#    """The tags every page of the site has."""
+#    return {"brand": html.escape(brand()), "logo": site_logo_html(),
+#            "logo_url": "/site-logo" if site().get("site_logo") else "",
+#            "domain": html.escape((CFG or {}).get("PANEL_DOMAIN") or ""),
+#            "login_url": "/login", "signup_url": "/signup", "account_url": "/",
+#            "year": str(datetime.now().year), "panel_css": "<style>%s</style>" % USER_CSS}
+#
+#
+#def site_landing_values():
+#    plans = site().get("plans") or []
+#    trial = site().get("trial")
+#    return dict(site_common(), plans=site_plans_html(), plans_count=str(len(plans)),
+#                min_price=money(min((p["price"] for p in plans), default=0)),
+#                trial=html.escape("تست رایگان: %s، %d روز" % (
+#                    ("%g گیگابایت" % round(trial["quota_bytes"] / 1e9, 1))
+#                    if trial["quota_bytes"] else "نامحدود", trial["days"])) if trial else "")
+#
+#
+#def site_sub_values(info, token, user=None):
+#    """The subscription page's tags: its addresses, and - when the template
+#    asks for them - its customer's figures."""
+#    values = dict(site_common(), doh_url=html.escape(doh_url(info)),
+#                  dot_host=html.escape(doh_public_name() or ""),
+#                  profile_url="/doh-setup/%s.mobileconfig" % token,
+#                  setup=doh_box(info, profile="/doh-setup/%s.mobileconfig" % token, setup=True))
+#    if user and user.get("ok"):
+#        used, quota = int(user.get("used_bytes") or 0), int(user.get("quota_bytes") or 0)
+#        exp = user.get("expires_at") or ""
+#        left = ""
+#        try:
+#            when = datetime.fromisoformat(exp)
+#            if when.tzinfo is None:
+#                when = when.replace(tzinfo=timezone.utc)
+#            left = str(max(0, (when - datetime.now(timezone.utc)).days))
+#        except (TypeError, ValueError):
+#            pass
+#        values.update(
+#            username=html.escape(user.get("username") or ""),
+#            name=html.escape(user.get("first_name") or ""),
+#            status=html.escape(STATUS_WORDS.get(user.get("status"), user.get("status") or "")),
+#            used=html.escape(human_fa(used)),
+#            quota=html.escape(human_fa(quota) if quota else "نامحدود"),
+#            remaining=html.escape(human_fa(max(0, quota - used)) if quota else "نامحدود"),
+#            expires=html.escape(show_date(exp) if exp else "بدون پایان"),
+#            days_left=left or ("∞" if not exp else "0"),
+#            percent=str(min(100, round(100.0 * used / quota))) if quota else "0")
+#    return values
+#
+#
+#STATUS_WORDS = {"active": "فعال", "pending": "در انتظار پلن", "over_quota": "حجم تمام شده",
+#                "expired": "دوره تمام شده", "suspended": "مسدود"}
+#
+#
+#def site_page(kind, values):
+#    """The admin's HTML for this page, its tags filled in, as a whole
+#    document: their own <html> as it is (their stylesheet put in its head),
+#    or their markup put in one."""
+#    tpl = site().get("site_tpl_" + kind) or ""
+#    body = SITE_TAG.sub(lambda m: values.get(m.group(1), ""), tpl)
+#    css = "<style>%s</style>" % site().get("site_css", "").replace("</", "<\\/")
+#    if re.search(r"<html[\s>]", body, re.I):
+#        if re.search(r"</head>", body, re.I):
+#            return re.sub(r"</head>", lambda m: css + m.group(0), body, count=1, flags=re.I)
+#        return css + body
+#    return ("<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'>"
+#            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+#            "<title>%s</title>%s</head><body>%s</body></html>"
+#            % (html.escape(brand()), css, body))
 #
 #
 ## On a single machine there is no server in Iran and none abroad, only this
@@ -17895,7 +18122,9 @@ exit 0
 #<meta name="viewport" content="width=device-width,initial-scale=1">
 #<title>%s</title>%s<style>%s</style></head><body>%s
 #%s</body></html>"""
-#            % ("doctor dns", THEME_HEAD, USER_CSS, THEME_BUTTON, shell))
+#            % (html.escape(site().get("site_brand") or "doctor dns"), THEME_HEAD,
+#               USER_CSS + ".brand .site-logo{height:1.4em;width:auto;vertical-align:middle;"
+#               "margin-inline-end:8px;border-radius:6px}", THEME_BUTTON, shell))
 #
 #
 ## A Persian keyboard types these, and the address box should not care.
@@ -19795,6 +20024,8 @@ exit 0
 #
 #        if path == "/vazirmatn.woff2":
 #            return self.send_font()
+#        if path == "/site-logo":
+#            return self.send_site_logo()
 #
 #        if path in ("/signup", "/login"):
 #            # Whether a cookie is here decides only whether to offer a way back
@@ -20357,10 +20588,47 @@ exit 0
 #                "Content-Type": "application/x-apple-aspen-config",
 #                "Content-Disposition": "attachment; filename=doctor-dns.mobileconfig",
 #                "Cache-Control": "no-store"})
+#        tpl = site().get("site_tpl_sub")
+#        if tpl:
+#            user = None
+#            if any(re.search(r"\{\{\s*%s\s*\}\}" % t, tpl) for t in SUB_USER_TAGS):
+#                try:
+#                    user = post("/sub-info", {"token": token})
+#                except Exception as e:
+#                    log(WARN, "panel: sub-info failed: %s" % e)
+#            return self.send_site("sub", site_sub_values(info, token, user))
 #        return self.send_html(
 #            "<h1>🔒 DNS امن</h1><div class='sub'>%s</div>" % html.escape(brand())
 #            + doh_box(info, profile="/doh-setup/%s.mobileconfig" % token, setup=True)
 #            + "<p class='alt'><a href='/'>ورود به حساب</a></p>")
+#
+#    def send_site(self, kind, values):
+#        """A page of the admin's own site, as they wrote it."""
+#        blob = site_page(kind, values).encode("utf-8")
+#        self._headers_buffer = []
+#        self.send_response(200)
+#        self.send_header("Content-Type", "text/html; charset=utf-8")
+#        self.send_header("Content-Length", str(len(blob)))
+#        self.send_header("Cache-Control", "no-store")
+#        self.send_header("X-Frame-Options", "DENY")
+#        self.send_header("X-Content-Type-Options", "nosniff")
+#        self.end_headers()
+#        self.wfile.write(blob)
+#
+#    def send_site_logo(self):
+#        try:
+#            blob = base64.b64decode(site().get("site_logo") or "", validate=True)
+#        except ValueError:
+#            blob = b""
+#        if not blob:
+#            return self.send("", 404, {"Content-Type": "text/plain"})
+#        svg = site().get("site_logo_type") == "image/svg+xml"
+#        return self.send(blob, 200, {
+#            "Content-Type": "image/svg+xml" if svg else "image/png",
+#            "Cache-Control": "public, max-age=300",
+#            # An SVG runs nothing: no script, nothing fetched.
+#            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+#            "X-Content-Type-Options": "nosniff"})
 #
 #    def send_profile(self):
 #        token = self.session()
@@ -20385,6 +20653,8 @@ exit 0
 #    def dashboard(self):
 #        token = self.session()
 #        if not token:
+#            if site().get("site_tpl_landing") and not self.banner():
+#                return self.send_site("landing", site_landing_values())
 #            return self.send_html(landing(self.banner()))
 #        code = (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("code")
 #                or [""])[0][:40]
@@ -25872,6 +26142,193 @@ exit 0
 #            + QUICK_LIVE_JS)
 #
 #
+## --------------------------------------------------------- the admin's site
+## The name and logo the customer pages carry, and the admin's own HTML and
+## CSS for the front page (the sales page) and the page the subscription link
+## opens. The relays draw them, with the {{tags}} filled in; a page left empty
+## is the panel's own.
+#SITE_HTML_MAX = 128 * 1024
+#SITE_CSS_MAX = 64 * 1024
+#SITE_TAGS = (
+#    ("همه", (("brand", "نام سرویس"), ("logo", "لوگو، به‌صورت <img>"),
+#             ("logo_url", "آدرس فایل لوگو، برای src یا CSS"),
+#             ("domain", "دامنهٔ پنل مشتری"), ("login_url", "صفحهٔ ورود"),
+#             ("signup_url", "صفحهٔ ثبت‌نام"), ("account_url", "حساب مشتری"),
+#             ("year", "سال جاری، برای پانویس"),
+#             ("panel_css", "استایل خود پنل، اگر می‌خواهید {{setup}} مثل پنل دیده شود"))),
+#    ("صفحهٔ فروش", (("plans", "پلن‌های در فروش، با کلاس‌های dd-plans، dd-plan، dd-plan-name، "
+#                               "dd-plan-size، dd-plan-days، dd-plan-price، dd-plan-buy"),
+#                     ("plans_count", "تعداد پلن‌ها"), ("min_price", "ارزان‌ترین قیمت (تومان)"),
+#                     ("trial", "متن تست رایگان، اگر هست"))),
+#    ("صفحهٔ ساب", (("setup", "جعبهٔ آمادهٔ DNS امن و پروفایل iOS، همان پنل"),
+#                   ("doh_url", "آدرس DoH شخصی مشتری"), ("dot_host", "نام DoT"),
+#                   ("profile_url", "دانلود پروفایل iOS/macOS"),
+#                   ("username", "نام کاربری"), ("name", "اسم مشتری"), ("status", "وضعیت"),
+#                   ("used", "مصرف"), ("quota", "حجم کل"), ("remaining", "حجم باقی‌مانده"),
+#                   ("expires", "تاریخ پایان"), ("days_left", "روزهای باقی‌مانده"),
+#                   ("percent", "درصد مصرف، عدد"))),
+#)
+#SITE_SAMPLE_CSS = """*{box-sizing:border-box}body{margin:0;font-family:Vazirmatn,Tahoma,sans-serif;
+#background:#0b0f0d;color:#e8f0ec;line-height:1.8}
+#.wrap{max-width:960px;margin:0 auto;padding:24px 18px}
+#header{display:flex;align-items:center;gap:12px;justify-content:space-between}
+#.logo img{height:40px;border-radius:10px}.logo{display:flex;align-items:center;gap:10px;font-weight:800}
+#.btn{display:inline-block;padding:10px 20px;border-radius:12px;background:#22c387;color:#04150e;
+#font-weight:700;text-decoration:none}.btn.ghost{background:none;color:#e8f0ec;border:1px solid #2b3630}
+#.hero{text-align:center;padding:48px 0 32px}.hero h1{font-size:32px;margin:0 0 8px}
+#.dd-plans{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
+#.dd-plan{padding:18px;border:1px solid #1f2823;border-radius:16px;background:#131816;
+#display:flex;flex-direction:column;gap:4px}
+#.dd-plan-name{font-weight:800;font-size:18px}.dd-plan-price{font-size:20px;color:#3ee0a0;font-weight:800}
+#.dd-plan-buy{margin-top:10px;text-align:center;padding:9px;border-radius:10px;background:#22c387;
+#color:#04150e;font-weight:700;text-decoration:none}
+#.card{padding:20px;border:1px solid #1f2823;border-radius:16px;background:#131816;margin:14px 0}
+#.bar{height:10px;border-radius:99px;background:#1c2420;overflow:hidden}
+#.bar i{display:block;height:100%;background:#3ee0a0}
+#code{direction:ltr;display:block;padding:10px;border-radius:10px;background:#0b0f0d;word-break:break-all}
+#footer{text-align:center;color:#859389;font-size:13px;padding:30px 0}"""
+#SITE_SAMPLE_LANDING = """<div class="wrap">
+#  <header>
+#    <div class="logo">{{logo}}<span>{{brand}}</span></div>
+#    <div><a class="btn ghost" href="{{login_url}}">ورود</a>
+#         <a class="btn" href="{{signup_url}}">ثبت‌نام</a></div>
+#  </header>
+#  <section class="hero">
+#    <h1>اینترنت آزاد، بدون فیلترشکن</h1>
+#    <p>فقط DNS گوشی یا مودم را عوض کنید. از {{min_price}} تومان.</p>
+#    <p>{{trial}}</p>
+#  </section>
+#  {{plans}}
+#  <footer>© {{year}} {{brand}}</footer>
+#</div>"""
+#SITE_SAMPLE_SUB = """<div class="wrap">
+#  <header><div class="logo">{{logo}}<span>{{brand}}</span></div>
+#    <a class="btn ghost" href="{{account_url}}">حساب من</a></header>
+#  <div class="card">
+#    <h2>سلام {{name}}</h2>
+#    <p>وضعیت: <b>{{status}}</b> — {{days_left}} روز باقی مانده (تا {{expires}})</p>
+#    <p>مصرف: {{used}} از {{quota}} — باقی‌مانده {{remaining}}</p>
+#    <div class="bar"><i style="width:{{percent}}%"></i></div>
+#  </div>
+#  <div class="card">
+#    <h3>آدرس DNS امن شما</h3><code>{{doh_url}}</code>
+#    <p><a class="btn" href="{{profile_url}}">نصب پروفایل روی آیفون</a></p>
+#  </div>
+#  <footer>© {{year}} {{brand}}</footer>
+#</div>"""
+#SITE_SAMPLE_VALUES = {
+#    "brand": "سرویس من", "domain": "panel.example.com", "login_url": "#", "signup_url": "#",
+#    "account_url": "#", "year": "2026", "plans_count": "3", "min_price": "120,000",
+#    "trial": "تست رایگان: ۱ گیگابایت، ۱ روز",
+#    "doh_url": "https://dns.example.com/dns-query/AbCdEf123456", "dot_host": "dns.example.com",
+#    "profile_url": "#", "username": "ali_reza", "name": "علی", "status": "فعال",
+#    "used": "۱۲٫۴ گیگابایت", "quota": "۵۰ گیگابایت", "remaining": "۳۷٫۶ گیگابایت",
+#    "expires": "1405/10/20", "days_left": "21", "percent": "25",
+#    "setup": "<p>(جعبهٔ DNS امن پنل اینجا می‌آید)</p>", "panel_css": "",
+#}
+#
+#
+#def site_preview(kind):
+#    """The saved template with sample figures, for the admin to look at."""
+#    tpl = setting("site_tpl_" + kind) or ""
+#    if not tpl:
+#        return ("<p style='font-family:sans-serif;padding:20px'>این صفحه هنوز قالب ندارد؛ "
+#                "پنل صفحهٔ خودش را نشان می‌دهد.</p>")
+#    logo = setting("site_logo")
+#    values = dict(SITE_SAMPLE_VALUES, brand=html.escape(setting("site_brand") or "سرویس من"),
+#                  logo="<img src='data:%s;base64,%s' alt=''>"
+#                       % (setting("site_logo_type") or "image/png", logo) if logo else "",
+#                  logo_url="data:%s;base64,%s" % (setting("site_logo_type") or "image/png", logo)
+#                  if logo else "")
+#    rows = STORE.q("SELECT name, days, quota_bytes, price FROM plans WHERE active = 1"
+#                   " AND is_trial = 0 AND owner_admin IS NULL ORDER BY price LIMIT 12")
+#    cards = "".join(
+#        "<div class='dd-plan'><div class='dd-plan-name'>%s</div><div class='dd-plan-size'>%s"
+#        "</div><div class='dd-plan-days'>%d روز</div><div class='dd-plan-price'>%s تومان</div>"
+#        "<a class='dd-plan-buy' href='#'>خرید</a></div>"
+#        % (html.escape(r["name"]), "%g گیگابایت" % round(r["quota_bytes"] / 1e9, 1)
+#           if r["quota_bytes"] else "نامحدود", r["days"], format(r["price"], ","))
+#        for r in rows)
+#    values["plans"] = "<div class='dd-plans'>%s</div>" % (
+#        cards or "<div class='dd-plan'><div class='dd-plan-name'>پلن نمونه</div></div>")
+#    body = re.sub(r"\{\{\s*([a-z_]+)\s*\}\}", lambda m: values.get(m.group(1), ""), tpl)
+#    css = "<style>%s</style>" % (setting("site_css") or "").replace("</", "<\\/")
+#    if re.search(r"<html[\s>]", body, re.I):
+#        return re.sub(r"</head>", lambda m: css + m.group(0), body, count=1, flags=re.I)
+#    return ("<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'>"
+#            "<meta name='viewport' content='width=device-width,initial-scale=1'>%s</head>"
+#            "<body>%s</body></html>" % (css, body))
+#
+#
+#def site_admin_page(p):
+#    """The site page: the name and logo, the two templates and the stylesheet,
+#    and the tags each may use."""
+#    logo = setting("site_logo")
+#    logo_img = ("<img class='site-logo-big' src='data:%s;base64,%s' alt=''>"
+#                % (setting("site_logo_type") or "image/png", logo) if logo else
+#                "<span class='muted'>لوگویی نگذاشته‌اید</span>")
+#    brand_card = (
+#        "<div class='card'><h2>نام و لوگو</h2>"
+#        "<form method='post' action='/%s/site-brand' enctype='multipart/form-data' "
+#        "class='site-brand'><div class='site-logo-box'>%s</div><div class='site-brand-f'>"
+#        "<label>نام سرویس<input name='brand' maxlength='40' value='%s' "
+#        "placeholder='خالی = دامنهٔ پنل مشتری'></label>"
+#        "<label>لوگو (SVG تا ۱۶ کیلوبایت یا PNG تا ۶۴ کیلوبایت و ۵۱۲×۵۱۲)"
+#        "<input type='file' name='logo' accept='image/svg+xml,image/png'></label>%s"
+#        "<button>ذخیره</button></div></form>"
+#        "<p class='muted'>نام و لوگو بالای همهٔ صفحه‌های مشتری می‌آید: پنل مشتری، صفحهٔ ساب، "
+#        "و قالب‌های شما با {{brand}} و {{logo}}.</p></div>"
+#        % (p, logo_img, html.escape(setting("site_brand") or "", quote=True),
+#           "<label class='tick'><input type='checkbox' name='drop' value='1'> برداشتن لوگو"
+#           "</label>" if logo else ""))
+#
+#    def box(key, title, hint, sample, preview=True):
+#        value = setting(key) or ""
+#        return ("<div class='site-tpl'><div class='site-tpl-h'><b>%s</b><span>%s</span>"
+#                "<span class='site-tpl-acts'>"
+#                "<button type='button' class='ghost' data-sample='%s'>نمونه</button>%s"
+#                "</span></div><textarea name='%s' dir='ltr' spellcheck='false' rows='14' "
+#                "placeholder='خالی = صفحهٔ خود پنل'>%s</textarea>"
+#                "<template id='sample-%s'>%s</template></div>"
+#                % (title, hint, key,
+#                   "<a class='btn ghost' target='_blank' rel='noopener' href='/%s/site-preview?k=%s'>"
+#                   "پیش‌نمایش</a>" % (p, key.split("_")[-1]) if preview and value else "",
+#                   key, html.escape(value), key, html.escape(sample)))
+#
+#    tpl_card = (
+#        "<div class='card'><h2>قالب‌ها</h2><form method='post' action='/%s/site-save' "
+#        "class='site-form'>%s%s%s<div class='row'><button>ذخیرهٔ قالب‌ها</button></div></form>"
+#        "<p class='muted'>HTML شما همان‌طور که نوشته‌اید نشان داده می‌شود (اسکریپت هم اجرا "
+#        "می‌شود)؛ فقط کدی بگذارید که به آن اعتماد دارید. می‌توانید یک صفحهٔ کامل با "
+#        "&lt;html&gt; بنویسید یا فقط تکه‌ای از بدنه را؛ CSS در هر دو حالت در head گذاشته "
+#        "می‌شود. هر قالبی که خالی بماند، صفحهٔ خود پنل نشان داده می‌شود. ورود، ثبت‌نام "
+#        "و حساب مشتری همان صفحه‌های پنل‌اند.</p></div>"
+#        % (p, box("site_tpl_landing", "صفحهٔ فروش", "صفحهٔ اول، برای کسی که وارد نشده",
+#                  SITE_SAMPLE_LANDING),
+#           box("site_tpl_sub", "صفحهٔ ساب", "صفحه‌ای که لینک ساب در مرورگر باز می‌کند",
+#               SITE_SAMPLE_SUB),
+#           box("site_css", "CSS مشترک", "برای هر دو قالب", SITE_SAMPLE_CSS, preview=False)))
+#    rows = []
+#    for group, tags in SITE_TAGS:
+#        rows.append("<tr><th colspan='2'>%s</th></tr>" % group)
+#        rows.extend("<tr><td><code dir='ltr'>{{%s}}</code></td><td>%s</td></tr>"
+#                    % (t, html.escape(d)) for t, d in tags)
+#    guide = ("<div class='card'><h2>تگ‌ها</h2><p class='muted'>هر تگ جای خودش با مقدارش "
+#             "پر می‌شود؛ مقدارها امن‌اند و HTML در آن‌ها اجرا نمی‌شود، جز {{logo}}، {{plans}}، "
+#             "{{setup}} و {{panel_css}} که خودشان HTML‌اند. تگ ناشناخته خالی می‌شود.</p>"
+#             "<table class='site-tags'>%s</table></div>" % "".join(rows))
+#    return brand_card + tpl_card + guide + SITE_JS
+#
+#
+#SITE_JS = """<script>(function(){document.addEventListener('click',function(e){
+#var b=e.target.closest&&e.target.closest('[data-sample]');if(!b)return;
+#var k=b.getAttribute('data-sample'),t=document.querySelector('textarea[name='+k+']'),
+#s=document.getElementById('sample-'+k);if(!t||!s)return;
+#if(t.value.trim()&&!confirm('متن فعلی با نمونه عوض شود؟'))return;
+#t.value=s.innerHTML.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"')
+#.replace(/&#x27;/g,"'").replace(/&amp;/g,'&');t.focus()})})()</script>"""
+#
+#
 #class _ReqHost(threading.local):
 #    """The Host the admin's browser sent, for the page being drawn."""
 #    value = ""
@@ -27707,6 +28164,7 @@ exit 0
 #NAV_ICONS = {"": "home", "users": "users", "receipts": "receipt", "tickets": "ticket",
 #             "plans": "layers", "pay": "card", "templates": "file", "domains": "globe",
 #             "bot": "bot", "api": "code", "nodes": "server", "quick": "sparkles",
+#             "site": "image",
 #             "wireguard": "shield",
 #             "settings": "settings", "logs": "list", "diagnose": "activity",
 #             "admins": "user-cog", "me": "user"}
@@ -28218,6 +28676,26 @@ exit 0
 # .top-tools{margin-inline-start:auto}
 #}
 ##live-servers td{white-space:nowrap}
+#/* The site page. */
+#.site-brand{display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap}
+#.site-logo-box{display:grid;place-items:center;width:112px;height:112px;border-radius:14px;
+# border:1px dashed var(--line2);background:var(--bg);text-align:center;font-size:12px}
+#.site-logo-big{max-width:96px;max-height:96px;border-radius:10px}
+#.site-brand-f{display:flex;flex-direction:column;gap:10px;flex:1;min-width:240px}
+#.site-brand-f label:not(.tick){display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;
+# color:var(--muted)}
+#.site-brand-f button{align-self:flex-start}
+#.site-form{display:flex;flex-direction:column;gap:16px}
+#.site-tpl{display:flex;flex-direction:column;gap:8px}
+#.site-tpl-h{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#.site-tpl-h b{font-size:14px;color:var(--head)}
+#.site-tpl-h>span{font-size:12px;color:var(--muted)}
+#.site-tpl-acts{margin-inline-start:auto;display:flex;gap:6px}
+#.site-tpl-acts button,.site-tpl-acts .btn{min-height:32px;padding:0 12px;font-size:12px}
+#.site-tpl textarea{width:100%;min-height:220px;direction:ltr;text-align:left;
+# font:12.5px/1.65 ui-monospace,'Cascadia Code',Consolas,monospace;tab-size:2}
+#table.site-tags th{text-align:start;color:var(--accent);background:none;padding-top:14px}
+#table.site-tags code{white-space:nowrap}
 #/* The customers on a phone: each a card of its own instead of a row of a
 #   table wider than the screen - every field under its column's name, which
 #   FX_JS copies onto the cells, and the buttons along the bottom. */
@@ -31170,8 +31648,8 @@ exit 0
 #    groups = (
 #        ("اصلی", (("", "خانه"), ("users", "کاربران"), ("receipts", "رسیدها"),
 #                  ("tickets", "تیکت‌ها (%d)" % waiting if waiting else "تیکت‌ها"))),
-#        ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("templates", "قالب‌ها"),
-#                  ("domains", "دامنه‌ها"))),
+#        ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
+#                  ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
 #        ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
 #                    ("diagnose", "عیب‌یابی"))),
 #        ("سیستم", (("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
@@ -31241,6 +31719,7 @@ exit 0
 #    "logs": "لاگ سرویس‌ها و رله‌ها",
 #    "admins": "ادمین‌ها و فروشنده‌ها و دسترسی هر کدام",
 #    "me": "حساب و رمز شما",
+#    "site": "نام، لوگو و قالب HTML صفحهٔ فروش و صفحهٔ ساب",
 #}
 #
 #
@@ -32193,6 +32672,16 @@ exit 0
 #            return self.send_ticket_image(rest.split("/", 1)[1])
 #        if rest == "users-rows":
 #            return self.send(self.users(rows_only=True))
+#        if rest == "site-preview":
+#            kind = (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("k")
+#                    or [""])[0]
+#            if kind not in ("landing", "sub"):
+#                return self.send("<h1>404</h1>", 404)
+#            # The admin's own HTML, run in a sandbox: an origin of its own, so
+#            # nothing in it can reach this panel or its session.
+#            return self.send(site_preview(kind).encode("utf-8"), 200, {
+#                "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+#                "Content-Security-Policy": "sandbox allow-scripts"})
 #        try:
 #            return self.view(rest)
 #        except Exception as e:
@@ -32294,6 +32783,7 @@ exit 0
 #                 "diagnose": ("عیب‌یابی", diagnose_page),
 #                 "nodes": ("نود", nodes_page),
 #                 "quick": ("ساخت سریع", quick_page),
+#                 "site": ("سایت و ساب", lambda: site_admin_page(CFG["ADMIN_PATH"])),
 #                 "server": ("آمار سرور", self.server_page),
 #                 "usage": ("مصرف کاربر", self.user_usage_page),
 #                 "wallet": ("کیف پول کاربر", self.wallet_page),
@@ -35411,6 +35901,54 @@ exit 0
 #
 #        if rest == "quick-del":
 #            return self.redirect(quick_remove(one("ip").strip()))
+#
+#        if rest == "site-brand":
+#            raw = getattr(self, "raw_body", None)
+#            ctype = self.headers.get("Content-Type") if raw is not None else None
+#
+#            def field(name):
+#                if raw is None:
+#                    return one(name)
+#                try:
+#                    return parse_upload(raw, ctype, name).decode("utf-8", "replace").strip()
+#                except ValueError:
+#                    return ""
+#
+#            name = " ".join(field("brand").split())
+#            if len(name) > 40:
+#                return self.redirect("site?m=!نام حداکثر ۴۰ نویسه")
+#            if name:
+#                put_setting("site_brand", name)
+#            else:
+#                STORE.run("DELETE FROM settings WHERE key = 'site_brand'")
+#            blobs = parse_uploads(raw, ctype, "logo") if raw is not None else []
+#            if blobs:
+#                try:
+#                    kind, blob = check_group_icon(blobs[0])
+#                except ValueError as e:
+#                    return self.redirect("site?m=!لوگو: %s" % e)
+#                put_setting("site_logo", base64.b64encode(blob).decode())
+#                put_setting("site_logo_type", kind)
+#            elif field("drop") == "1":
+#                STORE.run("DELETE FROM settings WHERE key IN ('site_logo', 'site_logo_type')")
+#            return self.redirect("site?m=ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش می‌دهند")
+#
+#        if rest == "site-save":
+#            for key, most in (("site_tpl_landing", SITE_HTML_MAX), ("site_tpl_sub", SITE_HTML_MAX),
+#                              ("site_css", SITE_CSS_MAX)):
+#                text = (one(key) or "").replace("\r\n", "\n")
+#                if len(text.encode("utf-8")) > most:
+#                    return self.redirect("site?m=!%s بیشتر از %d کیلوبایت است"
+#                                         % (key, most // 1024))
+#            for key in ("site_tpl_landing", "site_tpl_sub", "site_css"):
+#                text = (one(key) or "").replace("\r\n", "\n")
+#                if text.strip():
+#                    put_setting(key, text)
+#                else:
+#                    STORE.run("DELETE FROM settings WHERE key = ?", (key,))
+#            log(INFO, "the customer site's templates saved")
+#            return self.redirect("site?m=قالب‌ها ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش "
+#                                 "می‌دهند")
 #
 #        if rest == "server-name":
 #            ip = one("ip").strip()
@@ -45391,6 +45929,7 @@ exit 0
 #"(اختیاری)": "(optional)",
 #"(با": "(with",
 #"(بعد از تمام شدن پلن فعلی خودکار فعال می‌شود)": "(starts by itself when the current plan ends)",
+#"(جعبهٔ DNS امن پنل اینجا می‌آید)": "(the panel's secure DNS box goes here)",
 #"(خالی = همین بماند)": "(empty = keep it)",
 #"(خاموش)": "(off)",
 #"(روشن)": "(on)",
@@ -45425,6 +45964,7 @@ exit 0
 #"BackPack روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "BackPack is not installed on this relay; run the installer on the relay once more",
 #"BackPack یا سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر اجرا کنید": "BackPack or the tunnel service is not on this relay; run the installer once more",
 #"BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار دیگر روی همین سرور اجرا کنید": "BackPack or the tunnel service is not installed on this server; run the new version’s installer on this server once more",
+#"CSS مشترک": "Shared CSS",
 #"Cloudflare — بدون بدافزار": "Cloudflare — no malware",
 #"Cloudflare — خانواده": "Cloudflare — family",
 #"DNS آماده": "DNS ready",
@@ -45458,6 +45998,7 @@ exit 0
 #"GB — بی‌سقف": "GB — no cap",
 #"GOG و itch.io": "GOG / itch.io",
 #"Google Ads و AdMob": "Google Ads and AdMob",
+#"HTML شما همان‌طور که نوشته‌اید نشان داده می‌شود (اسکریپت هم اجرا می‌شود)؛ فقط کدی بگذارید که به آن اعتماد دارید. می‌توانید یک صفحهٔ کامل با": "Your HTML is shown as you wrote it (scripts run too); only put code you trust. You can write a whole page with",
 #"Idempotency-Key حداکثر ۱۰۰ نویسه": "Idempotency-Key at most 100 characters",
 #"Keepalive (ثانیه)": "Keepalive (seconds)",
 #"Keepalive عددی از ۰ تا ۱۲۰ ثانیه است": "The keepalive is from 0 to 120 seconds",
@@ -45561,7 +46102,9 @@ exit 0
 #"آدرس": "Address",
 #"آدرس API:": "API address:",
 #"آدرس DNS": "DNS address",
+#"آدرس DNS امن شما": "Your secure DNS address",
 #"آدرس DoH شخصی": "Personal DoH address",
+#"آدرس DoH شخصی مشتری": "The customer's personal DoH address",
 #"آدرس این پنل": "This panel’s address",
 #"آدرس باید https باشد (یا http روی همین سرور). با ذخیرهٔ آدرس تازه، یک رمز امضا یک بار نشان داده می‌شود تا ربات مطمئن شود خبر از طرف این پنل است. اگر ربات در دسترس نباشد، خبر تا حدود یک روز دوباره فرستاده می‌شود.": "The address must be https (or http on this same server). When you save a new address, a signing secret is shown once so the bot can be sure a message comes from this panel. If the bot cannot be reached, a message is resent for about a day.",
 #"آدرس باید با https:// شروع شود (یا http فقط روی همین سرور)": "The address must start with https:// (or http only on this same server)",
@@ -45575,6 +46118,7 @@ exit 0
 #"آدرس ربات ذخیره شد": "Bot address saved",
 #"آدرس سرور خارج معلوم نیست": "The exit server’s address is not known",
 #"آدرس سرور در کانفیگ": "Server address in the config",
+#"آدرس فایل لوگو، برای src یا CSS": "The logo file's address, for src or CSS",
 #"آدرس فعلی از کار می‌افتد و باید آدرس تازه را روی دستگاه‌هایتان بگذارید. ادامه می‌دهید؟": "The current address stops working and you must put the new one on your devices. Continue?",
 #"آدرس پنل عوض شد": "Panel address changed",
 #"آدرس پنل مشتری هنوز معلوم نیست؛ چند دقیقه دیگر": "The customer panel address is not known yet; in a few minutes",
@@ -45664,6 +46208,7 @@ exit 0
 #"ادمین‌ها": "Admins",
 #"ادمین‌ها (": "Admins (",
 #"ادمین‌ها و فروشنده‌ها و دسترسی هر کدام": "Admins and sellers, and what each may do",
+#"ارزان‌ترین قیمت (تومان)": "The cheapest price (toman)",
 #"ارسال آزمایشی": "Send test",
 #"ارسال پیام آزمایشی": "Send a test message",
 #"ارک": "ARK: Survival",
@@ -45704,6 +46249,7 @@ exit 0
 #"استار سیتیزن": "Star Citizen",
 #"استارکرفت": "StarCraft II",
 #"استامبل گایز": "Stumble Guys",
+#"استایل خود پنل، اگر می‌خواهید {{setup}} مثل پنل دیده شود": "The panel's own styles, if you want {{setup}} to look like the panel",
 #"استریت فایتر": "Street Fighter",
 #"استرینووا": "Strinova",
 #"استفاده": "Used",
@@ -45712,6 +46258,7 @@ exit 0
 #"اسم": "Name",
 #"اسم تونل حداکثر ۱۵ حرف انگلیسی، عدد یا - _ . است": "The tunnel name is at most 15 English letters, digits or - _ .",
 #"اسم تونل در اپ وایرگارد": "Tunnel name in the WireGuard app",
+#"اسم مشتری": "The customer's name",
 #"اسم و آیکون تازه": "New name and icon",
 #"اسم پلن لازم است": "A plan name is required",
 #"اسم گروه": "Group name",
@@ -45838,6 +46385,7 @@ exit 0
 #"این صفحه را با همان اینترنتی باز کنید که می‌خواهید سرویس رویش کار کند.": "Open this page on the internet connection you want the service to work on.",
 #"این صفحه را رفرش نکنید: رفرش یک رمز تازهٔ دیگر می‌سازد.": "Do not refresh this page: a refresh makes another new password.",
 #"این صفحه را رفرش نکنید: رفرش یک کلید تازهٔ دیگر می‌سازد.": "Do not refresh this page: a refresh makes another new key.",
+#"این صفحه هنوز قالب ندارد؛ پنل صفحهٔ خودش را نشان می‌دهد.": "This page has no template yet; the panel shows its own.",
 #"این عکس روی این سرور باز نمی‌شود": "This picture cannot be opened on this server",
 #"این عکس پیدا نشد": "Picture not found",
 #"این فایل SVG نیست": "this file is not an SVG",
@@ -45891,6 +46439,7 @@ exit 0
 #"این کلید پیدا نشد یا قبلاً باطل شده": "Key not found, or already revoked",
 #"این گروه و همهٔ": "Delete this group and all",
 #"این گروه کسی با تلگرام ندارد": "Nobody in this group has Telegram",
+#"اینترنت آزاد، بدون فیلترشکن": "Open internet, no VPN",
 #"اینسرجنسی": "Insurgency",
 #"این‌ها برای مشتری‌های قالب‌های انتخاب‌شده بالا نمی‌آیند: DNS جواب «چنین اسمی نیست» می‌دهد، با همهٔ زیردامنه‌ها. دامنه‌ای که خود سرویس از رله می‌برد هم بسته می‌شود. تا یک دقیقه بعد روی رله‌ها اعمال می‌شود؛ دستگاهی که جواب قبلی را نگه داشته ممکن است چند دقیقه دیرتر ببیند. فقط جلوی DNS ما را می‌گیرد: کسی که DNS دیگری بگذارد یا مستقیم با آی‌پی وصل شود از این رد می‌شود. هر دامنهٔ تازه برای همهٔ قالب‌هاست؛ در صفحهٔ هر قالب می‌شود تیکش را برداشت.": "These do not load for customers of the templates picked above: the DNS answers “no such name”, with all subdomains. A domain the service routes through the relay is closed too. It is applied on the relays within a minute; a device holding the old answer may see it a few minutes later. It only stops our DNS: someone who sets another DNS or connects straight by IP gets past it. Every new domain is for all templates; on each template’s page you can untick it.",
 #"این‌ها را در تنظیمات شبکهٔ کنسول، گوشی یا مودم بگذارید: اولی را به‌عنوان": "Put these in the network settings of your console, phone or router: the first as",
@@ -45969,6 +46518,7 @@ exit 0
 #"برای صفحهٔ ثبت آی‌پی مشتری با HTTPS و DNS امن (DoH/DoT). اول یک رکورد A به آی‌پی سرور ایران بسازید و پورت ۸۰ آن باز باشد؛ گواهی خودکار گرفته می‌شود. خالی = بدون دامنه.": "For the customers' IP page over HTTPS and secure DNS (DoH/DoT). First make an A record to the Iran server's IP, with its port 80 open; the certificate is fetched by itself. Empty = no domain.",
 #"برای فعال شدن سرویس، رسید پرداختتان را از پایین همین صفحه بفرستید — بعد از تأیید، پلن برایتان ثبت می‌شود.": "To activate the service, send your payment receipt from the bottom of this page — after it is approved, your plan is set.",
 #"برای مسیری که TCP وصل می‌شود و بعد می‌میرد": "For a path where TCP connects and then dies",
+#"برای هر دو قالب": "For both templates",
 #"برای هر سرور یک کانفیگ. در برنامهٔ WireGuard هر کدام را جدا اضافه کنید: + ← Scan from QR code، یا فایلش را باز کنید. اگر یکی کار نکرد، دیگری را روشن کنید.": "One config for each server. Add each to the WireGuard app on its own: + → Scan from QR code, or open its file. If one does not work, turn the other on.",
 #"برای هر سرور یک کانفیگ؛ هر کدام را جدا در برنامهٔ WireGuard اضافه کنید. اگر یکی کار نکرد، دیگری را روشن کنید.": "One config for each server; add each to the WireGuard app on its own. If one does not work, turn the other on.",
 #"برای هر سرویسی که از سرور می‌رود، چند دامنه‌اش امتحان می‌شود: یک اتصال امن روی ۴۴۳ با گواهی خود سرویس. دو جا:": "For every service that goes through the server, a few of its domains are tested: a secure connection on 443 with the service’s own certificate. In two places:",
@@ -45981,6 +46531,7 @@ exit 0
 #"برای گرفتن کانفیگ وایرگارد به پشتیبانی پیام بدهید.": "Message support for a WireGuard config.",
 #"برداشتن": "Remove",
 #"برداشتن از فهرست": "Remove from list",
+#"برداشتن لوگو": "Remove the logo",
 #"برداشته شد": "Removed",
 #"برداشته شد:": "Removed:",
 #"برده شوند؟": "?",
@@ -46014,6 +46565,7 @@ exit 0
 #"بلاد استرایک": "Blood Strike",
 #"بله، جایگزین کن": "Yes, replace it",
 #"بلک دزرت": "Black Desert",
+#"بنویسید یا فقط تکه‌ای از بدنه را؛ CSS در هر دو حالت در head گذاشته می‌شود. هر قالبی که خالی بماند، صفحهٔ خود پنل نشان داده می‌شود. ورود، ثبت‌نام و حساب مشتری همان صفحه‌های پنل‌اند.": "or just a piece of the body; either way the CSS goes in the head. A template left empty shows the panel's own page. Sign-in, sign-up and the customer's account stay the panel's pages.",
 #"به": "to",
 #"به آدرسی داخلی اشاره می‌کند (مثل 127.0.0.1) — اسم خراب است": "points at an internal address (like 127.0.0.1) — the name is broken",
 #"به اینترنت آزاد می‌رسد": "to the open internet",
@@ -46064,6 +46616,7 @@ exit 0
 #"تا یک دقیقه دیگر از": "Within a minute from",
 #"تا ۳ روز دیگر تمام می‌شود.": "run out within 3 days.",
 #"تاریخ": "Date",
+#"تاریخ پایان": "End date",
 #"تاریخ‌ها از این به بعد شمسی نشان داده می‌شوند": "Dates are shown in the Solar Hijri calendar from now on",
 #"تاریخ‌ها از این به بعد میلادی نشان داده می‌شوند": "Dates are shown in the Gregorian calendar from now on",
 #"تازه کردن": "Refresh",
@@ -46087,6 +46640,8 @@ exit 0
 #"تست رایگان امروز:": "Free trials today:",
 #"تست رایگان را قبلاً گرفته‌اید": "You have already had the free trial",
 #"تست رایگان فقط با مالک پنل است": "Free trials are the panel owner’s only",
+#"تست رایگان:": "Free trial:",
+#"تست رایگان: ۱ گیگابایت، ۱ روز": "Free trial: 1 GB, 1 day",
 #"تست رایگانی تعریف نشده": "No free trial is set up",
 #"تست شروع شد؛ از سرور خارج چند دقیقه، و از رله‌ها بعد از همگام‌سازی بعدی": "Test started; a few minutes from the exit server, and from the relays after their next sync",
 #"تست قبلی هنوز تمام نشده": "The previous test has not finished yet",
@@ -46102,6 +46657,7 @@ exit 0
 #"تعداد روز درست نیست": "The number of days is not valid",
 #"تعداد روز ریست را با عدد بنویسید؛ خالی یعنی خاموش": "Write the reset days as a number; empty means off",
 #"تعداد روز منفی نمی‌شود": "The number of days cannot be negative",
+#"تعداد پلن‌ها": "How many plans",
 #"تغییر به دست مدیر": "Changed by the admin",
 #"تغییر رمز": "Change password",
 #"تغییر رمز عبور": "Change password",
@@ -46194,6 +46750,7 @@ exit 0
 #"تک‌سرور است، نه رله": "is a single server, not a relay",
 #"تک‌سرور یک سرور در کشوری دیگر است که هم ورودی است و هم خروجی: مشتری DNS را مستقیم روی خودش می‌گذارد و رله لازم ندارد. مشتری‌ها، حجمشان و تنظیمات همین پنل را دارد؛ مصرف روی آن از همان حجم مشترک کم می‌شود.": "A single server is a server in another country that is both the way in and the way out: the customer sets their DNS straight to it, and it needs no relay. It has this panel’s customers, their quotas and settings; usage on it comes off the same shared quota.",
 #"تک‌سرورها (": "Single servers (",
+#"تگ‌ها": "Tags",
 #"تیک یعنی بسته: مشتری‌های این قالب نمی‌توانند آن دامنه‌ها را باز کنند (جواب «چنین سایتی وجود ندارد» می‌گیرند)، حتی اگر آن دامنه جزو سرویسی باشد که از رله می‌رود. کشو را باز کنید تا دامنه‌ها را ببینید و یکی‌یکی انتخاب کنید.": "A tick means blocked: this template’s customers cannot open those domains (they get “no such site”), even when the domain belongs to a service that goes through the relay. Open the drawer to see the domains and pick them one by one.",
 #"تیکت #": "Ticket #",
 #"تیکت باز": "Open tickets",
@@ -46236,6 +46793,7 @@ exit 0
 #"جستجو": "Search",
 #"جستجو: اسم، نام کاربری، شماره، آیدی تلگرام یا آی‌پی": "Search: name, username, phone, Telegram id or IP",
 #"جستجوی بازی یا دامنه…": "Search a game or domain…",
+#"جعبهٔ آمادهٔ DNS امن و پروفایل iOS، همان پنل": "The panel's ready-made secure DNS and iOS profile box",
 #"جهت": "Direction",
 #"جهت تونل را انتخاب کنید": "Choose the tunnel direction",
 #"جواب": "Reply",
@@ -46259,6 +46817,7 @@ exit 0
 #"حجم فایل:": "File size:",
 #"حجم مانده:": "Quota left:",
 #"حجم نامحدود": "Unlimited quota",
+#"حجم کل": "Total data",
 #"حجم یا روزهای شما تمام شده و سرویس همهٔ مشتری‌هایتان قطع است؛ برای تمدید به مالک پنل بگویید.": "Your traffic or days have run out and all your customers’ service is cut; ask the panel’s owner to renew it.",
 #"حداکثر": "At most",
 #"حداکثر آی‌پی تازه در ۲۴ ساعت": "Most new IPs in 24 hours",
@@ -46286,6 +46845,7 @@ exit 0
 #"حساب شما سر جایش است؛ برای وصل شدن دوباره با فروشنده‌تان تماس بگیرید.": "Your account is safe; contact your seller to get connected again.",
 #"حساب شما غیرفعال است.": "Your account is inactive.",
 #"حساب فروشنده": "Seller account",
+#"حساب مشتری": "The customer's account",
 #"حساب من": "My account",
 #"حساب من —": "My account —",
 #"حساب ندارید؟": "No account?",
@@ -46301,6 +46861,8 @@ exit 0
 #"خالی = بی‌پایان": "Empty = no end",
 #"خالی = خاموش": "Empty = off",
 #"خالی = خودکار از ۸۴۴۴": "empty = automatic, from 8444",
+#"خالی = دامنهٔ پنل مشتری": "empty = the customer panel's domain",
+#"خالی = صفحهٔ خود پنل": "empty = the panel's own page",
 #"خالی = فروخته نمی‌شود": "Empty = not sold",
 #"خالی = همین سرور پنل (": "empty = this panel's server (",
 #"خالی است": "is empty",
@@ -46326,6 +46888,7 @@ exit 0
 #"خروج از راه سرور خارج": "Going out through the server abroad",
 #"خروج کار می‌کند": "Going out works",
 #"خروجی": "exit",
+#"خرید": "Buy",
 #"خرید با رسید": "Buy with a receipt",
 #"خرید سرویس": "new service",
 #"خرید پلن": "Buy a plan",
@@ -46355,6 +46918,7 @@ exit 0
 #"دامنهٔ دلخواهی که بعداً اضافه کنید، در قالبی که دست‌کم یکی از این‌ها تیک خورده، خودکار از رله می‌رود.": "A custom domain you add later goes through the relay automatically in a template where at least one of these is ticked.",
 #"دامنهٔ رله": "the relay's domain",
 #"دامنهٔ سرور ایران": "The Iran server's domain",
+#"دامنهٔ پنل مشتری": "The customer panel's domain",
 #"دامنه‌اش پاک شد": "of its domains were deleted",
 #"دامنه‌ای ندارد.": "Has no domains.",
 #"دامنه‌ای که با نصاب می‌آید.": "domains that come with the installer.",
@@ -46376,6 +46940,7 @@ exit 0
 #"دانلود نسخهٔ پشتیبان": "Download backup",
 #"دانلود و آپدیت": "Downloads and updates",
 #"دانلود و آپلود": "Download and upload",
+#"دانلود پروفایل iOS/macOS": "The iOS/macOS profile download",
 #"دانلود کلید": "Download key",
 #"دانلود کنسول و HTTP": "Console downloads and HTTP",
 #"دانلودها": "Downloads",
@@ -46425,6 +46990,7 @@ exit 0
 #"درصد": "percent",
 #"درصد از مبلغ خرید": "Percent of the purchase price",
 #"درصد باید عددی از ۱ تا ۱۰۰ باشد": "The percent must be a number from 1 to 100",
+#"درصد مصرف، عدد": "Percent used, a number",
 #"درگاه": "Port",
 #"درگاه آزادی برای تونل پیدا نشد": "no free port found for the tunnel",
 #"درگاه باید عددی بین ۱ و ۶۵۵۳۵ باشد": "The port must be a number between 1 and 65535",
@@ -46531,12 +47097,14 @@ exit 0
 #"ذخیره شد؛ رله تا یک دقیقه دیگر سر خودش را برپا می‌کند — وضعیتش همین‌جاست": "Saved; the relay sets up its end within a minute — its status is right here",
 #"ذخیره شد؛ رله تا یکی دو دقیقه دیگر گواهی": "Saved; within a minute or two the relay gets the certificate",
 #"ذخیره شد؛ رله و نود تا یک دقیقه دیگر تونل را از سمت خودشان راه می‌اندازند؛ وضعیتش را همین‌جا ببینید": "Saved; the relay and the node start their ends of the tunnel within a minute; watch its state here",
+#"ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش می‌دهند": "Saved; the relays show it within a minute",
 #"ذخیره شد؛ چند دقیقه‌ای طول می‌کشد تا روی رله‌ها اعمال شود": "Saved; it takes a few minutes to be applied on the relays",
 #"ذخیره و ری‌استارت ربات": "Save and restart the bot",
 #"ذخیره و ورود": "Save and sign in",
 #"ذخیرهٔ تونل": "Save tunnel",
 #"ذخیرهٔ رمز": "Save password",
 #"ذخیرهٔ فهرست مشتری‌ها": "Save the customers list",
+#"ذخیرهٔ قالب‌ها": "Save the templates",
 #"را آپدیت کنید": "first",
 #"را از App Store یا Google Play نصب کنید.": "app from the App Store or Google Play.",
 #"را با عدد بنویسید؛ خالی یعنی خاموش": "must be a number; empty means off",
@@ -46690,6 +47258,7 @@ exit 0
 #"روز:": "days:",
 #"روزانه": "Daily",
 #"روزشان تمام شده (منقضی) یا حجمشان (سهمیه تمام شده)": "their days ran out (expired) or their allowance (used up)",
+#"روزهای باقی‌مانده": "Days left",
 #"روزهای حذف خودکار": "The days before deleting",
 #"روزی که این سرور از دست رفت": "The day this server is lost",
 #"روشن": "On",
@@ -46773,7 +47342,9 @@ exit 0
 #"ساعت یک بار گیت‌هاب doctor-dns را چک می‌کند. با زدن دکمه، نصب‌کننده از خود ریلیز دانلود می‌شود و فقط وقتی نصب می‌شود که هشش با هشی که گیت‌هاب منتشر کرده یکی باشد. اول همین سرور آپدیت می‌شود و بعد بقیهٔ سرورها یکی‌یکی. نسخهٔ قدیمی‌تر هیچ‌وقت نصب نمی‌شود.": "hours the panel checks doctor-dns on GitHub. With the button, the installer is downloaded from the release itself and installed only when its hash matches the one GitHub published. This server is upgraded first, then the others one by one. An older version is never installed.",
 #"ساعت‌های پرمصرف": "Busiest hours",
 #"ساعت‌های پرمصرف — ۷ روز اخیر": "Busiest hours — last 7 days",
+#"سال جاری، برای پانویس": "This year, for a footer",
 #"سایبرپانک ۲۰۷۷": "Cyberpunk 2077",
+#"سایت و ساب": "Site and sub",
 #"سایتی ندارد": "has no site",
 #"سایت‌های بزرگسال را هم برای همهٔ مشتری‌ها می‌بندد.": "Also closes adult sites for every customer.",
 #"سایت‌های بزرگسالان — فهرست‌های Sinfonietta و Clefspeare13 از مجموعهٔ StevenBlack": "Adult sites — the Sinfonietta and Clefspeare13 lists from the StevenBlack collection",
@@ -46825,6 +47396,7 @@ exit 0
 #"سرویس روی سرور خارج کار نمی‌کند": "The service does not work on the exit server",
 #"سرویس روی همین آی‌پی باز می‌شود.": "The service opens on this IP.",
 #"سرویس فروشندهٔ شما موقتاً قطع است.": "Your seller’s service is paused for now.",
+#"سرویس من": "My service",
 #"سرویس‌ها": "Services",
 #"سرویس‌هایی که مشکل دارند بالاترند. «گواهی نامعتبر» یعنی جواب از جایی جز خود سرویس آمد — مثلاً صفحهٔ فیلتر. هر اسمی که خراب شد یک بار دیگر آرام‌تر آزموده می‌شود، و فقط اگر بار دوم هم خراب بود این‌جا می‌آید. گروه‌های «پیش‌فرض خاموش» فقط وقتی آزموده می‌شوند که در قالبی روشن باشند. یک دامنهٔ خراب در سرویسی بزرگ همیشه یعنی خرابی نیست؛ جزئیات هر سرویس را باز کنید.": "Services with problems are at the top. “Invalid certificate” means the answer came from somewhere other than the service itself — a filter page, for example. Every name that failed is tried once more, more slowly, and only shows here if it failed the second time too. “Off by default” groups are only tested when they are on in some template. One broken domain in a big service does not always mean an outage; open each service’s details.",
 #"سقف آی‌پی روزانه": "The daily address limit",
@@ -46836,6 +47408,7 @@ exit 0
 #"سقف حجم کل مشتری‌ها (گیگ)": "Total traffic cap for their customers (GB)",
 #"سقف ماهانه (گیگ):": "Monthly cap (GB):",
 #"سقف و روز را عددی بنویسید": "Write the cap and the day as numbers",
+#"سلام {{name}}": "Hello {{name}}",
 #"سلام! 👋 به ربات خوش آمدید.": "Hello! 👋 Welcome to the bot.",
 #"سهم": "Share",
 #"سهم هر کدام": "Each one’s share",
@@ -46867,7 +47440,13 @@ exit 0
 #"شمسی (1405/07/07)": "Solar Hijri (1405/07/07)",
 #"صدای بازی روی Vivox است و مستقیم می‌ماند": "The game’s voice is on Vivox and stays direct",
 #"صفحه پیدا نشد": "Page not found",
+#"صفحهٔ اول، برای کسی که وارد نشده": "The front page, for someone not signed in",
+#"صفحهٔ ثبت‌نام": "The sign-up page",
 #"صفحهٔ دامنه‌ها": "domains page",
+#"صفحهٔ ساب": "Sub page",
+#"صفحهٔ فروش": "Sales page",
+#"صفحهٔ ورود": "The sign-in page",
+#"صفحه‌ای که لینک ساب در مرورگر باز می‌کند": "The page the sub link opens in a browser",
 #"صفر کردن مصرف": "Reset usage",
 #"ضدتقلب‌ها (EAC، BattlEye)": "Anti-cheat (EAC, BattlEye)",
 #"ضعیف؛ اینترنت شما تا سرور کند است": "Weak; your internet to the server is slow",
@@ -46881,6 +47460,7 @@ exit 0
 #"عدد مثبت به موجودی اضافه می‌کند و عدد منفی از آن کم می‌کند؛ موجودی کمتر از صفر نمی‌شود. به مشتری هم پیام می‌رود.": "A positive number adds to the balance and a negative one takes from it; the balance never goes below zero. The customer is told too.",
 #"عددها را درست بنویسید": "Write the numbers correctly",
 #"عضویت اجباری در کانال (اختیاری)": "Channel to join first (optional)",
+#"علی": "Ali",
 #"عوض می‌شود": "changes",
 #"عکس": "Picture",
 #"عکس (اختیاری؛ با عکس، نوشتن لازم نیست)": "Picture (optional; with a picture, no words are needed)",
@@ -46962,6 +47542,7 @@ exit 0
 #"فعال ✅": "Active ✅",
 #"فعلاً نه، برو به حساب": "Not now, go to account",
 #"فعلاً پلنی برای فروش نیست. با پشتیبانی در تماس باشید.": "No plans are on sale right now. Please contact support.",
+#"فقط DNS گوشی یا مودم را عوض کنید. از {{min_price}} تومان.": "Just change your phone's or router's DNS. From {{min_price}} toman.",
 #"فقط SVG یا PNG": "SVG or PNG only",
 #"فقط از آدرس": "Only from address",
 #"فقط از این آدرس‌ها (اختیاری، با ویرگول جدا)": "Only from these addresses (optional, separated by commas)",
@@ -47009,6 +47590,7 @@ exit 0
 #"قالب پیش‌فرض همیشه همهٔ سرویس‌ها را از رله می‌برد، از جمله سرویس‌هایی که بعداً اضافه شوند. برای همین قابل ویرایش نیست — یک قالب تازه بسازید.": "The default template always routes every service through the relay, including services added later. So it cannot be edited — make a new template.",
 #"قالبی با این نام هست": "A template with this name exists",
 #"قالب‌ها": "Templates",
+#"قالب‌ها ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش می‌دهند": "Templates saved; the relays show them within a minute",
 #"قالب‌ها و دامنه‌ها": "Templates and domains",
 #"قالب‌ها: کدام سایت‌ها از سرور خارج بروند": "Templates: which sites go through the server abroad",
 #"قبل": "Before",
@@ -47030,6 +47612,10 @@ exit 0
 #"لاگش در صفحهٔ «نود» است": "its log is on the Nodes page",
 #"لغو رزرو": "Cancel reservation",
 #"لغو شد.": "Cancelled.",
+#"لوگو (SVG تا ۱۶ کیلوبایت یا PNG تا ۶۴ کیلوبایت و ۵۱۲×۵۱۲)": "Logo (SVG up to 16 KB, or PNG up to 64 KB and 512x512)",
+#"لوگو:": "Logo:",
+#"لوگو، به‌صورت": "The logo, as",
+#"لوگویی نگذاشته‌اید": "No logo yet",
 #"لیست اپراتورها — سرور خارج": "Operators list — exit server",
 #"لینک ثبت‌نام در همین سایت": "Sign-up link on this site",
 #"لینک ثبت‌نام مشتری‌های شما": "Sign-up link for your customers",
@@ -47057,9 +47643,11 @@ exit 0
 #"متا (فیسبوک) Audience Network": "Meta (Facebook) Audience Network",
 #"متفرقه": "Other game tools",
 #"متن": "Text",
+#"متن تست رایگان، اگر هست": "The free trial's text, if there is one",
 #"متن جواب را بنویسید یا عکس بفرستید": "Write the answer or send a picture",
 #"متن جواب را بنویسید یا عکس بفرستید (یا «انصراف»).": "Write the answer or send a picture (or \"Cancel\").",
 #"متن راهنما (اختیاری، زیر «راهنما» در ربات)": "Help text (optional, under “Help” in the bot)",
+#"متن فعلی با نمونه عوض شود؟": "Replace the current text with the sample?",
 #"متن پیام": "Message text",
 #"متن پیام را بنویسید یا عکس بفرستید": "Write the message or send a picture",
 #"متن پیام را بنویسید یا عکس بفرستید (یا «انصراف»).": "Write the message or send a picture (or \"Cancel\").",
@@ -47141,6 +47729,7 @@ exit 0
 #"مصرف کل — همهٔ مشتری‌ها": "Total usage — all customers",
 #"مصرف —": "Usage —",
 #"مصرف:": "Used:",
+#"مصرف: {{used}} از {{quota}} — باقی‌مانده {{remaining}}": "Used: {{used}} of {{quota}} - {{remaining}} left",
 #"معکوس": "Reverse",
 #"معکوس — سرور خارج به رله وصل می‌شود": "Reverse — the exit server connects to the relay",
 #"مقدار تخفیف درست نیست؛ درصد ۱ تا ۱۰۰، یا مبلغ به تومان": "The discount is not valid; a percent from 1 to 100, or an amount in Toman",
@@ -47191,9 +47780,13 @@ exit 0
 #"نام (برای خودتان، مثلاً «ربات فروش»)": "Name (for yourself, e.g. “Sales bot”)",
 #"نام DNS امن (DoH و DoT)": "Secure DNS name (DoH and DoT)",
 #"نام DoT": "DoT name",
+#"نام حداکثر ۴۰ نویسه": "The name is 40 characters at most",
 #"نام دلخواه": "A name of your own",
+#"نام سرویس": "Service name",
 #"نام قالب": "Template name",
 #"نام لازم است": "A name is required",
+#"نام و لوگو": "Name and logo",
+#"نام و لوگو بالای همهٔ صفحه‌های مشتری می‌آید: پنل مشتری، صفحهٔ ساب، و قالب‌های شما با {{brand}} و {{logo}}.": "The name and logo head every customer page: the customer panel, the sub page, and your templates with {{brand}} and {{logo}}.",
 #"نام کاربری": "Username",
 #"نام کاربری این پنل": "This panel’s username",
 #"نام کاربری باید ۳ تا ۳۲ نویسه باشد — حروف انگلیسی، عدد، و . _ -": "The username must be 3 to 32 characters — English letters, digits, and . _ -",
@@ -47206,6 +47799,7 @@ exit 0
 #"نام کاربری ۳ تا ۳۲ حرف انگلیسی کوچک، عدد، . - _ است": "A username is 3 to 32 lower-case English letters, digits, . - _",
 #"نام کاربری ۳ تا ۳۲ حرف انگلیسی، عدد، نقطه، خط تیره یا زیرخط باشد": "The username must be 3 to 32 English letters, digits, dots, dashes or underscores",
 #"نام کاربری:": "Username:",
+#"نام، لوگو و قالب HTML صفحهٔ فروش و صفحهٔ ساب": "Name, logo and the HTML of the sales page and the sub page",
 #"نامحدود": "Unlimited",
 #"نامعلوم": "Unknown",
 #"نامی که الان به مشتری‌ها داده می‌شود:": "The name customers are given now:",
@@ -47233,6 +47827,7 @@ exit 0
 #"نصب شده بود و ماند — از صفحهٔ نود برش دارید": "was installed and stays - remove it from the Node page",
 #"نصب شده و کار می‌کند، پس روی پنل ماند": "is installed and running, so it stays on the panel",
 #"نصب و وصل شد": "installed and connected",
+#"نصب پروفایل روی آیفون": "Install the profile on iPhone",
 #"نصب‌کننده": "Installer",
 #"نصب‌کننده این‌ها را دیگر روی سرور نمی‌پرسد؛ با دستور یک‌خطی همه‌اش با خودش می‌رود.": "The installer no longer asks these on the server; the one-line command carries them all.",
 #"نصب‌کننده گرفته نشد:": "The installer was not taken:",
@@ -47248,6 +47843,7 @@ exit 0
 #"نمایش لاگ کامل": "Show the full log",
 #"نمودار مصرف": "Usage chart",
 #"نمودارها": "Charts",
+#"نمونه": "Sample",
 #"نود": "Node",
 #"نود خارج": "node abroad",
 #"نود و سرورها": "Nodes and servers",
@@ -47266,6 +47862,7 @@ exit 0
 #"هر اسمی که رله‌ها مسیریابی نمی‌کنند از این‌ها پرسیده می‌شود، و nginx همین سرور هم برای پیدا کردن آدرس سرویس‌ها از آن‌ها می‌پرسد. پیش از ذخیره از همین سرور آزموده می‌شوند، و هر رله هم پیش از اعمال، خودش از ایران امتحان می‌کند — اگر جواب ندهد همان قبلی را نگه می‌دارد.": "Any name the relays do not route is asked of these, and this server’s nginx asks them too to find services’ addresses. They are tested from this server before saving, and each relay also tries them from Iran before applying — if they do not answer, it keeps the previous ones.",
 #"هر اسمی که سرور مسیریابی نمی‌کند": "Any name the server does not route",
 #"هر تلگرام فقط به یک حساب وصل می‌شود، پس هر کس به سختی بیش از یک حساب می‌سازد. سرویس کسی قطع نمی‌شود؛ فقط خرید تازه و تمدید منتظر وصل شدن می‌ماند. تیکت آزاد است.": "Each Telegram account links to only one account, so it is hard for anyone to make more than one account. Nobody’s service is cut; only new purchases and renewals wait until they link. Tickets stay open.",
+#"هر تگ جای خودش با مقدارش پر می‌شود؛ مقدارها امن‌اند و HTML در آن‌ها اجرا نمی‌شود، جز {{logo}}، {{plans}}، {{setup}} و {{panel_css}} که خودشان HTML‌اند. تگ ناشناخته خالی می‌شود.": "Each tag is replaced by its value; values are escaped and no HTML runs in them, except {{logo}}, {{plans}}, {{setup}} and {{panel_css}}, which are HTML themselves. An unknown tag becomes empty.",
 #"هر جا با رمز قبلی وارد بودید، خارج شدید.": "You have been signed out everywhere you used the old password.",
 #"هر خبر سرآیند": "Each message has the header",
 #"هر خرید": "every purchase",
@@ -47493,11 +48090,13 @@ exit 0
 #"پلن فعلی‌اش هنوز تمام نشده: با تأیید رزرو می‌شود و بعد از آن خودکار فعال می‌شود": "their current plan has not ended: approved, it is reserved and starts by itself after it",
 #"پلن فعلی‌تان هنوز تمام نشده: هر پلنی بخرید": "Your current plan has not ended: whichever plan you buy is",
 #"پلن قبلی‌تان تمام شده بود و این یکی خودکار جایش را گرفت.": "Your previous plan had ended and this one took its place by itself.",
+#"پلن نمونه": "Sample plan",
 #"پلن:": "Plan:",
 #"پلنی که انتخاب کرده بود حذف شده؛ بعد از تأیید، سهمیه و زمان را خودتان بگذارید": "The plan they chose was deleted; after approving, set the quota and time yourself",
 #"پلن‌ها": "Plans",
 #"پلن‌ها (": "Plans (",
 #"پلن‌ها و پرداخت": "Plans and payment",
+#"پلن‌های در فروش، با کلاس‌های dd-plans، dd-plan، dd-plan-name، dd-plan-size، dd-plan-days، dd-plan-price، dd-plan-buy": "The plans on sale, with the classes dd-plans, dd-plan, dd-plan-name, dd-plan-size, dd-plan-days, dd-plan-price, dd-plan-buy",
 #"پلن‌هایی این قالب را می‌فروشند؛ اول آن‌ها را حذف کنید یا قالبشان را عوض کنید": "Plans sell this template; delete them or change their template first",
 #"پلن‌هایی که فروخته می‌شوند: حجم، مدت و قیمت": "The plans on sale: quota, days and price",
 #"پلن‌هایی که وایرگارد دارند": "Plans with WireGuard",
@@ -47549,6 +48148,7 @@ exit 0
 #"پیش‌فرض خاموش: روی ۵۲۲۳ است، که رله نمی‌برد": "off by default: it is on 5223, which the relay does not carry",
 #"پیش‌فرض رله": "Relay default",
 #"پیش‌فرض — مثل همیشه": "default - as it has always been",
+#"پیش‌نمایش": "Preview",
 #"پینگ شما تا سرور:": "Your ping to the server:",
 #"پی‌دی": "PAYDAY",
 #"چت رایوت": "Riot chat (PVP.net)",
@@ -47660,6 +48260,7 @@ exit 0
 #"کیف پول کاربر": "User wallet",
 #"کیفیت اتصال": "Connection quality",
 #"کیلوبایت": "KB",
+#"کیلوبایت است": "KB",
 #"گارنا": "Garena",
 #"گردش کیف پول": "Wallet history",
 #"گرفت).": "got it).",
@@ -47729,6 +48330,7 @@ exit 0
 #"۱ گیگ": "1 GB",
 #"۱. برنامهٔ": "1. Install the",
 #"۱. برنامهٔ WireGuard را از App Store یا Google Play نصب کنید.": "1. Install the WireGuard app from the App Store or Google Play.",
+#"۱۲٫۴ گیگابایت": "12.4 GB",
 #"۱۴ روز": "14 days",
 #"۲ دقیقه": "2 minutes",
 #"۲ گیگ": "2 GB",
@@ -47743,11 +48345,14 @@ exit 0
 #"۳۰ روز اخیر — دانلود / آپلود": "Last 30 days — download / upload",
 #"۳۰ روز — آپلود": "30 days — upload",
 #"۳۰ روز — دانلود": "30 days — download",
+#"۳۷٫۶ گیگابایت": "37.6 GB",
 #"۴ گیگ": "4 GB",
 #"۵ دقیقه": "5 minutes",
+#"۵۰ گیگابایت": "50 GB",
 #"۷ روز": "7 days",
 #"۷ روز اخیر": "Last 7 days",
 #"۷ روز اخیر — دانلود / آپلود": "Last 7 days — download / upload",
+#"— {{days_left}} روز باقی مانده (تا {{expires}})": "- {{days_left}} days left (until {{expires}})",
 #"— آخرین اتصال:": "— last connected:",
 #"— آخرین گزارش همین الان": "- last report just now",
 #"— آیفون، ویندوز، کروم و فایرفاکس": "— iPhone, Windows, Chrome and Firefox",

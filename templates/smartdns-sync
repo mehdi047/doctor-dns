@@ -3451,6 +3451,11 @@ def sync_once():
         log(INFO, "addresses not let in are sent to %s" % (target or "nowhere"))
         PORTAL["url"] = target
     CALENDAR["v"] = "jalali" if answer.get("calendar") == "jalali" else "gregorian"
+    if "site" in answer:
+        try:
+            site_heard(answer.get("site"))
+        except Exception as e:
+            log(WARN, "the admin's site not fetched: %s" % e)
     # A panel from before says nothing, and meant open.
     opened = answer.get("portal_open") is not False
     if opened != PORTAL["open"]:
@@ -4651,6 +4656,10 @@ def app_version():
 
 
 def brand_html():
+    if site().get("site_brand") or site().get("site_logo"):
+        return ("<div class='brand'>%s<span class='name'>%s</span></div>"
+                % (site_logo_html() or "<span class='mark'>🩺</span>",
+                   html.escape(site().get("site_brand") or "doctor dns")))
     return ("<div class='brand'><span class='mark'>🩺</span>"
             "<span class='name'>doctor dns</span></div>")
 
@@ -4661,13 +4670,183 @@ def footer_html():
 
 
 def brand():
-    """What to call the service on the customer's pages.
+    """What to call the service on the customer's pages: the name the admin
+    gave it on the panel's site page, or else the domain they typed to get
+    here."""
+    return site().get("site_brand") or (CFG or {}).get("PANEL_DOMAIN") or "سرویس"
 
-    The domain they typed to get here. Nothing to configure, nothing that can
-    disagree with the address in the browser bar, and no second place to
-    rename the service and forget.
-    """
-    return (CFG or {}).get("PANEL_DOMAIN") or "سرویس"
+
+# ------------------------------------------------------------ the admin's site
+# The name, logo, stylesheet and HTML the admin panel's site page keeps: the
+# front page (the sales page) and the page the subscription link opens, drawn
+# from the admin's own HTML with its {{tags}} filled in. Fetched from the panel
+# when the version it sends changes, and kept on disk for a restart.
+SITE_FILE = "/var/lib/smart-dns/site.json"
+SITE = {}
+SITE_LIMITS = {"site_brand": 60, "site_logo": 120 * 1024, "site_logo_type": 20,
+               "site_css": 64 * 1024, "site_tpl_landing": 128 * 1024,
+               "site_tpl_sub": 128 * 1024}
+SITE_TAG = re.compile(r"\{\{\s*([a-z_]+)\s*\}\}")
+SUB_USER_TAGS = ("username", "name", "status", "used", "quota", "remaining", "expires",
+                 "days_left", "percent")
+
+
+def site():
+    if "ver" not in SITE:
+        try:
+            with open(SITE_FILE, encoding="utf-8") as fh:
+                got = json.load(fh)
+            SITE.update(got if isinstance(got, dict) else {})
+        except (OSError, ValueError):
+            pass
+        SITE.setdefault("ver", "")
+    return SITE
+
+
+def site_clean(bundle, ver):
+    """What the panel sent, each field cut to its size, the plans to theirs."""
+    out = {k: str(bundle.get(k) or "")[:n] for k, n in SITE_LIMITS.items()}
+    plans = []
+    for p in bundle.get("plans") or []:
+        if isinstance(p, dict):
+            plans.append({"name": str(p.get("name") or "")[:60],
+                          "days": int(p.get("days") or 0),
+                          "quota_bytes": int(p.get("quota_bytes") or 0),
+                          "price": int(p.get("price") or 0),
+                          "devices": int(p.get("devices") or 1),
+                          "note": str(p.get("note") or "")[:200],
+                          "games": [str(g)[:40] for g in (p.get("games") or [])][:30]})
+    out["plans"] = plans[:40]
+    t = bundle.get("trial")
+    out["trial"] = ({"name": str(t.get("name") or "")[:60], "days": int(t.get("days") or 0),
+                     "quota_bytes": int(t.get("quota_bytes") or 0)}
+                    if isinstance(t, dict) else None)
+    out["ver"] = ver
+    return out
+
+
+def site_heard(ver):
+    """The panel's word on the site: fetch it when its version changed."""
+    ver = ver if isinstance(ver, str) and re.fullmatch(r"[0-9a-f]{0,16}", ver) else ""
+    if ver == site().get("ver"):
+        return
+    if not ver:
+        SITE.clear()
+        SITE["ver"] = ""
+        try:
+            os.remove(SITE_FILE)
+        except OSError:
+            pass
+        log(INFO, "the customer pages are the panel's own again")
+        return
+    bundle = post("/site-bundle", {})
+    if not isinstance(bundle, dict) or not bundle:
+        return
+    fresh = site_clean(bundle, ver)
+    SITE.clear()
+    SITE.update(fresh)
+    tmp = SITE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(fresh, fh, ensure_ascii=False)
+    os.replace(tmp, SITE_FILE)
+    log(INFO, "the admin's site, version %s" % ver)
+
+
+def site_logo_html():
+    if not site().get("site_logo"):
+        return ""
+    return "<img class='site-logo' src='/site-logo' alt='%s'>" % html.escape(brand(), quote=True)
+
+
+def site_plans_html():
+    """The plans on sale, for {{plans}}: plain markup with classes to style."""
+    out = ["<div class='dd-plans'>"]
+    for p in site().get("plans") or []:
+        size = ("%g گیگابایت" % round(p["quota_bytes"] / 1e9, 1)) if p["quota_bytes"] \
+            else "نامحدود"
+        out.append(
+            "<div class='dd-plan'><div class='dd-plan-name'>%s</div>"
+            "<div class='dd-plan-size'>%s</div><div class='dd-plan-days'>%d روز</div>%s"
+            "<div class='dd-plan-price'>%s تومان</div>%s"
+            "<a class='dd-plan-buy' href='/signup'>خرید</a></div>"
+            % (html.escape(p["name"]), size, p["days"],
+               "<div class='dd-plan-devices'>%d دستگاه</div>" % p["devices"]
+               if p["devices"] > 1 else "", money(p["price"]),
+               "<div class='dd-plan-note'>%s</div>" % html.escape(p["note"])
+               if p["note"] else ""))
+    out.append("</div>")
+    return "".join(out)
+
+
+def site_common():
+    """The tags every page of the site has."""
+    return {"brand": html.escape(brand()), "logo": site_logo_html(),
+            "logo_url": "/site-logo" if site().get("site_logo") else "",
+            "domain": html.escape((CFG or {}).get("PANEL_DOMAIN") or ""),
+            "login_url": "/login", "signup_url": "/signup", "account_url": "/",
+            "year": str(datetime.now().year), "panel_css": "<style>%s</style>" % USER_CSS}
+
+
+def site_landing_values():
+    plans = site().get("plans") or []
+    trial = site().get("trial")
+    return dict(site_common(), plans=site_plans_html(), plans_count=str(len(plans)),
+                min_price=money(min((p["price"] for p in plans), default=0)),
+                trial=html.escape("تست رایگان: %s، %d روز" % (
+                    ("%g گیگابایت" % round(trial["quota_bytes"] / 1e9, 1))
+                    if trial["quota_bytes"] else "نامحدود", trial["days"])) if trial else "")
+
+
+def site_sub_values(info, token, user=None):
+    """The subscription page's tags: its addresses, and - when the template
+    asks for them - its customer's figures."""
+    values = dict(site_common(), doh_url=html.escape(doh_url(info)),
+                  dot_host=html.escape(doh_public_name() or ""),
+                  profile_url="/doh-setup/%s.mobileconfig" % token,
+                  setup=doh_box(info, profile="/doh-setup/%s.mobileconfig" % token, setup=True))
+    if user and user.get("ok"):
+        used, quota = int(user.get("used_bytes") or 0), int(user.get("quota_bytes") or 0)
+        exp = user.get("expires_at") or ""
+        left = ""
+        try:
+            when = datetime.fromisoformat(exp)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            left = str(max(0, (when - datetime.now(timezone.utc)).days))
+        except (TypeError, ValueError):
+            pass
+        values.update(
+            username=html.escape(user.get("username") or ""),
+            name=html.escape(user.get("first_name") or ""),
+            status=html.escape(STATUS_WORDS.get(user.get("status"), user.get("status") or "")),
+            used=html.escape(human_fa(used)),
+            quota=html.escape(human_fa(quota) if quota else "نامحدود"),
+            remaining=html.escape(human_fa(max(0, quota - used)) if quota else "نامحدود"),
+            expires=html.escape(show_date(exp) if exp else "بدون پایان"),
+            days_left=left or ("∞" if not exp else "0"),
+            percent=str(min(100, round(100.0 * used / quota))) if quota else "0")
+    return values
+
+
+STATUS_WORDS = {"active": "فعال", "pending": "در انتظار پلن", "over_quota": "حجم تمام شده",
+                "expired": "دوره تمام شده", "suspended": "مسدود"}
+
+
+def site_page(kind, values):
+    """The admin's HTML for this page, its tags filled in, as a whole
+    document: their own <html> as it is (their stylesheet put in its head),
+    or their markup put in one."""
+    tpl = site().get("site_tpl_" + kind) or ""
+    body = SITE_TAG.sub(lambda m: values.get(m.group(1), ""), tpl)
+    css = "<style>%s</style>" % site().get("site_css", "").replace("</", "<\\/")
+    if re.search(r"<html[\s>]", body, re.I):
+        if re.search(r"</head>", body, re.I):
+            return re.sub(r"</head>", lambda m: css + m.group(0), body, count=1, flags=re.I)
+        return css + body
+    return ("<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>%s</title>%s</head><body>%s</body></html>"
+            % (html.escape(brand()), css, body))
 
 
 # On a single machine there is no server in Iran and none abroad, only this
@@ -4851,7 +5030,9 @@ def user_page(inner, nav=""):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>%s</title>%s<style>%s</style></head><body>%s
 %s</body></html>"""
-            % ("doctor dns", THEME_HEAD, USER_CSS, THEME_BUTTON, shell))
+            % (html.escape(site().get("site_brand") or "doctor dns"), THEME_HEAD,
+               USER_CSS + ".brand .site-logo{height:1.4em;width:auto;vertical-align:middle;"
+               "margin-inline-end:8px;border-radius:6px}", THEME_BUTTON, shell))
 
 
 # A Persian keyboard types these, and the address box should not care.
@@ -6751,6 +6932,8 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
 
         if path == "/vazirmatn.woff2":
             return self.send_font()
+        if path == "/site-logo":
+            return self.send_site_logo()
 
         if path in ("/signup", "/login"):
             # Whether a cookie is here decides only whether to offer a way back
@@ -7313,10 +7496,47 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
                 "Content-Type": "application/x-apple-aspen-config",
                 "Content-Disposition": "attachment; filename=doctor-dns.mobileconfig",
                 "Cache-Control": "no-store"})
+        tpl = site().get("site_tpl_sub")
+        if tpl:
+            user = None
+            if any(re.search(r"\{\{\s*%s\s*\}\}" % t, tpl) for t in SUB_USER_TAGS):
+                try:
+                    user = post("/sub-info", {"token": token})
+                except Exception as e:
+                    log(WARN, "panel: sub-info failed: %s" % e)
+            return self.send_site("sub", site_sub_values(info, token, user))
         return self.send_html(
             "<h1>🔒 DNS امن</h1><div class='sub'>%s</div>" % html.escape(brand())
             + doh_box(info, profile="/doh-setup/%s.mobileconfig" % token, setup=True)
             + "<p class='alt'><a href='/'>ورود به حساب</a></p>")
+
+    def send_site(self, kind, values):
+        """A page of the admin's own site, as they wrote it."""
+        blob = site_page(kind, values).encode("utf-8")
+        self._headers_buffer = []
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(blob)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(blob)
+
+    def send_site_logo(self):
+        try:
+            blob = base64.b64decode(site().get("site_logo") or "", validate=True)
+        except ValueError:
+            blob = b""
+        if not blob:
+            return self.send("", 404, {"Content-Type": "text/plain"})
+        svg = site().get("site_logo_type") == "image/svg+xml"
+        return self.send(blob, 200, {
+            "Content-Type": "image/svg+xml" if svg else "image/png",
+            "Cache-Control": "public, max-age=300",
+            # An SVG runs nothing: no script, nothing fetched.
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+            "X-Content-Type-Options": "nosniff"})
 
     def send_profile(self):
         token = self.session()
@@ -7341,6 +7561,8 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
     def dashboard(self):
         token = self.session()
         if not token:
+            if site().get("site_tpl_landing") and not self.banner():
+                return self.send_site("landing", site_landing_values())
             return self.send_html(landing(self.banner()))
         code = (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("code")
                 or [""])[0][:40]

@@ -5603,6 +5603,48 @@ def node_tunnel_specs(store, relay=None, node=None):
     return out
 
 
+# The admin's own site: the name and logo the customer pages carry, and
+# their own HTML for the front page (the sales page) and the page the
+# subscription link opens, with one stylesheet - the relays fetch it when
+# its version changes, with the plans on sale for the front page's {{plans}}.
+SITE_KEYS = ("site_brand", "site_logo", "site_logo_type", "site_css", "site_tpl_landing",
+             "site_tpl_sub")
+
+
+def site_bundle(store):
+    """The site as the relays draw it, or None while nothing is set."""
+    out = {k: store.setting(k) or "" for k in SITE_KEYS}
+    if not any(out.values()):
+        return None
+    out["plans"] = [{k: p.get(k) for k in ("name", "days", "quota_bytes", "price", "devices",
+                                           "note", "games")} for p in store.plans_for_sale()]
+    trial = store.trial_plan()
+    out["trial"] = ({k: trial.get(k) for k in ("name", "days", "quota_bytes")}
+                    if trial else None)
+    return out
+
+
+def site_version(store):
+    """A short hash of the site, so a relay asks for it only when it changed."""
+    bundle = site_bundle(store)
+    if not bundle:
+        return ""
+    return hashlib.sha256(json.dumps(bundle, sort_keys=True, ensure_ascii=False)
+                          .encode("utf-8")).hexdigest()[:16]
+
+
+def sub_info(store, token):
+    """What the subscription page may show of its customer: found by the
+    token the link itself carries, which is all that opened the page."""
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", token):
+        return {"ok": False}
+    u = store.one("SELECT username, first_name, status, used_bytes, quota_bytes, expires_at"
+                  " FROM users WHERE doh_token = ?", (token,))
+    if not u:
+        return {"ok": False}
+    return dict(dict(u), ok=True)
+
+
 def relay_tunnel(store, relay, relays, installer_tunnel):
     """What the admin panel set for this relay's tunnel, for its sync: None
     for the first relay while the exit's installer tunnels to it - that one
@@ -6208,6 +6250,8 @@ class API(http.server.BaseHTTPRequestHandler):
                                     # opens only for somebody who goes to it.
                                     # How dates are shown on its pages.
                                     "calendar": calendar_of(self.store),
+                                    # The admin's own site, by its version.
+                                    "site": site_version(self.store),
                                     "portal_open": self.store.setting("portal_open")
                                     != "0",
                                     # Its tunnels to the nodes, by node.
@@ -6228,6 +6272,10 @@ class API(http.server.BaseHTTPRequestHandler):
         # ---- user panel, served by the relay on the customer's behalf ----
         if self.path == "/user-info":
             return self.reply(200, self.do_user_info(body))
+        if self.path == "/site-bundle":
+            return self.reply(200, site_bundle(self.store) or {})
+        if self.path == "/sub-info":
+            return self.reply(200, sub_info(self.store, body.get("token")))
         if self.path == "/user-claim":
             return self.reply(200, self.do_user_claim(body))
         if self.path == "/user-signup":
