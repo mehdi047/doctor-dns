@@ -1,0 +1,37 @@
+# A release for every version tag: push v0.11.0 and GitHub makes the
+# release, with doctor-dns.sh and its checksum as downloads - which is what
+# the README's install line fetches, and what the download count counts.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag and the installer agree on the version
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          have="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' doctor-dns.sh | head -1)"
+          if [ "$want" != "$have" ]; then
+            echo "tag $GITHUB_REF_NAME, but doctor-dns.sh says $have - rebuild it first"
+            exit 1
+          fi
+          bash -n doctor-dns.sh
+
+      - name: Checksum
+        run: sha256sum doctor-dns.sh > doctor-dns.sh.sha256
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" doctor-dns.sh doctor-dns.sh.sha256 \
+            --title "doctor dns $GITHUB_REF_NAME" --generate-notes --latest

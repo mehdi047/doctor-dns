@@ -25,6 +25,23 @@ It is a whole service, not just a proxy — per-customer access control, traffic
 accounting, quotas, speed limits, a customer panel and an operator panel, all
 in one install script with no dependencies beyond what Debian ships.
 
+## Install
+
+On a fresh Ubuntu or Debian server, as root:
+
+```sh
+curl -fsSLO https://github.com/NPNTEI/ddns/releases/latest/download/doctor-dns.sh && sudo bash doctor-dns.sh
+```
+
+Install the **exit** (the server abroad) first: it brings up the admin panel.
+Then add the server in Iran from the panel's **Quick DNS** page, which gives a
+one-line command for it - nothing else is asked there. Every release is on the
+[releases page](https://github.com/NPNTEI/ddns/releases); if GitHub is slow
+from where you are, the same file is at
+`https://cdn.jsdelivr.net/gh/NPNTEI/ddns@main/doctor-dns.sh`.
+[More on installing](#install-in-detail) - single servers, nodes, upgrades,
+ports.
+
 **Alpha.** Help us carry this project forward with your bug reports.
 
 They are worth more than anything else right now. If something breaks, or a
@@ -129,7 +146,7 @@ Signing in, for the operator and for customers:
 *(Made-up customers, documentation addresses and example names. Nothing in
 these pictures is real.)*
 
-## Install
+## Install in detail
 
 One script, run once on each machine. It asks which side it is on and the
 address of the other.
