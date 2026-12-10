@@ -4512,6 +4512,101 @@ FLEET_LIVE_JS = HOME_LIVE_JS.replace("['live-sum','online','live-servers']", "['
 QUICK_LIVE_JS = HOME_LIVE_JS.replace("['live-sum','online','live-servers']", "['quick-live']")
 
 
+# ----------------------------------------------------------- getting started
+# What a new panel needs before it can sell, in the order it is done: each
+# step ticks itself from what the panel already holds, the next one is lit
+# with a button to it, and the card goes away once all is done or closed.
+def onboarding_steps():
+    def has(sql, args=()):
+        try:
+            return bool(STORE.one(sql, args))
+        except sqlite3.OperationalError:
+            return False
+
+    relays = relay_list()
+    steps = [
+        ("brand", "نام و لوگوی سرویس", "اسمی که مشتری بالای صفحه‌ها می‌بیند، و لوگو",
+         bool(setting("site_brand") or setting("site_logo")), "site", False),
+        ("pay", "اطلاعات پرداخت", "شمارهٔ کارتی که مشتری به آن واریز می‌کند",
+         bool((setting("pay_text") or "").strip()), "pay", False),
+        ("plan", "اولین پلن", "حجم، مدت و قیمتی که مشتری می‌خرد — چند نمونهٔ آماده هم هست",
+         has("SELECT 1 FROM plans WHERE active = 1 AND is_trial = 0 AND owner_admin IS NULL"),
+         "plans", False),
+        ("trial", "تست رایگان", "یک پلن کوچک رایگان تا مشتری قبل از خرید امتحان کند",
+         has("SELECT 1 FROM plans WHERE active = 1 AND is_trial = 1"), "plans", True),
+    ]
+    if not one_server():
+        steps.append(("server", "سرور ایران", "رله را با «ساخت سریع» وصل کنید؛ یک دستور یک‌خطی",
+                      any(ever_reported(ip) for ip in relays), "quick", False))
+    steps += [
+        ("bot", "ربات تلگرام", "فروش، تمدید و پشتیبانی از داخل تلگرام",
+         has("SELECT 1 FROM settings WHERE key = 'bot_username' AND value != ''"), "bot", True),
+        ("user", "اولین مشتری", "یک نفر ثبت‌نام کند یا خودتان یک حساب بسازید",
+         has("SELECT 1 FROM users"), "users", False),
+    ]
+    return steps
+
+
+def onboarding_card(p):
+    """The getting-started card on the owner's home page, or nothing."""
+    if setting("onboarding_hidden") == "1":
+        return ""
+    steps = onboarding_steps()
+    done = sum(1 for s in steps if s[3])
+    if done == len(steps):
+        return ""
+    nxt = next(s[0] for s in steps if not s[3] and not s[5]) \
+        if any(not s[3] and not s[5] for s in steps) else next(s[0] for s in steps if not s[3])
+    rows = []
+    for n, (key, title, text, ok, page, optional) in enumerate(steps, 1):
+        state = "done" if ok else "now" if key == nxt else "todo"
+        mark = svg_icon("check") if ok else str(n)
+        button = ("" if ok else
+                  "<a class='btn%s' href='/%s/%s'>%s</a>"
+                  % ("" if state == "now" else " ghost", p, page,
+                     "انجام بده" if state == "now" else "رفتن"))
+        rows.append("<li class='onb-s onb-%s'><span class='onb-m'>%s</span><div><b>%s%s</b>"
+                    "<small>%s</small></div>%s</li>"
+                    % (state, mark, title, " <em>اختیاری</em>" if optional else "", text, button))
+    return ("<div class='card onb'><div class='onb-h'><div><h2>%sشروع کار</h2>"
+            "<small>%d از %d مرحله انجام شده — قدم‌به‌قدم تا اولین فروش</small></div>"
+            "<form method='post' action='/%s/onboarding-hide' onsubmit=\"return confirm("
+            "'راهنمای شروع کار بسته شود؟ از تنظیمات دوباره باز می‌شود.')\">"
+            "<button class='ib' title='بستن راهنما'>%s</button></form></div>"
+            "<i class='qp-bar'><i style='width:%d%%'></i></i><ol class='onb-list'>%s</ol></div>"
+            % (svg_icon("sparkles"), done, len(steps), p, svg_icon("x"),
+               100 * done // len(steps), "".join(rows)))
+
+
+# Plans to start from, on an empty plans page: one click makes one, to be
+# edited after.
+PLAN_PRESETS = (("ماهانه ۳۰ گیگ", 30, 30, 120000, 1, False),
+                ("ماهانه ۶۰ گیگ", 30, 60, 200000, 1, False),
+                ("سه‌ماهه ۲۰۰ گیگ", 90, 200, 550000, 2, False),
+                ("تست رایگان", 1, 1, 0, 1, True))
+
+
+def plan_presets(p, tid):
+    cards = []
+    for name, days, gb, price, devices, trial in PLAN_PRESETS:
+        cards.append(
+            "<form method='post' action='/%s/plan-save' class='preset'>"
+            "<input type='hidden' name='id' value='0'><input type='hidden' name='name' value='%s'>"
+            "<input type='hidden' name='template_id' value='%d'>"
+            "<input type='hidden' name='days' value='%d'><input type='hidden' name='quota_gb' "
+            "value='%d'><input type='hidden' name='price' value='%d'>"
+            "<input type='hidden' name='devices' value='%d'><input type='hidden' name='speed_mb' "
+            "value='0'>%s<b>%s</b><span>%d روز · %d گیگابایت%s</span>"
+            "<span class='preset-price'>%s</span><button class='ghost go'>ساختن</button></form>"
+            % (p, html.escape(name, quote=True), tid, days, gb, price, devices,
+               "<input type='hidden' name='trial' value='1'>" if trial else "", html.escape(name),
+               days, gb, " · %d دستگاه" % devices if devices > 1 else "",
+               "رایگان" if trial else "%s تومان" % format(price, ",")))
+    return ("<div class='card'><h2>%sشروع با یک پلن آماده</h2><p class='muted'>یکی را بزنید تا "
+            "ساخته شود؛ بعد اسم، حجم و قیمتش را همین‌جا عوض کنید. قیمت‌ها فقط نمونه‌اند.</p>"
+            "<div class='presets'>%s</div></div>" % (svg_icon("sparkles"), "".join(cards)))
+
+
 def ring(pct):
     """A small round gauge of a percentage."""
     pct = max(0.0, min(100.0, float(pct or 0)))
@@ -6752,6 +6847,36 @@ html .srow .ic{width:17px;height:17px;margin:0;color:var(--dim)}
  .top-tools{margin-inline-start:auto}
 }
 #live-servers td{white-space:nowrap}
+/* Getting started, and the ready-made plans. */
+.onb{border-color:color-mix(in srgb,var(--accent) 30%,var(--line))}
+.onb-h{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:10px}
+.onb-h h2{margin:0 0 2px}.onb-h small{color:var(--muted);font-size:12px}
+.onb .qp-bar{margin-bottom:14px}
+.onb-list{list-style:none;margin:0;padding:0;display:grid;
+ grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px}
+.onb-s{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:12px;
+ border:1px solid var(--line);background:var(--bg)}
+.onb-s>div{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}
+.onb-s b{font-size:13.5px;color:var(--head)}
+.onb-s em{font-style:normal;font-size:10.5px;font-weight:600;color:var(--muted);padding:1px 6px;
+ border-radius:5px;background:var(--row);margin-inline-start:4px}
+.onb-s small{font-size:11.5px;color:var(--muted);line-height:1.7}
+.onb-m{flex:none;display:grid;place-items:center;width:30px;height:30px;border-radius:50%;
+ font-size:12px;font-weight:800;color:var(--muted);background:var(--row);border:1px solid var(--line)}
+html .onb-m .ic{width:15px;height:15px;margin:0;color:inherit}
+.onb-done{opacity:.7}.onb-done .onb-m{color:var(--on-btn);background:var(--btn-grad);border-color:transparent}
+.onb-done b{text-decoration:line-through;text-decoration-color:var(--faint)}
+.onb-now{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));
+ background:color-mix(in srgb,var(--accent) 6%,var(--bg));
+ box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 7%,transparent)}
+.onb-now .onb-m{color:var(--accent);border-color:var(--accent)}
+.onb-s .btn{flex:none;min-height:34px;padding:0 14px;font-size:12.5px}
+.presets{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px;margin-top:8px}
+.preset{display:flex;flex-direction:column;gap:4px;margin:0;padding:14px;border-radius:12px;
+ border:1px solid var(--line);background:var(--bg)}
+.preset b{font-size:14px;color:var(--head)}.preset span{font-size:12px;color:var(--muted)}
+.preset .preset-price{font-size:15px;font-weight:800;color:var(--accent)}
+.preset button{margin-top:8px}
 /* The site page. */
 .site-brand{display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap}
 .site-logo-box{display:grid;place-items:center;width:112px;height:112px;border-radius:14px;
@@ -10916,6 +11041,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
             health = STORE.one("SELECT * FROM metrics WHERE host = 'exit' ORDER BY at DESC LIMIT 1")
         out = ["<div id='live-sum'>", dashboard_cards(health, moved, u, act["c"], online, wg,
                                                        ips["c"]), "</div>"]
+        if seller() is None and is_owner():
+            out.insert(0, onboarding_card(CFG["ADMIN_PATH"]))
         if online is not None:
             out.append(online_card(CFG["ADMIN_PATH"], online,
                                    show_seller=seller() is None
@@ -11276,6 +11403,9 @@ class Admin(http.server.BaseHTTPRequestHandler):
             out.append("<p class='muted'>هنوز پلنی نساخته‌اید. تا وقتی پلنی نباشد، "
                        "مشتری رسید را بدون انتخاب پلن می‌فرستد و سهمیه را خودتان "
                        "می‌گذارید.</p>")
+            default = next((t for t in tpls if t["is_default"]), tpls[0] if tpls else None)
+            if default is not None:
+                out.insert(0, plan_presets(p, default["id"]))
         else:
             out.append("<table>" + head % "مشتری")
             for r in rows:
@@ -12090,6 +12220,11 @@ class Admin(http.server.BaseHTTPRequestHandler):
     def settings(self):
         p = CFG["ADMIN_PATH"]
         out = []
+        if setting("onboarding_hidden") == "1" and is_owner():
+            out.append("<div class='card'><h2>راهنمای شروع کار</h2><form method='post' "
+                       "action='/%s/onboarding-hide' class='row'><input type='hidden' "
+                       "name='show' value='1'><button class='ghost'>نشان دادن دوباره روی "
+                       "صفحهٔ خانه</button></form></div>" % p)
         out.append(
             "<div class='card'><h2>نسخهٔ پشتیبان</h2>"
             "<p class='muted'>یک فایل sqlite با همهٔ کاربران، آی‌پی‌ها، قالب‌ها، "
@@ -13977,6 +14112,13 @@ class Admin(http.server.BaseHTTPRequestHandler):
 
         if rest == "quick-del":
             return self.redirect(quick_remove(one("ip").strip()))
+
+        if rest == "onboarding-hide":
+            if one("show") == "1":
+                STORE.run("DELETE FROM settings WHERE key = 'onboarding_hidden'")
+                return self.redirect("?m=راهنمای شروع کار دوباره روی صفحهٔ خانه است")
+            put_setting("onboarding_hidden", "1")
+            return self.redirect("?m=راهنما بسته شد؛ از تنظیمات دوباره باز می‌شود")
 
         if rest == "site-brand":
             raw = getattr(self, "raw_body", None)

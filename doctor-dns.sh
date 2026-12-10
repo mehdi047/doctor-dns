@@ -26455,6 +26455,101 @@ exit 0
 #QUICK_LIVE_JS = HOME_LIVE_JS.replace("['live-sum','online','live-servers']", "['quick-live']")
 #
 #
+## ----------------------------------------------------------- getting started
+## What a new panel needs before it can sell, in the order it is done: each
+## step ticks itself from what the panel already holds, the next one is lit
+## with a button to it, and the card goes away once all is done or closed.
+#def onboarding_steps():
+#    def has(sql, args=()):
+#        try:
+#            return bool(STORE.one(sql, args))
+#        except sqlite3.OperationalError:
+#            return False
+#
+#    relays = relay_list()
+#    steps = [
+#        ("brand", "نام و لوگوی سرویس", "اسمی که مشتری بالای صفحه‌ها می‌بیند، و لوگو",
+#         bool(setting("site_brand") or setting("site_logo")), "site", False),
+#        ("pay", "اطلاعات پرداخت", "شمارهٔ کارتی که مشتری به آن واریز می‌کند",
+#         bool((setting("pay_text") or "").strip()), "pay", False),
+#        ("plan", "اولین پلن", "حجم، مدت و قیمتی که مشتری می‌خرد — چند نمونهٔ آماده هم هست",
+#         has("SELECT 1 FROM plans WHERE active = 1 AND is_trial = 0 AND owner_admin IS NULL"),
+#         "plans", False),
+#        ("trial", "تست رایگان", "یک پلن کوچک رایگان تا مشتری قبل از خرید امتحان کند",
+#         has("SELECT 1 FROM plans WHERE active = 1 AND is_trial = 1"), "plans", True),
+#    ]
+#    if not one_server():
+#        steps.append(("server", "سرور ایران", "رله را با «ساخت سریع» وصل کنید؛ یک دستور یک‌خطی",
+#                      any(ever_reported(ip) for ip in relays), "quick", False))
+#    steps += [
+#        ("bot", "ربات تلگرام", "فروش، تمدید و پشتیبانی از داخل تلگرام",
+#         has("SELECT 1 FROM settings WHERE key = 'bot_username' AND value != ''"), "bot", True),
+#        ("user", "اولین مشتری", "یک نفر ثبت‌نام کند یا خودتان یک حساب بسازید",
+#         has("SELECT 1 FROM users"), "users", False),
+#    ]
+#    return steps
+#
+#
+#def onboarding_card(p):
+#    """The getting-started card on the owner's home page, or nothing."""
+#    if setting("onboarding_hidden") == "1":
+#        return ""
+#    steps = onboarding_steps()
+#    done = sum(1 for s in steps if s[3])
+#    if done == len(steps):
+#        return ""
+#    nxt = next(s[0] for s in steps if not s[3] and not s[5]) \
+#        if any(not s[3] and not s[5] for s in steps) else next(s[0] for s in steps if not s[3])
+#    rows = []
+#    for n, (key, title, text, ok, page, optional) in enumerate(steps, 1):
+#        state = "done" if ok else "now" if key == nxt else "todo"
+#        mark = svg_icon("check") if ok else str(n)
+#        button = ("" if ok else
+#                  "<a class='btn%s' href='/%s/%s'>%s</a>"
+#                  % ("" if state == "now" else " ghost", p, page,
+#                     "انجام بده" if state == "now" else "رفتن"))
+#        rows.append("<li class='onb-s onb-%s'><span class='onb-m'>%s</span><div><b>%s%s</b>"
+#                    "<small>%s</small></div>%s</li>"
+#                    % (state, mark, title, " <em>اختیاری</em>" if optional else "", text, button))
+#    return ("<div class='card onb'><div class='onb-h'><div><h2>%sشروع کار</h2>"
+#            "<small>%d از %d مرحله انجام شده — قدم‌به‌قدم تا اولین فروش</small></div>"
+#            "<form method='post' action='/%s/onboarding-hide' onsubmit=\"return confirm("
+#            "'راهنمای شروع کار بسته شود؟ از تنظیمات دوباره باز می‌شود.')\">"
+#            "<button class='ib' title='بستن راهنما'>%s</button></form></div>"
+#            "<i class='qp-bar'><i style='width:%d%%'></i></i><ol class='onb-list'>%s</ol></div>"
+#            % (svg_icon("sparkles"), done, len(steps), p, svg_icon("x"),
+#               100 * done // len(steps), "".join(rows)))
+#
+#
+## Plans to start from, on an empty plans page: one click makes one, to be
+## edited after.
+#PLAN_PRESETS = (("ماهانه ۳۰ گیگ", 30, 30, 120000, 1, False),
+#                ("ماهانه ۶۰ گیگ", 30, 60, 200000, 1, False),
+#                ("سه‌ماهه ۲۰۰ گیگ", 90, 200, 550000, 2, False),
+#                ("تست رایگان", 1, 1, 0, 1, True))
+#
+#
+#def plan_presets(p, tid):
+#    cards = []
+#    for name, days, gb, price, devices, trial in PLAN_PRESETS:
+#        cards.append(
+#            "<form method='post' action='/%s/plan-save' class='preset'>"
+#            "<input type='hidden' name='id' value='0'><input type='hidden' name='name' value='%s'>"
+#            "<input type='hidden' name='template_id' value='%d'>"
+#            "<input type='hidden' name='days' value='%d'><input type='hidden' name='quota_gb' "
+#            "value='%d'><input type='hidden' name='price' value='%d'>"
+#            "<input type='hidden' name='devices' value='%d'><input type='hidden' name='speed_mb' "
+#            "value='0'>%s<b>%s</b><span>%d روز · %d گیگابایت%s</span>"
+#            "<span class='preset-price'>%s</span><button class='ghost go'>ساختن</button></form>"
+#            % (p, html.escape(name, quote=True), tid, days, gb, price, devices,
+#               "<input type='hidden' name='trial' value='1'>" if trial else "", html.escape(name),
+#               days, gb, " · %d دستگاه" % devices if devices > 1 else "",
+#               "رایگان" if trial else "%s تومان" % format(price, ",")))
+#    return ("<div class='card'><h2>%sشروع با یک پلن آماده</h2><p class='muted'>یکی را بزنید تا "
+#            "ساخته شود؛ بعد اسم، حجم و قیمتش را همین‌جا عوض کنید. قیمت‌ها فقط نمونه‌اند.</p>"
+#            "<div class='presets'>%s</div></div>" % (svg_icon("sparkles"), "".join(cards)))
+#
+#
 #def ring(pct):
 #    """A small round gauge of a percentage."""
 #    pct = max(0.0, min(100.0, float(pct or 0)))
@@ -28695,6 +28790,36 @@ exit 0
 # .top-tools{margin-inline-start:auto}
 #}
 ##live-servers td{white-space:nowrap}
+#/* Getting started, and the ready-made plans. */
+#.onb{border-color:color-mix(in srgb,var(--accent) 30%,var(--line))}
+#.onb-h{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:10px}
+#.onb-h h2{margin:0 0 2px}.onb-h small{color:var(--muted);font-size:12px}
+#.onb .qp-bar{margin-bottom:14px}
+#.onb-list{list-style:none;margin:0;padding:0;display:grid;
+# grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px}
+#.onb-s{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:12px;
+# border:1px solid var(--line);background:var(--bg)}
+#.onb-s>div{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}
+#.onb-s b{font-size:13.5px;color:var(--head)}
+#.onb-s em{font-style:normal;font-size:10.5px;font-weight:600;color:var(--muted);padding:1px 6px;
+# border-radius:5px;background:var(--row);margin-inline-start:4px}
+#.onb-s small{font-size:11.5px;color:var(--muted);line-height:1.7}
+#.onb-m{flex:none;display:grid;place-items:center;width:30px;height:30px;border-radius:50%;
+# font-size:12px;font-weight:800;color:var(--muted);background:var(--row);border:1px solid var(--line)}
+#html .onb-m .ic{width:15px;height:15px;margin:0;color:inherit}
+#.onb-done{opacity:.7}.onb-done .onb-m{color:var(--on-btn);background:var(--btn-grad);border-color:transparent}
+#.onb-done b{text-decoration:line-through;text-decoration-color:var(--faint)}
+#.onb-now{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));
+# background:color-mix(in srgb,var(--accent) 6%,var(--bg));
+# box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 7%,transparent)}
+#.onb-now .onb-m{color:var(--accent);border-color:var(--accent)}
+#.onb-s .btn{flex:none;min-height:34px;padding:0 14px;font-size:12.5px}
+#.presets{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px;margin-top:8px}
+#.preset{display:flex;flex-direction:column;gap:4px;margin:0;padding:14px;border-radius:12px;
+# border:1px solid var(--line);background:var(--bg)}
+#.preset b{font-size:14px;color:var(--head)}.preset span{font-size:12px;color:var(--muted)}
+#.preset .preset-price{font-size:15px;font-weight:800;color:var(--accent)}
+#.preset button{margin-top:8px}
 #/* The site page. */
 #.site-brand{display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap}
 #.site-logo-box{display:grid;place-items:center;width:112px;height:112px;border-radius:14px;
@@ -32859,6 +32984,8 @@ exit 0
 #            health = STORE.one("SELECT * FROM metrics WHERE host = 'exit' ORDER BY at DESC LIMIT 1")
 #        out = ["<div id='live-sum'>", dashboard_cards(health, moved, u, act["c"], online, wg,
 #                                                       ips["c"]), "</div>"]
+#        if seller() is None and is_owner():
+#            out.insert(0, onboarding_card(CFG["ADMIN_PATH"]))
 #        if online is not None:
 #            out.append(online_card(CFG["ADMIN_PATH"], online,
 #                                   show_seller=seller() is None
@@ -33219,6 +33346,9 @@ exit 0
 #            out.append("<p class='muted'>هنوز پلنی نساخته‌اید. تا وقتی پلنی نباشد، "
 #                       "مشتری رسید را بدون انتخاب پلن می‌فرستد و سهمیه را خودتان "
 #                       "می‌گذارید.</p>")
+#            default = next((t for t in tpls if t["is_default"]), tpls[0] if tpls else None)
+#            if default is not None:
+#                out.insert(0, plan_presets(p, default["id"]))
 #        else:
 #            out.append("<table>" + head % "مشتری")
 #            for r in rows:
@@ -34033,6 +34163,11 @@ exit 0
 #    def settings(self):
 #        p = CFG["ADMIN_PATH"]
 #        out = []
+#        if setting("onboarding_hidden") == "1" and is_owner():
+#            out.append("<div class='card'><h2>راهنمای شروع کار</h2><form method='post' "
+#                       "action='/%s/onboarding-hide' class='row'><input type='hidden' "
+#                       "name='show' value='1'><button class='ghost'>نشان دادن دوباره روی "
+#                       "صفحهٔ خانه</button></form></div>" % p)
 #        out.append(
 #            "<div class='card'><h2>نسخهٔ پشتیبان</h2>"
 #            "<p class='muted'>یک فایل sqlite با همهٔ کاربران، آی‌پی‌ها، قالب‌ها، "
@@ -35920,6 +36055,13 @@ exit 0
 #
 #        if rest == "quick-del":
 #            return self.redirect(quick_remove(one("ip").strip()))
+#
+#        if rest == "onboarding-hide":
+#            if one("show") == "1":
+#                STORE.run("DELETE FROM settings WHERE key = 'onboarding_hidden'")
+#                return self.redirect("?m=راهنمای شروع کار دوباره روی صفحهٔ خانه است")
+#            put_setting("onboarding_hidden", "1")
+#            return self.redirect("?m=راهنما بسته شد؛ از تنظیمات دوباره باز می‌شود")
 #
 #        if rest == "site-brand":
 #            raw = getattr(self, "raw_body", None)
@@ -46284,6 +46426,7 @@ exit 0
 #"اسم گروه حداکثر ۴۰ نویسه": "A group’s name is at most 40 characters",
 #"اسم گروه را بنویسید": "Write the group’s name",
 #"اسمتان چیست؟": "What is your name?",
+#"اسمی که مشتری بالای صفحه‌ها می‌بیند، و لوگو": "The name customers see atop the pages, and a logo",
 #"اسکواد": "Squad",
 #"اسکواد باسترز": "Squad Busters",
 #"اسکیپ فرام تارکوف": "Escape from Tarkov",
@@ -46312,6 +46455,7 @@ exit 0
 #"انتخاب رله و سرور خارج برای حساب شما باز نیست": "Picking relays and exit servers is not open to your account",
 #"انتخاب پلن…": "Choose a plan…",
 #"انتقال پنل — سرور پشتیبان": "Move the panel — standby server",
+#"انجام بده": "Do it",
 #"اندازه‌گیری دوباره": "Measure again",
 #"اندازه‌گیری شروع شد؛ تا یک دقیقه دیگر صفحه را تازه کنید": "Measuring started; refresh this page in a minute",
 #"اندازه‌گیری نشد": "Could not be measured",
@@ -46329,6 +46473,8 @@ exit 0
 #"اول پلنی را که خریده‌اید انتخاب کنید": "First choose the plan you bought",
 #"اولین خرید": "first purchase",
 #"اولین خریدش": "their first purchase",
+#"اولین مشتری": "First customer",
+#"اولین پلن": "First plan",
 #"اوما موسومه": "Uma Musume",
 #"اِمانگ آس": "Among Us",
 #"اپیک گیمز": "Epic Games Store",
@@ -46571,6 +46717,7 @@ exit 0
 #"بزنید و توکن را بگیرید.": "press it and get the token.",
 #"بساز": "Build",
 #"بستن تیکت": "Close ticket",
+#"بستن راهنما": "Close the guide",
 #"بسته": "Closed",
 #"بعد از افزودن، دستور یک‌خطی نصب در کارت همان سرور می‌آید: ۳۰ دقیقه اعتبار دارد، یک‌بار مصرف است و فقط از همان آی‌پی پذیرفته می‌شود.": "Once added, a one-line install command shows on that server's card: good for 30 minutes, once, and only from that IP.",
 #"بعد از جدا کردن، می‌توانید تلگرام تازه را وصل کنید.": "After unlinking, you can link a new Telegram.",
@@ -46656,6 +46803,7 @@ exit 0
 #"ترراریا": "Terraria",
 #"ترنسپورت": "Transport",
 #"ترنسپورت:": "Transport:",
+#"تست رایگان": "Free trial",
 #"تست رایگان امروز:": "Free trials today:",
 #"تست رایگان را قبلاً گرفته‌اید": "You have already had the free trial",
 #"تست رایگان فقط با مالک پنل است": "Free trials are the panel owner’s only",
@@ -46838,6 +46986,7 @@ exit 0
 #"حجم نامحدود": "Unlimited quota",
 #"حجم کل": "Total data",
 #"حجم یا روزهای شما تمام شده و سرویس همهٔ مشتری‌هایتان قطع است؛ برای تمدید به مالک پنل بگویید.": "Your traffic or days have run out and all your customers’ service is cut; ask the panel’s owner to renew it.",
+#"حجم، مدت و قیمتی که مشتری می‌خرد — چند نمونهٔ آماده هم هست": "The data, days and price a customer buys - there are ready-made ones too",
 #"حداکثر": "At most",
 #"حداکثر آی‌پی تازه در ۲۴ ساعت": "Most new IPs in 24 hours",
 #"حداکثر آی‌پی تازه عدد مثبت است؛ خالی یعنی بی‌نهایت": "The most new IPs is a positive number; empty means unlimited",
@@ -47138,11 +47287,16 @@ exit 0
 #"راه": "Path",
 #"راه نیفتاد:": "did not come up:",
 #"راه گوگل روی IPv6": "Google’s path over IPv6",
+#"راهنما بسته شد؛ از تنظیمات دوباره باز می‌شود": "Guide closed; the settings bring it back",
+#"راهنمای شروع کار": "Getting-started guide",
+#"راهنمای شروع کار بسته شود؟ از تنظیمات دوباره باز می‌شود.": "Close the getting-started guide? The settings bring it back.",
+#"راهنمای شروع کار دوباره روی صفحهٔ خانه است": "The getting-started guide is back on the home page",
 #"راهنمای کامل دستورها:": "Full guide to the commands:",
 #"راه‌اندازی": "Set up",
 #"راه‌اندازی ربات": "Set up the bot",
 #"راکت لیگ": "Rocket League",
 #"راک‌استار": "Rockstar Games",
+#"رایگان": "Free",
 #"رایگان، با یک کلیک، هر تلگرام و هر حساب یک بار": "Free, one click, once per Telegram account and per account",
 #"ربات": "Bot",
 #"ربات @": "Bot @",
@@ -47199,11 +47353,13 @@ exit 0
 #"رسیدی برای این پلن در انتظار است؛ اول آن را بررسی کنید": "A receipt for this plan is waiting; review it first",
 #"رسیدی در انتظار نیست.": "No receipts waiting.",
 #"رسیدی نرسیده.": "No receipts have come in.",
+#"رفتن": "Go",
 #"رفتن به کاربران": "Go to users",
 #"رله": "Relay",
 #"رله از راه": "The relay goes out through",
 #"رله از سرور خارج جواب نمی‌گیرد": "The relay gets no answer through the server abroad",
 #"رله در ایران": "Relay in Iran",
+#"رله را با «ساخت سریع» وصل کنید؛ یک دستور یک‌خطی": "Connect the relay with Quick DNS; one command",
 #"رله مستقیم به سرور خارج وصل می‌شود": "the relay connects to the server abroad directly",
 #"رله هنوز نگرفته است": "the relay has not got it yet",
 #"رله و سرور خارج مشتری‌هایش را خودش انتخاب کند": "Picks the relays and exit servers of their customers",
@@ -47436,6 +47592,7 @@ exit 0
 #"سهمیه GB": "Quota GB",
 #"سهمیه تمام شده": "Quota used up",
 #"سهمیهٔ شما تمام شد.": "Your quota is used up.",
+#"سه‌ماهه ۲۰۰ گیگ": "3 months 200 GB",
 #"سی آو ثیوز": "Sea of Thieves",
 #"سیستم": "System",
 #"سیمز": "The Sims",
@@ -47449,12 +47606,15 @@ exit 0
 #"شبیه یک سایت HTTPS معمولی": "Looks like an ordinary HTTPS site",
 #"شدوگان": "Shadowgun",
 #"شروع": "Start",
+#"شروع با یک پلن آماده": "Start from a ready-made plan",
 #"شروع تست": "Start test",
 #"شروع شد؛ پنل چند ثانیه‌ای قطع می‌شود و بعد خودش بقیهٔ سرورها را آپدیت می‌کند": "started; the panel is down for a few seconds, then upgrades the other servers by itself",
+#"شروع کار": "Getting started",
 #"شما": "You",
 #"شما مالک این پنل هستید:": "You are this panel’s owner:",
 #"شماره کارت را در صفحهٔ «پرداخت» بنویسید؛ ربات از همان‌جا می‌خواند. پنل برای ربات یک کلید با دسترسی ادمین می‌سازد": "Write the card number on the “Payment” page; the bot reads it from there. The panel makes the bot a key with admin rights",
 #"شماره کارت، اسم صاحب کارت، و اگر لازم است یک خط توضیح (مثلاً «کد پیگیری را هم بفرستید»). تا": "Card number, card holder’s name, and if needed a line of explanation (for example “also send the tracking code”). Up to",
+#"شمارهٔ کارتی که مشتری به آن واریز می‌کند": "The card number customers pay into",
 #"شمرده می‌شود:": "is counted:",
 #"شمسی (1405/07/07)": "Solar Hijri (1405/07/07)",
 #"صدای بازی روی Vivox است و مستقیم می‌ماند": "The game’s voice is on Vivox and stays direct",
@@ -47545,6 +47705,7 @@ exit 0
 #"فروش": "Sales",
 #"فروش این ماه (تومان)": "Sales this month (Toman)",
 #"فروش کل (تومان)": "All sales (Toman)",
+#"فروش، تمدید و پشتیبانی از داخل تلگرام": "Sales, renewals and support inside Telegram",
 #"فروشنده": "seller",
 #"فروشنده است": "Is a seller",
 #"فروشنده فقط مشتری‌هایی را می‌بیند که خودش آورده (با لینک یا ربات خودش)، همراه با رسیدها، تیکت‌ها و کیف پولشان. پلن‌ها و قیمت‌هایش را هم خودش می‌سازد. اگر مصرف مشتری‌هایش روی هم به سقف حجم برسد یا روزهایش تمام شود، سرویس همهٔ مشتری‌هایش قطع می‌شود تا تمدیدش کنید. هر تغییری در این صفحه، آن ادمین را از همهٔ دستگاه‌ها بیرون می‌برد.": "A seller sees only the customers they brought (through their own link or bot), with their receipts, tickets and wallets. They make their own plans and prices too. When their customers’ total usage reaches the traffic cap or their days run out, all their customers’ service is cut until you renew it. Any change on this page signs that admin out of every device.",
@@ -47650,6 +47811,8 @@ exit 0
 #"مانده.": "left.",
 #"مانستر هانتر": "Monster Hunter",
 #"ماه": "Month",
+#"ماهانه ۳۰ گیگ": "Monthly 30 GB",
+#"ماهانه ۶۰ گیگ": "Monthly 60 GB",
 #"ماینکرفت": "Minecraft",
 #"مبلغ": "Amount",
 #"مبلغ (تومان)": "Amount (Toman)",
@@ -47682,6 +47845,7 @@ exit 0
 #"محدودیت‌ها": "Limits",
 #"مدت باید عدد درستِ روز باشد، از ۱ تا ۳۶۵۰": "The length must be a whole number of days, from 1 to 3650",
 #"مرتب‌سازی:": "Sort:",
+#"مرحله انجام شده — قدم‌به‌قدم تا اولین فروش": "steps done - step by step to your first sale",
 #"مستقیم": "Direct",
 #"مستقیم تا نود از نسخهٔ": "Direct to a node is from version",
 #"مستقیم قدیمی": "old direct",
@@ -47806,6 +47970,7 @@ exit 0
 #"نام لازم است": "A name is required",
 #"نام و لوگو": "Name and logo",
 #"نام و لوگو بالای همهٔ صفحه‌های مشتری می‌آید: پنل مشتری، صفحهٔ ساب، و قالب‌های شما با {{brand}} و {{logo}}.": "The name and logo head every customer page: the customer panel, the sub page, and your templates with {{brand}} and {{logo}}.",
+#"نام و لوگوی سرویس": "The service's name and logo",
 #"نام کاربری": "Username",
 #"نام کاربری این پنل": "This panel’s username",
 #"نام کاربری باید ۳ تا ۳۲ نویسه باشد — حروف انگلیسی، عدد، و . _ -": "The username must be 3 to 32 characters — English letters, digits, and . _ -",
@@ -47831,6 +47996,7 @@ exit 0
 #"نسخهٔ": "version",
 #"نسخهٔ قبلی اینجا نگه داشته شد:": "The previous copy was kept here:",
 #"نسخهٔ پشتیبان": "Backup",
+#"نشان دادن دوباره روی صفحهٔ خانه": "Show it on the home page again",
 #"نشان داده می‌شود و بعداً خوانده نمی‌شود؛ اگر گمش کردید، یکی تازه بسازید و این را باطل کنید.": "is shown and cannot be read later; if you lose it, make a new one and revoke this one.",
 #"نشان داده می‌شود؛ اگر گمش کردید، آدرس را دوباره ذخیره کنید تا رمز تازه بسازد.": "is shown; if you lose it, save the address again to make a new secret.",
 #"نشد": "Failed",
@@ -48341,10 +48507,13 @@ exit 0
 #"یک نام بنویسید، نه آی‌پی": "Write a name, not an IP",
 #"یک نام کاربری انگلیسی برای ورود به پنل وب انتخاب کنید (حروف انگلیسی و عدد، مثلاً ali_gamer):": "Choose an English username for signing in to the web panel (English letters and numbers, e.g. ali_gamer):",
 #"یک نسخهٔ پشتیبان بفرستید.": "Upload a backup.",
+#"یک نفر ثبت‌نام کند یا خودتان یک حساب بسازید": "Someone signs up, or you make an account yourself",
 #"یک پلن تست رایگانِ روشن دیگر هست؛ اول آن را خاموش کنید": "Another free trial plan is on; turn it off first",
+#"یک پلن کوچک رایگان تا مشتری قبل از خرید امتحان کند": "A small free plan to try before buying",
 #"یکی از رله‌هاست": "is one of the relays",
 #"یکی از رله‌هاست، نه سرور خارج": "is one of the relays, not a server abroad",
 #"یکی از سرورهای خارج است": "is one of the exit servers",
+#"یکی را بزنید تا ساخته شود؛ بعد اسم، حجم و قیمتش را همین‌جا عوض کنید. قیمت‌ها فقط نمونه‌اند.": "Tap one to make it, then change its name, data and price right here. The prices are only examples.",
 #"۱ دقیقه": "1 minute",
 #"۱ گیگ": "1 GB",
 #"۱. برنامهٔ": "1. Install the",
