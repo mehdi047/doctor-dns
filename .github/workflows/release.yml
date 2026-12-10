@@ -6,6 +6,9 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # Or by hand, from the Actions tab: the release of the version main's
+  # installer carries, its tag made if it is not there yet.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -17,14 +20,15 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: The tag and the installer agree on the version
+        id: v
         run: |
-          want="${GITHUB_REF_NAME#v}"
           have="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' doctor-dns.sh | head -1)"
-          if [ "$want" != "$have" ]; then
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "${GITHUB_REF_NAME#v}" != "$have" ]; then
             echo "tag $GITHUB_REF_NAME, but doctor-dns.sh says $have - rebuild it first"
             exit 1
           fi
           bash -n doctor-dns.sh
+          echo "tag=v$have" >> "$GITHUB_OUTPUT"
 
       - name: Checksum
         run: sha256sum doctor-dns.sh > doctor-dns.sh.sha256
@@ -32,6 +36,11 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.v.outputs.tag }}
         run: |
-          gh release create "$GITHUB_REF_NAME" doctor-dns.sh doctor-dns.sh.sha256 \
-            --title "doctor dns $GITHUB_REF_NAME" --generate-notes --latest
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" doctor-dns.sh doctor-dns.sh.sha256 --clobber
+          else
+            gh release create "$TAG" doctor-dns.sh doctor-dns.sh.sha256 \
+              --target "$GITHUB_SHA" --title "doctor dns $TAG" --generate-notes --latest
+          fi
