@@ -3341,6 +3341,261 @@ def apply_wg(raw):
     WG_REPORT["state"] = {"on": True, "pub": pub, "port": port, "peers": seen}
 
 
+# ------------------------------------------------------------- OpenVPN
+# OpenVPN beside WireGuard, split the same way: a customer's phone reaches
+# this relay over UDP or TCP, and through it only this relay - its DNS and the
+# services its DNS sends here. Each profile has two addresses the panel
+# registers like any other (one per listener), so the allowed list, counters
+# and gate treat them the same. The panel holds the CA and makes every
+# certificate; a listener lets in only the profiles it is told of
+# (ccd-exclusive), and nothing arriving on its tun is forwarded anywhere.
+OVPN_BIN = "/usr/sbin/openvpn"
+OVPN_DIR = "/etc/openvpn/server"
+OVPN_KEYS = os.path.join(OVPN_DIR, "smartdns")
+OVPN_NFT = "/etc/nftables.d/43-smartdns-ovpn.conf"
+OVPN_TABLE = "smartdns_ovpn"
+# proto: (systemd instance, tun, the server's net)
+OVPN_SIDES = {"udp": ("smartdns-udp", "ovpn-udp", "10.67.0.0"),
+              "tcp": ("smartdns-tcp", "ovpn-tcp", "10.67.128.0")}
+OVPN_MASK = "255.255.128.0"
+OVPN_CN_RE = re.compile(r"^dd-\d{1,12}-[0-9a-f]{12}$")
+OVPN_REPORT = {"state": None}
+
+
+def ovpn_nft_text():
+    """The lock that keeps it from being a VPN, whatever ip_forward says."""
+    return ("# written by smartdns-sync: OpenVPN reaches this relay and nothing else\n"
+            "table inet %s\n"
+            "delete table inet %s\n"
+            "table inet %s {\n"
+            "    chain forward {\n"
+            "        type filter hook forward priority -10 ; policy accept ;\n"
+            "        iifname \"ovpn-*\" drop\n"
+            "        oifname \"ovpn-*\" drop\n"
+            "    }\n"
+            "}\n" % (OVPN_TABLE, OVPN_TABLE, OVPN_TABLE))
+
+
+def ovpn_server_addr(proto):
+    """The listener's own address on its tun: the first of its net."""
+    return OVPN_SIDES[proto][2].rsplit(".", 1)[0] + ".1"
+
+
+def ovpn_in_net(addr, proto):
+    try:
+        return ipaddress.IPv4Address(addr) in ipaddress.ip_network(
+            "%s/17" % OVPN_SIDES[proto][2])
+    except ValueError:
+        return False
+
+
+def clean_ovpn_clients(raw):
+    """{common name: {"udp": address, "tcp": address}} - valid names, and
+    addresses of the right half of 10.67.0.0/16."""
+    out = {}
+    for c in raw if isinstance(raw, list) else []:
+        if not isinstance(c, dict) or not OVPN_CN_RE.fullmatch(str(c.get("cn") or "")):
+            continue
+        pair = {p: str(c.get(p) or "") for p in ("udp", "tcp")}
+        if all(ovpn_in_net(pair[p], p) and pair[p].split(".")[3] not in ("0", "255")
+               and pair[p] != ovpn_server_addr(p) for p in pair):
+            out[str(c["cn"])] = pair
+    return out
+
+
+def ovpn_conf_text(proto, port, relay):
+    unit, tun, net = OVPN_SIDES[proto]
+    return ("# written by smartdns-sync: OpenVPN (%s) to this relay and nothing else\n"
+            "port %d\n"
+            "proto %s\n"
+            "dev %s\n"
+            "dev-type tun\n"
+            "topology subnet\n"
+            "server %s %s\n"
+            "ca %s/ca.crt\n"
+            "cert %s/server.crt\n"
+            "key %s/server.key\n"
+            "dh none\n"
+            "tls-crypt %s/tc.key\n"
+            "tls-version-min 1.2\n"
+            "remote-cert-tls client\n"
+            "client-config-dir %s/smartdns-ccd-%s\n"
+            "ccd-exclusive\n"
+            "push \"route %s 255.255.255.255\"\n"
+            "push \"dhcp-option DNS %s\"\n"
+            "keepalive 10 60\n"
+            "persist-key\n"
+            "persist-tun\n"
+            "user nobody\n"
+            "group nogroup\n"
+            "management /run/openvpn-server/%s.sock unix\n"
+            "verb 2\n"
+            "%s"
+            % (proto.upper(), port, "udp" if proto == "udp" else "tcp-server", tun, net,
+               OVPN_MASK, OVPN_KEYS, OVPN_KEYS, OVPN_KEYS, OVPN_KEYS, OVPN_DIR, proto,
+               relay, relay, unit, "explicit-exit-notify 1\n" if proto == "udp" else ""))
+
+
+def ovpn_have_pki():
+    """The hash of the certificates here, as the panel makes it, or ""."""
+    parts = [read_text(os.path.join(OVPN_KEYS, n)) for n in
+             ("ca.crt", "server.crt", "server.key", "tc.key")]
+    if not all(parts):
+        return ""
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def ovpn_write_pki(pki):
+    """The CA, the server's certificate and keys, as the panel sent them.
+    True when anything changed."""
+    if not isinstance(pki, dict):
+        return False
+    files = {"ca.crt": "ca", "server.crt": "cert", "server.key": "key", "tc.key": "tc"}
+    texts = {n: str(pki.get(k) or "") for n, k in files.items()}
+    if not all("-----BEGIN" in t for t in texts.values()):
+        return False
+    os.makedirs(OVPN_KEYS, mode=0o700, exist_ok=True)
+    changed = False
+    for name, text in texts.items():
+        changed |= write_if_changed(os.path.join(OVPN_KEYS, name), text,
+                                    0o644 if name == "ca.crt" else 0o600)
+    return changed
+
+
+def ovpn_ccd(proto, clients):
+    """One file for each profile this listener lets in, its fixed address in
+    it; the rest removed. Returns the common names removed."""
+    d = os.path.join(OVPN_DIR, "smartdns-ccd-" + proto)
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    os.chmod(d, 0o755)
+    for cn, pair in clients.items():
+        write_if_changed(os.path.join(d, cn), "ifconfig-push %s %s\n" % (pair[proto], OVPN_MASK),
+                         0o644)
+    gone = [n for n in os.listdir(d) if n not in clients]
+    for n in gone:
+        os.unlink(os.path.join(d, n))
+    return gone
+
+
+def ovpn_kill(proto, cns):
+    """Profiles deleted at the panel, cut off now rather than at their next
+    connection: through the listener's management socket."""
+    if not cns:
+        return
+    path = "/run/openvpn-server/%s.sock" % OVPN_SIDES[proto][0]
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5)
+        s.connect(path)
+        for cn in cns:
+            s.sendall(("kill %s\n" % cn).encode("ascii"))
+        s.sendall(b"quit\n")
+        s.close()
+    except OSError as e:
+        log(WARN, "OpenVPN (%s): profiles not cut off: %s" % (proto, e))
+
+
+def ovpn_status(proto):
+    """{common name: {"ep": the address it came from}} for every profile
+    connected to this listener now, from its status file."""
+    out = {}
+    text = read_text("/run/openvpn-server/status-%s.log" % OVPN_SIDES[proto][0]) or ""
+    cols = []
+    for line in text.splitlines():
+        f = line.split(",")
+        if f[0] == "HEADER" and len(f) > 1 and f[1] == "CLIENT_LIST":
+            cols = f[2:]
+        elif f[0] == "CLIENT_LIST" and cols:
+            row = dict(zip(cols, f[1:]))
+            cn, real = row.get("Common Name", ""), row.get("Real Address", "")
+            if OVPN_CN_RE.fullmatch(cn):
+                ep = real.rsplit(":", 1)[0] if ":" in real else real
+                out[cn] = {"ep": ep.strip("[]")}
+    return out
+
+
+def ovpn_seen():
+    seen = {}
+    for proto in OVPN_SIDES:
+        seen.update(ovpn_status(proto))
+    return seen
+
+
+def ovpn_unit(proto, action):
+    return sh("systemctl", action, "openvpn-server@%s" % OVPN_SIDES[proto][0])
+
+
+def ovpn_down(proto=None):
+    for side in ([proto] if proto else list(OVPN_SIDES)):
+        conf = os.path.join(OVPN_DIR, OVPN_SIDES[side][0] + ".conf")
+        if os.path.exists(conf):
+            sh("systemctl", "disable", "--now", "openvpn-server@%s" % OVPN_SIDES[side][0])
+            os.unlink(conf)
+            log(INFO, "OpenVPN (%s) off, as the admin panel says" % side)
+    if not proto:
+        if os.path.exists(OVPN_NFT):
+            os.unlink(OVPN_NFT)
+        nft("delete", "table", "inet", OVPN_TABLE)
+
+
+def apply_ovpn(raw):
+    """Bring OpenVPN here to what the panel says: on with these profiles and
+    ports, or off. A panel too old to say leaves it as it is."""
+    if raw is None:
+        return
+    if not isinstance(raw, dict) or not raw.get("on") or is_single():
+        ovpn_down()
+        OVPN_REPORT["state"] = {"on": False}
+        return
+    if not os.access(OVPN_BIN, os.X_OK):
+        OVPN_REPORT["state"] = {"on": False, "error": "openvpn روی این رله نصب نیست؛ "
+                                                      "نصب‌کننده را یک بار دیگر روی رله اجرا کنید"}
+        return
+    new_pki = ovpn_write_pki(raw.get("pki"))
+    have = ovpn_have_pki()
+    if not have:
+        OVPN_REPORT["state"] = {"on": False, "pki": "", "error": "گواهی‌ها هنوز نرسیده‌اند"}
+        return
+    relay = CFG["SELF_IP"]
+    clients = clean_ovpn_clients(raw.get("clients"))
+    # The lock first: without it, better no OpenVPN than a VPN.
+    os.makedirs(os.path.dirname(OVPN_NFT), exist_ok=True)
+    if write_if_changed(OVPN_NFT, ovpn_nft_text()) \
+            or nft("list", "table", "inet", OVPN_TABLE).returncode:
+        locked = nft("-f", OVPN_NFT)
+        if locked.returncode:
+            ovpn_down()
+            OVPN_REPORT["state"] = {"on": False, "pki": have,
+                                    "error": "قفل فوروارد OpenVPN بار نشد: %s"
+                                             % locked.stderr.strip()[:200]}
+            return
+    errors, ports = [], {}
+    for proto in OVPN_SIDES:
+        try:
+            port = int(raw.get(proto) or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if not 1 <= port <= 65535:
+            ovpn_down(proto)
+            continue
+        ports[proto] = port
+        gone = ovpn_ccd(proto, clients)
+        conf = os.path.join(OVPN_DIR, OVPN_SIDES[proto][0] + ".conf")
+        changed = write_if_changed(conf, ovpn_conf_text(proto, port, relay), 0o644)
+        running = ovpn_unit(proto, "is-active").returncode == 0
+        if changed or new_pki or not running:
+            ovpn_unit(proto, "enable")
+            done = ovpn_unit(proto, "restart")
+            if done.returncode:
+                errors.append("%s: %s" % (proto.upper(), (done.stderr or done.stdout).strip()[:150]))
+                continue
+            log(INFO, "OpenVPN (%s) on port %d, %d profile(s)" % (proto, port, len(clients)))
+        else:
+            ovpn_kill(proto, gone)
+    OVPN_REPORT["state"] = {"on": not errors, "pki": have, "ports": ports,
+                            "error": "؛ ".join(errors), "clients": ovpn_seen()}
+
+
 def sync_once():
     rows = current_state()
     counters = {r["ip"]: r["total"] for r in rows}
@@ -3415,6 +3670,13 @@ def sync_once():
             except Exception as e:
                 log(WARN, "WireGuard not read: %s" % e)
         payload["wg_state"] = WG_REPORT["state"]
+    if OVPN_REPORT["state"] is not None:
+        if OVPN_REPORT["state"].get("on"):
+            try:
+                OVPN_REPORT["state"]["clients"] = ovpn_seen()
+            except Exception as e:
+                log(WARN, "OpenVPN not read: %s" % e)
+        payload["ovpn_state"] = OVPN_REPORT["state"]
     if NODE_TUNNEL_REPORT["state"] is not None:
         payload["node_tunnel_state"] = NODE_TUNNEL_REPORT["state"]
     try:
@@ -3544,6 +3806,11 @@ def sync_once():
     except Exception as e:
         WG_REPORT["state"] = {"on": False, "error": str(e)[:300]}
         log_exception("WireGuard not applied: %s" % e)
+    try:
+        apply_ovpn(answer.get("ovpn"))
+    except Exception as e:
+        OVPN_REPORT["state"] = {"on": False, "pki": "", "error": str(e)[:300]}
+        log_exception("OpenVPN not applied: %s" % e)
     try:
         maybe_bench(answer.get("bench"))
     except Exception as e:
@@ -6296,6 +6563,52 @@ def wg_all_page(res):
             + WG_HELP + "<a class='btn ghost' href='/#wg'>برگشت</a>")
 
 
+OVPN_HELP = ("<h3>نصب</h3>"
+             "<p class='note'>۱. برنامهٔ <b>OpenVPN Connect</b> را از App Store یا Google Play "
+             "نصب کنید.<br>۲. فایل UDP را دانلود کنید و با OpenVPN Connect باز کنید (Import). "
+             "اگر وصل نشد، فایل TCP را امتحان کنید.<br>۳. پروفایل را روشن کنید.</p>"
+             "<p class='note'>فقط سرویس‌هایی که این سرویس باز می‌کند از OpenVPN می‌روند؛ بقیهٔ "
+             "اینترنت شما مثل همیشه مستقیم است. برای هر سرور یک پروفایل؛ اگر یکی کار نکرد، "
+             "دیگری را روشن کنید. فایل را به کسی ندهید.</p>")
+
+
+def ovpn_box(info):
+    """OpenVPN on the account page, when it is offered: how each profile is
+    doing, and one button to the page with every server's two files."""
+    ov = info.get("ovpn") or {}
+    if not ov.get("on"):
+        return ""
+    out = ["<details class='pw' id='ovpn'><summary>🔒 OpenVPN</summary>",
+           "<p class='note'>یک راه دیگر کنار DNS و وایرگارد: برنامهٔ OpenVPN Connect را "
+           "نصب می‌کنید و فایل را به آن می‌دهید؛ برای هر سرور یک فایل UDP و یک فایل TCP.</p>"]
+    for d in ov.get("devices") or []:
+        out.append("<p class='note' style='margin:2px 16px'><b>%s</b>%s: %s</p>"
+                   % (html.escape(d.get("server") or d["relay"]),
+                      " — %s" % html.escape(d["note"]) if d.get("note") else "", wg_state(d)))
+    out.append("<a class='btn' href='/ovpn'>📥 دریافت فایل‌های OpenVPN</a>")
+    out.append(OVPN_HELP + "</details>")
+    return "".join(out)
+
+
+def ovpn_all_page(res):
+    """Every server's profile on one page, each with its UDP and TCP file."""
+    configs = res.get("configs") or []
+    out = ["<div class='icon'>🔒</div><h1>OpenVPN</h1>",
+           "<p class='note' style='text-align:center'>برای هر سرور یک پروفایل. اول UDP را "
+           "امتحان کنید؛ اگر وصل نشد TCP.</p>"]
+    for c in configs:
+        out.append("<div class='dns'><h3 style='margin:0 0 4px'>🔒 %s</h3>%s"
+                   % (html.escape(c.get("server") or "OpenVPN"),
+                      "<p class='note' style='margin-top:0'>%s</p>" % html.escape(c["note"])
+                      if c.get("note") else ""))
+        for proto in ("udp", "tcp"):
+            if proto in (c.get("files") or {}):
+                out.append("<a class='btn%s' href='/ovpn/%d-%s.ovpn'>دانلود فایل %s</a>"
+                           % ("" if proto == "udp" else " ghost", c["id"], proto, proto.upper()))
+        out.append("</div>")
+    return "".join(out) + OVPN_HELP + "<a class='btn ghost' href='/#ovpn'>برگشت</a>"
+
+
 def doh_box(info, profile="/doh.mobileconfig", setup=False):
     """The encrypted-DNS section: folded away on the account page, open on
     the setup page a browser that opened the DoH address is sent to."""
@@ -6986,6 +7299,31 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
                     "Cache-Control": "no-store"})
             return self.send_html(wg_config_page(res))
 
+        if path == "/ovpn":
+            if not self.session():
+                return self.redirect("/login")
+            res = self.ask_panel("/user-ovpn-all", {})
+            if res is None:
+                return self.send_html(NOT_NOW, 502)
+            if not res.get("ok"):
+                return self.redirect("/", res.get("message", ""), bad=True)
+            return self.send_html(self.banner() + ovpn_all_page(res))
+
+        m = re.fullmatch(r"/ovpn/(\d{1,12})-(udp|tcp)\.ovpn", path)
+        if m:
+            if not self.session():
+                return self.redirect("/login")
+            res = self.ask_panel("/user-ovpn-config", {"id": int(m.group(1)),
+                                                       "proto": m.group(2)})
+            if res is None:
+                return self.send_html(NOT_NOW, 502)
+            if not res.get("ok"):
+                return self.redirect("/", res.get("message", ""), bad=True)
+            return self.send(res["config"], 200, {
+                "Content-Type": "application/x-openvpn-profile; charset=utf-8",
+                "Content-Disposition": "attachment; filename=%s" % res["file"],
+                "Cache-Control": "no-store"})
+
         if path.startswith("/doh-setup/"):
             return self.doh_setup(path)
 
@@ -7652,7 +7990,7 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
                 "سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.</p>")
         home += body + ["<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>"]
         sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"),
-                             doh_box(info), wg_box(info)]
+                             doh_box(info), wg_box(info), ovpn_box(info)]
         sections["ping"] = [ping_box(info)]
         sections["buy"] = [trial_box(info), receipt_box(info), device_box(info)]
         sections["wallet"] = [wallet_box(info),

@@ -134,6 +134,29 @@ CREATE TABLE IF NOT EXISTS wg_endpoints (
     PRIMARY KEY (device_id, day, ip)
 );
 
+-- OpenVPN profiles: like a WireGuard config, one relay each, with two fixed
+-- addresses - one for the UDP listener, one for the TCP - registered in ips
+-- (ips.wg = 2). The client key is kept sealed; the certificate is not secret.
+CREATE TABLE IF NOT EXISTS ovpn_devices (
+    id            INTEGER PRIMARY KEY,
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    relay         TEXT NOT NULL,
+    address       TEXT NOT NULL UNIQUE,
+    address_tcp   TEXT NOT NULL UNIQUE,
+    cn            TEXT NOT NULL UNIQUE,
+    cert          TEXT NOT NULL,
+    private_key   BLOB NOT NULL,
+    created_at    TEXT NOT NULL,
+    last_seen     TEXT,
+    last_endpoint TEXT
+);
+
+-- The OpenVPN CA, the relays' certificate and the tls-crypt key, sealed.
+CREATE TABLE IF NOT EXISTS ovpn_pki (
+    name  TEXT PRIMARY KEY,
+    value BLOB NOT NULL
+);
+
 -- A customer's claim that they paid, and the photograph of the slip.
 --
 -- The image is a blob rather than a file beside the database, so that one
@@ -798,6 +821,11 @@ WG_TRIGGERS = [
     " BEGIN DELETE FROM wg_devices WHERE address = OLD.ip; END",
     "CREATE TRIGGER IF NOT EXISTS wg_device_gone AFTER DELETE ON wg_devices"
     " BEGIN DELETE FROM ips WHERE ip = OLD.address AND wg = 1; END",
+    # An OpenVPN profile and its two addresses (ips.wg = 2), the same way.
+    "CREATE TRIGGER IF NOT EXISTS ovpn_ip_gone AFTER DELETE ON ips WHEN OLD.wg = 2"
+    " BEGIN DELETE FROM ovpn_devices WHERE address = OLD.ip OR address_tcp = OLD.ip; END",
+    "CREATE TRIGGER IF NOT EXISTS ovpn_device_gone AFTER DELETE ON ovpn_devices"
+    " BEGIN DELETE FROM ips WHERE wg = 2 AND ip IN (OLD.address, OLD.address_tcp); END",
 ]
 
 # Indexes that have to exist whether the table was created by SCHEMA or grown
@@ -3299,6 +3327,342 @@ def record_wg_state(store, relay, state):
                           " over %d - off until tomorrow" % (dev["id"], dev["user_id"], n, limit))
     store.run("DELETE FROM wg_endpoints WHERE day < ?",
               (wg_day(datetime.now(timezone.utc) - timedelta(days=7)),))
+
+
+# ---------------------------------------------------------------- OpenVPN
+# OpenVPN beside WireGuard, split the same way: a profile reaches one relay,
+# over UDP or TCP, and through it only that relay - its DNS and the services
+# it routes, which go on through the relay's tunnel to the exit as ever.
+# Nothing is forwarded, so a profile is never a VPN. Each profile has two
+# fixed addresses, one for each listener, registered in ips (ips.wg = 2) so
+# the allowed list, counters, quota and gate treat them like any other.
+# One CA for the service, kept sealed in the database; each profile its own
+# client certificate, and a relay lets in only the profiles it is told of.
+# The same block is in the admin panel and in the panel.
+OVPN_UDP_PORT = 1194
+OVPN_TCP_PORT = 1194
+OVPN_PREFIX = "10.67."
+OVPN_SERVER_CN = "doctor-dns-server"
+# Ports a listener may not take: the relay's own, and the WireGuard default.
+OVPN_RESERVED = {22, 53, 80, 443, 853, 8443, 4070, 1119, 51820}
+
+
+def ovpn_port_ok(port):
+    return (1 <= port <= 65535 and port not in OVPN_RESERVED
+            and not 5299 <= port <= 5999 and not 20000 <= port <= 20999
+            and not 18000 <= port <= 18999 and not 14000 <= port <= 14999)
+
+
+def ovpn_setting(store, key):
+    row = store.one("SELECT value FROM settings WHERE key = ?", (key,))
+    return row["value"] if row else ""
+
+
+def ovpn_on(store):
+    return ovpn_setting(store, "ovpn_on") == "1"
+
+
+def ovpn_port(store, proto):
+    """The listener's port, or 0 when the admin left that one off."""
+    raw = ovpn_setting(store, "ovpn_" + proto).strip()
+    if raw == "0":
+        return 0
+    default = OVPN_UDP_PORT if proto == "udp" else OVPN_TCP_PORT
+    return int(raw) if raw.isdigit() and ovpn_port_ok(int(raw)) else default
+
+
+def ovpn_relay_enabled(store, relay):
+    try:
+        only = json.loads(ovpn_setting(store, "ovpn_relays") or "null")
+    except ValueError:
+        only = None
+    return not isinstance(only, list) or relay in [str(x) for x in only]
+
+
+def ovpn_endpoint_host(store, relay):
+    """The relay's name in a profile when the admin chose names and it has
+    one, else its address - as WireGuard's endpoint."""
+    if ovpn_setting(store, "ovpn_endpoint") == "domain":
+        host = urllib.parse.urlparse(ovpn_setting(store, "panel_url:" + relay) or "").hostname
+        if host:
+            return host
+    return relay
+
+
+def ovpn_addresses(n):
+    """Profile n's two addresses: UDP's in 10.67.0.0/17, TCP's in the upper half."""
+    return ("%s%d.%d" % (OVPN_PREFIX, n // 256, n % 256),
+            "%s%d.%d" % (OVPN_PREFIX, 128 + n // 256, n % 256))
+
+
+def ovpn_openssl():
+    return shutil.which("openssl") or "/usr/bin/openssl"
+
+
+def ovpn_make_cert(cn, kind, ca=None):
+    """(certificate, key), PEM, an EC P-256 key: the CA's own, self-signed,
+    or a server's or a client's signed by ca = (certificate, key)."""
+    import tempfile
+    ext = {"ca": "basicConstraints = critical, CA:TRUE\n"
+                 "keyUsage = critical, keyCertSign, cRLSign\n"
+                 "subjectKeyIdentifier = hash\n",
+           "server": "basicConstraints = CA:FALSE\n"
+                     "keyUsage = critical, digitalSignature, keyAgreement\n"
+                     "extendedKeyUsage = serverAuth\n",
+           "client": "basicConstraints = CA:FALSE\n"
+                     "keyUsage = critical, digitalSignature, keyAgreement\n"
+                     "extendedKeyUsage = clientAuth\n"}[kind]
+    with tempfile.TemporaryDirectory() as d:
+        def run(*args):
+            r = subprocess.run([ovpn_openssl()] + list(args), cwd=d, capture_output=True,
+                               timeout=60)
+            if r.returncode:
+                raise RuntimeError("openssl %s: %s" % (args[0], r.stderr.decode(
+                    "utf-8", "replace").strip()[:200]))
+        with open(os.path.join(d, "x.cnf"), "w") as f:
+            f.write("[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = %s\n[v3]\n%s"
+                    % (cn, ext))
+        run("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "k.pem")
+        if ca is None:
+            run("req", "-new", "-x509", "-key", "k.pem", "-config", "x.cnf", "-extensions",
+                "v3", "-days", "7300", "-sha256", "-out", "c.pem")
+        else:
+            with open(os.path.join(d, "ca.pem"), "w") as f:
+                f.write(ca[0])
+            with open(os.path.join(d, "cak.pem"), "w") as f:
+                f.write(ca[1])
+            run("req", "-new", "-key", "k.pem", "-config", "x.cnf", "-out", "r.csr")
+            run("x509", "-req", "-in", "r.csr", "-CA", "ca.pem", "-CAkey", "cak.pem",
+                "-set_serial", "0x" + os.urandom(16).hex(), "-days", "7300", "-sha256",
+                "-extfile", "x.cnf", "-extensions", "v3", "-out", "c.pem")
+        with open(os.path.join(d, "c.pem")) as f:
+            cert = f.read()
+        with open(os.path.join(d, "k.pem")) as f:
+            key = f.read()
+    return cert, key
+
+
+def ovpn_tls_crypt_key():
+    """A tls-crypt key, as `openvpn --genkey` writes one: 256 random bytes."""
+    raw = os.urandom(256).hex()
+    return ("-----BEGIN OpenVPN Static key V1-----\n"
+            + "".join(raw[i:i + 32] + "\n" for i in range(0, len(raw), 32))
+            + "-----END OpenVPN Static key V1-----\n")
+
+
+def ovpn_pki(store, create=True):
+    """The service's CA, the relays' server certificate and the tls-crypt key -
+    made once, by whichever panel needs them first, and kept sealed."""
+    row = store.one("SELECT value FROM ovpn_pki WHERE name = 'set'")
+    if row is None and create:
+        ca = ovpn_make_cert("doctor-dns CA", "ca")
+        srv = ovpn_make_cert(OVPN_SERVER_CN, "server", ca)
+        pki = {"ca": ca[0], "ca_key": ca[1], "cert": srv[0], "key": srv[1],
+               "tc": ovpn_tls_crypt_key()}
+        # OR IGNORE: the other panel may have made one a moment ago; theirs stays.
+        store.run("INSERT OR IGNORE INTO ovpn_pki (name, value) VALUES ('set', ?)",
+                  (seal(json.dumps(pki).encode("utf-8")),))
+        row = store.one("SELECT value FROM ovpn_pki WHERE name = 'set'")
+    raw = unseal(row["value"]) if row else None
+    try:
+        return json.loads(raw.decode("utf-8")) if raw else None
+    except ValueError:
+        return None
+
+
+def ovpn_pki_hash(pki):
+    return hashlib.sha256("\n".join(pki[k] for k in ("ca", "cert", "key", "tc"))
+                          .encode("utf-8")).hexdigest()[:32]
+
+
+def ovpn_devices_of(store, uid):
+    return store.q("SELECT * FROM ovpn_devices WHERE user_id = ? ORDER BY id", (uid,))
+
+
+def ovpn_new_device(store, uid, relay):
+    """A profile for a customer on a relay: its addresses and its certificate.
+    {"ok", "device_id"} or {"ok": False, "error", "message"}."""
+    if store.one("SELECT id FROM ovpn_devices WHERE user_id = ? AND relay = ?", (uid, relay)):
+        return {"ok": False, "error": "ovpn_have", "message": "برای این سرور پروفایل OpenVPN دارید"}
+    try:
+        pki = ovpn_pki(store)
+        if not pki:
+            raise RuntimeError("no CA")
+        cn = "dd-%d-%s" % (uid, os.urandom(6).hex())
+        cert, key = ovpn_make_cert(cn, "client", (pki["ca"], pki["ca_key"]))
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        return {"ok": False, "error": "ovpn_pki",
+                "message": "گواهی OpenVPN ساخته نشد: %s" % str(e)[:150]}
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with store.lock:
+        taken = {r[0] for r in store.db.execute(
+            "SELECT ip FROM ips WHERE ip LIKE '10.67.%' UNION SELECT address FROM ovpn_devices"
+            " UNION SELECT address_tcp FROM ovpn_devices")}
+        pair = next((ovpn_addresses(n) for n in range(2, 128 * 256)
+                     if n % 256 not in (0, 255) and ovpn_addresses(n)[0] not in taken
+                     and ovpn_addresses(n)[1] not in taken), None)
+        if pair is None:
+            return {"ok": False, "error": "ovpn_full", "message": "جای پروفایل تازه نمانده است"}
+        cur = store.db.execute(
+            "INSERT INTO ovpn_devices (user_id, relay, address, address_tcp, cn, cert,"
+            " private_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (uid, relay, pair[0], pair[1], cn, cert, seal(key.encode("ascii")), stamp))
+        for ip in pair:
+            store.db.execute("INSERT INTO ips (user_id, ip, added_at, wg) VALUES (?, ?, ?, 2)",
+                             (uid, ip, stamp))
+        store.db.commit()
+    return {"ok": True, "device_id": cur.lastrowid}
+
+
+def ovpn_file_name(device_id, proto):
+    return "doctor-dns-%d-%s.ovpn" % (device_id, proto)
+
+
+def ovpn_config(store, dev, proto):
+    """The .ovpn a customer imports, everything inline; "" when it cannot be
+    made here - the listener off, or the key sealed on another machine."""
+    port = ovpn_port(store, proto)
+    pki = ovpn_pki(store, create=False)
+    key = unseal(dev["private_key"])
+    if not port or not pki or key is None:
+        return ""
+    return ("# doctor dns - OpenVPN %s\n"
+            "client\n"
+            "dev tun\n"
+            "proto %s\n"
+            "remote %s %d\n"
+            "nobind\n"
+            "persist-key\n"
+            "persist-tun\n"
+            "resolv-retry infinite\n"
+            "remote-cert-tls server\n"
+            "verify-x509-name %s name\n"
+            "verb 3\n"
+            "<ca>\n%s</ca>\n<cert>\n%s</cert>\n<key>\n%s</key>\n<tls-crypt>\n%s</tls-crypt>\n"
+            % (proto.upper(), "udp" if proto == "udp" else "tcp-client",
+               ovpn_endpoint_host(store, dev["relay"]), port, OVPN_SERVER_CN,
+               pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
+
+
+def ovpn_relays_for(store, user, relays):
+    """The relays this customer may have a profile on: those they are given
+    as DNS addresses, in the same order, where the admin left OpenVPN on."""
+    return [r for r in shown_relays(store, user, relays)
+            if ovpn_relay_enabled(store, r) and user["id"] not in kept_off(store, r, relays)]
+
+
+def ovpn_offered(store, user, relays):
+    return bool(ovpn_on(store) and user["status"] != "suspended"
+                and (ovpn_port(store, "udp") or ovpn_port(store, "tcp"))
+                and ovpn_relays_for(store, user, relays))
+
+
+def ovpn_view(store, user, relays):
+    """A customer's OpenVPN, for their page and the bot: whether it is
+    offered, and their profiles - without the keys."""
+    devices = ovpn_devices_of(store, user["id"])
+    recent = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
+    cal = calendar_of(store)
+    shown = shown_relays(store, user, relays)
+    devices = sorted(devices, key=lambda d: (shown.index(d["relay"]) if d["relay"] in shown
+                                             else len(shown), d["id"]))
+    return {"on": ovpn_offered(store, user, relays) or bool(devices and ovpn_on(store)),
+            "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
+            "devices": [{"id": d["id"], "relay": d["relay"],
+                         "server": wg_server_label(store, d["relay"], relays, shown),
+                         "note": server_note(store, user, d["relay"]),
+                         "last": show_date(d["last_seen"], cal, True) if d["last_seen"] else "",
+                         "online": bool(d["last_seen"] and d["last_seen"] > recent)}
+                        for d in devices]}
+
+
+def ovpn_handout_all(store, user, relays):
+    """Every profile of the customer's, made first on each server that has
+    none yet: for each server its UDP and its TCP file."""
+    if not ovpn_on(store):
+        return refused("ovpn_off", "OpenVPN روی این سرویس روشن نیست")
+    if user["status"] == "suspended":
+        return refused("suspended", "این حساب مسدود است")
+    have = {d["relay"] for d in ovpn_devices_of(store, user["id"])}
+    for r in ovpn_relays_for(store, user, relays):
+        if r not in have:
+            made = ovpn_new_device(store, user["id"], r)
+            if not made.get("ok"):
+                return made
+            log(INFO, "OpenVPN profile %d for user %d on %s" % (made["device_id"], user["id"], r))
+    view = ovpn_view(store, user, relays)
+    configs = []
+    for d in view["devices"]:
+        dev = store.one("SELECT * FROM ovpn_devices WHERE id = ?", (d["id"],))
+        files = {}
+        for proto in ("udp", "tcp"):
+            text = ovpn_config(store, dev, proto)
+            if text:
+                files[proto] = {"file": ovpn_file_name(d["id"], proto), "config": text}
+        if files:
+            configs.append(dict(d, files=files))
+    if not configs:
+        return refused("ovpn_not_ready", "OpenVPN هنوز روی هیچ سروری آماده نیست")
+    return {"ok": True, "configs": configs}
+
+
+def ovpn_handout(store, uid, device_id, proto):
+    """One profile's file, UDP or TCP."""
+    dev = store.one("SELECT * FROM ovpn_devices WHERE id = ? AND user_id = ?", (device_id, uid))
+    text = ovpn_config(store, dev, proto) if dev and proto in ("udp", "tcp") else ""
+    if not text:
+        return refused("ovpn_not_found", "این پروفایل پیدا نشد")
+    return {"ok": True, "id": dev["id"], "proto": proto, "config": text,
+            "file": ovpn_file_name(dev["id"], proto)}
+
+
+def ovpn_spec(store, relay):
+    """What a relay's sync is told: OpenVPN on or off, its two ports, the
+    profiles that are its, and - when the relay does not have them yet - the
+    CA and the server's certificate and keys. A customer whose plan has
+    ended stays connected: their addresses are off the allowed list, so the
+    gate shows them why, as with WireGuard."""
+    if not ovpn_on(store) or not ovpn_relay_enabled(store, relay):
+        return {"on": False}
+    try:
+        pki = ovpn_pki(store)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        log(WARN, "OpenVPN certificates not made: %s" % e)
+        pki = None
+    if not pki:
+        return {"on": False}
+    digest = ovpn_pki_hash(pki)
+    out = {"on": True, "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
+           "relay": relay, "pki_hash": digest,
+           "clients": [{"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"]}
+                       for r in store.q("SELECT cn, address, address_tcp FROM ovpn_devices"
+                                        " WHERE relay = ? ORDER BY id", (relay,))]}
+    if store.setting("ovpn_pki:" + relay) != digest:
+        out["pki"] = {k: pki[k] for k in ("ca", "cert", "key", "tc")}
+    return out
+
+
+def record_ovpn_state(store, relay, state):
+    """What a relay says of its OpenVPN: which certificates it has, what went
+    wrong, and the profiles connected now and from where."""
+    if not isinstance(state, dict):
+        return
+    digest = str(state.get("pki") or "")[:64]
+    if store.setting("ovpn_pki:" + relay) != digest:
+        store.set_setting("ovpn_pki:" + relay, digest)
+    error = str(state.get("error") or "")[:300]
+    if store.setting("ovpn_error:" + relay) != error:
+        store.set_setting("ovpn_error:" + relay, error)
+    clients = state.get("clients")
+    if not isinstance(clients, dict):
+        return
+    stamp = now()
+    for cn, seen in list(clients.items())[:5000]:
+        if not isinstance(seen, dict) or not re.fullmatch(r"dd-\d{1,12}-[0-9a-f]{12}", str(cn)):
+            continue
+        ep = str(seen.get("ep") or "")
+        store.run("UPDATE ovpn_devices SET last_seen = ?, last_endpoint = ? WHERE cn = ?"
+                  " AND relay = ?", (stamp, ep if valid_ip(ep) else None, str(cn), relay))
 
 
 # ---------------------------------------------------------------- at rest
@@ -6146,6 +6510,10 @@ class API(http.server.BaseHTTPRequestHandler):
                 wg_prune_unused(self.store)
             except Exception as e:
                 log_exception("WireGuard state not recorded: %r" % e)
+            try:
+                record_ovpn_state(self.store, who, body.get("ovpn_state"))
+            except Exception as e:
+                log_exception("OpenVPN state not recorded: %r" % e)
             report = body.get("upstream")
             if isinstance(report, dict):
                 text = json.dumps(report, ensure_ascii=False, sort_keys=True)[:2000]
@@ -6267,6 +6635,9 @@ class API(http.server.BaseHTTPRequestHandler):
                                     # relay's - none on a single machine.
                                     "wg": wg_spec(self.store, who)
                                     if who in self.relays else {"on": False},
+                                    # OpenVPN, the same way.
+                                    "ovpn": ovpn_spec(self.store, who)
+                                    if who in self.relays else {"on": False},
                                     })
 
         # ---- user panel, served by the relay on the customer's behalf ----
@@ -6327,6 +6698,19 @@ class API(http.server.BaseHTTPRequestHandler):
                 res = wg_handout_all(self.store, user, self.relays)
             else:
                 res = wg_handout(self.store, user["id"], dev)
+            res.pop("error", None)
+            return self.reply(200, res)
+        if self.path in ("/user-ovpn-all", "/user-ovpn-config"):
+            user = self._session_user(body.get("session"))
+            if not user:
+                return self.reply(200, {"ok": False, "message": "نشست معتبر نیست"})
+            try:
+                dev = int(body.get("id") or 0)
+            except (TypeError, ValueError):
+                dev = 0
+            res = (ovpn_handout_all(self.store, user, self.relays)
+                   if self.path == "/user-ovpn-all"
+                   else ovpn_handout(self.store, user["id"], dev, str(body.get("proto") or "")))
             res.pop("error", None)
             return self.reply(200, res)
         if self.path == "/user-doh-reset":
@@ -6693,6 +7077,7 @@ class API(http.server.BaseHTTPRequestHandler):
             "ip": ips[0]["ip"] if ips else None,
             # WireGuard: offered or not, and the customer's configs.
             "wg": wg_view(self.store, user, self.relays),
+            "ovpn": ovpn_view(self.store, user, self.relays),
             "used": user["used_bytes"],
             "quota": user["quota_bytes"],
             "status": user["status"],
@@ -6974,6 +7359,8 @@ def user_view(store, user, relays):
         # already theirs to fetch.
         "wg_on": bool(wg_on(store) and (wg_offered(store, user, relays)
                                         or wg_devices_of(store, user["id"]))),
+        "ovpn_on": bool(ovpn_on(store) and (ovpn_offered(store, user, relays)
+                                            or ovpn_devices_of(store, user["id"]))),
         "max_ips": user["max_ips"],
         "extra_devices": user["extra_devices"] or 0,
         "device_offer": device_offer(store, user),
@@ -7290,6 +7677,7 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         ("GET", re.compile(r"/api/v1/users/(\d{1,20})/wg/all$"), "wg_all"),
         ("GET", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_get"),
         ("DELETE", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_delete"),
+        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/ovpn$"), "ovpn_all"),
         ("POST", re.compile(r"/api/v1/users/(\d{1,20})/credentials$"), "credentials"),
         ("POST", re.compile(r"/api/v1/users/(\d{1,20})/password$"), "password"),
         ("POST", re.compile(r"/api/v1/users/(\d{1,20})/login-link$"), "login_link"),
@@ -7681,6 +8069,15 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
             return err
         res = wg_customer_delete(self.store, user, int(dev))
         return (200 if res.get("ok") else {"wg_admin_only": 403}.get(res["error"], 404)), res
+
+    def api_ovpn_all(self, body, tg):
+        """Every OpenVPN profile of the customer's - made on each server that
+        has none yet - each with its UDP and TCP file."""
+        user, err = self.customer(tg)
+        if err:
+            return err
+        res = ovpn_handout_all(self.store, user, self.relays)
+        return (200 if res.get("ok") else 409), res
 
     def api_doh_reset(self, body, tg):
         user, err = self.customer(tg)

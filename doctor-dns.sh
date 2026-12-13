@@ -1106,7 +1106,7 @@ uninstall() {
     # machine's own python3, curl, openssl or nftables.
     local purge="" purge_list="" pkg
     for pkg in nginx nginx-common nginx-core libnginx-mod-stream dnsmasq coturn certbot \
-               python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
+               openvpn python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
         case " python3 curl openssl nftables $purge_list " in *" $pkg "*) continue ;; esac
         dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
             && purge_list="$purge_list $pkg"
@@ -1196,6 +1196,17 @@ uninstall() {
     fi
     nft delete table inet smartdns_wg >/dev/null 2>&1 || true
     rm -f /etc/nftables.d/42-smartdns-wg.conf
+    # OpenVPN's two listeners, their certificates and their lock.
+    for side in udp tcp; do
+        if [ -f "/etc/openvpn/server/smartdns-$side.conf" ]; then
+            systemctl disable --now "openvpn-server@smartdns-$side" >/dev/null 2>&1 || true
+            info "removed OpenVPN ($side)"
+        fi
+        rm -rf "/etc/openvpn/server/smartdns-$side.conf" "/etc/openvpn/server/smartdns-ccd-$side"
+    done
+    rm -rf /etc/openvpn/server/smartdns
+    nft delete table inet smartdns_ovpn >/dev/null 2>&1 || true
+    rm -f /etc/nftables.d/43-smartdns-ovpn.conf
     rm -rf /etc/smart-dns/wg
     # The tunnels the admin panel set: one per relay on an exit, or a relay's
     # own when this installer did not make it. Not on the list of services.
@@ -1857,6 +1868,8 @@ elif [ "$ROLE" = relay ]; then
     # wireguard-tools for WireGuard beside the DNS, when the admin panel turns
     # it on: the kernel has WireGuard, this is the wg command that drives it.
     WANT="nginx libnginx-mod-stream dnsmasq coturn nftables dnsutils python3 curl wireguard-tools"
+    # openvpn for OpenVPN beside it, the same way; smartdns-sync starts it.
+    WANT="$WANT openvpn"
 else
     # nftables for the rule that keeps strangers off the sync API.
     # qrencode for the WireGuard config's QR code the panel hands customers.
@@ -4960,6 +4973,29 @@ exit 0
 #    PRIMARY KEY (device_id, day, ip)
 #);
 #
+#-- OpenVPN profiles: like a WireGuard config, one relay each, with two fixed
+#-- addresses - one for the UDP listener, one for the TCP - registered in ips
+#-- (ips.wg = 2). The client key is kept sealed; the certificate is not secret.
+#CREATE TABLE IF NOT EXISTS ovpn_devices (
+#    id            INTEGER PRIMARY KEY,
+#    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+#    relay         TEXT NOT NULL,
+#    address       TEXT NOT NULL UNIQUE,
+#    address_tcp   TEXT NOT NULL UNIQUE,
+#    cn            TEXT NOT NULL UNIQUE,
+#    cert          TEXT NOT NULL,
+#    private_key   BLOB NOT NULL,
+#    created_at    TEXT NOT NULL,
+#    last_seen     TEXT,
+#    last_endpoint TEXT
+#);
+#
+#-- The OpenVPN CA, the relays' certificate and the tls-crypt key, sealed.
+#CREATE TABLE IF NOT EXISTS ovpn_pki (
+#    name  TEXT PRIMARY KEY,
+#    value BLOB NOT NULL
+#);
+#
 #-- A customer's claim that they paid, and the photograph of the slip.
 #--
 #-- The image is a blob rather than a file beside the database, so that one
@@ -5624,6 +5660,11 @@ exit 0
 #    " BEGIN DELETE FROM wg_devices WHERE address = OLD.ip; END",
 #    "CREATE TRIGGER IF NOT EXISTS wg_device_gone AFTER DELETE ON wg_devices"
 #    " BEGIN DELETE FROM ips WHERE ip = OLD.address AND wg = 1; END",
+#    # An OpenVPN profile and its two addresses (ips.wg = 2), the same way.
+#    "CREATE TRIGGER IF NOT EXISTS ovpn_ip_gone AFTER DELETE ON ips WHEN OLD.wg = 2"
+#    " BEGIN DELETE FROM ovpn_devices WHERE address = OLD.ip OR address_tcp = OLD.ip; END",
+#    "CREATE TRIGGER IF NOT EXISTS ovpn_device_gone AFTER DELETE ON ovpn_devices"
+#    " BEGIN DELETE FROM ips WHERE wg = 2 AND ip IN (OLD.address, OLD.address_tcp); END",
 #]
 #
 ## Indexes that have to exist whether the table was created by SCHEMA or grown
@@ -8125,6 +8166,342 @@ exit 0
 #                          " over %d - off until tomorrow" % (dev["id"], dev["user_id"], n, limit))
 #    store.run("DELETE FROM wg_endpoints WHERE day < ?",
 #              (wg_day(datetime.now(timezone.utc) - timedelta(days=7)),))
+#
+#
+## ---------------------------------------------------------------- OpenVPN
+## OpenVPN beside WireGuard, split the same way: a profile reaches one relay,
+## over UDP or TCP, and through it only that relay - its DNS and the services
+## it routes, which go on through the relay's tunnel to the exit as ever.
+## Nothing is forwarded, so a profile is never a VPN. Each profile has two
+## fixed addresses, one for each listener, registered in ips (ips.wg = 2) so
+## the allowed list, counters, quota and gate treat them like any other.
+## One CA for the service, kept sealed in the database; each profile its own
+## client certificate, and a relay lets in only the profiles it is told of.
+## The same block is in the admin panel and in the panel.
+#OVPN_UDP_PORT = 1194
+#OVPN_TCP_PORT = 1194
+#OVPN_PREFIX = "10.67."
+#OVPN_SERVER_CN = "doctor-dns-server"
+## Ports a listener may not take: the relay's own, and the WireGuard default.
+#OVPN_RESERVED = {22, 53, 80, 443, 853, 8443, 4070, 1119, 51820}
+#
+#
+#def ovpn_port_ok(port):
+#    return (1 <= port <= 65535 and port not in OVPN_RESERVED
+#            and not 5299 <= port <= 5999 and not 20000 <= port <= 20999
+#            and not 18000 <= port <= 18999 and not 14000 <= port <= 14999)
+#
+#
+#def ovpn_setting(store, key):
+#    row = store.one("SELECT value FROM settings WHERE key = ?", (key,))
+#    return row["value"] if row else ""
+#
+#
+#def ovpn_on(store):
+#    return ovpn_setting(store, "ovpn_on") == "1"
+#
+#
+#def ovpn_port(store, proto):
+#    """The listener's port, or 0 when the admin left that one off."""
+#    raw = ovpn_setting(store, "ovpn_" + proto).strip()
+#    if raw == "0":
+#        return 0
+#    default = OVPN_UDP_PORT if proto == "udp" else OVPN_TCP_PORT
+#    return int(raw) if raw.isdigit() and ovpn_port_ok(int(raw)) else default
+#
+#
+#def ovpn_relay_enabled(store, relay):
+#    try:
+#        only = json.loads(ovpn_setting(store, "ovpn_relays") or "null")
+#    except ValueError:
+#        only = None
+#    return not isinstance(only, list) or relay in [str(x) for x in only]
+#
+#
+#def ovpn_endpoint_host(store, relay):
+#    """The relay's name in a profile when the admin chose names and it has
+#    one, else its address - as WireGuard's endpoint."""
+#    if ovpn_setting(store, "ovpn_endpoint") == "domain":
+#        host = urllib.parse.urlparse(ovpn_setting(store, "panel_url:" + relay) or "").hostname
+#        if host:
+#            return host
+#    return relay
+#
+#
+#def ovpn_addresses(n):
+#    """Profile n's two addresses: UDP's in 10.67.0.0/17, TCP's in the upper half."""
+#    return ("%s%d.%d" % (OVPN_PREFIX, n // 256, n % 256),
+#            "%s%d.%d" % (OVPN_PREFIX, 128 + n // 256, n % 256))
+#
+#
+#def ovpn_openssl():
+#    return shutil.which("openssl") or "/usr/bin/openssl"
+#
+#
+#def ovpn_make_cert(cn, kind, ca=None):
+#    """(certificate, key), PEM, an EC P-256 key: the CA's own, self-signed,
+#    or a server's or a client's signed by ca = (certificate, key)."""
+#    import tempfile
+#    ext = {"ca": "basicConstraints = critical, CA:TRUE\n"
+#                 "keyUsage = critical, keyCertSign, cRLSign\n"
+#                 "subjectKeyIdentifier = hash\n",
+#           "server": "basicConstraints = CA:FALSE\n"
+#                     "keyUsage = critical, digitalSignature, keyAgreement\n"
+#                     "extendedKeyUsage = serverAuth\n",
+#           "client": "basicConstraints = CA:FALSE\n"
+#                     "keyUsage = critical, digitalSignature, keyAgreement\n"
+#                     "extendedKeyUsage = clientAuth\n"}[kind]
+#    with tempfile.TemporaryDirectory() as d:
+#        def run(*args):
+#            r = subprocess.run([ovpn_openssl()] + list(args), cwd=d, capture_output=True,
+#                               timeout=60)
+#            if r.returncode:
+#                raise RuntimeError("openssl %s: %s" % (args[0], r.stderr.decode(
+#                    "utf-8", "replace").strip()[:200]))
+#        with open(os.path.join(d, "x.cnf"), "w") as f:
+#            f.write("[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = %s\n[v3]\n%s"
+#                    % (cn, ext))
+#        run("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "k.pem")
+#        if ca is None:
+#            run("req", "-new", "-x509", "-key", "k.pem", "-config", "x.cnf", "-extensions",
+#                "v3", "-days", "7300", "-sha256", "-out", "c.pem")
+#        else:
+#            with open(os.path.join(d, "ca.pem"), "w") as f:
+#                f.write(ca[0])
+#            with open(os.path.join(d, "cak.pem"), "w") as f:
+#                f.write(ca[1])
+#            run("req", "-new", "-key", "k.pem", "-config", "x.cnf", "-out", "r.csr")
+#            run("x509", "-req", "-in", "r.csr", "-CA", "ca.pem", "-CAkey", "cak.pem",
+#                "-set_serial", "0x" + os.urandom(16).hex(), "-days", "7300", "-sha256",
+#                "-extfile", "x.cnf", "-extensions", "v3", "-out", "c.pem")
+#        with open(os.path.join(d, "c.pem")) as f:
+#            cert = f.read()
+#        with open(os.path.join(d, "k.pem")) as f:
+#            key = f.read()
+#    return cert, key
+#
+#
+#def ovpn_tls_crypt_key():
+#    """A tls-crypt key, as `openvpn --genkey` writes one: 256 random bytes."""
+#    raw = os.urandom(256).hex()
+#    return ("-----BEGIN OpenVPN Static key V1-----\n"
+#            + "".join(raw[i:i + 32] + "\n" for i in range(0, len(raw), 32))
+#            + "-----END OpenVPN Static key V1-----\n")
+#
+#
+#def ovpn_pki(store, create=True):
+#    """The service's CA, the relays' server certificate and the tls-crypt key -
+#    made once, by whichever panel needs them first, and kept sealed."""
+#    row = store.one("SELECT value FROM ovpn_pki WHERE name = 'set'")
+#    if row is None and create:
+#        ca = ovpn_make_cert("doctor-dns CA", "ca")
+#        srv = ovpn_make_cert(OVPN_SERVER_CN, "server", ca)
+#        pki = {"ca": ca[0], "ca_key": ca[1], "cert": srv[0], "key": srv[1],
+#               "tc": ovpn_tls_crypt_key()}
+#        # OR IGNORE: the other panel may have made one a moment ago; theirs stays.
+#        store.run("INSERT OR IGNORE INTO ovpn_pki (name, value) VALUES ('set', ?)",
+#                  (seal(json.dumps(pki).encode("utf-8")),))
+#        row = store.one("SELECT value FROM ovpn_pki WHERE name = 'set'")
+#    raw = unseal(row["value"]) if row else None
+#    try:
+#        return json.loads(raw.decode("utf-8")) if raw else None
+#    except ValueError:
+#        return None
+#
+#
+#def ovpn_pki_hash(pki):
+#    return hashlib.sha256("\n".join(pki[k] for k in ("ca", "cert", "key", "tc"))
+#                          .encode("utf-8")).hexdigest()[:32]
+#
+#
+#def ovpn_devices_of(store, uid):
+#    return store.q("SELECT * FROM ovpn_devices WHERE user_id = ? ORDER BY id", (uid,))
+#
+#
+#def ovpn_new_device(store, uid, relay):
+#    """A profile for a customer on a relay: its addresses and its certificate.
+#    {"ok", "device_id"} or {"ok": False, "error", "message"}."""
+#    if store.one("SELECT id FROM ovpn_devices WHERE user_id = ? AND relay = ?", (uid, relay)):
+#        return {"ok": False, "error": "ovpn_have", "message": "برای این سرور پروفایل OpenVPN دارید"}
+#    try:
+#        pki = ovpn_pki(store)
+#        if not pki:
+#            raise RuntimeError("no CA")
+#        cn = "dd-%d-%s" % (uid, os.urandom(6).hex())
+#        cert, key = ovpn_make_cert(cn, "client", (pki["ca"], pki["ca_key"]))
+#    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+#        return {"ok": False, "error": "ovpn_pki",
+#                "message": "گواهی OpenVPN ساخته نشد: %s" % str(e)[:150]}
+#    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+#    with store.lock:
+#        taken = {r[0] for r in store.db.execute(
+#            "SELECT ip FROM ips WHERE ip LIKE '10.67.%' UNION SELECT address FROM ovpn_devices"
+#            " UNION SELECT address_tcp FROM ovpn_devices")}
+#        pair = next((ovpn_addresses(n) for n in range(2, 128 * 256)
+#                     if n % 256 not in (0, 255) and ovpn_addresses(n)[0] not in taken
+#                     and ovpn_addresses(n)[1] not in taken), None)
+#        if pair is None:
+#            return {"ok": False, "error": "ovpn_full", "message": "جای پروفایل تازه نمانده است"}
+#        cur = store.db.execute(
+#            "INSERT INTO ovpn_devices (user_id, relay, address, address_tcp, cn, cert,"
+#            " private_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+#            (uid, relay, pair[0], pair[1], cn, cert, seal(key.encode("ascii")), stamp))
+#        for ip in pair:
+#            store.db.execute("INSERT INTO ips (user_id, ip, added_at, wg) VALUES (?, ?, ?, 2)",
+#                             (uid, ip, stamp))
+#        store.db.commit()
+#    return {"ok": True, "device_id": cur.lastrowid}
+#
+#
+#def ovpn_file_name(device_id, proto):
+#    return "doctor-dns-%d-%s.ovpn" % (device_id, proto)
+#
+#
+#def ovpn_config(store, dev, proto):
+#    """The .ovpn a customer imports, everything inline; "" when it cannot be
+#    made here - the listener off, or the key sealed on another machine."""
+#    port = ovpn_port(store, proto)
+#    pki = ovpn_pki(store, create=False)
+#    key = unseal(dev["private_key"])
+#    if not port or not pki or key is None:
+#        return ""
+#    return ("# doctor dns - OpenVPN %s\n"
+#            "client\n"
+#            "dev tun\n"
+#            "proto %s\n"
+#            "remote %s %d\n"
+#            "nobind\n"
+#            "persist-key\n"
+#            "persist-tun\n"
+#            "resolv-retry infinite\n"
+#            "remote-cert-tls server\n"
+#            "verify-x509-name %s name\n"
+#            "verb 3\n"
+#            "<ca>\n%s</ca>\n<cert>\n%s</cert>\n<key>\n%s</key>\n<tls-crypt>\n%s</tls-crypt>\n"
+#            % (proto.upper(), "udp" if proto == "udp" else "tcp-client",
+#               ovpn_endpoint_host(store, dev["relay"]), port, OVPN_SERVER_CN,
+#               pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
+#
+#
+#def ovpn_relays_for(store, user, relays):
+#    """The relays this customer may have a profile on: those they are given
+#    as DNS addresses, in the same order, where the admin left OpenVPN on."""
+#    return [r for r in shown_relays(store, user, relays)
+#            if ovpn_relay_enabled(store, r) and user["id"] not in kept_off(store, r, relays)]
+#
+#
+#def ovpn_offered(store, user, relays):
+#    return bool(ovpn_on(store) and user["status"] != "suspended"
+#                and (ovpn_port(store, "udp") or ovpn_port(store, "tcp"))
+#                and ovpn_relays_for(store, user, relays))
+#
+#
+#def ovpn_view(store, user, relays):
+#    """A customer's OpenVPN, for their page and the bot: whether it is
+#    offered, and their profiles - without the keys."""
+#    devices = ovpn_devices_of(store, user["id"])
+#    recent = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
+#    cal = calendar_of(store)
+#    shown = shown_relays(store, user, relays)
+#    devices = sorted(devices, key=lambda d: (shown.index(d["relay"]) if d["relay"] in shown
+#                                             else len(shown), d["id"]))
+#    return {"on": ovpn_offered(store, user, relays) or bool(devices and ovpn_on(store)),
+#            "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
+#            "devices": [{"id": d["id"], "relay": d["relay"],
+#                         "server": wg_server_label(store, d["relay"], relays, shown),
+#                         "note": server_note(store, user, d["relay"]),
+#                         "last": show_date(d["last_seen"], cal, True) if d["last_seen"] else "",
+#                         "online": bool(d["last_seen"] and d["last_seen"] > recent)}
+#                        for d in devices]}
+#
+#
+#def ovpn_handout_all(store, user, relays):
+#    """Every profile of the customer's, made first on each server that has
+#    none yet: for each server its UDP and its TCP file."""
+#    if not ovpn_on(store):
+#        return refused("ovpn_off", "OpenVPN روی این سرویس روشن نیست")
+#    if user["status"] == "suspended":
+#        return refused("suspended", "این حساب مسدود است")
+#    have = {d["relay"] for d in ovpn_devices_of(store, user["id"])}
+#    for r in ovpn_relays_for(store, user, relays):
+#        if r not in have:
+#            made = ovpn_new_device(store, user["id"], r)
+#            if not made.get("ok"):
+#                return made
+#            log(INFO, "OpenVPN profile %d for user %d on %s" % (made["device_id"], user["id"], r))
+#    view = ovpn_view(store, user, relays)
+#    configs = []
+#    for d in view["devices"]:
+#        dev = store.one("SELECT * FROM ovpn_devices WHERE id = ?", (d["id"],))
+#        files = {}
+#        for proto in ("udp", "tcp"):
+#            text = ovpn_config(store, dev, proto)
+#            if text:
+#                files[proto] = {"file": ovpn_file_name(d["id"], proto), "config": text}
+#        if files:
+#            configs.append(dict(d, files=files))
+#    if not configs:
+#        return refused("ovpn_not_ready", "OpenVPN هنوز روی هیچ سروری آماده نیست")
+#    return {"ok": True, "configs": configs}
+#
+#
+#def ovpn_handout(store, uid, device_id, proto):
+#    """One profile's file, UDP or TCP."""
+#    dev = store.one("SELECT * FROM ovpn_devices WHERE id = ? AND user_id = ?", (device_id, uid))
+#    text = ovpn_config(store, dev, proto) if dev and proto in ("udp", "tcp") else ""
+#    if not text:
+#        return refused("ovpn_not_found", "این پروفایل پیدا نشد")
+#    return {"ok": True, "id": dev["id"], "proto": proto, "config": text,
+#            "file": ovpn_file_name(dev["id"], proto)}
+#
+#
+#def ovpn_spec(store, relay):
+#    """What a relay's sync is told: OpenVPN on or off, its two ports, the
+#    profiles that are its, and - when the relay does not have them yet - the
+#    CA and the server's certificate and keys. A customer whose plan has
+#    ended stays connected: their addresses are off the allowed list, so the
+#    gate shows them why, as with WireGuard."""
+#    if not ovpn_on(store) or not ovpn_relay_enabled(store, relay):
+#        return {"on": False}
+#    try:
+#        pki = ovpn_pki(store)
+#    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+#        log(WARN, "OpenVPN certificates not made: %s" % e)
+#        pki = None
+#    if not pki:
+#        return {"on": False}
+#    digest = ovpn_pki_hash(pki)
+#    out = {"on": True, "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
+#           "relay": relay, "pki_hash": digest,
+#           "clients": [{"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"]}
+#                       for r in store.q("SELECT cn, address, address_tcp FROM ovpn_devices"
+#                                        " WHERE relay = ? ORDER BY id", (relay,))]}
+#    if store.setting("ovpn_pki:" + relay) != digest:
+#        out["pki"] = {k: pki[k] for k in ("ca", "cert", "key", "tc")}
+#    return out
+#
+#
+#def record_ovpn_state(store, relay, state):
+#    """What a relay says of its OpenVPN: which certificates it has, what went
+#    wrong, and the profiles connected now and from where."""
+#    if not isinstance(state, dict):
+#        return
+#    digest = str(state.get("pki") or "")[:64]
+#    if store.setting("ovpn_pki:" + relay) != digest:
+#        store.set_setting("ovpn_pki:" + relay, digest)
+#    error = str(state.get("error") or "")[:300]
+#    if store.setting("ovpn_error:" + relay) != error:
+#        store.set_setting("ovpn_error:" + relay, error)
+#    clients = state.get("clients")
+#    if not isinstance(clients, dict):
+#        return
+#    stamp = now()
+#    for cn, seen in list(clients.items())[:5000]:
+#        if not isinstance(seen, dict) or not re.fullmatch(r"dd-\d{1,12}-[0-9a-f]{12}", str(cn)):
+#            continue
+#        ep = str(seen.get("ep") or "")
+#        store.run("UPDATE ovpn_devices SET last_seen = ?, last_endpoint = ? WHERE cn = ?"
+#                  " AND relay = ?", (stamp, ep if valid_ip(ep) else None, str(cn), relay))
 #
 #
 ## ---------------------------------------------------------------- at rest
@@ -10972,6 +11349,10 @@ exit 0
 #                wg_prune_unused(self.store)
 #            except Exception as e:
 #                log_exception("WireGuard state not recorded: %r" % e)
+#            try:
+#                record_ovpn_state(self.store, who, body.get("ovpn_state"))
+#            except Exception as e:
+#                log_exception("OpenVPN state not recorded: %r" % e)
 #            report = body.get("upstream")
 #            if isinstance(report, dict):
 #                text = json.dumps(report, ensure_ascii=False, sort_keys=True)[:2000]
@@ -11093,6 +11474,9 @@ exit 0
 #                                    # relay's - none on a single machine.
 #                                    "wg": wg_spec(self.store, who)
 #                                    if who in self.relays else {"on": False},
+#                                    # OpenVPN, the same way.
+#                                    "ovpn": ovpn_spec(self.store, who)
+#                                    if who in self.relays else {"on": False},
 #                                    })
 #
 #        # ---- user panel, served by the relay on the customer's behalf ----
@@ -11153,6 +11537,19 @@ exit 0
 #                res = wg_handout_all(self.store, user, self.relays)
 #            else:
 #                res = wg_handout(self.store, user["id"], dev)
+#            res.pop("error", None)
+#            return self.reply(200, res)
+#        if self.path in ("/user-ovpn-all", "/user-ovpn-config"):
+#            user = self._session_user(body.get("session"))
+#            if not user:
+#                return self.reply(200, {"ok": False, "message": "نشست معتبر نیست"})
+#            try:
+#                dev = int(body.get("id") or 0)
+#            except (TypeError, ValueError):
+#                dev = 0
+#            res = (ovpn_handout_all(self.store, user, self.relays)
+#                   if self.path == "/user-ovpn-all"
+#                   else ovpn_handout(self.store, user["id"], dev, str(body.get("proto") or "")))
 #            res.pop("error", None)
 #            return self.reply(200, res)
 #        if self.path == "/user-doh-reset":
@@ -11519,6 +11916,7 @@ exit 0
 #            "ip": ips[0]["ip"] if ips else None,
 #            # WireGuard: offered or not, and the customer's configs.
 #            "wg": wg_view(self.store, user, self.relays),
+#            "ovpn": ovpn_view(self.store, user, self.relays),
 #            "used": user["used_bytes"],
 #            "quota": user["quota_bytes"],
 #            "status": user["status"],
@@ -11800,6 +12198,8 @@ exit 0
 #        # already theirs to fetch.
 #        "wg_on": bool(wg_on(store) and (wg_offered(store, user, relays)
 #                                        or wg_devices_of(store, user["id"]))),
+#        "ovpn_on": bool(ovpn_on(store) and (ovpn_offered(store, user, relays)
+#                                            or ovpn_devices_of(store, user["id"]))),
 #        "max_ips": user["max_ips"],
 #        "extra_devices": user["extra_devices"] or 0,
 #        "device_offer": device_offer(store, user),
@@ -12116,6 +12516,7 @@ exit 0
 #        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/wg/all$"), "wg_all"),
 #        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_get"),
 #        ("DELETE", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_delete"),
+#        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/ovpn$"), "ovpn_all"),
 #        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/credentials$"), "credentials"),
 #        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/password$"), "password"),
 #        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/login-link$"), "login_link"),
@@ -12507,6 +12908,15 @@ exit 0
 #            return err
 #        res = wg_customer_delete(self.store, user, int(dev))
 #        return (200 if res.get("ok") else {"wg_admin_only": 403}.get(res["error"], 404)), res
+#
+#    def api_ovpn_all(self, body, tg):
+#        """Every OpenVPN profile of the customer's - made on each server that
+#        has none yet - each with its UDP and TCP file."""
+#        user, err = self.customer(tg)
+#        if err:
+#            return err
+#        res = ovpn_handout_all(self.store, user, self.relays)
+#        return (200 if res.get("ok") else 409), res
 #
 #    def api_doh_reset(self, body, tg):
 #        user, err = self.customer(tg)
@@ -16433,6 +16843,261 @@ exit 0
 #    WG_REPORT["state"] = {"on": True, "pub": pub, "port": port, "peers": seen}
 #
 #
+## ------------------------------------------------------------- OpenVPN
+## OpenVPN beside WireGuard, split the same way: a customer's phone reaches
+## this relay over UDP or TCP, and through it only this relay - its DNS and the
+## services its DNS sends here. Each profile has two addresses the panel
+## registers like any other (one per listener), so the allowed list, counters
+## and gate treat them the same. The panel holds the CA and makes every
+## certificate; a listener lets in only the profiles it is told of
+## (ccd-exclusive), and nothing arriving on its tun is forwarded anywhere.
+#OVPN_BIN = "/usr/sbin/openvpn"
+#OVPN_DIR = "/etc/openvpn/server"
+#OVPN_KEYS = os.path.join(OVPN_DIR, "smartdns")
+#OVPN_NFT = "/etc/nftables.d/43-smartdns-ovpn.conf"
+#OVPN_TABLE = "smartdns_ovpn"
+## proto: (systemd instance, tun, the server's net)
+#OVPN_SIDES = {"udp": ("smartdns-udp", "ovpn-udp", "10.67.0.0"),
+#              "tcp": ("smartdns-tcp", "ovpn-tcp", "10.67.128.0")}
+#OVPN_MASK = "255.255.128.0"
+#OVPN_CN_RE = re.compile(r"^dd-\d{1,12}-[0-9a-f]{12}$")
+#OVPN_REPORT = {"state": None}
+#
+#
+#def ovpn_nft_text():
+#    """The lock that keeps it from being a VPN, whatever ip_forward says."""
+#    return ("# written by smartdns-sync: OpenVPN reaches this relay and nothing else\n"
+#            "table inet %s\n"
+#            "delete table inet %s\n"
+#            "table inet %s {\n"
+#            "    chain forward {\n"
+#            "        type filter hook forward priority -10 ; policy accept ;\n"
+#            "        iifname \"ovpn-*\" drop\n"
+#            "        oifname \"ovpn-*\" drop\n"
+#            "    }\n"
+#            "}\n" % (OVPN_TABLE, OVPN_TABLE, OVPN_TABLE))
+#
+#
+#def ovpn_server_addr(proto):
+#    """The listener's own address on its tun: the first of its net."""
+#    return OVPN_SIDES[proto][2].rsplit(".", 1)[0] + ".1"
+#
+#
+#def ovpn_in_net(addr, proto):
+#    try:
+#        return ipaddress.IPv4Address(addr) in ipaddress.ip_network(
+#            "%s/17" % OVPN_SIDES[proto][2])
+#    except ValueError:
+#        return False
+#
+#
+#def clean_ovpn_clients(raw):
+#    """{common name: {"udp": address, "tcp": address}} - valid names, and
+#    addresses of the right half of 10.67.0.0/16."""
+#    out = {}
+#    for c in raw if isinstance(raw, list) else []:
+#        if not isinstance(c, dict) or not OVPN_CN_RE.fullmatch(str(c.get("cn") or "")):
+#            continue
+#        pair = {p: str(c.get(p) or "") for p in ("udp", "tcp")}
+#        if all(ovpn_in_net(pair[p], p) and pair[p].split(".")[3] not in ("0", "255")
+#               and pair[p] != ovpn_server_addr(p) for p in pair):
+#            out[str(c["cn"])] = pair
+#    return out
+#
+#
+#def ovpn_conf_text(proto, port, relay):
+#    unit, tun, net = OVPN_SIDES[proto]
+#    return ("# written by smartdns-sync: OpenVPN (%s) to this relay and nothing else\n"
+#            "port %d\n"
+#            "proto %s\n"
+#            "dev %s\n"
+#            "dev-type tun\n"
+#            "topology subnet\n"
+#            "server %s %s\n"
+#            "ca %s/ca.crt\n"
+#            "cert %s/server.crt\n"
+#            "key %s/server.key\n"
+#            "dh none\n"
+#            "tls-crypt %s/tc.key\n"
+#            "tls-version-min 1.2\n"
+#            "remote-cert-tls client\n"
+#            "client-config-dir %s/smartdns-ccd-%s\n"
+#            "ccd-exclusive\n"
+#            "push \"route %s 255.255.255.255\"\n"
+#            "push \"dhcp-option DNS %s\"\n"
+#            "keepalive 10 60\n"
+#            "persist-key\n"
+#            "persist-tun\n"
+#            "user nobody\n"
+#            "group nogroup\n"
+#            "management /run/openvpn-server/%s.sock unix\n"
+#            "verb 2\n"
+#            "%s"
+#            % (proto.upper(), port, "udp" if proto == "udp" else "tcp-server", tun, net,
+#               OVPN_MASK, OVPN_KEYS, OVPN_KEYS, OVPN_KEYS, OVPN_KEYS, OVPN_DIR, proto,
+#               relay, relay, unit, "explicit-exit-notify 1\n" if proto == "udp" else ""))
+#
+#
+#def ovpn_have_pki():
+#    """The hash of the certificates here, as the panel makes it, or ""."""
+#    parts = [read_text(os.path.join(OVPN_KEYS, n)) for n in
+#             ("ca.crt", "server.crt", "server.key", "tc.key")]
+#    if not all(parts):
+#        return ""
+#    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:32]
+#
+#
+#def ovpn_write_pki(pki):
+#    """The CA, the server's certificate and keys, as the panel sent them.
+#    True when anything changed."""
+#    if not isinstance(pki, dict):
+#        return False
+#    files = {"ca.crt": "ca", "server.crt": "cert", "server.key": "key", "tc.key": "tc"}
+#    texts = {n: str(pki.get(k) or "") for n, k in files.items()}
+#    if not all("-----BEGIN" in t for t in texts.values()):
+#        return False
+#    os.makedirs(OVPN_KEYS, mode=0o700, exist_ok=True)
+#    changed = False
+#    for name, text in texts.items():
+#        changed |= write_if_changed(os.path.join(OVPN_KEYS, name), text,
+#                                    0o644 if name == "ca.crt" else 0o600)
+#    return changed
+#
+#
+#def ovpn_ccd(proto, clients):
+#    """One file for each profile this listener lets in, its fixed address in
+#    it; the rest removed. Returns the common names removed."""
+#    d = os.path.join(OVPN_DIR, "smartdns-ccd-" + proto)
+#    os.makedirs(d, mode=0o755, exist_ok=True)
+#    os.chmod(d, 0o755)
+#    for cn, pair in clients.items():
+#        write_if_changed(os.path.join(d, cn), "ifconfig-push %s %s\n" % (pair[proto], OVPN_MASK),
+#                         0o644)
+#    gone = [n for n in os.listdir(d) if n not in clients]
+#    for n in gone:
+#        os.unlink(os.path.join(d, n))
+#    return gone
+#
+#
+#def ovpn_kill(proto, cns):
+#    """Profiles deleted at the panel, cut off now rather than at their next
+#    connection: through the listener's management socket."""
+#    if not cns:
+#        return
+#    path = "/run/openvpn-server/%s.sock" % OVPN_SIDES[proto][0]
+#    try:
+#        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+#        s.settimeout(5)
+#        s.connect(path)
+#        for cn in cns:
+#            s.sendall(("kill %s\n" % cn).encode("ascii"))
+#        s.sendall(b"quit\n")
+#        s.close()
+#    except OSError as e:
+#        log(WARN, "OpenVPN (%s): profiles not cut off: %s" % (proto, e))
+#
+#
+#def ovpn_status(proto):
+#    """{common name: {"ep": the address it came from}} for every profile
+#    connected to this listener now, from its status file."""
+#    out = {}
+#    text = read_text("/run/openvpn-server/status-%s.log" % OVPN_SIDES[proto][0]) or ""
+#    cols = []
+#    for line in text.splitlines():
+#        f = line.split(",")
+#        if f[0] == "HEADER" and len(f) > 1 and f[1] == "CLIENT_LIST":
+#            cols = f[2:]
+#        elif f[0] == "CLIENT_LIST" and cols:
+#            row = dict(zip(cols, f[1:]))
+#            cn, real = row.get("Common Name", ""), row.get("Real Address", "")
+#            if OVPN_CN_RE.fullmatch(cn):
+#                ep = real.rsplit(":", 1)[0] if ":" in real else real
+#                out[cn] = {"ep": ep.strip("[]")}
+#    return out
+#
+#
+#def ovpn_seen():
+#    seen = {}
+#    for proto in OVPN_SIDES:
+#        seen.update(ovpn_status(proto))
+#    return seen
+#
+#
+#def ovpn_unit(proto, action):
+#    return sh("systemctl", action, "openvpn-server@%s" % OVPN_SIDES[proto][0])
+#
+#
+#def ovpn_down(proto=None):
+#    for side in ([proto] if proto else list(OVPN_SIDES)):
+#        conf = os.path.join(OVPN_DIR, OVPN_SIDES[side][0] + ".conf")
+#        if os.path.exists(conf):
+#            sh("systemctl", "disable", "--now", "openvpn-server@%s" % OVPN_SIDES[side][0])
+#            os.unlink(conf)
+#            log(INFO, "OpenVPN (%s) off, as the admin panel says" % side)
+#    if not proto:
+#        if os.path.exists(OVPN_NFT):
+#            os.unlink(OVPN_NFT)
+#        nft("delete", "table", "inet", OVPN_TABLE)
+#
+#
+#def apply_ovpn(raw):
+#    """Bring OpenVPN here to what the panel says: on with these profiles and
+#    ports, or off. A panel too old to say leaves it as it is."""
+#    if raw is None:
+#        return
+#    if not isinstance(raw, dict) or not raw.get("on") or is_single():
+#        ovpn_down()
+#        OVPN_REPORT["state"] = {"on": False}
+#        return
+#    if not os.access(OVPN_BIN, os.X_OK):
+#        OVPN_REPORT["state"] = {"on": False, "error": "openvpn روی این رله نصب نیست؛ "
+#                                                      "نصب‌کننده را یک بار دیگر روی رله اجرا کنید"}
+#        return
+#    new_pki = ovpn_write_pki(raw.get("pki"))
+#    have = ovpn_have_pki()
+#    if not have:
+#        OVPN_REPORT["state"] = {"on": False, "pki": "", "error": "گواهی‌ها هنوز نرسیده‌اند"}
+#        return
+#    relay = CFG["SELF_IP"]
+#    clients = clean_ovpn_clients(raw.get("clients"))
+#    # The lock first: without it, better no OpenVPN than a VPN.
+#    os.makedirs(os.path.dirname(OVPN_NFT), exist_ok=True)
+#    if write_if_changed(OVPN_NFT, ovpn_nft_text()) \
+#            or nft("list", "table", "inet", OVPN_TABLE).returncode:
+#        locked = nft("-f", OVPN_NFT)
+#        if locked.returncode:
+#            ovpn_down()
+#            OVPN_REPORT["state"] = {"on": False, "pki": have,
+#                                    "error": "قفل فوروارد OpenVPN بار نشد: %s"
+#                                             % locked.stderr.strip()[:200]}
+#            return
+#    errors, ports = [], {}
+#    for proto in OVPN_SIDES:
+#        try:
+#            port = int(raw.get(proto) or 0)
+#        except (TypeError, ValueError):
+#            port = 0
+#        if not 1 <= port <= 65535:
+#            ovpn_down(proto)
+#            continue
+#        ports[proto] = port
+#        gone = ovpn_ccd(proto, clients)
+#        conf = os.path.join(OVPN_DIR, OVPN_SIDES[proto][0] + ".conf")
+#        changed = write_if_changed(conf, ovpn_conf_text(proto, port, relay), 0o644)
+#        running = ovpn_unit(proto, "is-active").returncode == 0
+#        if changed or new_pki or not running:
+#            ovpn_unit(proto, "enable")
+#            done = ovpn_unit(proto, "restart")
+#            if done.returncode:
+#                errors.append("%s: %s" % (proto.upper(), (done.stderr or done.stdout).strip()[:150]))
+#                continue
+#            log(INFO, "OpenVPN (%s) on port %d, %d profile(s)" % (proto, port, len(clients)))
+#        else:
+#            ovpn_kill(proto, gone)
+#    OVPN_REPORT["state"] = {"on": not errors, "pki": have, "ports": ports,
+#                            "error": "؛ ".join(errors), "clients": ovpn_seen()}
+#
+#
 #def sync_once():
 #    rows = current_state()
 #    counters = {r["ip"]: r["total"] for r in rows}
@@ -16507,6 +17172,13 @@ exit 0
 #            except Exception as e:
 #                log(WARN, "WireGuard not read: %s" % e)
 #        payload["wg_state"] = WG_REPORT["state"]
+#    if OVPN_REPORT["state"] is not None:
+#        if OVPN_REPORT["state"].get("on"):
+#            try:
+#                OVPN_REPORT["state"]["clients"] = ovpn_seen()
+#            except Exception as e:
+#                log(WARN, "OpenVPN not read: %s" % e)
+#        payload["ovpn_state"] = OVPN_REPORT["state"]
 #    if NODE_TUNNEL_REPORT["state"] is not None:
 #        payload["node_tunnel_state"] = NODE_TUNNEL_REPORT["state"]
 #    try:
@@ -16636,6 +17308,11 @@ exit 0
 #    except Exception as e:
 #        WG_REPORT["state"] = {"on": False, "error": str(e)[:300]}
 #        log_exception("WireGuard not applied: %s" % e)
+#    try:
+#        apply_ovpn(answer.get("ovpn"))
+#    except Exception as e:
+#        OVPN_REPORT["state"] = {"on": False, "pki": "", "error": str(e)[:300]}
+#        log_exception("OpenVPN not applied: %s" % e)
 #    try:
 #        maybe_bench(answer.get("bench"))
 #    except Exception as e:
@@ -19388,6 +20065,52 @@ exit 0
 #            + WG_HELP + "<a class='btn ghost' href='/#wg'>برگشت</a>")
 #
 #
+#OVPN_HELP = ("<h3>نصب</h3>"
+#             "<p class='note'>۱. برنامهٔ <b>OpenVPN Connect</b> را از App Store یا Google Play "
+#             "نصب کنید.<br>۲. فایل UDP را دانلود کنید و با OpenVPN Connect باز کنید (Import). "
+#             "اگر وصل نشد، فایل TCP را امتحان کنید.<br>۳. پروفایل را روشن کنید.</p>"
+#             "<p class='note'>فقط سرویس‌هایی که این سرویس باز می‌کند از OpenVPN می‌روند؛ بقیهٔ "
+#             "اینترنت شما مثل همیشه مستقیم است. برای هر سرور یک پروفایل؛ اگر یکی کار نکرد، "
+#             "دیگری را روشن کنید. فایل را به کسی ندهید.</p>")
+#
+#
+#def ovpn_box(info):
+#    """OpenVPN on the account page, when it is offered: how each profile is
+#    doing, and one button to the page with every server's two files."""
+#    ov = info.get("ovpn") or {}
+#    if not ov.get("on"):
+#        return ""
+#    out = ["<details class='pw' id='ovpn'><summary>🔒 OpenVPN</summary>",
+#           "<p class='note'>یک راه دیگر کنار DNS و وایرگارد: برنامهٔ OpenVPN Connect را "
+#           "نصب می‌کنید و فایل را به آن می‌دهید؛ برای هر سرور یک فایل UDP و یک فایل TCP.</p>"]
+#    for d in ov.get("devices") or []:
+#        out.append("<p class='note' style='margin:2px 16px'><b>%s</b>%s: %s</p>"
+#                   % (html.escape(d.get("server") or d["relay"]),
+#                      " — %s" % html.escape(d["note"]) if d.get("note") else "", wg_state(d)))
+#    out.append("<a class='btn' href='/ovpn'>📥 دریافت فایل‌های OpenVPN</a>")
+#    out.append(OVPN_HELP + "</details>")
+#    return "".join(out)
+#
+#
+#def ovpn_all_page(res):
+#    """Every server's profile on one page, each with its UDP and TCP file."""
+#    configs = res.get("configs") or []
+#    out = ["<div class='icon'>🔒</div><h1>OpenVPN</h1>",
+#           "<p class='note' style='text-align:center'>برای هر سرور یک پروفایل. اول UDP را "
+#           "امتحان کنید؛ اگر وصل نشد TCP.</p>"]
+#    for c in configs:
+#        out.append("<div class='dns'><h3 style='margin:0 0 4px'>🔒 %s</h3>%s"
+#                   % (html.escape(c.get("server") or "OpenVPN"),
+#                      "<p class='note' style='margin-top:0'>%s</p>" % html.escape(c["note"])
+#                      if c.get("note") else ""))
+#        for proto in ("udp", "tcp"):
+#            if proto in (c.get("files") or {}):
+#                out.append("<a class='btn%s' href='/ovpn/%d-%s.ovpn'>دانلود فایل %s</a>"
+#                           % ("" if proto == "udp" else " ghost", c["id"], proto, proto.upper()))
+#        out.append("</div>")
+#    return "".join(out) + OVPN_HELP + "<a class='btn ghost' href='/#ovpn'>برگشت</a>"
+#
+#
 #def doh_box(info, profile="/doh.mobileconfig", setup=False):
 #    """The encrypted-DNS section: folded away on the account page, open on
 #    the setup page a browser that opened the DoH address is sent to."""
@@ -20078,6 +20801,31 @@ exit 0
 #                    "Cache-Control": "no-store"})
 #            return self.send_html(wg_config_page(res))
 #
+#        if path == "/ovpn":
+#            if not self.session():
+#                return self.redirect("/login")
+#            res = self.ask_panel("/user-ovpn-all", {})
+#            if res is None:
+#                return self.send_html(NOT_NOW, 502)
+#            if not res.get("ok"):
+#                return self.redirect("/", res.get("message", ""), bad=True)
+#            return self.send_html(self.banner() + ovpn_all_page(res))
+#
+#        m = re.fullmatch(r"/ovpn/(\d{1,12})-(udp|tcp)\.ovpn", path)
+#        if m:
+#            if not self.session():
+#                return self.redirect("/login")
+#            res = self.ask_panel("/user-ovpn-config", {"id": int(m.group(1)),
+#                                                       "proto": m.group(2)})
+#            if res is None:
+#                return self.send_html(NOT_NOW, 502)
+#            if not res.get("ok"):
+#                return self.redirect("/", res.get("message", ""), bad=True)
+#            return self.send(res["config"], 200, {
+#                "Content-Type": "application/x-openvpn-profile; charset=utf-8",
+#                "Content-Disposition": "attachment; filename=%s" % res["file"],
+#                "Cache-Control": "no-store"})
+#
 #        if path.startswith("/doh-setup/"):
 #            return self.doh_setup(path)
 #
@@ -20744,7 +21492,7 @@ exit 0
 #                "سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.</p>")
 #        home += body + ["<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>"]
 #        sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"),
-#                             doh_box(info), wg_box(info)]
+#                             doh_box(info), wg_box(info), ovpn_box(info)]
 #        sections["ping"] = [ping_box(info)]
 #        sections["buy"] = [trial_box(info), receipt_box(info), device_box(info)]
 #        sections["wallet"] = [wallet_box(info),
@@ -22286,6 +23034,27 @@ exit 0
 #            self.db.execute(
 #                "CREATE TRIGGER IF NOT EXISTS wg_device_gone AFTER DELETE ON wg_devices"
 #                " BEGIN DELETE FROM ips WHERE ip = OLD.address AND wg = 1; END")
+#        # OpenVPN profiles, their two addresses (ips.wg = 2) and the CA - the
+#        # panel's too.
+#        self.db.execute(
+#            "CREATE TABLE IF NOT EXISTS ovpn_devices ("
+#            " id INTEGER PRIMARY KEY,"
+#            " user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+#            " relay TEXT NOT NULL, address TEXT NOT NULL UNIQUE,"
+#            " address_tcp TEXT NOT NULL UNIQUE, cn TEXT NOT NULL UNIQUE, cert TEXT NOT NULL,"
+#            " private_key BLOB NOT NULL, created_at TEXT NOT NULL, last_seen TEXT,"
+#            " last_endpoint TEXT)")
+#        self.db.execute("CREATE TABLE IF NOT EXISTS ovpn_pki ("
+#                        " name TEXT PRIMARY KEY, value BLOB NOT NULL)")
+#        if have:
+#            self.db.execute(
+#                "CREATE TRIGGER IF NOT EXISTS ovpn_ip_gone AFTER DELETE ON ips WHEN OLD.wg = 2"
+#                " BEGIN DELETE FROM ovpn_devices WHERE address = OLD.ip"
+#                " OR address_tcp = OLD.ip; END")
+#            self.db.execute(
+#                "CREATE TRIGGER IF NOT EXISTS ovpn_device_gone AFTER DELETE ON ovpn_devices"
+#                " BEGIN DELETE FROM ips WHERE wg = 2 AND ip IN (OLD.address, OLD.address_tcp);"
+#                " END")
 #        # Plans bought to start when the running one ends - the panel's too.
 #        self.db.execute(
 #            "CREATE TABLE IF NOT EXISTS reserved_plans ("
@@ -26658,6 +27427,8 @@ exit 0
 #    # each would keep a device of its customer's.
 #    STORE.run("DELETE FROM wg_devices WHERE relay = ?", (ip,))
 #    STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("wg_pub:" + ip, "wg_error:" + ip))
+#    STORE.run("DELETE FROM ovpn_devices WHERE relay = ?", (ip,))
+#    STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("ovpn_pki:" + ip, "ovpn_error:" + ip))
 #    # And the last log it sent, which the logs page kept showing for good.
 #    STORE.run("DELETE FROM relay_logs WHERE relay = ?", (ip,))
 #    # A join command that would still let it in, and the name it was given.
@@ -28260,7 +29031,7 @@ exit 0
 #             "plans": "layers", "pay": "card", "templates": "file", "domains": "globe",
 #             "bot": "bot", "api": "code", "nodes": "server", "quick": "sparkles",
 #             "site": "image",
-#             "wireguard": "shield",
+#             "wireguard": "shield", "openvpn": "lock",
 #             "settings": "settings", "logs": "list", "diagnose": "activity",
 #             "admins": "user-cog", "me": "user"}
 #
@@ -29154,6 +29925,11 @@ exit 0
 #    wg = ("<label><a href='/%s/wg?u=%d'>🛡 کانفیگ وایرگارد: %d از %d</a></label>"
 #          % (p, r["id"], configs, max(len(wg_ready_relays()), configs))
 #          if configs or wg_on() else "")
+#    profiles = STORE.one("SELECT count(*) c FROM ovpn_devices WHERE user_id = ?",
+#                         (r["id"],))["c"]
+#    if profiles or ovpn_on(STORE):
+#        wg += ("<label><a href='/%s/ovpn?u=%d'>🔒 پروفایل OpenVPN: %d</a></label>"
+#               % (p, r["id"], profiles))
 #    # A device has an address for the DNS and a WireGuard config both: the
 #    # count beside it is the addresses'.
 #    return ("<details><summary title='دستگاه‌ها'>📱 %d/%d</summary>"
@@ -29522,6 +30298,392 @@ exit 0
 #                                    p, d["id"])) if text
 #               else "<p class='muted'>کلید رله هنوز نرسیده؛ یک دقیقه بعد صفحه را تازه کنید.</p>",
 #               p, html.escape(json.dumps("این کانفیگ حذف شود؟ گوشی‌ای که با آن وصل است "
+#                                         "قطع می‌شود.", ensure_ascii=False), quote=True),
+#               uid, d["id"]))
+#    return "".join(out)
+#
+#
+## ---------------------------------------------------------------- OpenVPN
+## OpenVPN beside WireGuard, split the same way: a profile reaches one relay,
+## over UDP or TCP, and through it only that relay - its DNS and the services
+## it routes, which go on through the relay's tunnel to the exit as ever.
+## Nothing is forwarded, so a profile is never a VPN. Each profile has two
+## fixed addresses, one for each listener, registered in ips (ips.wg = 2) so
+## the allowed list, counters, quota and gate treat them like any other.
+## One CA for the service, kept sealed in the database; each profile its own
+## client certificate, and a relay lets in only the profiles it is told of.
+## The same block is in the admin panel and in the panel.
+#OVPN_UDP_PORT = 1194
+#OVPN_TCP_PORT = 1194
+#OVPN_PREFIX = "10.67."
+#OVPN_SERVER_CN = "doctor-dns-server"
+## Ports a listener may not take: the relay's own, and the WireGuard default.
+#OVPN_RESERVED = {22, 53, 80, 443, 853, 8443, 4070, 1119, 51820}
+#
+#
+#def ovpn_port_ok(port):
+#    return (1 <= port <= 65535 and port not in OVPN_RESERVED
+#            and not 5299 <= port <= 5999 and not 20000 <= port <= 20999
+#            and not 18000 <= port <= 18999 and not 14000 <= port <= 14999)
+#
+#
+#def ovpn_setting(store, key):
+#    row = store.one("SELECT value FROM settings WHERE key = ?", (key,))
+#    return row["value"] if row else ""
+#
+#
+#def ovpn_on(store):
+#    return ovpn_setting(store, "ovpn_on") == "1"
+#
+#
+#def ovpn_port(store, proto):
+#    """The listener's port, or 0 when the admin left that one off."""
+#    raw = ovpn_setting(store, "ovpn_" + proto).strip()
+#    if raw == "0":
+#        return 0
+#    default = OVPN_UDP_PORT if proto == "udp" else OVPN_TCP_PORT
+#    return int(raw) if raw.isdigit() and ovpn_port_ok(int(raw)) else default
+#
+#
+#def ovpn_relay_enabled(store, relay):
+#    try:
+#        only = json.loads(ovpn_setting(store, "ovpn_relays") or "null")
+#    except ValueError:
+#        only = None
+#    return not isinstance(only, list) or relay in [str(x) for x in only]
+#
+#
+#def ovpn_endpoint_host(store, relay):
+#    """The relay's name in a profile when the admin chose names and it has
+#    one, else its address - as WireGuard's endpoint."""
+#    if ovpn_setting(store, "ovpn_endpoint") == "domain":
+#        host = urllib.parse.urlparse(ovpn_setting(store, "panel_url:" + relay) or "").hostname
+#        if host:
+#            return host
+#    return relay
+#
+#
+#def ovpn_addresses(n):
+#    """Profile n's two addresses: UDP's in 10.67.0.0/17, TCP's in the upper half."""
+#    return ("%s%d.%d" % (OVPN_PREFIX, n // 256, n % 256),
+#            "%s%d.%d" % (OVPN_PREFIX, 128 + n // 256, n % 256))
+#
+#
+#def ovpn_openssl():
+#    return shutil.which("openssl") or "/usr/bin/openssl"
+#
+#
+#def ovpn_make_cert(cn, kind, ca=None):
+#    """(certificate, key), PEM, an EC P-256 key: the CA's own, self-signed,
+#    or a server's or a client's signed by ca = (certificate, key)."""
+#    import tempfile
+#    ext = {"ca": "basicConstraints = critical, CA:TRUE\n"
+#                 "keyUsage = critical, keyCertSign, cRLSign\n"
+#                 "subjectKeyIdentifier = hash\n",
+#           "server": "basicConstraints = CA:FALSE\n"
+#                     "keyUsage = critical, digitalSignature, keyAgreement\n"
+#                     "extendedKeyUsage = serverAuth\n",
+#           "client": "basicConstraints = CA:FALSE\n"
+#                     "keyUsage = critical, digitalSignature, keyAgreement\n"
+#                     "extendedKeyUsage = clientAuth\n"}[kind]
+#    with tempfile.TemporaryDirectory() as d:
+#        def run(*args):
+#            r = subprocess.run([ovpn_openssl()] + list(args), cwd=d, capture_output=True,
+#                               timeout=60)
+#            if r.returncode:
+#                raise RuntimeError("openssl %s: %s" % (args[0], r.stderr.decode(
+#                    "utf-8", "replace").strip()[:200]))
+#        with open(os.path.join(d, "x.cnf"), "w") as f:
+#            f.write("[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = %s\n[v3]\n%s"
+#                    % (cn, ext))
+#        run("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "k.pem")
+#        if ca is None:
+#            run("req", "-new", "-x509", "-key", "k.pem", "-config", "x.cnf", "-extensions",
+#                "v3", "-days", "7300", "-sha256", "-out", "c.pem")
+#        else:
+#            with open(os.path.join(d, "ca.pem"), "w") as f:
+#                f.write(ca[0])
+#            with open(os.path.join(d, "cak.pem"), "w") as f:
+#                f.write(ca[1])
+#            run("req", "-new", "-key", "k.pem", "-config", "x.cnf", "-out", "r.csr")
+#            run("x509", "-req", "-in", "r.csr", "-CA", "ca.pem", "-CAkey", "cak.pem",
+#                "-set_serial", "0x" + os.urandom(16).hex(), "-days", "7300", "-sha256",
+#                "-extfile", "x.cnf", "-extensions", "v3", "-out", "c.pem")
+#        with open(os.path.join(d, "c.pem")) as f:
+#            cert = f.read()
+#        with open(os.path.join(d, "k.pem")) as f:
+#            key = f.read()
+#    return cert, key
+#
+#
+#def ovpn_tls_crypt_key():
+#    """A tls-crypt key, as `openvpn --genkey` writes one: 256 random bytes."""
+#    raw = os.urandom(256).hex()
+#    return ("-----BEGIN OpenVPN Static key V1-----\n"
+#            + "".join(raw[i:i + 32] + "\n" for i in range(0, len(raw), 32))
+#            + "-----END OpenVPN Static key V1-----\n")
+#
+#
+#def ovpn_pki(store, create=True):
+#    """The service's CA, the relays' server certificate and the tls-crypt key -
+#    made once, by whichever panel needs them first, and kept sealed."""
+#    row = store.one("SELECT value FROM ovpn_pki WHERE name = 'set'")
+#    if row is None and create:
+#        ca = ovpn_make_cert("doctor-dns CA", "ca")
+#        srv = ovpn_make_cert(OVPN_SERVER_CN, "server", ca)
+#        pki = {"ca": ca[0], "ca_key": ca[1], "cert": srv[0], "key": srv[1],
+#               "tc": ovpn_tls_crypt_key()}
+#        # OR IGNORE: the other panel may have made one a moment ago; theirs stays.
+#        store.run("INSERT OR IGNORE INTO ovpn_pki (name, value) VALUES ('set', ?)",
+#                  (seal(json.dumps(pki).encode("utf-8")),))
+#        row = store.one("SELECT value FROM ovpn_pki WHERE name = 'set'")
+#    raw = unseal(row["value"]) if row else None
+#    try:
+#        return json.loads(raw.decode("utf-8")) if raw else None
+#    except ValueError:
+#        return None
+#
+#
+#def ovpn_pki_hash(pki):
+#    return hashlib.sha256("\n".join(pki[k] for k in ("ca", "cert", "key", "tc"))
+#                          .encode("utf-8")).hexdigest()[:32]
+#
+#
+#def ovpn_devices_of(store, uid):
+#    return store.q("SELECT * FROM ovpn_devices WHERE user_id = ? ORDER BY id", (uid,))
+#
+#
+#def ovpn_new_device(store, uid, relay):
+#    """A profile for a customer on a relay: its addresses and its certificate.
+#    {"ok", "device_id"} or {"ok": False, "error", "message"}."""
+#    if store.one("SELECT id FROM ovpn_devices WHERE user_id = ? AND relay = ?", (uid, relay)):
+#        return {"ok": False, "error": "ovpn_have", "message": "برای این سرور پروفایل OpenVPN دارید"}
+#    try:
+#        pki = ovpn_pki(store)
+#        if not pki:
+#            raise RuntimeError("no CA")
+#        cn = "dd-%d-%s" % (uid, os.urandom(6).hex())
+#        cert, key = ovpn_make_cert(cn, "client", (pki["ca"], pki["ca_key"]))
+#    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+#        return {"ok": False, "error": "ovpn_pki",
+#                "message": "گواهی OpenVPN ساخته نشد: %s" % str(e)[:150]}
+#    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+#    with store.lock:
+#        taken = {r[0] for r in store.db.execute(
+#            "SELECT ip FROM ips WHERE ip LIKE '10.67.%' UNION SELECT address FROM ovpn_devices"
+#            " UNION SELECT address_tcp FROM ovpn_devices")}
+#        pair = next((ovpn_addresses(n) for n in range(2, 128 * 256)
+#                     if n % 256 not in (0, 255) and ovpn_addresses(n)[0] not in taken
+#                     and ovpn_addresses(n)[1] not in taken), None)
+#        if pair is None:
+#            return {"ok": False, "error": "ovpn_full", "message": "جای پروفایل تازه نمانده است"}
+#        cur = store.db.execute(
+#            "INSERT INTO ovpn_devices (user_id, relay, address, address_tcp, cn, cert,"
+#            " private_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+#            (uid, relay, pair[0], pair[1], cn, cert, seal(key.encode("ascii")), stamp))
+#        for ip in pair:
+#            store.db.execute("INSERT INTO ips (user_id, ip, added_at, wg) VALUES (?, ?, ?, 2)",
+#                             (uid, ip, stamp))
+#        store.db.commit()
+#    return {"ok": True, "device_id": cur.lastrowid}
+#
+#
+#def ovpn_file_name(device_id, proto):
+#    return "doctor-dns-%d-%s.ovpn" % (device_id, proto)
+#
+#
+#def ovpn_config(store, dev, proto):
+#    """The .ovpn a customer imports, everything inline; "" when it cannot be
+#    made here - the listener off, or the key sealed on another machine."""
+#    port = ovpn_port(store, proto)
+#    pki = ovpn_pki(store, create=False)
+#    key = unseal(dev["private_key"])
+#    if not port or not pki or key is None:
+#        return ""
+#    return ("# doctor dns - OpenVPN %s\n"
+#            "client\n"
+#            "dev tun\n"
+#            "proto %s\n"
+#            "remote %s %d\n"
+#            "nobind\n"
+#            "persist-key\n"
+#            "persist-tun\n"
+#            "resolv-retry infinite\n"
+#            "remote-cert-tls server\n"
+#            "verify-x509-name %s name\n"
+#            "verb 3\n"
+#            "<ca>\n%s</ca>\n<cert>\n%s</cert>\n<key>\n%s</key>\n<tls-crypt>\n%s</tls-crypt>\n"
+#            % (proto.upper(), "udp" if proto == "udp" else "tcp-client",
+#               ovpn_endpoint_host(store, dev["relay"]), port, OVPN_SERVER_CN,
+#               pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
+#
+#
+#def ovpn_ready_relays():
+#    """The relays the admin left OpenVPN on."""
+#    return [r for r in relay_list() if ovpn_relay_enabled(STORE, r)]
+#
+#
+#def ovpn_create(uid, relay=None):
+#    """A new profile for a customer, on the relay chosen or the first without
+#    one: its sentence, starting with ! when it was refused."""
+#    if not ovpn_on(STORE):
+#        return "!OpenVPN خاموش است؛ اول در تب OpenVPN روشنش کنید"
+#    if not STORE.one("SELECT id FROM users WHERE id = ?", (uid,)):
+#        return "!این کاربر پیدا نشد"
+#    have = {r["relay"] for r in ovpn_devices_of(STORE, uid)}
+#    ready = ovpn_ready_relays()
+#    if relay and relay not in ready:
+#        return "!روی این رله OpenVPN روشن نیست"
+#    relay = relay or next((r for r in ready if r not in have), None)
+#    if not relay:
+#        return "!این کاربر برای همهٔ رله‌ها پروفایل دارد"
+#    res = ovpn_new_device(STORE, uid, relay)
+#    if not res.get("ok"):
+#        return "!" + res["message"]
+#    return "پروفایل OpenVPN ساخته شد؛ تا یک دقیقه دیگر روی رله فعال می‌شود"
+#
+#
+#def ovpn_admin_page(p):
+#    """The OpenVPN tab: what is happening, the admin's choices, and the
+#    profiles, newest connection first."""
+#    on = ovpn_on(STORE)
+#    try:
+#        picked = json.loads(ovpn_setting(STORE, "ovpn_relays") or "null")
+#    except ValueError:
+#        picked = None
+#    picked = [str(x) for x in picked] if isinstance(picked, list) else None
+#    recent = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
+#    n_all = STORE.one("SELECT count(*) c FROM ovpn_devices")["c"]
+#    n_on = STORE.one("SELECT count(*) c FROM ovpn_devices WHERE last_seen > ?", (recent,))["c"]
+#    n_users = STORE.one("SELECT count(DISTINCT user_id) c FROM ovpn_devices")["c"]
+#    out = ["<div class='card'><h2>🔒 OpenVPN</h2><div class='grid'>%s</div></div>" % "".join(
+#        "<div class='stat'><div class='n'>%s</div><div class='l'>%s</div></div>" % (v, l)
+#        for v, l in (("روشن" if on else "خاموش", "OpenVPN"), (n_all, "پروفایل"),
+#                     (n_on, "آنلاین الان"), (n_users, "مشتری با پروفایل")))]
+#    pki = STORE.one("SELECT value FROM ovpn_pki WHERE name = 'set'")
+#    digest = ""
+#    if pki:
+#        try:
+#            digest = ovpn_pki_hash(ovpn_pki(STORE, create=False) or {})
+#        except (KeyError, TypeError):
+#            digest = ""
+#    rows = []
+#    for r in relay_list():
+#        error = ovpn_setting(STORE, "ovpn_error:" + r)
+#        state = ("<span class='bad'>%s</span>" % html.escape(error) if error
+#                 else "خاموش" if not on
+#                 else "آماده" if digest and ovpn_setting(STORE, "ovpn_pki:" + r) == digest
+#                 else "در انتظار رله")
+#        rows.append("<label class='tick'><input type='checkbox' name='relay' value='%s'%s>"
+#                    "<span><code dir='ltr'>%s</code> — %s</span></label>"
+#                    % (html.escape(r, quote=True), " checked" if picked is None or r in picked
+#                       else "", html.escape(r), state))
+#    endpoint = ovpn_setting(STORE, "ovpn_endpoint") or "ip"
+#    out.append(
+#        "<div class='card'><h2>🔒 تنظیمات OpenVPN</h2>"
+#        "<form method='post' action='/%s/ovpn-save' class='settings'>"
+#        "<div class='set-group'><h3>کلی</h3>"
+#        "<label class='set-row'><span><b>روشن</b><small>OpenVPN روی رله‌های انتخاب‌شده"
+#        "</small></span><input type='checkbox' name='on' value='1'%s></label></div>"
+#        "<div class='set-group'><h3>رله‌هایی که OpenVPN دارند</h3>"
+#        "<div class='set-list'>%s</div></div>"
+#        "<div class='set-group'><h3>پروفایل</h3>"
+#        "<label class='set-row'><span>پورت UDP<small>صفر یعنی بدون UDP</small></span>"
+#        "<input name='udp' value='%d' size='6' dir='ltr' inputmode='numeric'></label>"
+#        "<label class='set-row'><span>پورت TCP<small>صفر یعنی بدون TCP</small></span>"
+#        "<input name='tcp' value='%d' size='6' dir='ltr' inputmode='numeric'></label>"
+#        "<div class='set-row'><span>آدرس سرور در پروفایل</span><div class='seg'>"
+#        "<label><input type='radio' name='endpoint' value='ip'%s>آی‌پی رله</label>"
+#        "<label><input type='radio' name='endpoint' value='domain'%s>دامنهٔ رله</label>"
+#        "</div></div></div>"
+#        "<div class='set-save'><button>ذخیره</button></div></form>"
+#        "<details class='help'><summary>راهنما</summary>"
+#        "<p class='muted'>مثل وایرگارد: گوشی مشتری با OpenVPN فقط به رلهٔ ایران وصل می‌شود و "
+#        "از راه آن فقط DNS و سرویس‌هایی که این سرویس باز می‌کند؛ بقیهٔ اینترنتش مستقیم است "
+#        "و رله چیزی را فوروارد نمی‌کند. هر مشتری برای هر رله یک پروفایل می‌گیرد، با دو "
+#        "فایل: UDP (سریع‌تر) و TCP (جایی که UDP بسته است). مصرف به حجم مشتری حساب می‌شود "
+#        "و با تمام شدن پلن یا حجم، مثل DNS بسته می‌شود.</p>"
+#        "<p class='muted'>پورت‌های رله (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳، ۴۰۷۰، ۱۱۱۹، ۵۲۹۹ تا ۵۹۹۹، "
+#        "۲۰۰۰۰ تا ۲۰۹۹۹ و پورت‌های تونل) را نمی‌شود گرفت. UDP و TCP می‌توانند یک عدد "
+#        "باشند. پورت و آدرس در پروفایل‌های ساخته‌شده هم هست: بعد از عوض کردنشان، "
+#        "مشتری‌ها باید فایل را دوباره بگیرند. پروفایل‌ها را مشتری خودش از پنل یا ربات "
+#        "می‌گیرد، یا شما از «کاربران ← 📱 دستگاه‌ها».</p></details></div>"
+#        % (p, " checked" if on else "",
+#           "".join(rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
+#           ovpn_port(STORE, "udp"), ovpn_port(STORE, "tcp"),
+#           " checked" if endpoint != "domain" else "", " checked" if endpoint == "domain" else ""))
+#    devs = STORE.q("SELECT d.*, u.username, u.phone, u.telegram_id FROM ovpn_devices d"
+#                   " JOIN users u ON u.id = d.user_id"
+#                   " ORDER BY d.last_seen IS NULL, d.last_seen DESC, d.id DESC LIMIT 200")
+#    if devs:
+#        out.append("<div class='card'><h2>پروفایل‌ها (%d)</h2><table><tr><th>مشتری</th>"
+#                   "<th>آدرس</th><th>رله</th><th>آخرین اتصال</th><th>از</th><th></th></tr>"
+#                   % n_all)
+#        for d in devs:
+#            who = d["username"] or d["phone"] or d["telegram_id"] or "#%d" % d["user_id"]
+#            out.append(
+#                "<tr><td><a href='/%s/ovpn?u=%d'>%s</a></td><td><code dir='ltr'>%s %s</code>"
+#                "</td><td><code dir='ltr'>%s</code></td><td>%s</td><td><code dir='ltr'>%s"
+#                "</code></td><td>%s</td></tr>"
+#                % (p, d["user_id"], html.escape(str(who)), html.escape(d["address"]),
+#                   html.escape(d["address_tcp"]), html.escape(d["relay"]),
+#                   html.escape(show_date(d["last_seen"], True)) if d["last_seen"]
+#                   else "هنوز وصل نشده", html.escape(d["last_endpoint"] or ""),
+#                   "<span class='pill ok'>آنلاین</span>"
+#                   if d["last_seen"] and d["last_seen"] > recent else ""))
+#        out.append("</table></div>")
+#    return "".join(out)
+#
+#
+#def ovpn_page(path):
+#    """A customer's OpenVPN profiles: each one's UDP and TCP file to copy or
+#    download, or delete; and a new one."""
+#    q = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+#    try:
+#        uid = int((q.get("u") or ["0"])[0])
+#    except ValueError:
+#        uid = 0
+#    extra, args = mine()
+#    user = STORE.one("SELECT * FROM users u WHERE id = ?" + extra, (uid,) + args)
+#    p = CFG["ADMIN_PATH"]
+#    if not user:
+#        return "<div class='card'><p class='muted'>این کاربر پیدا نشد.</p></div>"
+#    who = user["username"] or user["phone"] or user["telegram_id"] or "#%d" % uid
+#    ready = ovpn_ready_relays()
+#    out = ["<div class='card'><h2>🔒 پروفایل‌های OpenVPN %s</h2>"
+#           "<p class='muted'><a href='/%s/users'>‹ برگشت به کاربران</a> — برای هر رله یک "
+#           "پروفایل، با یک فایل UDP و یک فایل TCP.</p>"
+#           "<form method='post' action='/%s/user-ovpn-new'><input type='hidden' name='id' "
+#           "value='%d'>%s<button>+ پروفایل تازه</button></form></div>"
+#           % (html.escape(str(who)), p, p, uid,
+#              "<label>رله <select name='relay'>%s</select></label>" % "".join(
+#                  "<option value='%s'>%s</option>" % (html.escape(r, quote=True), html.escape(r))
+#                  for r in ready) if len(ready) > 1 else "")]
+#    for d in ovpn_devices_of(STORE, uid):
+#        files = []
+#        for proto in ("udp", "tcp"):
+#            text = ovpn_config(STORE, d, proto)
+#            if text:
+#                files.append(
+#                    "<div class='row conf-acts'><b>%s</b><button type='button' class='ghost' "
+#                    "data-copy='%s'>کپی</button><a class='dl' href='/%s/ovpn-%s/%d' download>"
+#                    "دانلود فایل %s</a></div>"
+#                    % (proto.upper(), html.escape(text, quote=True), p, proto, d["id"],
+#                       proto.upper()))
+#        seen = show_date(d["last_seen"], True) if d["last_seen"] else "هنوز وصل نشده"
+#        out.append(
+#            "<div class='card'><h2 dir='ltr' style='text-align:right'>%s · %s</h2>"
+#            "<p class='muted'>رله <code dir='ltr'>%s</code> — آخرین اتصال: %s%s</p>%s"
+#            "<form method='post' action='/%s/user-ovpn-del' onsubmit='return confirm(%s)'>"
+#            "<input type='hidden' name='id' value='%d'><input type='hidden' name='dev' "
+#            "value='%d'><button class='del'>حذف این پروفایل</button></form></div>"
+#            % (html.escape(d["address"]), html.escape(d["address_tcp"]),
+#               html.escape(d["relay"]), html.escape(seen),
+#               " از <code dir='ltr'>%s</code>" % html.escape(d["last_endpoint"])
+#               if d["last_endpoint"] else "",
+#               "".join(files) or "<p class='muted'>OpenVPN خاموش است یا کلید روی این سرور "
+#                                 "باز نمی‌شود.</p>",
+#               p, html.escape(json.dumps("این پروفایل حذف شود؟ گوشی‌ای که با آن وصل است "
 #                                         "قطع می‌شود.", ensure_ascii=False), quote=True),
 #               uid, d["id"]))
 #    return "".join(out)
@@ -30918,6 +32080,7 @@ exit 0
 #                  ("logs", "لاگ و عیب‌یابی"))
 #PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
 #                "users-rows": "users", "wg": "users", "wireguard": "settings",
+#                "ovpn": "users", "openvpn": "settings",
 #                "wallet": "users", "usage": "users", "receipts": "receipts",
 #                "plans": "plans", "pay": "plans", "tickets": "tickets",
 #                "templates": "templates", "domains": "templates", "bot": "bot", "api": "bot",
@@ -30930,6 +32093,7 @@ exit 0
 #    "user-relays": "users", "user-exit": "users", "user-devices": "users",
 #    "user-password-reset": "users", "user-unlink-telegram": "users", "wallet-adjust": "users",
 #    "user-wg-new": "users", "user-wg-del": "users", "wg-save": "settings",
+#    "user-ovpn-new": "users", "user-ovpn-del": "users", "ovpn-save": "settings",
 #    "receipt-decide": "receipts", "ticket-reply": "tickets", "ticket-status": "tickets",
 #    "plan-save": "plans", "plan-active": "plans", "plan-delete": "plans", "pay-save": "plans",
 #    "discount-save": "plans", "discount-active": "plans", "discount-delete": "plans",
@@ -31795,14 +32959,14 @@ exit 0
 #        ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
 #                  ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
 #        ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
-#                    ("diagnose", "عیب‌یابی"))),
+#                    ("openvpn", "OpenVPN"), ("diagnose", "عیب‌یابی"))),
 #        ("سیستم", (("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
 #                   ("admins", "ادمین‌ها"), ("me", "حساب من"))))
 #    for heading, items in groups:
 #        links = ""
 #        for path, label in items:
 #            # A single machine has no relays of its own to manage.
-#            if path in ("nodes", "quick", "wireguard") and one_server():
+#            if path in ("nodes", "quick", "wireguard", "openvpn") and one_server():
 #                continue
 #            # Only what this admin may use; the owner has no "my account".
 #            if not page_allowed(path) or (path == "me" and is_owner()):
@@ -31856,6 +33020,7 @@ exit 0
 #    "nodes": "حال هر سرور، افزودن سرور تازه و تنظیم رله‌ها و تونل‌ها",
 #    "quick": "یک رله و سرور خارجش با یک فرم، قدم‌به‌قدم",
 #    "wireguard": "کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن",
+#    "openvpn": "پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن",
 #    "diagnose": "کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند",
 #    "bot": "ربات تلگرام، پیام همگانی و تنظیمات آن",
 #    "api": "کلیدهای API و وب‌هوک‌ها",
@@ -32780,7 +33945,7 @@ exit 0
 #        if not self.session_ok():
 #            return self.send(login_page(CFG))
 #        special = ("receipts" if rest.startswith("receipt/") else
-#                   "users" if rest.startswith("wg-conf/") else
+#                   "users" if rest.startswith(("wg-conf/", "ovpn-udp/", "ovpn-tcp/")) else
 #                   "tickets" if rest.startswith("ticket-image/") else
 #                   OWNER if rest in ("backup.db", "db.key") else
 #                   PAGE_SECTION.get(rest, OWNER))
@@ -32812,6 +33977,18 @@ exit 0
 #            return self.send(text, 200, {
 #                "Content-Type": "text/plain; charset=utf-8",
 #                "Content-Disposition": "attachment; filename=%s" % wg_file_name(dev["id"])})
+#        if rest.startswith(("ovpn-udp/", "ovpn-tcp/")):
+#            proto = rest[5:8]
+#            extra, args = mine()
+#            dev = STORE.one("SELECT d.* FROM ovpn_devices d JOIN users u ON u.id = d.user_id"
+#                            " WHERE d.id = ?" + extra, (ident,) + args)
+#            text = ovpn_config(STORE, dev, proto) if dev else ""
+#            if not text:
+#                return self.send("<h1>404</h1>", 404)
+#            return self.send(text, 200, {
+#                "Content-Type": "application/x-openvpn-profile; charset=utf-8",
+#                "Content-Disposition": "attachment; filename=%s"
+#                                       % ovpn_file_name(dev["id"], proto)})
 #        if rest.startswith("ticket-image/"):
 #            return self.send_ticket_image(rest.split("/", 1)[1])
 #        if rest == "users-rows":
@@ -32933,6 +34110,8 @@ exit 0
 #                 "wallet": ("کیف پول کاربر", self.wallet_page),
 #                 "wg": ("وایرگارد کاربر", lambda: wg_page(self.path)),
 #                 "wireguard": ("وایرگارد", lambda: wg_admin_page(CFG["ADMIN_PATH"])),
+#                 "ovpn": ("OpenVPN کاربر", lambda: ovpn_page(self.path)),
+#                 "openvpn": ("OpenVPN", lambda: ovpn_admin_page(CFG["ADMIN_PATH"])),
 #                 "admins": ("ادمین‌ها", self.admins_page),
 #                 "me": ("حساب من", lambda: me_card(CFG["ADMIN_PATH"]))}
 #        if rest not in pages:
@@ -35748,6 +36927,41 @@ exit 0
 #                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
 #            return back("تنظیمات وایرگارد ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود"
 #                        if one("on") == "1" else "وایرگارد خاموش شد")
+#
+#        if rest == "ovpn-save":
+#            back = lambda m: self.redirect("openvpn?m=" + m)
+#            ports = {}
+#            for proto in ("udp", "tcp"):
+#                raw = one(proto).strip() or "0"
+#                if not raw.isdigit() or (int(raw) and not ovpn_port_ok(int(raw))):
+#                    return back("!پورت %s عددی از ۱ تا ۶۵۵۳۵ است و پورت‌های رله را نمی‌گیرد"
+#                                % proto.upper())
+#                ports[proto] = str(int(raw))
+#            if ports["udp"] == "0" and ports["tcp"] == "0":
+#                return back("!دست‌کم یکی از UDP و TCP باید پورت داشته باشد")
+#            known = relay_list()
+#            ticked = [r for r in params.get("relay", []) if r in known]
+#            settings = {"ovpn_on": "1" if one("on") == "1" else "0",
+#                        "ovpn_udp": ports["udp"], "ovpn_tcp": ports["tcp"],
+#                        "ovpn_endpoint": "domain" if one("endpoint") == "domain" else "ip",
+#                        "ovpn_relays": "" if set(ticked) == set(known) else json.dumps(ticked)}
+#            for key, value in settings.items():
+#                STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+#                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+#            return back("تنظیمات OpenVPN ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود"
+#                        if one("on") == "1" else "OpenVPN خاموش شد")
+#
+#        if rest == "user-ovpn-new":
+#            uid = int(one("id")) if one("id").isdigit() else 0
+#            return self.redirect("ovpn?u=%d&m=%s" % (uid, ovpn_create(uid, one("relay").strip()
+#                                                                      or None)))
+#
+#        if rest == "user-ovpn-del":
+#            uid = int(one("id")) if one("id").isdigit() else 0
+#            dev = int(one("dev")) if one("dev").isdigit() else 0
+#            cur = STORE.run("DELETE FROM ovpn_devices WHERE id = ? AND user_id = ?", (dev, uid))
+#            return self.redirect("ovpn?u=%d&m=%s" % (uid, "پروفایل حذف شد" if cur.rowcount
+#                                                      else "!این پروفایل پیدا نشد"))
 #
 #        if rest == "user-wg-new":
 #            uid = int(one("id")) if one("id").isdigit() else 0
@@ -39895,6 +41109,14 @@ exit 0
 #           "است. برای هر سرور یک کانفیگ، مثل یک آدرس DNS برای هر سرور؛ اگر یکی کار نکرد، "
 #           "دیگری را روشن کنید. در اندروید اگر «Private DNS» روشن است خاموشش کنید. کانفیگ را "
 #           "به کسی ندهید.")
+#B_OVPN = "🔒 OpenVPN"
+#OVPN_HELP = ("🔒 OpenVPN\n\n"
+#             "یک راه دیگر کنار DNS و وایرگارد. برای هر سرور دو فایل: UDP و TCP.\n\n"
+#             "۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.\n"
+#             "۲. فایل UDP را با OpenVPN Connect باز کنید (Import)؛ اگر وصل نشد، فایل TCP را.\n"
+#             "۳. پروفایل را روشن کنید.\n\n"
+#             "فقط سرویس‌هایی که این سرویس باز می‌کند از OpenVPN می‌روند؛ بقیهٔ اینترنت مستقیم "
+#             "است. فایل را به کسی ندهید.")
 #
 #
 ## ------------------------------------------------------------------ the bot
@@ -40252,6 +41474,8 @@ exit 0
 #            buttons.append({"text": B_IOS_PROFILE, "callback_data": "iosprofile"})
 #        if u.get("wg_on"):
 #            buttons.append({"text": B_WG, "callback_data": "wg"})
+#        if u.get("ovpn_on"):
+#            buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
 #        lines.append("")
 #        lines.append("همهٔ این‌ها فقط روی اینترنتی کار می‌کنند که آی‌پی‌اش را ثبت کرده‌اید.")
 #        if not u["ips"]:
@@ -40288,6 +41512,8 @@ exit 0
 #            buttons.append({"text": B_IOS_PROFILE, "callback_data": "iosprofile"})
 #        if u.get("wg_on"):
 #            buttons.append({"text": B_WG, "callback_data": "wg"})
+#        if u.get("ovpn_on"):
+#            buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
 #        self.say(chat, "\n".join(lines), {"inline_keyboard": self.dns_rows(buttons)})
 #
 #    @staticmethod
@@ -40346,6 +41572,26 @@ exit 0
 #            log("WireGuard config not sent to %s: %s" % (chat, e))
 #            self.say(chat, "⚠️ کانفیگ فرستاده نشد؛ کمی بعد دوباره بزنید، یا از پنل وب "
 #                     "بگیریدش.")
+#
+#    def send_ovpn(self, chat, sender):
+#        """Every server's OpenVPN profile - made on the panel if it has none
+#        yet - its UDP and its TCP file, under the server's name."""
+#        try:
+#            res = self.panel.call("GET", "/users/%d/ovpn" % sender["id"])
+#        except ApiError as e:
+#            return self.say(chat, "⚠️ " + str(e))
+#        self.say(chat, self.t(OVPN_HELP))
+#        for c in res.get("configs") or []:
+#            head = "🔒 %s" % (c.get("server") or "OpenVPN") + (
+#                "\n%s" % c["note"] if c.get("note") else "")
+#            for proto, f in sorted((c.get("files") or {}).items(), key=lambda kv: kv[0] != "udp"):
+#                try:
+#                    self.tg.document(chat, f["file"], f["config"].encode("utf-8"),
+#                                     head + " — " + proto.upper())
+#                except Exception as e:
+#                    log("OpenVPN profile not sent to %s: %s" % (chat, e))
+#                    return self.say(chat, "⚠️ فایل فرستاده نشد؛ کمی بعد دوباره بزنید، یا از "
+#                                    "پنل وب بگیریدش.")
 #
 #    def send_wg_all(self, chat, configs):
 #        """Every config, one after another, each under its server's name."""
@@ -40784,6 +42030,8 @@ exit 0
 #            return self.send_profiles(chat, self.profiles_of(self.account(sender)))
 #        if kind == "wg":
 #            return self.show_wg(chat, sender)
+#        if kind == "ovpn":
+#            return self.send_ovpn(chat, sender)
 #        if kind in ("wgget", "wgnew", "wgall"):
 #            try:
 #                res = (self.panel.call("POST", "/users/%d/wg" % sender["id"],
@@ -46109,6 +47357,7 @@ exit 0
 #") روی این سرور نیست، ولی": ") is not on this server, but",
 #"). با رمز بکاپ باز می‌شود؛ برای بازگردانی در صفحهٔ «تنظیمات» بفرستیدش.": "). It opens with the backup password; to restore, upload it on the “Settings” page.",
 #"+ دلخواه:": "+ custom:",
+#"+ پروفایل تازه": "+ New profile",
 #"+ کانفیگ تازه": "+ New config",
 #". با موجودی کیف پول، پلن را از بخش «خرید یا تمدید» بدون رسید و فوری بخرید.": ". With your wallet balance, buy a plan instantly and with no receipt from “Buy or renew”.",
 #". جدول هر بار که صفحه را باز کنید تازه می‌شود؛ تا یک دقیقه طول می‌کشد اسم تازه برسد.": ". The table refreshes every time you open the page; a new name takes up to a minute to arrive.",
@@ -46164,6 +47413,13 @@ exit 0
 #"Keepalive (ثانیه)": "Keepalive (seconds)",
 #"Keepalive عددی از ۰ تا ۱۲۰ ثانیه است": "The keepalive is from 0 to 120 seconds",
 #"MTU عددی از ۱۲۸۰ تا ۱۵۰۰ است؛ خالی یعنی پیش‌فرض": "The MTU is a number from 1280 to 1500; empty means the default",
+#"OpenVPN خاموش است یا کلید روی این سرور باز نمی‌شود.": "OpenVPN is off, or the key cannot be opened on this server.",
+#"OpenVPN خاموش است؛ اول در تب OpenVPN روشنش کنید": "OpenVPN is off; turn it on in the OpenVPN tab first",
+#"OpenVPN خاموش شد": "OpenVPN turned off",
+#"OpenVPN روی این سرویس روشن نیست": "OpenVPN is not on for this service",
+#"OpenVPN روی رله‌های انتخاب‌شده": "OpenVPN on the chosen relays",
+#"OpenVPN هنوز روی هیچ سروری آماده نیست": "OpenVPN is not ready on any server yet",
+#"OpenVPN کاربر": "User's OpenVPN",
 #"PNG بزرگ‌تر از ۵۱۲×۵۱۲ است": "the PNG is larger than 512×512",
 #"PNG بیشتر از ۶۴ کیلوبایت است": "the PNG is over 64 KB",
 #"Pangle (تبلیغات تیک‌تاک)": "Pangle (TikTok’s ads)",
@@ -46189,6 +47445,7 @@ exit 0
 #"nginx نپذیرفت؛ چیزی عوض نشد:": "nginx refused it; nothing changed:",
 #"nginx — سرور خارج": "nginx — exit server",
 #"nginx.conf خوانده نشد:": "nginx.conf could not be read:",
+#"openvpn روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "openvpn is not installed on this relay; run the installer on the relay once more",
 #"s Encrypt داده می‌شود و دانلود کنسول‌ها همان مدت مکث می‌کند) و از آن به بعد آدرس DoH و DoT مشتری‌ها با نام تازه نشان داده می‌شود. تا وقتی نام قبلی هنوز به رله اشاره کند، در همان گواهی می‌ماند و دستگاه‌هایی که با آن تنظیم شده‌اند از کار نمی‌افتند.": "s Encrypt, and console downloads pause for that long) and from then on customers are shown DoH and DoT addresses with the new name. While the old name still points at the relay it stays on the same certificate, so devices set up with it keep working.",
 #"status باید active یا suspended باشد": "status must be active or suspended",
 #"status یکی از open، answered، closed یا all است": "status is one of open, answered, closed or all",
@@ -46278,6 +47535,7 @@ exit 0
 #"آدرس ربات برداشته شد": "Bot address removed",
 #"آدرس ربات ذخیره شد": "Bot address saved",
 #"آدرس سرور خارج معلوم نیست": "The exit server’s address is not known",
+#"آدرس سرور در پروفایل": "Server address in the profile",
 #"آدرس سرور در کانفیگ": "Server address in the config",
 #"آدرس فایل لوگو، برای src یا CSS": "The logo file's address, for src or CSS",
 #"آدرس فعلی از کار می‌افتد و باید آدرس تازه را روی دستگاه‌هایتان بگذارید. ادامه می‌دهید؟": "The current address stops working and you must put the new one on your devices. Continue?",
@@ -46573,6 +47831,8 @@ exit 0
 #"این نام کاربری قبلاً گرفته شده. یکی دیگر بنویسید یا وارد شوید": "This username is already taken. Write another one or sign in",
 #"این نام کاربری مال مالک است": "This username is the owner’s",
 #"این نام کاربری گرفته شده؛ یکی دیگر بنویسید": "This username is taken; write another one",
+#"این پروفایل حذف شود؟ گوشی‌ای که با آن وصل است قطع می‌شود.": "Delete this profile? A phone connected with it will be cut off.",
+#"این پروفایل پیدا نشد": "This profile was not found",
 #"این پلن با کیف پول خریدنی نیست": "This plan cannot be bought with the wallet",
 #"این پلن به این کاربر داده شود؟ اگر پلن فعلی‌اش هنوز تمام نشده، رزرو می‌شود و بعد از آن خودکار فعال می‌شود.": "Give this plan to this customer? If their current plan has not ended, it is reserved and starts by itself after it.",
 #"این پلن دیگر فروخته نمی‌شود.": "This plan is no longer sold.",
@@ -46585,6 +47845,7 @@ exit 0
 #"این کار با این روش نمی‌شود": "This cannot be done this way",
 #"این کار فقط با مالک پنل است": "Only the panel’s owner can do this",
 #"این کاربر برای این رله کانفیگ دارد": "This customer has a config for this relay",
+#"این کاربر برای همهٔ رله‌ها پروفایل دارد": "This user has a profile for every relay",
 #"این کاربر برای همهٔ رله‌ها کانفیگ دارد": "This customer has a config for every relay",
 #"این کاربر مال شما نیست": "This customer is not yours",
 #"این کاربر پیدا نشد": "User not found",
@@ -46670,6 +47931,7 @@ exit 0
 #"برای آیفون دکمهٔ «دریافت پروفایل آیفون📱» را بزنید. آدرس‌های DoH مخصوص حساب شماست؛ آن‌ها را به کسی ندهید.": "For an iPhone, press “Get iPhone profile📱”. The DoH addresses are your account’s own; do not give them to anyone.",
 #"برای استفاده از ربات، اول عضو کانال «": "To use the bot, first join the channel “",
 #"برای استفاده از سرویس، وارد پنل مشتری شوید:": "To use the service, open your customer panel:",
+#"برای این سرور پروفایل OpenVPN دارید": "You already have an OpenVPN profile for this server",
 #"برای این سرور کانفیگ دارید": "You have a config for this server",
 #"برای بکاپ یک رمز بگذارید": "Set a password for the backup",
 #"برای تست رایگان، اول حسابتان را به تلگرام وصل کنید": "For the free trial, first link your account to Telegram",
@@ -46684,6 +47946,7 @@ exit 0
 #"برای فعال شدن سرویس، رسید پرداختتان را از پایین همین صفحه بفرستید — بعد از تأیید، پلن برایتان ثبت می‌شود.": "To activate the service, send your payment receipt from the bottom of this page — after it is approved, your plan is set.",
 #"برای مسیری که TCP وصل می‌شود و بعد می‌میرد": "For a path where TCP connects and then dies",
 #"برای هر دو قالب": "For both templates",
+#"برای هر سرور یک پروفایل. اول UDP را امتحان کنید؛ اگر وصل نشد TCP.": "One profile per server. Try UDP first; if it does not connect, TCP.",
 #"برای هر سرور یک کانفیگ. در برنامهٔ WireGuard هر کدام را جدا اضافه کنید: + ← Scan from QR code، یا فایلش را باز کنید. اگر یکی کار نکرد، دیگری را روشن کنید.": "One config for each server. Add each to the WireGuard app on its own: + → Scan from QR code, or open its file. If one does not work, turn the other on.",
 #"برای هر سرور یک کانفیگ؛ هر کدام را جدا در برنامهٔ WireGuard اضافه کنید. اگر یکی کار نکرد، دیگری را روشن کنید.": "One config for each server; add each to the WireGuard app on its own. If one does not work, turn the other on.",
 #"برای هر سرویسی که از سرور می‌رود، چند دامنه‌اش امتحان می‌شود: یک اتصال امن روی ۴۴۳ با گواهی خود سرویس. دو جا:": "For every service that goes through the server, a few of its domains are tested: a secure connection on 443 with the service’s own certificate. In two places:",
@@ -46858,6 +48121,7 @@ exit 0
 #"تمدید گواهی HTTPS — سرور خارج": "HTTPS certificate renewal — exit server",
 #"تنظیم تونل از پنل خوانا نبود": "The tunnel setting from the panel could not be read",
 #"تنظیمات": "Settings",
+#"تنظیمات OpenVPN ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "OpenVPN settings saved; the relays apply them within a minute",
 #"تنظیمات ذخیره شد ولی ربات روشن نشد؛ پیام‌های پایین صفحه را ببینید": "Settings saved but the bot did not start; see the messages below",
 #"تنظیمات ربات": "Bot settings",
 #"تنظیمات سرور ایران — همین‌جا": "The Iran server's settings - here",
@@ -46953,6 +48217,7 @@ exit 0
 #"ثبت‌نام کنید": "sign up",
 #"ثبت‌نام:": "Joined:",
 #"ثرون اند لیبرتی": "Throne and Liberty",
+#"جای پروفایل تازه نمانده است": "There is no room for a new profile",
 #"جای کانفیگ تازه نمانده است": "There is no room for another config",
 #"جدا کردن تلگرام": "Unlink Telegram",
 #"جدول روزانه": "Daily table",
@@ -46993,6 +48258,7 @@ exit 0
 #"حداکثر چهار DNS برای هر دامنه": "At most four DNS servers per domain",
 #"حدود": "About",
 #"حذف": "Delete",
+#"حذف این پروفایل": "Delete this profile",
 #"حذف این کانفیگ": "Delete this config",
 #"حذف شد": "Deleted",
 #"حذف قالب": "Delete template",
@@ -47104,6 +48370,7 @@ exit 0
 #"دامنه‌هایی که هر قالب از سرور خارج می‌برد": "The domains each template sends through the server abroad",
 #"دانلود": "Download",
 #"دانلود بازی": "Game downloads",
+#"دانلود فایل": "Download file",
 #"دانلود فایل کانفیگ": "Download the config file",
 #"دانلود نسخهٔ پشتیبان": "Download backup",
 #"دانلود و آپدیت": "Downloads and updates",
@@ -47203,6 +48470,7 @@ exit 0
 #"دستگاه‌ها": "Devices",
 #"دست‌کم یک DNS لازم است": "At least one DNS server is needed",
 #"دست‌کم یک سرور باید پنل مشتری داشته باشد؛ مشتری‌ها از آن ثبت‌نام می‌کنند و آی‌پی ثبت می‌کنند": "At least one server must keep the customer panel; customers sign up and register their address there",
+#"دست‌کم یکی از UDP و TCP باید پورت داشته باشد": "At least one of UDP and TCP needs a port",
 #"دست‌کم ۸ نویسه": "At least 8 characters",
 #"دعوت از دوستان خاموش شد": "Inviting friends turned off",
 #"دعوت از دوستان روشن شد:": "Inviting friends turned on:",
@@ -47372,6 +48640,7 @@ exit 0
 #"رله‌ها از سرورهای خارج دیگر می‌روند.": "The relays go through the other exit servers.",
 #"رله‌ها و سرورهای دیگر": "Relays and other servers",
 #"رله‌ها و نودها ظرف یک دقیقه خودشان پنل تازه را پیدا می‌کنند و از آن به بعد فقط با آن حرف می‌زنند؛ این سرور اگر برگردد، دیگر کسی سراغش نمی‌آید.": "The relays and nodes find the new panel by themselves within a minute and from then on only talk to it; if this server comes back, nobody goes to it any more.",
+#"رله‌هایی که OpenVPN دارند": "Relays with OpenVPN",
 #"رله‌هایی که از آن می‌روند": "Relays that go through it",
 #"رله‌هایی که وایرگارد دارند": "Relays with WireGuard",
 #"رم": "RAM",
@@ -47460,6 +48729,7 @@ exit 0
 #"روی": "on",
 #"روی UDP — در آزمایش ما وصل نشد": "Over UDP — did not connect in our test",
 #"روی UDP، برای مسیری که بسته گم می‌کند": "Over UDP, for a path that loses packets",
+#"روی این رله OpenVPN روشن نیست": "OpenVPN is not on for this relay",
 #"روی این رله وایرگارد آماده نیست": "WireGuard is not ready on that relay",
 #"روی این سرور وایرگارد نیست؛ سرور دیگری را انتخاب کنید": "That server has no WireGuard; choose another",
 #"روی خود سرور اجرا کنید": "Run it on the server itself",
@@ -47627,6 +48897,8 @@ exit 0
 #"صفحهٔ ورود": "The sign-in page",
 #"صفحه‌ای که لینک ساب در مرورگر باز می‌کند": "The page the sub link opens in a browser",
 #"صفر کردن مصرف": "Reset usage",
+#"صفر یعنی بدون TCP": "zero means no TCP",
+#"صفر یعنی بدون UDP": "zero means no UDP",
 #"ضدتقلب‌ها (EAC، BattlEye)": "Anti-cheat (EAC, BattlEye)",
 #"ضعیف؛ اینترنت شما تا سرور کند است": "Weak; your internet to the server is slow",
 #"طول درخواست معلوم نیست": "The request length is unknown",
@@ -47638,6 +48910,7 @@ exit 0
 #"عدد سهمیه درست نیست": "The quota number is not valid",
 #"عدد مثبت به موجودی اضافه می‌کند و عدد منفی از آن کم می‌کند؛ موجودی کمتر از صفر نمی‌شود. به مشتری هم پیام می‌رود.": "A positive number adds to the balance and a negative one takes from it; the balance never goes below zero. The customer is told too.",
 #"عددها را درست بنویسید": "Write the numbers correctly",
+#"عددی از ۱ تا ۶۵۵۳۵ است و پورت‌های رله را نمی‌گیرد": "is a number from 1 to 65535 and cannot take the relay's ports",
 #"عضویت اجباری در کانال (اختیاری)": "Channel to join first (optional)",
 #"علی": "Ali",
 #"عوض می‌شود": "changes",
@@ -47735,6 +49008,8 @@ exit 0
 #"فقط خروجی": "Outgoing only",
 #"فقط خطاها). توکن ربات همه‌جا با": "errors only). The bot token everywhere as",
 #"فقط خودتان این را می‌بینید. چیزی که نگه داشته می‌شود فقط «کدام سرویس، کدام روز، چقدر» است — نه اینکه چه سایتی را کِی باز کرده‌اید — و بعد از ۳۰ روز پاک می‌شود. «دانلود کنسول و HTTP» بیشتر دانلود بازی‌های پلی‌استیشن و ایکس‌باکس است.": "Only you see this. All that is kept is “which service, which day, how much” — not which site you opened when — and it is deleted after 30 days. “Console downloads and HTTP” is mostly PlayStation and Xbox game downloads.",
+#"فقط سرویس‌هایی که این سرویس باز می‌کند از OpenVPN می‌روند؛ بقیهٔ اینترنت شما مثل همیشه مستقیم است. برای هر سرور یک پروفایل؛ اگر یکی کار نکرد، دیگری را روشن کنید. فایل را به کسی ندهید.": "Only the services this service opens go through OpenVPN; the rest of your internet goes direct as always. One profile per server; if one does not work, turn on another. Do not give the file to anyone.",
+#"فقط سرویس‌هایی که این سرویس باز می‌کند از OpenVPN می‌روند؛ بقیهٔ اینترنت مستقیم است. فایل را به کسی ندهید.": "Only the services this service opens go through OpenVPN; the rest of the internet goes direct. Do not give the file to anyone.",
 #"فقط سرویس‌هایی که این سرویس باز می‌کند از وایرگارد می‌روند؛ بقیهٔ اینترنت شما مثل همیشه مستقیم است. برای هر سرور یک کانفیگ، مثل یک آدرس DNS برای هر سرور؛ اگر یکی کار نکرد، دیگری را روشن کنید. در اندروید اگر «Private DNS» روشن است خاموشش کنید. کانفیگ را به کسی ندهید.": "Only the services this service opens go through WireGuard; the rest of your internet goes direct as always. One config for each server, as one DNS address for each; if one does not work, turn the other on. On Android, turn Private DNS off if it is on. Do not give your config to anybody.",
 #"فقط سرویس‌هایی که این سرویس باز می‌کند از وایرگارد می‌روند؛ بقیهٔ اینترنت مستقیم است. برای هر سرور یک کانفیگ، مثل یک آدرس DNS برای هر سرور؛ اگر یکی کار نکرد، دیگری را روشن کنید. در اندروید اگر «Private DNS» روشن است خاموشش کنید. کانفیگ را به کسی ندهید.": "Only the services this service opens go through WireGuard; the rest of your internet goes direct. One config for each server, as one DNS address for each; if one does not work, turn the other on. On Android, turn Private DNS off if it is on. Do not give your config to anybody.",
 #"فقط عکس (JPG، PNG یا WEBP) قبول می‌شود": "Only a picture (JPG, PNG or WEBP) is accepted",
@@ -47778,6 +49053,7 @@ exit 0
 #"قطع": "Down",
 #"قطع تا فردا": "off until tomorrow",
 #"قطع تا فردا (سقف آی‌پی)": "off until tomorrow (address limit)",
+#"قفل فوروارد OpenVPN بار نشد:": "OpenVPN's forwarding lock did not load:",
 #"قفل فوروارد وایرگارد بار نشد:": "WireGuard's forwarding lock did not load:",
 #"قیمت (تومان)": "Price (Toman)",
 #"قیمت باید عدد درست باشد، به تومان": "The price must be a whole number, in Toman",
@@ -47839,6 +49115,7 @@ exit 0
 #"مثل Google زیرشبکهٔ پرسنده (ECS) را به سرویس‌ها می‌گوید؛ بازی‌های Tencent مثل PUBG Mobile با آن باز نمی‌شوند.": "Like Google, tells services the asker's subnet (ECS); Tencent games such as PUBG Mobile do not open with it.",
 #"مثل Google زیرشبکهٔ پرسنده (ECS) را به سرویس‌ها می‌گوید؛ بازی‌های Tencent مثل PUBG Mobile با آن باز نمی‌شوند. تبلیغ و ردیاب را هم می‌بندد، و بعضی بازی‌ها و فروشگاه‌ها به همان دامنه‌ها نیاز دارند.": "Like Google, tells services the asker's subnet (ECS); Tencent games such as PUBG Mobile do not open with it. It also blocks ads and trackers, and some games and stores need those same domains.",
 #"مثل pck، که با نام یک سایت مجاز شروع می‌شود — فقط L3": "as pck, opening with the name of a site the route lets through - L3 only",
+#"مثل وایرگارد: گوشی مشتری با OpenVPN فقط به رلهٔ ایران وصل می‌شود و از راه آن فقط DNS و سرویس‌هایی که این سرویس باز می‌کند؛ بقیهٔ اینترنتش مستقیم است و رله چیزی را فوروارد نمی‌کند. هر مشتری برای هر رله یک پروفایل می‌گیرد، با دو فایل: UDP (سریع‌تر) و TCP (جایی که UDP بسته است). مصرف به حجم مشتری حساب می‌شود و با تمام شدن پلن یا حجم، مثل DNS بسته می‌شود.": "Like WireGuard: with OpenVPN the customer's phone connects only to the Iran relay, and through it only the DNS and the services this service opens; the rest of their internet goes direct and the relay forwards nothing. Each customer gets one profile per relay, with two files: UDP (faster) and TCP (where UDP is blocked). Usage counts against the customer's quota, and it stops like the DNS when the plan or quota runs out.",
 #"مثلاً 203.0.113.7": "e.g. 203.0.113.7",
 #"مثلاً مخصوص ایرانسل": "e.g. for Irancell",
 #"مثلاً گیمینگ ماهانه": "e.g. Gaming monthly",
@@ -47872,6 +49149,7 @@ exit 0
 #"مشتری از همهٔ دستگاه‌ها بیرون آمد. اینترنتش قطع نشده.": "The customer was signed out of every device. Their internet was not cut.",
 #"مشتری این را می‌بیند": "The customer sees this",
 #"مشتری با رسیدها و تیکت‌هایشان، و پلن‌ها، قالب‌ها و رباتش پاک می‌شوند و قابل برگشت نیست.": "customers with their receipts and tickets, and their plans, templates and bot are deleted, with no undo.",
+#"مشتری با پروفایل": "Customers with a profile",
 #"مشتری با کانفیگ": "customers with a config",
 #"مشتری بتواند کیف پولش را شارژ کند": "Customers can top up their wallet",
 #"مشتری تازه از ربات:": "New customer from the bot:",
@@ -48240,11 +49518,16 @@ exit 0
 #"پرفکت ورلد": "Perfect World",
 #"پرمصرف‌ترین‌ها — ۷ روز اخیر": "Top users — last 7 days",
 #"پروتکل": "Protocol",
+#"پروفایل": "Profile",
+#"پروفایل OpenVPN ساخته شد؛ تا یک دقیقه دیگر روی رله فعال می‌شود": "OpenVPN profile made; it works on the relay within a minute",
 #"پروفایل آیفون این سرور": "iPhone profile for this server",
+#"پروفایل حذف شد": "Profile deleted",
 #"پروفایل را از فهرست انتخاب کنید": "Pick a preset from the list",
 #"پروفایل سرعت": "Speed profile",
 #"پروفایل سرعت:": "Performance preset:",
+#"پروفایل‌ها (": "Profiles (",
 #"پروفایل‌ها همان‌های خود BackPack‌اند و روی هر دو سر تونل نوشته می‌شوند؛ «پیش‌فرض» یعنی تونل همان‌طور که تا حالا بود. مستقیم throughput ندارد و در حالت معکوس throughput فقط روی kcp است. با عوض کردن پروفایل، تونل یک بار ری‌استارت می‌شود.": "The presets are BackPack's own and are written at both ends of the tunnel; \"default\" is the tunnel as it has always been. Direct has no throughput, and in reverse throughput is on kcp only. Changing the preset restarts the tunnel once.",
+#"پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن": "Customers' OpenVPN profiles (UDP and TCP) and its settings",
 #"پشتیبان": "Standby",
 #"پشتیبان باید یکی از نودها باشد": "The standby must be one of the nodes",
 #"پشتیبان هر ۶ ساعت آخرین بکاپ پنل (رمزگذاری‌شده با رمز بکاپ) و نصب‌کننده را از همین سرور می‌گیرد و نگه می‌دارد. همهٔ رله‌ها و نودها هم آدرسش را می‌دانند.": "Every 6 hours the standby gets the panel’s latest backup (encrypted with the backup password) and the installer from this server and keeps them. All relays and nodes know its address too.",
@@ -48304,11 +49587,13 @@ exit 0
 #"پنل‌ها": "Panels",
 #"پنهان": "Hidden",
 #"پورت": "Port",
+#"پورت TCP": "TCP port",
 #"پورت UDP": "UDP port",
 #"پورت باید عددی بین ۱ تا ۶۵۵۳۵ باشد": "The port must be a number from 1 to 65535",
 #"پورت را که عوض کنید، پنل روی پورت تازه بالا می‌آید — ولی اگر سرور فایروال یا security group دارد (روی AWS، Hetzner و مانندش) باید پورت تازه را": "When you change the port, the panel comes up on the new port — but if the server has a firewall or security group (on AWS, Hetzner and the like) you must open the new port",
 #"پورت وایرگارد عددی از ۱ تا ۶۵۵۳۵ است": "The WireGuard port is a number from 1 to 65535",
 #"پورت ۸۵۳. برای Private DNS اندروید، و برنامه‌ها و مودم‌هایی که DoT دارند؛ بعضی‌ها آن را به شکل": "Port 853. For Android’s Private DNS, and apps and routers that have DoT; some want it in the form",
+#"پورت‌های رله (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳، ۴۰۷۰، ۱۱۱۹، ۵۲۹۹ تا ۵۹۹۹، ۲۰۰۰۰ تا ۲۰۹۹۹ و پورت‌های تونل) را نمی‌شود گرفت. UDP و TCP می‌توانند یک عدد باشند. پورت و آدرس در پروفایل‌های ساخته‌شده هم هست: بعد از عوض کردنشان، مشتری‌ها باید فایل را دوباره بگیرند. پروفایل‌ها را مشتری خودش از پنل یا ربات می‌گیرد، یا شما از «کاربران ← 📱 دستگاه‌ها».": "The relay's own ports (53, 80, 443, 853, 8443, 4070, 1119, 5299 to 5999, 20000 to 20999 and the tunnel ports) cannot be used. UDP and TCP may share a number. The port and address are written into profiles already made: after changing them, customers must fetch their files again. Customers get their profiles themselves from the panel or the bot, or you make them under Users → 📱 Devices.",
 #"پورسانت دعوت": "Invitation commission",
 #"پورسانت گرفته (تومان)": "Commission earned (Toman)",
 #"پورن": "Porn",
@@ -48469,9 +49754,11 @@ exit 0
 #"گزارش نمی‌دهد": "is not reporting",
 #"گنشین ایمپکت": "Genshin Impact",
 #"گواهی": "Certificate",
+#"گواهی OpenVPN ساخته نشد:": "The OpenVPN certificate was not made:",
 #"گواهی خود سایت منقضی یا ناقص است": "The site’s own certificate is expired or incomplete",
 #"گواهی خود سایت منقضی یا ناقص است — مشکل از خود سرویس است، نه از ما": "The site’s own certificate is expired or incomplete — the problem is with the service itself, not with us",
 #"گواهی نامعتبر — جواب از جای دیگری آمد": "Invalid certificate — the answer came from somewhere else",
+#"گواهی‌ها هنوز نرسیده‌اند": "The certificates have not arrived yet",
 #"گوشی مشتری با وایرگارد فقط به رلهٔ ایران وصل می‌شود و از راه آن فقط DNS و سرویس‌هایی که این سرویس باز می‌کند؛ بقیهٔ اینترنتش مستقیم است و رله چیزی را فوروارد نمی‌کند، پس VPN نیست. هر مشتری برای هر رله یک کانفیگ می‌گیرد، مثل یک آدرس DNS برای هر رله. کانفیگ‌ها را از «کاربران ← 📱 دستگاه‌ها» بسازید.": "With WireGuard a customer's phone reaches only the relay in Iran, and through it only DNS and the services this service opens; the rest of their internet goes direct, and the relay forwards nothing, so it is not a VPN. Each customer gets one config for each relay, as one DNS address for each relay. Make configs from Users → 📱 Devices.",
 #"گیت‌هاب جواب درستی نداد:": "GitHub did not answer properly:",
 #"گیرنده‌ها را انتخاب کنید": "Choose the recipients",
@@ -48498,6 +49785,8 @@ exit 0
 #"یک دستور روی هر سرور": "One command on each server",
 #"یک راه دیگر برای استفاده از سرویس، کنار DNS: برنامهٔ وایرگارد را روی گوشی نصب می‌کنید و کانفیگ را به آن می‌دهید. جایی که DNS کار نمی‌کند، این کار می‌کند.": "Another way to use the service, beside DNS: you install the WireGuard app on your phone and give it the config. Where DNS does not work, this does.",
 #"یک راه دیگر برای استفاده از سرویس، کنار DNS؛ جایی که DNS کار نمی‌کند، این کار می‌کند.": "Another way to use the service, beside DNS; where DNS does not work, this does.",
+#"یک راه دیگر کنار DNS و وایرگارد. برای هر سرور دو فایل: UDP و TCP.": "Another way besides DNS and WireGuard. Two files for each server: UDP and TCP.",
+#"یک راه دیگر کنار DNS و وایرگارد: برنامهٔ OpenVPN Connect را نصب می‌کنید و فایل را به آن می‌دهید؛ برای هر سرور یک فایل UDP و یک فایل TCP.": "Another way besides DNS and WireGuard: install OpenVPN Connect and give it the file; for each server a UDP file and a TCP file.",
 #"یک ربات تلگرام برای مشتری‌ها و خودتان: خرید پلن و فرستادن رسید، ثبت آی‌پی، تیکت، و برای شما رسید تازه با دکمهٔ تأیید. همه‌چیز روی همین سرور است.": "A Telegram bot for your customers and yourself: buying a plan and sending a receipt, registering an IP, tickets, and for you new receipts with an approve button. Everything is on this server.",
 #"یک رله و سرور خارجش با یک فرم، قدم‌به‌قدم": "A relay and its exit from one form, step by step",
 #"یک سرور خارج که هم ورودی است هم خروجی": "One server abroad, entry and exit both",
@@ -48517,6 +49806,7 @@ exit 0
 #"۱ دقیقه": "1 minute",
 #"۱ گیگ": "1 GB",
 #"۱. برنامهٔ": "1. Install the",
+#"۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.": "1. Install OpenVPN Connect from the App Store or Google Play.",
 #"۱. برنامهٔ WireGuard را از App Store یا Google Play نصب کنید.": "1. Install the WireGuard app from the App Store or Google Play.",
 #"۱۲٫۴ گیگابایت": "12.4 GB",
 #"۱۴ روز": "14 days",
@@ -48524,10 +49814,13 @@ exit 0
 #"۲ گیگ": "2 GB",
 #"۲. در برنامه + را بزنید و QR کد را اسکن کنید، یا فایل کانفیگ را باز کنید.": "2. In the app tap + and scan the QR code, or open the config file.",
 #"۲. در برنامه + را بزنید و QR کد را اسکن کنید؛ یا فایل کانفیگ را دانلود کنید و در برنامه «Import from file» / «Create from file» را بزنید.": "2. In the app tap + and scan the QR code; or download the config file and choose “Import from file” / “Create from file” in the app.",
+#"۲. فایل UDP را با OpenVPN Connect باز کنید (Import)؛ اگر وصل نشد، فایل TCP را.": "2. Open the UDP file with OpenVPN Connect (Import); if it does not connect, the TCP file.",
+#"۲. فایل UDP را دانلود کنید و با OpenVPN Connect باز کنید (Import). اگر وصل نشد، فایل TCP را امتحان کنید.": "2. Download the UDP file and open it with OpenVPN Connect (Import). If it does not connect, try the TCP file.",
 #"۲۰۰ خط آخر": "Last 200 lines",
 #"۳ تا ۳۲ حرف انگلیسی کوچک، عدد، . - _": "3 to 32 lower-case English letters, digits, . - _",
 #"۳ تا ۳۲ حرف انگلیسی کوچک، عدد، نقطه، خط تیره یا زیرخط. از روی سرور هم:": "3 to 32 lower-case English letters, digits, dots, dashes or underscores. From the server too:",
 #"۳. تونل را روشن کنید.": "3. Turn the tunnel on.",
+#"۳. پروفایل را روشن کنید.": "3. Turn the profile on.",
 #"۳۰ روز": "30 days",
 #"۳۰ روز اخیر": "Last 30 days",
 #"۳۰ روز اخیر — دانلود / آپلود": "Last 30 days — download / upload",
@@ -48550,6 +49843,7 @@ exit 0
 #"— این سرور": "— this server",
 #"— این پلن رزرو می‌شود": "— this plan will be reserved",
 #"— با تأیید، یک دستگاه به حسابش اضافه می‌شود": "— on approval, one device is added to their account",
+#"— برای هر رله یک پروفایل، با یک فایل UDP و یک فایل TCP.": "- one profile per relay, with a UDP file and a TCP file.",
 #"— برای هر رله یک کانفیگ، مثل یک آدرس DNS برای هر رله؛ روی": "— one config for each relay, as one DNS address for each; it works on",
 #"— بررسی:": "— checked:",
 #"— بعد از تمام شدن پلن فعلی خودکار فعال می‌شود": "— starts by itself when the current plan ends",
@@ -48589,6 +49883,7 @@ exit 0
 #"⚠️ رم": "⚠️ RAM",
 #"⚠️ روزهای فروشنده": "⚠️ The days of seller",
 #"⚠️ سرور خارج": "⚠️ Exit server",
+#"⚠️ فایل فرستاده نشد؛ کمی بعد دوباره بزنید، یا از پنل وب بگیریدش.": "⚠️ The file was not sent; try again shortly, or get it from the web panel.",
 #"⚠️ فروشنده": "⚠️ Seller",
 #"⚠️ فقط عکس (JPG، PNG، WEBP) یا PDF تا ۴ مگابایت.": "⚠️ Only a picture (JPG, PNG, WEBP) or PDF up to 4 MB.",
 #"⚠️ مبلغ را به تومان و با عدد بنویسید، بین": "⚠️ Write the amount in Toman, as a number, between",
@@ -48701,6 +49996,7 @@ exit 0
 #"📢 تبلیغات": "📢 Ads",
 #"📢 عضویت در کانال": "📢 Join the channel",
 #"📣 پیام همگانی": "📣 Broadcast message",
+#"📥 دریافت فایل‌های OpenVPN": "📥 Get the OpenVPN files",
 #"📥 دریافت کانفیگ وایرگارد": "📥 Get a WireGuard config",
 #"📥 کانفیگ سرورهای تازه": "📥 Configs for the new servers",
 #"📥 کانفیگ‌ها و QR کدها": "📥 Configs and QR codes",
@@ -48727,6 +50023,9 @@ exit 0
 #"🔒 DNS امن": "🔒 Secure DNS",
 #"🔒 DNS امن (رمزگذاری‌شده)": "🔒 Secure DNS (encrypted)",
 #"🔒 DNS رمزگذاری‌شده": "🔒 Encrypted DNS",
+#"🔒 تنظیمات OpenVPN": "🔒 OpenVPN settings",
+#"🔒 پروفایل OpenVPN:": "🔒 OpenVPN profiles:",
+#"🔒 پروفایل‌های OpenVPN": "🔒 OpenVPN profiles of",
 #"🔖 پلن رزرو در صف:": "🔖 Reserved plans waiting:",
 #"🔗 ورود با یک کلیک": "🔗 One-click sign-in",
 #"🔗 ورود به پنل وب": "🔗 Sign in to the web panel",

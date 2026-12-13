@@ -1106,7 +1106,7 @@ uninstall() {
     # machine's own python3, curl, openssl or nftables.
     local purge="" purge_list="" pkg
     for pkg in nginx nginx-common nginx-core libnginx-mod-stream dnsmasq coturn certbot \
-               python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
+               openvpn python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
         case " python3 curl openssl nftables $purge_list " in *" $pkg "*) continue ;; esac
         dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
             && purge_list="$purge_list $pkg"
@@ -1196,6 +1196,17 @@ uninstall() {
     fi
     nft delete table inet smartdns_wg >/dev/null 2>&1 || true
     rm -f /etc/nftables.d/42-smartdns-wg.conf
+    # OpenVPN's two listeners, their certificates and their lock.
+    for side in udp tcp; do
+        if [ -f "/etc/openvpn/server/smartdns-$side.conf" ]; then
+            systemctl disable --now "openvpn-server@smartdns-$side" >/dev/null 2>&1 || true
+            info "removed OpenVPN ($side)"
+        fi
+        rm -rf "/etc/openvpn/server/smartdns-$side.conf" "/etc/openvpn/server/smartdns-ccd-$side"
+    done
+    rm -rf /etc/openvpn/server/smartdns
+    nft delete table inet smartdns_ovpn >/dev/null 2>&1 || true
+    rm -f /etc/nftables.d/43-smartdns-ovpn.conf
     rm -rf /etc/smart-dns/wg
     # The tunnels the admin panel set: one per relay on an exit, or a relay's
     # own when this installer did not make it. Not on the list of services.
@@ -1857,6 +1868,8 @@ elif [ "$ROLE" = relay ]; then
     # wireguard-tools for WireGuard beside the DNS, when the admin panel turns
     # it on: the kernel has WireGuard, this is the wg command that drives it.
     WANT="nginx libnginx-mod-stream dnsmasq coturn nftables dnsutils python3 curl wireguard-tools"
+    # openvpn for OpenVPN beside it, the same way; smartdns-sync starts it.
+    WANT="$WANT openvpn"
 else
     # nftables for the rule that keeps strangers off the sync API.
     # qrencode for the WireGuard config's QR code the panel hands customers.

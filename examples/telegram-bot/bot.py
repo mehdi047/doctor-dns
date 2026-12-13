@@ -692,6 +692,14 @@ WG_HELP = ("🛡 وایرگارد\n\n"
            "است. برای هر سرور یک کانفیگ، مثل یک آدرس DNS برای هر سرور؛ اگر یکی کار نکرد، "
            "دیگری را روشن کنید. در اندروید اگر «Private DNS» روشن است خاموشش کنید. کانفیگ را "
            "به کسی ندهید.")
+B_OVPN = "🔒 OpenVPN"
+OVPN_HELP = ("🔒 OpenVPN\n\n"
+             "یک راه دیگر کنار DNS و وایرگارد. برای هر سرور دو فایل: UDP و TCP.\n\n"
+             "۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.\n"
+             "۲. فایل UDP را با OpenVPN Connect باز کنید (Import)؛ اگر وصل نشد، فایل TCP را.\n"
+             "۳. پروفایل را روشن کنید.\n\n"
+             "فقط سرویس‌هایی که این سرویس باز می‌کند از OpenVPN می‌روند؛ بقیهٔ اینترنت مستقیم "
+             "است. فایل را به کسی ندهید.")
 
 
 # ------------------------------------------------------------------ the bot
@@ -1049,6 +1057,8 @@ class Bot:
             buttons.append({"text": B_IOS_PROFILE, "callback_data": "iosprofile"})
         if u.get("wg_on"):
             buttons.append({"text": B_WG, "callback_data": "wg"})
+        if u.get("ovpn_on"):
+            buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
         lines.append("")
         lines.append("همهٔ این‌ها فقط روی اینترنتی کار می‌کنند که آی‌پی‌اش را ثبت کرده‌اید.")
         if not u["ips"]:
@@ -1085,6 +1095,8 @@ class Bot:
             buttons.append({"text": B_IOS_PROFILE, "callback_data": "iosprofile"})
         if u.get("wg_on"):
             buttons.append({"text": B_WG, "callback_data": "wg"})
+        if u.get("ovpn_on"):
+            buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
         self.say(chat, "\n".join(lines), {"inline_keyboard": self.dns_rows(buttons)})
 
     @staticmethod
@@ -1143,6 +1155,26 @@ class Bot:
             log("WireGuard config not sent to %s: %s" % (chat, e))
             self.say(chat, "⚠️ کانفیگ فرستاده نشد؛ کمی بعد دوباره بزنید، یا از پنل وب "
                      "بگیریدش.")
+
+    def send_ovpn(self, chat, sender):
+        """Every server's OpenVPN profile - made on the panel if it has none
+        yet - its UDP and its TCP file, under the server's name."""
+        try:
+            res = self.panel.call("GET", "/users/%d/ovpn" % sender["id"])
+        except ApiError as e:
+            return self.say(chat, "⚠️ " + str(e))
+        self.say(chat, self.t(OVPN_HELP))
+        for c in res.get("configs") or []:
+            head = "🔒 %s" % (c.get("server") or "OpenVPN") + (
+                "\n%s" % c["note"] if c.get("note") else "")
+            for proto, f in sorted((c.get("files") or {}).items(), key=lambda kv: kv[0] != "udp"):
+                try:
+                    self.tg.document(chat, f["file"], f["config"].encode("utf-8"),
+                                     head + " — " + proto.upper())
+                except Exception as e:
+                    log("OpenVPN profile not sent to %s: %s" % (chat, e))
+                    return self.say(chat, "⚠️ فایل فرستاده نشد؛ کمی بعد دوباره بزنید، یا از "
+                                    "پنل وب بگیریدش.")
 
     def send_wg_all(self, chat, configs):
         """Every config, one after another, each under its server's name."""
@@ -1581,6 +1613,8 @@ class Bot:
             return self.send_profiles(chat, self.profiles_of(self.account(sender)))
         if kind == "wg":
             return self.show_wg(chat, sender)
+        if kind == "ovpn":
+            return self.send_ovpn(chat, sender)
         if kind in ("wgget", "wgnew", "wgall"):
             try:
                 res = (self.panel.call("POST", "/users/%d/wg" % sender["id"],

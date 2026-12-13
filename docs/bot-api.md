@@ -167,6 +167,10 @@ curl -s -H "Authorization: Bearer $KEY" $API/users/123456789/usage
 - `GET /users/{telegram_id}/wg/{id}` — `{"config": متن کانفیگ, "file": "doctor-dns-12.conf", "qr": PNG به base64 یا ""}`؛ عکس QR را بفرستید تا در برنامه اسکن شود و متن را به شکل فایل با همان `file`.
 - `DELETE /users/{telegram_id}/wg/{id}` — حذف؛ بعد می‌شود برای همان سرور دوباره ساخت.
 
+### OpenVPN — `GET /users/{telegram_id}/ovpn`
+
+- `GET /users/{telegram_id}/ovpn` — برای هر سروری که مشتری هنوز پروفایل ندارد پروفایل می‌سازد و همه را برمی‌گرداند: `{"configs": [{"id", "relay", "server", "note", "last", "online", "files": {"udp": {"file", "config"}, "tcp": {"file", "config"}}}]}`. هر `config` یک فایل `.ovpn` کامل است (گواهی‌ها داخلش)؛ با همان `file` به شکل فایل بفرستید. وقتی OpenVPN خاموش است یا حساب مسدود است `409`. در `GET /users/{telegram_id}` فیلد `ovpn_on` می‌گوید دکمه را نشان بدهید یا نه.
+
 ### `POST /users/{telegram_id}/ips` — ثبت آی‌پی
 
 ```sh
