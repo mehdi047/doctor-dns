@@ -72,6 +72,8 @@ def settings(env=os.environ):
         "lang": "en" if env.get("BOT_LANG", "").strip() == "en" else "fa",
         "channel": env.get("JOIN_CHANNEL", "").strip(),
         "channel_title": env.get("JOIN_TITLE", "").strip(),
+        # Premium emoji in messages and on buttons, unless switched off.
+        "premium": env.get("PREMIUM_EMOJI", "1").strip() != "0",
     }
     cfg["channel_link"] = env.get("JOIN_LINK", "").strip() or (
         "https://t.me/" + cfg["channel"][1:] if cfg["channel"].startswith("@") else "")
@@ -98,9 +100,13 @@ B_DNS = "📡 DNSها"
 B_WALLET = "💰 کیف پول"
 B_INVITE = "🎁 دعوت از دوستان"
 B_CANCEL = "انصراف"
+B_ADMIN = "🤖 پنل مدیریت"
 MENU = {"keyboard": [[B_ACCOUNT, B_BUY], [B_WALLET, B_INVITE], [B_IP, B_DNS],
                      [B_SUPPORT, B_WEB], [B_HELP]],
         "resize_keyboard": True}
+# An admin's keyboard: the customer's, and a way to the admin panel.
+ADMIN_MENU = {"keyboard": MENU["keyboard"][:-1] + [[B_HELP, B_ADMIN]],
+              "resize_keyboard": True}
 CANCEL = {"keyboard": [[B_CANCEL]], "resize_keyboard": True}
 STATUS = {"pending": "در انتظار خرید پلن", "active": "فعال ✅",
           "over_quota": "حجم تمام شده ⛔", "expired": "دوره تمام شده ⛔",
@@ -112,6 +118,102 @@ TICKET_IMAGES = ("image/jpeg", "image/png", "image/webp")
 CAPTION_MAX = 1024
 # How long "is in the channel" is believed before Telegram is asked again.
 MEMBER_FRESH = 600
+
+# Premium (custom) emoji: each ordinary emoji the bot writes, and the id of
+# the animated one Telegram shows in its place - in a message's text, and as
+# a button's icon. The ordinary emoji stays in the text underneath, so a
+# client or bot that cannot show the premium one shows that instead.
+PREMIUM_EMOJI = {
+    "🛒": "5258024802010026053", "🧪": "5350624713523608041", "📦": "5278546258829533878",
+    "♻️": "5987636855363867398", "💰": "5348418461838098123", "🎁": "5987873465112204157",
+    "👥": "5256143829672672750", "💬": "5938359183748370657", "📱": "5407025283456835913",
+    "⚙️": "5348412779596365405", "🧾": "5444856076954520455", "👤": "5348136664738839786",
+    "🌐": "5447410659077661506", "📅": "5861743654451810275", "💵": "5938026800524301051",
+    "💳": "5445353829304387411", "❌": "5990179501772903662", "✅": "5987885383646451415",
+    "ℹ️": "5334544901428229844", "🎉": "5436040291507247633", "⚠️": "5447644880824181073",
+    "🔗": "5215391376081954505", "📊": "5231200819986047254", "🔋": "5391118489824015979",
+    "⏳": "5215327832040811010", "🔌": "5816625186216090280", "🟢": "5416081784641168838",
+    "🔴": "5411225014148014586", "🔄": "5292226786229236118", "📷": "5350579856885171291",
+    "🔁": "5803057229909202251", "🔙": "5352759161945867747", "🆔": "6035239240625820254",
+    "🤖": "5188678912883827293", "📚": "5373098009640836781", "💲": "5987758377168540855",
+    "🔐": "5472308992514464048", "🎡": "5217914742382809943", "🤝": "5274135855697508674",
+    "🏠": "5395831812704452001", "⏰": "5348090777308251395", "💾": "5373342633798167891",
+    "🕓": "5256110612395605858", "🆕": "5987621672654476275", "📖": "5874978802332865390",
+    "👇": "5231102735817918643", "1️⃣": "5465641506759003488", "2️⃣": "5465255496573275586",
+    "3️⃣": "5463151508059083436", "⛔️": "5350470691701407492", "🔑": "5454386656628991407",
+    "🏷": "5875149784980918007", "📸": "5348104929225489792", "⏸": "5359543311897998264",
+    "🖥": "5424753383741346604", "🛍": "5348181001686235664", "⏱": "5348236797606379943",
+    "🌟": "5350835008007324644", "🛡": "5278413711843814541", "📞": "5987570824536658276",
+    "🌍": "5415699506782027275", "🎲": "5235588635885054955", "➕": "4956507094124594921",
+    "📛": "5256054975389247793", "⚡️": "5219943216781995020", "📉": "5348354617149240696",
+    "📈": "5350723128404228854", "🔔": "5334558190057060053", "👋": "5987570781586985273",
+    "📢": "5780405967527089720", "📣": "5215668805199473901", "📲": "5406809207947142040",
+    "🎯": "5350460637182993292", "✏️": "5361905569680605959", "🎫": "5217954011268797485",
+    "🔤": "5368489054465725775", "🗑": "5408832111773757273", "📝": "5334882760735598374",
+    "🇩🇪": "5409360418520967565", "🚀": "5372917041193828849", "🔎": "5258396243666681152",
+    "🚫": "5987863552327684435", "➖": "5255775038010829248", "✉️": "5253742260054409879",
+    "📩": "5472239203590888751", "4️⃣": "5463388014728203394", "5️⃣": "5465457536129847118",
+    "❓": "5220053623211305785", "⏭": "5253767677670862169", "📜": "6323096332579899122",
+    "❔": "5467461928647399673", "😅": "5393596088953349309",
+}
+# Each written with or without the variation selector (U+FE0F) after any of
+# its characters - "⛔" and "⛔️" are the same emoji - longest first.
+_PREMIUM_IDS = {k.replace("️", ""): v for k, v in PREMIUM_EMOJI.items()}
+_PREMIUM_RE = re.compile("|".join(
+    "".join(re.escape(c) + "️?" for c in bare)
+    for bare in sorted(_PREMIUM_IDS, key=len, reverse=True)))
+_PREMIUM_LEAD = re.compile(r"^(%s)\s*" % _PREMIUM_RE.pattern)
+
+
+def card_number(text):
+    """The first card number in the payment text - 16 digits, Persian or not,
+    in groups or not - as plain digits, or ""."""
+    text = (text or "").translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+    m = re.search(r"(?<!\d)\d(?:[ \-]?\d){15}(?!\d)", text)
+    return re.sub(r"\D", "", m.group(0)) if m else ""
+
+
+def premium_html(text):
+    """The text as Telegram HTML, each known emoji its premium one."""
+    return _PREMIUM_RE.sub(
+        lambda m: '<tg-emoji emoji-id="%s">%s</tg-emoji>' % (
+            _PREMIUM_IDS[m.group(0).replace("️", "")], m.group(0)),
+        html.escape(text, quote=False))
+
+
+def premium_split(label):
+    """A button's words without the known emoji in front, and that emoji's
+    premium id - or the words as they are and None."""
+    m = _PREMIUM_LEAD.match(label or "")
+    rest = label[m.end():] if m else ""
+    if not m or not rest.strip():
+        return label, None
+    return rest, _PREMIUM_IDS[m.group(1).replace("️", "")]
+
+
+def premium_markup(markup):
+    """A keyboard whose buttons carry their emoji as a premium icon."""
+    if not markup:
+        return markup
+    out = dict(markup)
+    for key in ("keyboard", "inline_keyboard"):
+        if key not in out:
+            continue
+        rows = []
+        for row in out[key]:
+            new = []
+            for b in row:
+                label = b["text"] if isinstance(b, dict) else b
+                rest, icon = premium_split(label)
+                if icon is None:
+                    new.append(b)
+                    continue
+                b = dict(b) if isinstance(b, dict) else {}
+                b.update(text=rest, icon_custom_emoji_id=icon)
+                new.append(b)
+            rows.append(new)
+        out[key] = rows
+    return out
 
 
 def size_fa(n):
@@ -394,6 +496,7 @@ class Telegram:
         self.files = "%s/file/bot%s/" % (cfg["telegram"], cfg["token"])
         self.wire = Wire(self.base)
         self.file_wire = Wire(self.files)
+        self.premium = cfg.get("premium", True)
 
     def call(self, method, http_timeout=30, **params):
         data = json.dumps({k: v for k, v in params.items() if v is not None}).encode()
@@ -408,7 +511,20 @@ class Telegram:
         return res.get("result")
 
     def send(self, chat, text, markup=None):
-        return self.call("sendMessage", chat_id=chat, text=text[:4000], reply_markup=markup,
+        text = text[:4000]
+        if self.premium:
+            try:
+                return self.call("sendMessage", chat_id=chat, text=premium_html(text),
+                                 parse_mode="HTML", reply_markup=premium_markup(markup),
+                                 link_preview_options={"is_disabled": True})
+            except RuntimeError as e:
+                # Refused for the emoji, the markup or a button's icon: the
+                # plain way from now on, rather than every message failing.
+                if not re.search(r"emoji|entit|pars|icon|button|tag", str(e), re.I):
+                    raise
+                log("premium emoji refused (%s) - ordinary emoji from now on" % e)
+                self.premium = False
+        return self.call("sendMessage", chat_id=chat, text=text, reply_markup=markup,
                          link_preview_options={"is_disabled": True})
 
     def upload(self, method, files, **fields):
@@ -576,6 +692,14 @@ WG_HELP = ("🛡 وایرگارد\n\n"
            "است. برای هر سرور یک کانفیگ، مثل یک آدرس DNS برای هر سرور؛ اگر یکی کار نکرد، "
            "دیگری را روشن کنید. در اندروید اگر «Private DNS» روشن است خاموشش کنید. کانفیگ را "
            "به کسی ندهید.")
+B_OVPN = "🔒 OpenVPN"
+OVPN_HELP = ("🔒 OpenVPN\n\n"
+             "یک راه دیگر کنار DNS و وایرگارد. برای هر سرور دو فایل: UDP و TCP.\n\n"
+             "۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.\n"
+             "۲. فایل UDP را با OpenVPN Connect باز کنید (Import)؛ اگر وصل نشد، فایل TCP را.\n"
+             "۳. پروفایل را روشن کنید.\n\n"
+             "فقط سرویس‌هایی که این سرویس باز می‌کند از OpenVPN می‌روند؛ بقیهٔ اینترنت مستقیم "
+             "است. فایل را به کسی ندهید.")
 
 
 # ------------------------------------------------------------------ the bot
@@ -594,6 +718,14 @@ class Bot:
                           B_DNS,
                           B_CANCEL):
                 self.back[to_english(label)] = label
+        # With premium emoji a keyboard button's emoji is its icon, so a
+        # press comes back as the words alone: those lead back too.
+        for label in (B_ACCOUNT, B_BUY, B_WALLET, B_INVITE, B_IP, B_SUPPORT, B_HELP, B_WEB,
+                      B_DNS, B_CANCEL, B_ADMIN):
+            for shown in (label, to_english(label)):
+                rest, icon = premium_split(shown)
+                if icon:
+                    self.back[rest] = label
         self.known = set()       # telegram ids the panel already has an account for
         self.seen = []           # recent webhook ids, so a repeat is dropped
         self.lock = threading.Lock()
@@ -621,6 +753,8 @@ class Bot:
         return out
 
     def say(self, chat, text, markup=None):
+        if markup is MENU and self.is_admin(chat):
+            markup = ADMIN_MENU     # the same, with the way to the admin panel
         text, markup = self.t(text), self.t_markup(markup)
         try:
             self.tg.send(chat, text, markup)
@@ -674,6 +808,8 @@ class Bot:
             return self.ask_to_join(chat)
         if self.is_admin(sender["id"]) and text in ("/stats", "/receipts"):
             return self.admin_command(chat, text)
+        if self.is_admin(sender["id"]) and text in ("/admin", "/panel", B_ADMIN):
+            return self.admin_menu(chat)
 
         waiting, extra = self.state.get(chat, (None, None))
         if waiting == "onb_name":
@@ -921,6 +1057,8 @@ class Bot:
             buttons.append({"text": B_IOS_PROFILE, "callback_data": "iosprofile"})
         if u.get("wg_on"):
             buttons.append({"text": B_WG, "callback_data": "wg"})
+        if u.get("ovpn_on"):
+            buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
         lines.append("")
         lines.append("همهٔ این‌ها فقط روی اینترنتی کار می‌کنند که آی‌پی‌اش را ثبت کرده‌اید.")
         if not u["ips"]:
@@ -957,6 +1095,8 @@ class Bot:
             buttons.append({"text": B_IOS_PROFILE, "callback_data": "iosprofile"})
         if u.get("wg_on"):
             buttons.append({"text": B_WG, "callback_data": "wg"})
+        if u.get("ovpn_on"):
+            buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
         self.say(chat, "\n".join(lines), {"inline_keyboard": self.dns_rows(buttons)})
 
     @staticmethod
@@ -1015,6 +1155,26 @@ class Bot:
             log("WireGuard config not sent to %s: %s" % (chat, e))
             self.say(chat, "⚠️ کانفیگ فرستاده نشد؛ کمی بعد دوباره بزنید، یا از پنل وب "
                      "بگیریدش.")
+
+    def send_ovpn(self, chat, sender):
+        """Every server's OpenVPN profile - made on the panel if it has none
+        yet - its UDP and its TCP file, under the server's name."""
+        try:
+            res = self.panel.call("GET", "/users/%d/ovpn" % sender["id"])
+        except ApiError as e:
+            return self.say(chat, "⚠️ " + str(e))
+        self.say(chat, self.t(OVPN_HELP))
+        for c in res.get("configs") or []:
+            head = "🔒 %s" % (c.get("server") or "OpenVPN") + (
+                "\n%s" % c["note"] if c.get("note") else "")
+            for proto, f in sorted((c.get("files") or {}).items(), key=lambda kv: kv[0] != "udp"):
+                try:
+                    self.tg.document(chat, f["file"], f["config"].encode("utf-8"),
+                                     head + " — " + proto.upper())
+                except Exception as e:
+                    log("OpenVPN profile not sent to %s: %s" % (chat, e))
+                    return self.say(chat, "⚠️ فایل فرستاده نشد؛ کمی بعد دوباره بزنید، یا از "
+                                    "پنل وب بگیریدش.")
 
     def send_wg_all(self, chat, configs):
         """Every config, one after another, each under its server's name."""
@@ -1123,7 +1283,9 @@ class Bot:
             line += " و %d بازی دیگر" % rest
         return "\n\n🎮 شامل: " + line
 
-    def chose_plan(self, chat, sender, plan_id, code=""):
+    def plan_offer(self, chat, sender, plan_id, code=""):
+        """The plan as sold to this customer - with the code's price if one
+        was given - and the panel's sale; None after saying why not."""
         sale = self.panel.call("GET", "/plans")
         plans = {p["id"]: p for p in sale["plans"]}
         if code:
@@ -1133,41 +1295,90 @@ class Bot:
                                         {"code": code})
                 plans = {p["id"]: p for p in found["plans"]}
             except ApiError as e:
-                return self.say(chat, "⚠️ %s" % e, MENU)
-        # What the admin panel says, first: changing the card there changes it
-        # here at once. PAY_TEXT is only for a panel that has none set.
-        pay = (sale.get("pay_text") or "").strip() or self.cfg["pay"]
+                self.say(chat, "⚠️ %s" % e, MENU)
+                return None, sale
         plan = plans.get(plan_id)
         if not plan:
-            return self.say(chat, "این پلن دیگر فروخته نمی‌شود.", MENU)
+            self.say(chat, "این پلن دیگر فروخته نمی‌شود.", MENU)
+        return plan, sale
+
+    def chose_plan(self, chat, sender, plan_id, code=""):
+        """The invoice: what is bought, for how much, and how to pay - the
+        wallet when it is enough, card to card, a discount code, or not."""
+        plan, sale = self.plan_offer(chat, sender, plan_id, code)
+        if not plan:
+            return None
         u = self.account(sender)
-        warn = ""
-        if u["status"] == "active" and u.get("expires_at"):
-            warn = ("\n\n⏳ پلن فعلی شما%s هنوز تمام نشده؛ این پلن رزرو می‌شود و بعد از تمام "
-                    "شدن آن خودکار فعال می‌شود." % (" «%s»" % u["plan"]["name"]
-                                                    if u["plan"] else ""))
-        self.state[chat] = ("receipt", (plan_id, code) if code else plan_id)
-        price = ("%s تومان (به‌جای %s، با کد %s)" % (format(plan["price"], ","),
-                                                  format(plan["list_price"], ","), code)
-                 if code and plan.get("list_price") else "%s تومان" % format(plan["price"], ","))
-        self.say(chat, "پلن «%s» — %s%s%s\n\n%s\n\nبعد از واریز، عکس رسید را همین‌جا "
-                 "بفرستید." % (plan["name"], price,
-                               self.plan_games(plan), warn,
-                               pay or "برای روش پرداخت با پشتیبانی تماس بگیرید."),
-                 CANCEL)
+        self.state.pop(chat, None)
+        renew = u["status"] == "active" and u.get("expires_at")
+        price = ("%s تومان (به‌جای %s، با کد %s)" % (money(plan["price"]),
+                                                  money(plan["list_price"]), code)
+                 if code and plan.get("list_price") else "%s تومان" % money(plan["price"]))
         wallet = u.get("wallet") or 0
+        lines = ["🧾 پیش‌فاکتور — %s" % ("تمدید سرویس" if renew else "خرید سرویس"), "",
+                 "👤 نام کاربری: %s" % (u.get("username") or u.get("first_name") or "—"),
+                 "📦 پلن: %s" % plan["name"],
+                 "🔋 حجم: %s" % (size_fa(plan["quota_bytes"]) if plan.get("quota_bytes")
+                                else "نامحدود"),
+                 "📅 مدت: %d روز" % plan["days"]]
+        if (plan.get("devices") or 1) > 1:
+            lines.append("📱 دستگاه: %d" % plan["devices"])
+        lines.append("")
+        lines.append("💲 مبلغ قابل پرداخت: %s" % price)
+        lines.append("💵 موجودی کیف پول شما: %s تومان" % money(wallet))
+        text = "\n".join(lines) + self.plan_games(plan)
+        if 0 < wallet < plan["price"]:
+            text += ("\n\n💰 برای پرداخت از کیف پول %s تومان کم دارید."
+                     % money(plan["price"] - wallet))
+        if renew:
+            text += ("\n\n⏳ پلن فعلی شما%s هنوز تمام نشده؛ این پلن رزرو می‌شود و بعد از تمام "
+                     "شدن آن خودکار فعال می‌شود." % (" «%s»" % u["plan"]["name"]
+                                                     if u.get("plan") else ""))
+        tail = ("%d:%s" % (plan_id, code))[:58] if code else "%d" % plan_id
         rows = []
         if wallet >= plan["price"] > 0:
-            rows.append([{"text": "💰 پرداخت از کیف پول (موجودی %s تومان)" % money(wallet),
-                          "callback_data": ("wbuy:%d:%s" % (plan_id, code))[:64]
-                          if code else "wbuy:%d" % plan_id}])
-        elif wallet > 0:
-            self.say(chat, "💰 موجودی کیف پولتان %s تومان است؛ برای این پلن %s تومان کم "
-                     "دارید." % (money(wallet), money(plan["price"] - wallet)))
+            rows.append([{"text": "💰 پرداخت از کیف پول", "callback_data": "wbuy:" + tail,
+                          "style": "success"}])
+        rows.append([{"text": "💳 کارت به کارت", "callback_data": "card:" + tail,
+                      "style": "primary" if rows else "success"}])
         if not code:
-            rows.append([{"text": "🏷 کد تخفیف دارم", "callback_data": "code:%d" % plan_id}])
-        if rows:
-            self.say(chat, "یا:", {"inline_keyboard": rows})
+            rows.append([{"text": "🏷 اعمال کد تخفیف", "callback_data": "code:%d" % plan_id,
+                          "style": "primary"}])
+        rows.append([{"text": "❌ انصراف", "callback_data": "cancel", "style": "danger"}])
+        self.say(chat, text, {"inline_keyboard": rows})
+
+    def pay_by_card(self, chat, sender, plan_id, code=""):
+        """Card to card: where to send the money, with buttons that copy the
+        card number and the sum, and then the receipt is waited for."""
+        plan, sale = self.plan_offer(chat, sender, plan_id, code)
+        if not plan:
+            return None
+        self.state[chat] = ("receipt", (plan_id, code) if code else plan_id)
+        return self.card_message(chat, plan["price"], self.pay_text(sale),
+                                 "پلن «%s»" % plan["name"])
+
+    def pay_text(self, sale):
+        # What the admin panel says, first: changing the card there changes it
+        # here at once. PAY_TEXT is only for a panel that has none set.
+        return (sale.get("pay_text") or "").strip() or self.cfg["pay"]
+
+    def card_message(self, chat, toman, pay, what):
+        """Where to pay this much, the receipt asked for, and buttons that
+        copy the card number and the sum in toman and in rial."""
+        text = ("💳 لطفاً دقیقاً %s تومان (%s ریال) برای %s به کارت زیر واریز کنید:\n\n%s\n\n"
+                "📸 بعد از واریز، عکس رسید را همین‌جا بفرستید.\n"
+                "⚠️ مسئولیت واریز اشتباه با شماست."
+                % (money(toman), money(toman * 10), what,
+                   pay or "برای روش پرداخت با پشتیبانی تماس بگیرید."))
+        rows = []
+        card = card_number(pay)
+        if card:
+            rows.append([{"text": "📝 کپی شماره کارت", "copy_text": {"text": card},
+                          "style": "primary"}])
+        rows.append([{"text": "📝 کپی مبلغ (ریال)", "copy_text": {"text": str(toman * 10)}},
+                     {"text": "📝 کپی مبلغ (تومان)", "copy_text": {"text": str(toman)}}])
+        rows.append([{"text": "❌ لغو", "callback_data": "cancel", "style": "danger"}])
+        return self.say(chat, text, {"inline_keyboard": rows})
 
     def show_wallet(self, chat, sender):
         cal = self.account(sender).get("calendar")
@@ -1221,11 +1432,8 @@ class Bot:
         if amount is None or not least <= amount <= most:
             return self.say(chat, "⚠️ مبلغ را به تومان و با عدد بنویسید، بین %s و %s."
                             % (money(least), money(most)), CANCEL)
-        pay = (sale.get("pay_text") or "").strip() or self.cfg["pay"]
         self.state[chat] = ("topup_receipt", amount)
-        self.say(chat, "شارژ کیف پول — %s تومان\n\n%s\n\nبعد از واریز، عکس رسید را همین‌جا "
-                 "بفرستید." % (money(amount), pay or "برای روش پرداخت با پشتیبانی تماس "
-                                                     "بگیرید."), CANCEL)
+        self.card_message(chat, amount, self.pay_text(sale), "شارژ کیف پول")
 
     def got_receipt(self, chat, sender, msg, plan_id, topup=None, device=False):
         file_id = None
@@ -1340,6 +1548,14 @@ class Bot:
             if not self.is_admin(sender["id"]):
                 return
             return self.admin_button(chat, q, kind, int(arg))
+        if kind == "adm":
+            if not self.is_admin(sender["id"]):
+                return
+            if arg == "stats":
+                return self.admin_command(chat, "/stats")
+            if arg == "receipts":
+                return self.admin_command(chat, "/receipts")
+            return self.admin_menu(chat)
         if kind == "joined":
             self.members.pop(sender["id"], None)
             if not self.in_channel(sender["id"]):
@@ -1350,6 +1566,12 @@ class Bot:
             return self.ask_to_join(chat)
         if kind == "buy":
             return self.chose_plan(chat, sender, int(arg))
+        if kind == "card":
+            pid, _, code = arg.partition(":")
+            return self.pay_by_card(chat, sender, int(pid), code)
+        if kind == "cancel":
+            self.state.pop(chat, None)
+            return self.say(chat, "لغو شد.", MENU)
         if kind == "plans":
             return self.show_plans(chat, sender)
         if kind == "topup":
@@ -1364,12 +1586,9 @@ class Bot:
             return self.say(chat, res["message"], MENU)
         if kind == "drc":
             sale = self.panel.call("GET", "/plans")
-            pay = (sale.get("pay_text") or "").strip() or self.cfg["pay"]
             self.state[chat] = ("device_receipt", None)
-            return self.say(chat, "📱 دستگاه اضافه — %s تومان\n\n%s\n\nبعد از واریز، عکس رسید "
-                            "را همین‌جا بفرستید." % (money(sale.get("device_price")),
-                                                   pay or "برای روش پرداخت با پشتیبانی تماس "
-                                                          "بگیرید."), CANCEL)
+            return self.card_message(chat, int(sale.get("device_price") or 0),
+                                     self.pay_text(sale), "📱 دستگاه اضافه")
         if kind == "code":
             self.state[chat] = ("code", int(arg))
             return self.say(chat, "کد تخفیف را بنویسید:", CANCEL)
@@ -1394,6 +1613,8 @@ class Bot:
             return self.send_profiles(chat, self.profiles_of(self.account(sender)))
         if kind == "wg":
             return self.show_wg(chat, sender)
+        if kind == "ovpn":
+            return self.send_ovpn(chat, sender)
         if kind in ("wgget", "wgnew", "wgall"):
             try:
                 res = (self.panel.call("POST", "/users/%d/wg" % sender["id"],
@@ -1443,6 +1664,30 @@ class Bot:
             return self.say(chat, "✔️ " + res["message"], MENU)
 
     # -- the operator -------------------------------------------------------
+    def admin_menu(self, chat):
+        """The admin's panel in the bot: today's figures at a glance, and
+        buttons for what is waiting."""
+        try:
+            st = self.panel.call("GET", "/admin/stats")
+        except ApiError:
+            st = {}
+        by = st.get("by_status") or {}
+        pending = st.get("receipts_pending") or 0
+        lines = ["🤖 پنل مدیریت", "",
+                 "👥 کاربرها: %d  (فعال: %d)" % (st.get("users") or 0, by.get("active") or 0),
+                 "🆕 ثبت‌نام امروز: %d  |  🧪 تست امروز: %d"
+                 % (st.get("new_today") or 0, st.get("trials_today") or 0),
+                 "🧾 رسید در انتظار: %d  |  ✅ تأیید امروز: %d"
+                 % (pending, st.get("approved_today") or 0),
+                 "💰 درآمد امروز: %s تومان  |  ۷ روز: %s تومان"
+                 % (money(st.get("income_today")), money(st.get("income_7d"))),
+                 "💬 تیکت باز: %d" % (st.get("tickets_open") or 0),
+                 "", "👇 یکی از گزینه‌ها را انتخاب کنید"]
+        rows = [[{"text": "🧾 رسیدها (%d)" % pending, "callback_data": "adm:receipts"},
+                 {"text": "📊 آمار کامل", "callback_data": "adm:stats"}],
+                [{"text": "🔄 به‌روزرسانی", "callback_data": "adm:menu"}]]
+        return self.say(chat, "\n".join(lines), {"inline_keyboard": rows})
+
     def admin_command(self, chat, text):
         if text == "/stats":
             return self.say(chat, self.panel.call("GET", "/admin/stats")["text"])
@@ -1636,7 +1881,14 @@ def telegram_file_id(message, kind):
 
 # ---------------------------------------------------------- panel webhooks
 def signed(secret, header, body, now=None):
-    """The panel's signature: t=<time>,v1=HMAC-SHA256("<t>.<body>")."""
+    """The panel's signature: t=<time>,v1=HMAC-SHA256("<t>.<body>").
+
+    No secret, no message. An HMAC with an empty key is one anybody can make,
+    so with WEBHOOK_SECRET left blank every forged event - a fake receipt, a
+    broadcast to any chat - used to pass, while the log said they were
+    refused."""
+    if not secret:
+        return False
     try:
         parts = dict(p.split("=", 1) for p in (header or "").split(","))
         stamp = int(parts["t"])
@@ -1711,7 +1963,8 @@ def start_lanes(handle, lanes=LANES):
 def main():
     cfg = settings()
     if not cfg["secret"]:
-        log("WEBHOOK_SECRET is empty: the panel's messages will be refused")
+        log("WEBHOOK_SECRET is empty: every message from the panel will be refused"
+            " - set it to the API key's webhook secret")
     bot = Bot(cfg)
     me = bot.tg.call("getMe")
     log("bot @%s up; panel messages on %s; %d admin(s)"

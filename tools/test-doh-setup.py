@@ -107,8 +107,9 @@ print("nginx")
 logic = open(os.path.join(ROOT, "templates/relay-nginx.conf"), encoding="utf-8").read()
 check("only a GET without dns= is a browser",
       '"GET:"  1;' in logic and 'map "$request_method:$arg_dns" $doh_browser' in logic)
-check("and it is sent to the setup page on the panel's port",
-      "return 302 https://__DOH_HOST__:8443/doh-setup$uri;" in logic)
+check("and it is sent to the setup page on the panel's port, with only its token",
+      "return 302 https://__DOH_HOST__:8443/doh-setup$doh_setup_tail;" in logic
+      and "doh-setup$uri" not in logic)
 start = logic.index("# doh begin\nhttp {")
 doh = logic[start:logic.index("# doh end", start)]
 check("all of it inside the DoH block, so a relay without DoH has none of it",

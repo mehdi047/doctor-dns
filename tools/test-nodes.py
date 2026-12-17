@@ -339,8 +339,147 @@ check("  and is kept", admin.relay_exit("198.51.100.2") == "93.184.216.20"
 card = admin.nodes_card("p")
 check("the Node page lists this exit and the node, and which relays go where",
       "این سرور — پنل" in card and "93.184.216.20" in card and "198.51.100.2" in card
-      and "action='/p/node-add'" in card)
+      and "action='/p/node-add'" in admin.add_tile("p"))
 check("  and the relays card a column to pick with", "action='/p/relay-exit'" in admin.relays_card("p"))
+
+print("the one-line join")
+joins = admin.live_joins()
+check("adding a node makes a join command for it", "93.184.216.20" in joins)
+tok = joins["93.184.216.20"][0]
+fleet = admin.fleet_section("p", "panel.example.com:2053")
+check("  shown on its card, by the name the admin reached the panel with",
+      "https://panel.example.com:2053/join/%s | sudo bash" % tok in fleet
+      and "id='srv-93-184-216-20'" in fleet and "منتظر نصب" in fleet
+      and "id='fleet'" in fleet and "افزودن سرور" in fleet)
+check("  and the host is not taken as it comes",
+      "evil" not in admin.join_origin("x'evil<b>") and admin.join_origin("").startswith("https://203.0.113.9:"))
+got, why = admin.take_join(tok, "198.51.100.77")
+check("from another address it is refused, and not used up",
+      why == "ip" and "93.184.216.20" in admin.live_joins())
+check("  a token that is not one gets nothing", admin.take_join("x" * 30, "93.184.216.20") == (None, ""))
+got, why = admin.take_join(tok, "::ffff:93.184.216.20")
+check("from its own address it answers once", got and got["role"] == "node" and why == "")
+again = admin.take_join(tok, "93.184.216.20")
+check("  and never again, saying it was used", again[1] == "used"
+      and "93.184.216.20" not in admin.live_joins()
+      and "used already" in admin.join_env_text(*again))
+real_token, admin.pairing_token = admin.pairing_token, lambda: "s3cret.f1nger"
+script = admin.join_script(got).decode()
+admin.pairing_token = real_token
+check("the script joins it as a node to this panel, with the pairing token",
+      "export ROLE='node'" in script and "export PANEL_IP='203.0.113.9'" in script
+      and "export SYNC_TOKEN='s3cret" in script and "< /dev/tty" in script)
+old = admin.new_join("node", "93.184.216.20")
+admin.STORE.run("UPDATE settings SET value = replace(value, '\"exp\": ', '\"exp\": -') "
+                "WHERE key = ?", ("join:" + old,))
+check("an expired one is refused, saying so, and not offered", admin.take_join(old, "93.184.216.20")[1]
+      == "expired" and admin.live_joins() == {})
+fresh = admin.new_join("relay", "93.184.216.20")
+admin.pairing_token = lambda: "s3cret.f1nger"
+check("the installer's link asks for settings only: the role, the panel and the token",
+      admin.join_env_text(*admin.take_join(fresh, "93.184.216.20"))
+      == "PEER_IP=203.0.113.9\nROLE=relay\nSELF_IP=93.184.216.20\nSYNC_TOKEN=s3cret.f1nger\n")
+admin.pairing_token = real_token
+check("  from another address, an error it can show",
+      admin.join_env_text({"ip": "1.2.3.4"}, "ip").startswith("ERROR=this command is for 1.2.3.4"))
+check("  the link carries the token, and the key to pin after #",
+      admin.join_link("p.example.com:2053", "T" * 32) == "https://p.example.com:2053/join/" + "T" * 32)
+check("the installer joins with that link: option 5, or JOIN_LINK",
+      "5|join|link)" in logic and 'join_with_link "$JOIN_LINK"' in logic
+      and '"$url?env=1"' in logic and 'printf -v "$key"' in logic)
+admin.STORE.run("DELETE FROM settings WHERE key LIKE 'join:%'")
+check("  and the card offers a fresh one", "action='/p/join-new'" in admin.fleet_section("p"))
+check("  which the action makes", act("join-new", ip="93.184.216.20").startswith("nodes?m=")
+      and "93.184.216.20" in admin.live_joins())
+check("the server can be given a name of its own",
+      act("server-name", ip="93.184.216.20", name="  Frankfurt  ").startswith("nodes?m=")
+      and admin.setting("server_name:93.184.216.20") == "Frankfurt"
+      and ">Frankfurt</b>" in admin.fleet_section("p"))
+check("the Node page has the cards on top, refreshed live",
+      "fleet_section" in admin.nodes_page.__code__.co_names
+      and "FLEET_LIVE_JS" in admin.nodes_page.__code__.co_names and "['fleet']" in admin.FLEET_LIVE_JS)
+print("quick DNS")
+real_relays, real_apply = admin.set_relays, admin.apply_exit_tunnel
+admin.set_relays = lambda ips: (admin.set_env_list("RELAY_IP", ips), "")[1]
+admin.apply_exit_tunnel = lambda ip: ""
+quick = lambda **f: admin.quick_start(lambda k: f.get(k, ""))
+check("it refuses a private address, or the exit itself as the relay",
+      quick(relay="10.1.2.3").startswith("quick?m=!") and quick(relay="203.0.113.9").startswith("quick?m=!")
+      and quick(relay="93.184.216.20").startswith("quick?m=!"))
+got = quick(relay="93.184.216.50", tunnel="1")
+spec = admin.relay_tunnel("93.184.216.50") or {}
+check("a relay through this exit: added, its join made, a tunnel set",
+      got.startswith("quick?m=") and not got.startswith("quick?m=!")
+      and "93.184.216.50" in admin.relay_list() and "93.184.216.50" in admin.live_joins()
+      and spec.get("direction") == "reverse" and spec.get("transport") == "stealth"
+      and not admin.STORE.one("SELECT 1 FROM settings WHERE key = 'relay_exit:93.184.216.50'"))
+page = admin.quick_page()
+check("  the page follows it: the install step, with its command, and no address yet",
+      "سرور ایران را نصب کنید" in page and "/join/" in page and "DNS آماده است" not in page
+      and "id='quick-live'" in page and "quick-start" in page)
+admin.STORE.run("INSERT INTO metrics (host, at) VALUES ('93.184.216.50', ?)", (admin.now(),))
+admin.put_setting("relay_tunnel_state:93.184.216.50", json.dumps({"on": True, "running": True}))
+admin.put_setting("alert_state:exit:93.184.216.50:203.0.113.9", "up")
+check("  and once it reports, its tunnel is up and it gets out: the address to hand out",
+      "DNS آماده است" in admin.quick_page() and "data-copy='93.184.216.50'" in admin.quick_page())
+admin.put_setting("alert_state:exit:93.184.216.50:203.0.113.9", "down")
+check("  a relay that cannot get out is told so", "رله از سرور خارج جواب نمی‌گیرد" in admin.quick_page())
+check("  and the link between the two is drawn broken; up, it runs; new, it is coming up",
+      "qlink ql-bad" in admin.quick_page() and "ql-on" in admin.quick_link("on", "x", "1", "2", True)
+      and "ql-wait" in admin.quick_link("wait", "x", "1", "2", False))
+got = quick(relay="93.184.216.51", exit="93.184.216.20", tunnel="1")
+check("through a node: the relay goes out of it, with a tunnel to it",
+      admin.setting("relay_exit:93.184.216.51") == "93.184.216.20"
+      and admin.relay_tunnel("93.184.216.51", "93.184.216.20") is not None
+      and [s["relay"] for s in admin.quick_setups()][:2] == ["93.184.216.51", "93.184.216.50"])
+quick(relay="93.184.216.52", tunnel="1", direction="l3", transport="xdi", port="9100",
+      preset="turbo")
+spec = admin.relay_tunnel("93.184.216.52") or {}
+check("the tunnel's kind is the form's: direction, transport, port and profile",
+      spec.get("direction") == "l3" and spec.get("transport") == "xdi"
+      and spec.get("port") == 9100 and spec.get("preset") == "turbo"
+      and "name='transport'" in admin.quick_page() and "tunnelPick" in admin.quick_page())
+got = quick(relay="93.184.216.53", tunnel="1", direction="l3", transport="wss")
+check("  one it cannot carry is refused, and the rest is still made",
+      "تونل روشن نشد" in got and "93.184.216.53" in admin.relay_list()
+      and not admin.relay_tunnel("93.184.216.53"))
+check("a domain that is not one is refused",
+      quick(relay="93.184.216.54", domain="http://x").startswith("quick?m=!"))
+quick(relay="93.184.216.54", domain="DNS.Example.ir", swap="2", bbr="1")
+tok54 = admin.live_joins()["93.184.216.54"][0]
+admin.pairing_token = lambda: "s3cret.f1nger"
+env54 = admin.join_env_text(*admin.take_join(tok54, "93.184.216.54"))
+check("the Iran server's answers go with its join: domain, swap, BBR, its address, ask nothing",
+      "PANEL_DOMAIN=dns.example.ir\n" in env54 and "SWAP_GB=2\n" in env54
+      and "ENABLE_BBR=yes\n" in env54 and "ASSUME_YES=1\n" in env54
+      and "SELF_IP=93.184.216.54\n" in env54, env54)
+act("join-new", ip="93.184.216.54", back="quick")
+tok54 = admin.live_joins()["93.184.216.54"][0]
+check("  and a fresh command for it carries them again",
+      "PANEL_DOMAIN=dns.example.ir" in admin.join_env_text(*admin.take_join(tok54, "93.184.216.54")))
+admin.pairing_token = real_token
+check("  the form asks for them, and the installer takes them from the link",
+      "name='domain'" in admin.quick_page() and "form='quickf'" in admin.quick_page()
+      and "SELF_IP|PANEL_DOMAIN|SWAP_GB|ENABLE_BBR|ASSUME_YES)" in logic)
+admin.remove_node, real_remove_node = (lambda ip: admin.set_nodes(
+    [n for n in admin.node_list() if n != ip])), admin.remove_node
+quick(relay="93.184.216.55", exit="93.184.216.60")
+check("an unbuilt setup can be taken back: its relay and the node it added leave the panel",
+      act("quick-del", ip="93.184.216.55").startswith("quick?m=برداشته شد")
+      and "93.184.216.55" not in admin.relay_list() and "93.184.216.60" not in admin.node_list()
+      and "93.184.216.55" not in [s["relay"] for s in admin.quick_setups()])
+check("  one that runs only leaves the list",
+      act("quick-del", ip="93.184.216.50").startswith("quick?m=از این فهرست")
+      and "93.184.216.50" in admin.relay_list())
+admin.remove_node = real_remove_node
+check("  and the page offers it", "action='/p/quick-del'" in admin.quick_page())
+check("  and the page is on the menu, for whoever may see the Node page",
+      admin.PAGE_SECTION["quick"] == "nodes" and admin.ACTION_SECTION["quick-start"] == "nodes"
+      and '("quick", "ساخت سریع")' in read("templates/smartdns-admin"))
+admin.set_env_list("RELAY_IP", ["198.51.100.1", "198.51.100.2"])
+admin.set_relays, admin.apply_exit_tunnel = real_relays, real_apply
+check("/join/ is answered ahead of the secret path's check",
+      'if path.startswith("/join/"):' in read("templates/smartdns-admin"))
 admin.STORE.run("INSERT INTO users (telegram_id, username, status, created_at) VALUES"
                 " (9, 'nima', 'active', '2026-01-01')")
 nima = admin.STORE.one("SELECT id FROM users WHERE username = 'nima'")["id"]
@@ -693,7 +832,8 @@ admin.STORE.run("INSERT INTO settings (key, value) VALUES ('single:198.51.100.2'
                 " ON CONFLICT(key) DO UPDATE SET value = excluded.value")
 card, relays_only = admin.singles_card("p"), admin.relays_card("p")
 check("the Node page lists single servers apart, with how to join one",
-      "198.51.100.2" in card and "action='/p/single-add'" in card
+      "198.51.100.2" in card and "action='/p/single-add'" in admin.add_tile("p")
+      and "<span class='rb rb-single'>" in admin.fleet_section("p")
       and "198.51.100.2" not in relays_only and "198.51.100.1" in relays_only
       and "sudo env ROLE=single " in read("templates/smartdns-admin"))
 admin.set_relays = lambda ips: (open(admin.PANEL_ENV, "w").write(

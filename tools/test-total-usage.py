@@ -91,7 +91,11 @@ check("the week against the week before",
 check("the month against the month before",
       admin.human(21 * GB) in card and "کمتر از ماه قبل" in card)
 check("the speed now, from the last five minutes", "Mbps" in card and "↓" in card)
-check("the daily chart, the day's speed and the busy hours", card.count("<svg") == 3)
+check("the daily chart - 7, 14 and 30 days - the day's speed and the busy hours",
+      card.count("aria-label='مصرف روزانه'") == 3 and "aria-label='سرعت ۲۴ ساعت'" in card
+      and "ساعت‌های پرمصرف" in card and "value='30'" in card)
+check("  beside the customers by how they stand", "به تفکیک وضعیت" in card
+      and "حجم تمام شده" in card and "در انتظار پلن" in card)
 top = card[card.index("پرمصرف‌ترین‌ها"):]
 check("the week's heaviest first, each a link to their own charts",
       top.index("ali") < top.index("sara")

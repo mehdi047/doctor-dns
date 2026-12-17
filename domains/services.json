@@ -1539,7 +1539,7 @@
             "gstatic.com",
             "issuetracker.google.com",
             "labs.google",
-            "marketingplantform.google.com",
+            "marketingplatform.google.com",
             "notebooklm.google.com",
             "optimize.google.com",
             "payments.google.com",
@@ -1978,6 +1978,16 @@
           "note": "روشن کردنش کالاف و وارزون را از سرور جدا می‌کند — این‌ها روی ۴۴۳ نیستند",
           "domains": [
             "demonware.net"
+          ]
+        },
+        {
+          "key": "psn-stun",
+          "label": "PlayStation — STUN",
+          "opt_in": true,
+          "locked": true,
+          "note": "STUN کنسول روی UDP است و از رله رد نمی‌شود؛ همیشه مستقیم می‌رود تا تشخیص NAT درست بماند",
+          "domains": [
+            "stun.playstation.net"
           ]
         },
         {

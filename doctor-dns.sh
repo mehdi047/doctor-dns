@@ -24,11 +24,10 @@
 # CF_API_TOKEN proves the domain over DNS without touching port 80. Neither is
 # ever prompted for.
 #
-# Per-client access control ships with this but starts switched off. The relay
-# counts each registered address's traffic from the moment it is installed and
-# blocks nobody; `smartdns-acl enforce on` is what closes the door, and it is
-# meant to be run once there is a way for users to register an address. Turning
-# it on before then locks out everyone, including you.
+# Per-client access control is switched on at install: a relay answers only
+# the addresses registered in the panel, from the start (ENFORCE=no opts out).
+# SSH and the customer panel's port are never gated. `smartdns-acl enforce off`
+# opens it, and a re-run of this installer leaves a relay opened that way open.
 
 set -euo pipefail
 
@@ -38,7 +37,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # What this file is. Written to the machine once an install finishes, so the
 # next run can tell whether it is an upgrade, a re-run, or somebody about to
 # put an older version over a newer one by accident.
-VERSION="0.10.7"
+VERSION="0.11.0"
 
 # What this install did, so uninstall can undo exactly that and nothing more.
 # Without it, removal would be guesswork: whether dnsmasq was ours or already
@@ -59,10 +58,89 @@ if [ -t 1 ]; then
 else
     B=""; G=""; Y=""; RD=""; N=""
 fi
-step() { printf '\n%s==>%s %s%s%s\n' "$G" "$N" "$B" "$*" "$N"; }
+# The screen and the log. In a terminal, once the questions are answered
+# (fancy_on), each step is one line - a spinner, its name and how long it has
+# been going - that turns into a tick when the next one starts; everything a
+# step prints goes to LOG_FILE instead, to read when something goes wrong.
+# Warnings, questions, errors and the closing summary still reach the screen.
+# Not in a terminal - the panel's upgrades, a git deploy, a pipe - nothing
+# changes: every line goes where it always went. DD_PLAIN=1 asks for that too.
+exec 3>&1 4>&2
+LOG_FILE=/var/log/doctor-dns-install.log
+FANCY=""; SPIN_PID=""; CUR_STEP=""; STEP_T0=0
+if [ -t 1 ]; then C=$'\033[38;5;49m'; DIM=$'\033[2m'; else C=""; DIM=""; fi
+spin_stop() {
+    if [ -n "$SPIN_PID" ]; then
+        kill "$SPIN_PID" 2>/dev/null || true
+        wait "$SPIN_PID" 2>/dev/null || true
+        SPIN_PID=""
+        printf '\r\033[K' >&3
+    fi
+    return 0
+}
+# However the script ends - done, died, Ctrl+C - the spinner goes with it.
+trap 'spin_stop' EXIT
+step_done() {
+    [ -n "$CUR_STEP" ] || return 0
+    spin_stop
+    printf '  %s✔%s %s %s%ss%s\n' "$G" "$N" "$CUR_STEP" "$DIM" "$(( SECONDS - STEP_T0 ))" "$N" >&3
+    CUR_STEP=""
+}
+fancy_on() {
+    [ -t 1 ] && [ -z "${DD_PLAIN:-}" ] || return 0
+    mkdir -p "$(dirname "$LOG_FILE")" && : > "$LOG_FILE" || return 0
+    exec >>"$LOG_FILE" 2>&1
+    FANCY=1; SINK=log
+    printf '\n  %sInstalling%s %s- full log: %s%s\n\n' "$B" "$N" "$DIM" "$LOG_FILE" "$N" >&3
+}
+fancy_off() {
+    [ -n "$FANCY" ] || return 0
+    step_done
+    exec 1>&3 2>&4
+    FANCY=""; SINK=screen
+}
+# Before a question in the middle of a step: the spinner would write over it.
+prompt_ready() { [ -n "$FANCY" ] && spin_stop; return 0; }
+# Around a question with an explanation printed before it: the screen gets
+# everything again (loud) until the answer is in (quiet).
+SINK=screen
+loud()  { [ -n "$FANCY" ] || return 0; spin_stop; exec 1>&3 2>&4; SINK=screen; }
+quiet() { [ -n "$FANCY" ] || return 0; exec >>"$LOG_FILE" 2>&1; SINK=log; }
+step() {
+    if [ -z "$FANCY" ]; then
+        printf '\n%s==>%s %s%s%s\n' "$G" "$N" "$B" "$*" "$N"; return
+    fi
+    step_done
+    printf '\n==> %s\n' "$*"
+    CUR_STEP="$*"; STEP_T0=$SECONDS
+    (
+        f=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏); i=0; t0=$SECONDS
+        trap 'exit 0' TERM
+        while :; do
+            printf '\r  %s%s%s %s %s%ss%s\033[K' "$C" "${f[i % 10]}" "$N" "$CUR_STEP" \
+                   "$DIM" "$(( SECONDS - t0 ))" "$N" >&3
+            i=$(( i + 1 )); sleep 0.1
+        done
+    ) &
+    SPIN_PID=$!
+}
 info() { printf '    %s\n' "$*"; }
-warn() { printf '    %s%s%s\n' "$Y" "$*" "$N"; }
-die()  { printf '\n%sERROR:%s %s\n\n' "$RD" "$N" "$*" >&2; exit 1; }
+warn() {
+    printf '    %s%s%s\n' "$Y" "$*" "$N"
+    [ "$SINK" = log ] && printf '\r\033[K    %s!%s %s\n' "$Y" "$N" "$*" >&3
+    return 0
+}
+die()  {
+    if [ -n "$FANCY" ]; then
+        spin_stop
+        printf '  %s✘%s %s\n\n%sERROR:%s %s\n\n' "$RD" "$N" "${CUR_STEP:-}" "$RD" "$N" "$*" >&3
+        printf '  %sthe last lines of %s:%s\n' "$DIM" "$LOG_FILE" "$N" >&3
+        tail -n 15 "$LOG_FILE" | sed 's/^/    /' >&3
+        printf '\n' >&3
+        exit 1
+    fi
+    printf '\n%sERROR:%s %s\n\n' "$RD" "$N" "$*" >&2; exit 1
+}
 
 # ---------------------------------------------------------------- payloads
 # Configs live at the bottom of this file, after exit 0, between markers, with
@@ -918,6 +996,8 @@ case "${1:-}" in
         printf '                 that panel - the token is on its admin panel'"'"'s Node page\n'
         printf '  ROLE=single PANEL_IP=<main exit> SYNC_TOKEN=<token>   a single server in\n'
         printf '                 another country, its customers and quota those of that panel\n'
+        printf '  JOIN_LINK=<link>  join the panel with the link on its Node page: the role,\n'
+        printf '                 the panel and the token come from it\n'
         printf '  BACKPACK_TARBALL=/path/backpack_linux_amd64.tar.gz   BackPack without GitHub\n'
         exit 0 ;;
 esac
@@ -1025,7 +1105,7 @@ uninstall() {
     # machine's own python3, curl, openssl or nftables.
     local purge="" purge_list="" pkg
     for pkg in nginx nginx-common nginx-core libnginx-mod-stream dnsmasq coturn certbot \
-               python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
+               openvpn python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
         case " python3 curl openssl nftables $purge_list " in *" $pkg "*) continue ;; esac
         dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
             && purge_list="$purge_list $pkg"
@@ -1115,6 +1195,17 @@ uninstall() {
     fi
     nft delete table inet smartdns_wg >/dev/null 2>&1 || true
     rm -f /etc/nftables.d/42-smartdns-wg.conf
+    # OpenVPN's two listeners, their certificates and their lock.
+    for side in udp tcp; do
+        if [ -f "/etc/openvpn/server/smartdns-$side.conf" ]; then
+            systemctl disable --now "openvpn-server@smartdns-$side" >/dev/null 2>&1 || true
+            info "removed OpenVPN ($side)"
+        fi
+        rm -rf "/etc/openvpn/server/smartdns-$side.conf" "/etc/openvpn/server/smartdns-ccd-$side"
+    done
+    rm -rf /etc/openvpn/server/smartdns
+    nft delete table inet smartdns_ovpn >/dev/null 2>&1 || true
+    rm -f /etc/nftables.d/43-smartdns-ovpn.conf
     rm -rf /etc/smart-dns/wg
     # The tunnels the admin panel set: one per relay on an exit, or a relay's
     # own when this installer did not make it. Not on the list of services.
@@ -1443,20 +1534,69 @@ valid_ip() {
 
 ROLE="${ROLE:-}"; PEER_IP="${PEER_IP:-}"; SELF_IP="${SELF_IP:-}"
 
+# Joining with the link from the admin panel's Node page: the panel answers
+# it once, from the address the server was added with, with this server's
+# role, the panel's address and the pairing token - so nothing else is asked
+# here. curl pins the key after the # (the panel's certificate may be
+# self-signed); the answer is read line by line, never run.
+join_with_link() {
+    local link="$1" url pin answer line key value
+    command -v curl >/dev/null 2>&1 || die "joining with a link needs curl: apt-get install -y curl"
+    url="${link%%#*}"
+    pin=""
+    case "$link" in *'#'*) pin="${link#*#}" ;; esac
+    printf '%s' "$url" | grep -Eq '^https://[][A-Za-z0-9.:-]+/join/[A-Za-z0-9_-]{20,64}$' \
+        || die "that is not a join link - copy it from the panel's Node page, on the server's card"
+    if [ -n "$pin" ]; then
+        printf '%s' "$pin" | grep -Eq '^sha256//[A-Za-z0-9+/=]{40,64}$' || die "the link's key part is damaged - copy it again"
+        answer="$(curl -fsS -m 30 -k --pinnedpubkey "$pin" "$url?env=1")" \
+            || die "the panel did not answer the link (or its key did not match) - is its port open to this server?"
+    else
+        answer="$(curl -fsS -m 30 "$url?env=1")" || die "the panel did not answer the link"
+    fi
+    while IFS= read -r line; do
+        key="${line%%=*}"; value="${line#*=}"
+        case "$key" in
+            ERROR) die "the panel says: $value" ;;
+            # The rest is what the panel's quick setup answered ahead -
+            # this server's own address, its domain, swap and BBR - so
+            # nothing is asked here.
+            ROLE|PEER_IP|PANEL_IP|SYNC_TOKEN|SELF_IP|PANEL_DOMAIN|SWAP_GB|ENABLE_BBR|ASSUME_YES)
+                printf '%s' "$value" | grep -Eq '^[A-Za-z0-9.:_-]+$' || die "the panel's answer is damaged"
+                printf -v "$key" '%s' "$value" ;;
+        esac
+    done <<EOF
+$answer
+EOF
+    case "${ROLE:-}" in relay|single|node) ;; *) die "the panel's answer had no role" ;; esac
+    [ -n "${SYNC_TOKEN:-}" ] || die "the panel's answer had no pairing token"
+    export ROLE PEER_IP PANEL_IP SYNC_TOKEN SELF_IP PANEL_DOMAIN SWAP_GB ENABLE_BBR ASSUME_YES
+    step "Joining the panel as a $ROLE"
+}
+
+if [ -n "${JOIN_LINK:-}" ] && [ -z "$ROLE" ]; then
+    join_with_link "$JOIN_LINK"
+fi
+
 if [ -z "$ROLE" ]; then
     printf '\n%sWhich side is this machine?%s\n\n' "$B" "$N"
     printf '  1) relay  - the server inside Iran, the one clients point their DNS at\n'
     printf '  2) exit   - the server abroad, which reaches the blocked sites\n'
     printf '  3) single - both on one server abroad, with no relay in Iran\n'
-    printf '  4) node   - another exit abroad, joined to the panel on an exit\n\n'
+    printf '  4) node   - another exit abroad, joined to the panel on an exit\n'
+    printf '  5) join   - with the link from the admin panel'"'"'s Node page\n\n'
     while :; do
-        read -r -p "  choice [1/2/3/4]: " answer
+        read -r -p "  choice [1/2/3/4/5]: " answer
         case "$answer" in
             1|relay)  ROLE=relay;  break ;;
             2|exit)   ROLE=exit;   break ;;
             3|single) ROLE=single; break ;;
             4|node)   ROLE=node;   break ;;
-            *) warn "answer 1, 2, 3 or 4" ;;
+            5|join|link)
+                read -r -p "  link from the panel: " JOIN_LINK
+                join_with_link "$(printf '%s' "$JOIN_LINK" | tr -d '[:space:]')"
+                break ;;
+            *) warn "answer 1, 2, 3, 4 or 5" ;;
         esac
     done
 fi
@@ -1682,6 +1822,7 @@ if [ -z "${ASSUME_YES:-}" ] && [ -z "$UPGRADE" ]; then
     read -r -p "  proceed? [y/N]: " ok
     case "$ok" in y|Y|yes) ;; *) die "cancelled" ;; esac
 fi
+fancy_on
 
 export DEBIAN_FRONTEND=noninteractive
 NGINX_CHANGED=0
@@ -1726,6 +1867,8 @@ elif [ "$ROLE" = relay ]; then
     # wireguard-tools for WireGuard beside the DNS, when the admin panel turns
     # it on: the kernel has WireGuard, this is the wg command that drives it.
     WANT="nginx libnginx-mod-stream dnsmasq coturn nftables dnsutils python3 curl wireguard-tools"
+    # openvpn for OpenVPN beside it, the same way; smartdns-sync starts it.
+    WANT="$WANT openvpn"
 else
     # nftables for the rule that keeps strangers off the sync API.
     # qrencode for the WireGuard config's QR code the panel hands customers.
@@ -1770,8 +1913,10 @@ fi
 HAVE_SWAP="$(free -m | awk '/Swap/{print $2}')"
 if [ -z "${SWAP_GB:-}" ] && [ -z "${ASSUME_YES:-}" ] && [ -z "$UPGRADE" ]; then
     if [ "${HAVE_SWAP:-0}" = 0 ]; then
+        loud
         printf '\n%sThis machine has no swap.%s\n\n' "$B" "$N"
-        read -r -p "  create a swap file? size in GB, or enter to skip: " SWAP_GB
+        prompt_ready; read -r -p "  create a swap file? size in GB, or enter to skip: " SWAP_GB 2>&3
+        quiet
     else
         # Say so rather than skipping in silence. An operator who expected a
         # question and got nothing cannot tell "already handled" from "the
@@ -1829,12 +1974,14 @@ if [ -z "${ENABLE_BBR:-}" ]; then
             ENABLE_BBR=no
         fi
     else
+        loud
         printf '\n    %sBBR congestion control%s\n' "$B" "$N"
         printf '    Paces by measured bandwidth instead of backing off on loss.\n'
         printf '    On a %s ms link it is worth a great deal, but it affects every\n' "90"
         printf '    connection on this machine, not only this service.\n\n'
-        read -r -p "    enable BBR? [Y/n]: " answer
+        prompt_ready; read -r -p "    enable BBR? [Y/n]: " answer 2>&3
         case "$answer" in n|N|no) ENABLE_BBR=no ;; *) ENABLE_BBR=yes ;; esac
+        quiet
     fi
 fi
 case "$ENABLE_BBR" in
@@ -2006,7 +2153,10 @@ if is_relay; then
     # every rule; rebuilding the table on every run would throw away the
     # allowlist and everybody's usage along with it.
     if [ "$NFT_CHANGED" = 1 ] || ! nft list table inet smartdns >/dev/null 2>&1; then
-        [ -x /usr/local/bin/smartdns-acl ] && /usr/local/bin/smartdns-acl save 2>/dev/null
+        # Saving fails when the table is missing - which is half of why this
+        # branch runs. Under set -e that failure, its message thrown away,
+        # used to end the whole install right here without a word.
+        { [ -x /usr/local/bin/smartdns-acl ] && /usr/local/bin/smartdns-acl save 2>/dev/null; } || true
         nft delete table inet smartdns 2>/dev/null || true
         nft -f /etc/nftables.d/10-smartdns.conf || die "nft rejected the ruleset"
         # Structure first, then whoever was registered before it, then the
@@ -2363,6 +2513,7 @@ EOF
             # have tomorrow - a generated one gets pasted somewhere careless
             # or lost. Both have answers, so pressing enter is fine.
             if [ -z "${ASSUME_YES:-}" ]; then
+                loud
                 printf '\n%sAdmin panel%s\n\n' "$B" "$N"
                 if [ -z "${ADMIN_PORT:-}" ]; then
                     # Said before the question rather than after a rejected
@@ -2382,10 +2533,10 @@ EOF
                     warn "on a relay, 3478 is taken as well."
                     warn "pick anything else, and open it in your firewall."
                     printf '\n'
-                    read -r -p "  port to serve it on [9443]: " ADMIN_PORT
+                    prompt_ready; read -r -p "  port to serve it on [9443]: " ADMIN_PORT 2>&3
                 fi
                 if [ -z "${ADMIN_USER:-}" ]; then
-                    read -r -p "  username [admin]: " ADMIN_USER
+                    prompt_ready; read -r -p "  username [admin]: " ADMIN_USER 2>&3
                 fi
                 if [ -z "${ADMIN_PASS:-}" ]; then
                     printf '  password [enter for a generated one]: '
@@ -2399,6 +2550,7 @@ EOF
                             || die "use a password of 8 characters or more"
                     fi
                 fi
+                quiet
             fi
             ADMIN_PORT="${ADMIN_PORT:-9443}"
             ADMIN_USER="$(printf '%s' "${ADMIN_USER:-admin}" | tr 'A-Z' 'a-z')"
@@ -2467,8 +2619,10 @@ try:
 except Exception:
     pass' "$STATE_DIR/panel.db" 2>/dev/null || true)"
                 if [ -z "${ADMIN_USER:-}" ] && [ -z "${ASSUME_YES:-}" ]; then
+                    loud
                     printf '\n  The admin panel now asks for a username as well as the password.\n'
-                    read -r -p "  username [admin]: " ADMIN_USER
+                    prompt_ready; read -r -p "  username [admin]: " ADMIN_USER 2>&3
+                    quiet
                 fi
                 ADMIN_USER="$(printf '%s' "${ADMIN_USER:-admin}" | tr 'A-Z' 'a-z')"
                 printf '%s' "$ADMIN_USER" | grep -Eq '^[a-z0-9._-]{3,32}$' || ADMIN_USER=admin
@@ -2668,6 +2822,12 @@ EOF
     if [ "${ENFORCE:-yes}" = no ]; then
         info "ENFORCE=no - this relay is open to everyone until you close it:"
         info "    smartdns-acl enforce on"
+    elif [ -f /etc/smart-dns/enforce-off ] && [ "${ENFORCE:-}" != yes ]; then
+        # Somebody ran `smartdns-acl enforce off` here (or the panel's public
+        # DNS did). A re-run - an upgrade, or one the panel starts - used to
+        # close it again regardless, cutting off everyone not registered yet.
+        info "left open, as it was opened by hand - to close it:"
+        info "    smartdns-acl enforce on"
     elif smartdns-acl enforce on --yes --allow-empty >/dev/null 2>&1; then
         ENFORCE_OUT=1
         info "access control is on - only registered addresses get through"
@@ -2706,6 +2866,11 @@ fail=0
 check() {
     if [ "$2" = "$3" ]; then printf '    %s.%s %s\n' "$G" "$N" "$1"
     else printf '    %sx%s %s  (got: %s)\n' "$RD" "$N" "$1" "$2"; fail=1; fi
+    # On the screen too: what was checked is worth seeing, not only the log.
+    if [ "$SINK" = log ]; then
+        if [ "$2" = "$3" ]; then printf '\r\033[K      %s·%s %s\n' "$G" "$N" "$1" >&3
+        else printf '\r\033[K      %s✘%s %s %s(got: %s)%s\n' "$RD" "$N" "$1" "$DIM" "$2" "$N" >&3; fi
+    fi
 }
 check "nginx running" "$(systemctl is-active nginx)" active
 if is_relay; then
@@ -2733,8 +2898,18 @@ if is_relay; then
     fi
     check "an unrouted domain is not pointed at this relay" \
           "$(printf '%s\n' "$unrouted" | grep -c "^${RELAY_IP}$" || true)" "0"
-    check "a site loads through the full chain" \
-          "$(curl -sS -o /dev/null -m 25 --resolve "github.com:443:${LISTEN_IP}" -w '%{http_code}' https://github.com/ 2>/dev/null || true)" "200"
+    # With a tunnel, asked more than once: its far end needs a little while
+    # to come up, and where the direct path is filtered the first try fails
+    # for that alone. One early failure used to fail the whole run, which
+    # also kept the version file from being written.
+    chain=""
+    for i in $(seq 1 20); do
+        chain="$(curl -sS -o /dev/null -m 25 --resolve "github.com:443:${LISTEN_IP}" -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
+        [ "$chain" = 200 ] && break
+        [ "${TUNNEL:-off}" = backpack ] || break
+        sleep 3
+    done
+    check "a site loads through the full chain" "$chain" "200"
     # The API the relay syncs with, reached the way smartdns-sync reaches it -
     # by address, with a name in the handshake - but with a GET, which the API
     # refuses as 501 without looking at any secret, so this proves the path
@@ -2790,6 +2965,7 @@ if [ "$TUNNEL" = backpack ]; then
     fi
 fi
 
+fancy_off
 printf '\n'
 if [ "$fail" = 0 ]; then
     # Written here and nowhere earlier: a run that died half way through has
@@ -3177,6 +3353,11 @@ exit 0
 #        "GET:"  1;
 #        default 0;
 #    }
+#    # Only the token, never the decoded $uri: see relay-nginx.conf.
+#    map $uri $doh_setup_tail {
+#        "~^/dns-query/(?<doh_t>[A-Za-z0-9_-]{1,64})$"  "/$doh_t";
+#        default "/";
+#    }
 #    # The DoH server, on loopback: the stream on 443 hands it this machine's
 #    # own name, and nothing reaches 443 that the gate has not let through.
 #    server {
@@ -3188,7 +3369,7 @@ exit 0
 #
 #        location /dns-query {
 #            if ($doh_browser) {
-#                return 302 https://__DOH_HOST__:8443/doh-setup$uri;
+#                return 302 https://__DOH_HOST__:8443/doh-setup$doh_setup_tail;
 #            }
 #            proxy_pass http://127.0.0.1:8055;
 #            proxy_http_version 1.1;
@@ -3641,6 +3822,14 @@ exit 0
 #        "GET:"  1;
 #        default 0;
 #    }
+#    # The token on the end of a DoH address, and nothing else, for the setup
+#    # page's redirect. $uri itself is decoded, so a %0d%0a in the address
+#    # became a real line break in the Location header and wrote headers of the
+#    # sender's choosing - a cookie on this domain, for one.
+#    map $uri $doh_setup_tail {
+#        "~^/dns-query/(?<doh_t>[A-Za-z0-9_-]{1,64})$"  "/$doh_t";
+#        default "/";
+#    }
 #
 #    # The DoH server, on loopback: the stream on 443 is the only way in, so
 #    # nothing reaches it that the gate has not already let through.
@@ -3656,7 +3845,7 @@ exit 0
 #            # pasting it in the wrong box - wants the setup page, not an error about a
 #            # missing query. A DoH client always sends dns= or POSTs.
 #            if ($doh_browser) {
-#                return 302 https://__DOH_HOST__:8443/doh-setup$uri;
+#                return 302 https://__DOH_HOST__:8443/doh-setup$doh_setup_tail;
 #            }
 #            proxy_pass http://127.0.0.1:8055;
 #            proxy_http_version 1.1;
@@ -4000,6 +4189,9 @@ exit 0
 #SEP=$'\x1f'
 #STATE=/etc/nftables.d/20-smartdns-state.conf
 #ENFORCE=/etc/nftables.d/30-smartdns-enforce.conf
+## "Somebody opened this relay on purpose" - written by `enforce off`, cleared
+## by `enforce on`, read by the installer so a re-run keeps it open.
+#LEFT_OPEN=/etc/smart-dns/enforce-off
 ## "Close this relay as soon as there is somebody to allow." The installer no
 ## longer writes it - it closes the relay itself - but relays installed before
 ## that still carry one, and the sync agent still acts on it, so `enforce off`
@@ -4250,7 +4442,8 @@ exit 0
 #            case "$ans" in y|Y|yes) ;; *) echo "cancelled"; exit 1 ;; esac
 #        fi
 #        mkdir -p /etc/nftables.d
-#        cat > "$ENFORCE" <<'RULES'
+#        new="$ENFORCE.new"
+#        cat > "$new" <<'RULES'
 ## Access control, switched on by `smartdns-acl enforce on`.
 ## Delete this file, or run `smartdns-acl enforce off`, to open the relay again.
 ## There is deliberately no rule for SSH: getting the allowlist wrong must never
@@ -4265,8 +4458,19 @@ exit 0
 #add rule inet smartdns gate ip saddr != @allowed udp dport 53 drop
 #add rule inet smartdns gate ip saddr != @allowed tcp dport { 53, 80, 443, 853, 1119, 4070 } drop
 #RULES
-#        nft flush chain $TABLE gate
-#        nft -f "$ENFORCE" || { rm -f "$ENFORCE"; die "nft refused the rules; nothing changed"; }
+#        # Emptying the chain and filling it again go to nft as one file, which
+#        # it applies as one transaction: both or neither. Flushed first by a
+#        # separate command, a refused file left the chain empty - the relay
+#        # open to everyone - while this said that nothing had changed.
+#        live="$(mktemp)"
+#        { printf 'flush chain %s gate\n' "$TABLE"; cat "$new"; } > "$live"
+#        if ! nft -f "$live"; then
+#            rm -f "$live" "$new"
+#            die "nft refused the rules; nothing changed"
+#        fi
+#        rm -f "$live"
+#        mv -f "$new" "$ENFORCE"
+#        rm -f "$LEFT_OPEN"
 #        if [ "$count" -eq 0 ]; then
 #            printf '%senforcing%s - nobody may use this relay yet.\n' "$G" "$N"
 #            printf 'Addresses are let in as customers register them.\n'
@@ -4279,6 +4483,10 @@ exit 0
 #        root
 #        nft flush chain $TABLE gate
 #        rm -f "$ENFORCE"
+#        # Remembered, so that running the installer again - an upgrade, or
+#        # one the panel starts - leaves the relay open as it was left, rather
+#        # than closing it on every customer not registered yet.
+#        mkdir -p "$(dirname "$LEFT_OPEN")" && : > "$LEFT_OPEN"
 #        # Also cancel the installer's standing instruction to close the relay
 #        # once somebody registers. Opening it by hand and having a background
 #        # agent shut it again half a minute later would be its own bug.
@@ -4813,6 +5021,29 @@ exit 0
 #    day       TEXT NOT NULL,
 #    ip        TEXT NOT NULL,
 #    PRIMARY KEY (device_id, day, ip)
+#);
+#
+#-- OpenVPN profiles: like a WireGuard config, one relay each, with two fixed
+#-- addresses - one for the UDP listener, one for the TCP - registered in ips
+#-- (ips.wg = 2). The client key is kept sealed; the certificate is not secret.
+#CREATE TABLE IF NOT EXISTS ovpn_devices (
+#    id            INTEGER PRIMARY KEY,
+#    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+#    relay         TEXT NOT NULL,
+#    address       TEXT NOT NULL UNIQUE,
+#    address_tcp   TEXT NOT NULL UNIQUE,
+#    cn            TEXT NOT NULL UNIQUE,
+#    cert          TEXT NOT NULL,
+#    private_key   BLOB NOT NULL,
+#    created_at    TEXT NOT NULL,
+#    last_seen     TEXT,
+#    last_endpoint TEXT
+#);
+#
+#-- The OpenVPN CA, the relays' certificate and the tls-crypt key, sealed.
+#CREATE TABLE IF NOT EXISTS ovpn_pki (
+#    name  TEXT PRIMARY KEY,
+#    value BLOB NOT NULL
 #);
 #
 #-- A customer's claim that they paid, and the photograph of the slip.
@@ -5479,6 +5710,11 @@ exit 0
 #    " BEGIN DELETE FROM wg_devices WHERE address = OLD.ip; END",
 #    "CREATE TRIGGER IF NOT EXISTS wg_device_gone AFTER DELETE ON wg_devices"
 #    " BEGIN DELETE FROM ips WHERE ip = OLD.address AND wg = 1; END",
+#    # An OpenVPN profile and its two addresses (ips.wg = 2), the same way.
+#    "CREATE TRIGGER IF NOT EXISTS ovpn_ip_gone AFTER DELETE ON ips WHEN OLD.wg = 2"
+#    " BEGIN DELETE FROM ovpn_devices WHERE address = OLD.ip OR address_tcp = OLD.ip; END",
+#    "CREATE TRIGGER IF NOT EXISTS ovpn_device_gone AFTER DELETE ON ovpn_devices"
+#    " BEGIN DELETE FROM ips WHERE wg = 2 AND ip IN (OLD.address, OLD.address_tcp); END",
 #]
 #
 ## Indexes that have to exist whether the table was created by SCHEMA or grown
@@ -7485,38 +7721,69 @@ exit 0
 #def register_ip(store, user_id, ip, limited=False):
 #    """Put an address on an account - the web panel's button and the API's
 #    call both land here. `limited`: the customer themselves, held to the
-#    admin's number of new addresses a day; the admin is not."""
-#    owner = store.one("SELECT user_id FROM ips WHERE ip = ?", (ip,))
-#    if owner and owner["user_id"] != user_id:
-#        return refused("ip_taken", "این آی‌پی به حساب دیگری ثبت شده است")
-#    user = store.one("SELECT * FROM users WHERE id = ?", (user_id,))
-#    existing = store.user_ips(user_id)
-#    new = not any(r["ip"] == ip for r in existing)
-#    limit = ip_change_limit(store) if limited and new else None
-#    if limit:
-#        since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
-#        rows = store.q("SELECT at FROM ip_log WHERE user_id = ? AND at > ? ORDER BY at",
-#                       (user_id, since))
-#        if len(rows) >= limit:
-#            free = parse_ts(rows[len(rows) - limit]["at"]) + timedelta(days=1)
-#            hours = max(1, int((free - datetime.now(timezone.utc)).total_seconds() // 3600) + 1)
-#            return refused("ip_changes", "در ۲۴ ساعت گذشته %d بار آی‌پی تازه ثبت کرده‌اید و "
-#                           "به سقف رسیده‌اید؛ حدود %d ساعت دیگر دوباره امتحان کنید"
-#                           % (limit, hours))
-#    if new:
-#        store.run("INSERT INTO ip_log (user_id, ip, at) VALUES (?, ?, ?)", (user_id, ip, now()))
-#        store.run("DELETE FROM ip_log WHERE at < ?", ((datetime.now(timezone.utc)
-#                  - timedelta(days=7)).isoformat(timespec="seconds"),))
-#    # One active address per account, with as many changes as they like.
-#    # Replacing rather than adding is what makes that true. A device has its
-#    # WireGuard config besides its address, so configs are neither counted
-#    # here nor what gets replaced.
-#    if existing and len(existing) >= user["max_ips"]:
-#        for old in existing[: len(existing) - user["max_ips"] + 1]:
-#            if old["ip"] != ip:
-#                store.run("DELETE FROM ips WHERE id = ?", (old["id"],))
-#    store.run("INSERT OR REPLACE INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
-#              (user_id, ip, now()))
+#    admin's number of new addresses a day; the admin is not.
+#
+#    All of it is one transaction under the lock, taken with BEGIN IMMEDIATE so
+#    the admin panel's process waits too. It used to be several: two customers
+#    registering one address at once both passed the "is it someone else's"
+#    check, and the second one's INSERT OR REPLACE then deleted the first one's
+#    row and took the address. A WireGuard or OpenVPN config's own address is
+#    never registered as a typed one either - replacing that row turned the
+#    config's address into a device and could push the customer's real one out."""
+#    limit = ip_change_limit(store) if limited else None
+#    stamp = now()
+#    with store.lock:
+#        db = store.db
+#        try:
+#            db.execute("BEGIN IMMEDIATE")
+#            owner = db.execute("SELECT user_id, wg FROM ips WHERE ip = ?", (ip,)).fetchone()
+#            if owner and owner["user_id"] != user_id:
+#                db.rollback()
+#                return refused("ip_taken", "این آی‌پی به حساب دیگری ثبت شده است")
+#            if owner and owner["wg"]:
+#                db.rollback()
+#                return refused("ip_config", "این آدرسِ یکی از کانفیگ‌های شماست، نه آی‌پی اینترنت شما")
+#            user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+#            if user is None:
+#                db.rollback()
+#                return refused("not_found", "حساب پیدا نشد")
+#            existing = db.execute("SELECT * FROM ips WHERE user_id = ? AND wg = 0"
+#                                  " ORDER BY added_at", (user_id,)).fetchall()
+#            new = not any(r["ip"] == ip for r in existing)
+#            if limit and new:
+#                since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+#                rows = db.execute("SELECT at FROM ip_log WHERE user_id = ? AND at > ? ORDER BY at",
+#                                  (user_id, since)).fetchall()
+#                if len(rows) >= limit:
+#                    db.rollback()
+#                    free = parse_ts(rows[len(rows) - limit]["at"]) + timedelta(days=1)
+#                    hours = max(1, int((free - datetime.now(timezone.utc)).total_seconds() // 3600) + 1)
+#                    return refused("ip_changes", "در ۲۴ ساعت گذشته %d بار آی‌پی تازه ثبت کرده‌اید و "
+#                                   "به سقف رسیده‌اید؛ حدود %d ساعت دیگر دوباره امتحان کنید"
+#                                   % (limit, hours))
+#            if new:
+#                db.execute("INSERT INTO ip_log (user_id, ip, at) VALUES (?, ?, ?)",
+#                           (user_id, ip, stamp))
+#                db.execute("DELETE FROM ip_log WHERE at < ?", ((datetime.now(timezone.utc)
+#                           - timedelta(days=7)).isoformat(timespec="seconds"),))
+#            # One active address per account, with as many changes as they
+#            # like. Replacing rather than adding is what makes that true. A
+#            # device has its WireGuard config besides its address, so configs
+#            # are neither counted here nor what gets replaced.
+#            if existing and len(existing) >= user["max_ips"]:
+#                for old in existing[: len(existing) - user["max_ips"] + 1]:
+#                    if old["ip"] != ip:
+#                        db.execute("DELETE FROM ips WHERE id = ?", (old["id"],))
+#            if new:
+#                db.execute("INSERT INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
+#                           (user_id, ip, stamp))
+#            else:
+#                db.execute("UPDATE ips SET added_at = ? WHERE ip = ? AND user_id = ?",
+#                           (stamp, ip, user_id))
+#            db.commit()
+#        except Exception:
+#            db.rollback()
+#            raise
 #    return {"ok": True, "message": "آی‌پی %s ثبت شد" % ip}
 #
 #
@@ -7982,6 +8249,355 @@ exit 0
 #              (wg_day(datetime.now(timezone.utc) - timedelta(days=7)),))
 #
 #
+## ---------------------------------------------------------------- OpenVPN
+## OpenVPN beside WireGuard, split the same way: a profile reaches one relay,
+## over UDP or TCP, and through it only that relay - its DNS and the services
+## it routes, which go on through the relay's tunnel to the exit as ever.
+## Nothing is forwarded, so a profile is never a VPN. Each profile has two
+## fixed addresses, one for each listener, registered in ips (ips.wg = 2) so
+## the allowed list, counters, quota and gate treat them like any other.
+## One CA for the service, kept sealed in the database; each profile its own
+## client certificate, and a relay lets in only the profiles it is told of.
+## The same block is in the admin panel and in the panel.
+#OVPN_UDP_PORT = 1194
+#OVPN_TCP_PORT = 1194
+#OVPN_PREFIX = "10.67."
+#OVPN_SERVER_CN = "doctor-dns-server"
+## Ports a listener may not take: the relay's own, and the WireGuard default.
+#OVPN_RESERVED = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 3478, 4070, 1119, 11119,
+#                 18119, 51820}
+#
+#
+#def ovpn_port_ok(port):
+#    return (1 <= port <= 65535 and port not in OVPN_RESERVED
+#            and not 5299 <= port <= 5999 and not 20000 <= port <= 20999
+#            and not 18000 <= port <= 18999 and not 14000 <= port <= 14999)
+#
+#
+#def ovpn_setting(store, key):
+#    row = store.one("SELECT value FROM settings WHERE key = ?", (key,))
+#    return row["value"] if row else ""
+#
+#
+#def ovpn_on(store):
+#    return ovpn_setting(store, "ovpn_on") == "1"
+#
+#
+#def ovpn_port(store, proto):
+#    """The listener's port, or 0 when the admin left that one off."""
+#    raw = ovpn_setting(store, "ovpn_" + proto).strip()
+#    if raw == "0":
+#        return 0
+#    default = OVPN_UDP_PORT if proto == "udp" else OVPN_TCP_PORT
+#    return int(raw) if raw.isdigit() and ovpn_port_ok(int(raw)) else default
+#
+#
+#def ovpn_relay_enabled(store, relay):
+#    try:
+#        only = json.loads(ovpn_setting(store, "ovpn_relays") or "null")
+#    except ValueError:
+#        only = None
+#    return not isinstance(only, list) or relay in [str(x) for x in only]
+#
+#
+#def ovpn_endpoint_host(store, relay):
+#    """The relay's name in a profile when the admin chose names and it has
+#    one, else its address - as WireGuard's endpoint."""
+#    if ovpn_setting(store, "ovpn_endpoint") == "domain":
+#        host = urllib.parse.urlparse(ovpn_setting(store, "panel_url:" + relay) or "").hostname
+#        if host:
+#            return host
+#    return relay
+#
+#
+#def ovpn_addresses(n):
+#    """Profile n's two addresses: UDP's in 10.67.0.0/17, TCP's in the upper half."""
+#    return ("%s%d.%d" % (OVPN_PREFIX, n // 256, n % 256),
+#            "%s%d.%d" % (OVPN_PREFIX, 128 + n // 256, n % 256))
+#
+#
+#def ovpn_openssl():
+#    return shutil.which("openssl") or "/usr/bin/openssl"
+#
+#
+#def ovpn_make_cert(cn, kind, ca=None):
+#    """(certificate, key), PEM, an EC P-256 key: the CA's own, self-signed,
+#    or a server's or a client's signed by ca = (certificate, key)."""
+#    import tempfile
+#    ext = {"ca": "basicConstraints = critical, CA:TRUE\n"
+#                 "keyUsage = critical, keyCertSign, cRLSign\n"
+#                 "subjectKeyIdentifier = hash\n",
+#           "server": "basicConstraints = CA:FALSE\n"
+#                     "keyUsage = critical, digitalSignature, keyAgreement\n"
+#                     "extendedKeyUsage = serverAuth\n",
+#           "client": "basicConstraints = CA:FALSE\n"
+#                     "keyUsage = critical, digitalSignature, keyAgreement\n"
+#                     "extendedKeyUsage = clientAuth\n"}[kind]
+#    with tempfile.TemporaryDirectory() as d:
+#        def run(*args):
+#            r = subprocess.run([ovpn_openssl()] + list(args), cwd=d, capture_output=True,
+#                               timeout=60)
+#            if r.returncode:
+#                raise RuntimeError("openssl %s: %s" % (args[0], r.stderr.decode(
+#                    "utf-8", "replace").strip()[:200]))
+#        with open(os.path.join(d, "x.cnf"), "w") as f:
+#            f.write("[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = %s\n[v3]\n%s"
+#                    % (cn, ext))
+#        run("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "k.pem")
+#        if ca is None:
+#            run("req", "-new", "-x509", "-key", "k.pem", "-config", "x.cnf", "-extensions",
+#                "v3", "-days", "7300", "-sha256", "-out", "c.pem")
+#        else:
+#            with open(os.path.join(d, "ca.pem"), "w") as f:
+#                f.write(ca[0])
+#            with open(os.path.join(d, "cak.pem"), "w") as f:
+#                f.write(ca[1])
+#            run("req", "-new", "-key", "k.pem", "-config", "x.cnf", "-out", "r.csr")
+#            run("x509", "-req", "-in", "r.csr", "-CA", "ca.pem", "-CAkey", "cak.pem",
+#                "-set_serial", "0x" + os.urandom(16).hex(), "-days", "7300", "-sha256",
+#                "-extfile", "x.cnf", "-extensions", "v3", "-out", "c.pem")
+#        with open(os.path.join(d, "c.pem")) as f:
+#            cert = f.read()
+#        with open(os.path.join(d, "k.pem")) as f:
+#            key = f.read()
+#    return cert, key
+#
+#
+#def ovpn_tls_crypt_key():
+#    """A tls-crypt key, as `openvpn --genkey` writes one: 256 random bytes."""
+#    raw = os.urandom(256).hex()
+#    return ("-----BEGIN OpenVPN Static key V1-----\n"
+#            + "".join(raw[i:i + 32] + "\n" for i in range(0, len(raw), 32))
+#            + "-----END OpenVPN Static key V1-----\n")
+#
+#
+#def ovpn_pki(store, create=True):
+#    """The service's CA, the relays' server certificate and the tls-crypt key -
+#    made once, by whichever panel needs them first, and kept sealed."""
+#    row = store.one("SELECT value FROM ovpn_pki WHERE name = 'set'")
+#    if row is None and create:
+#        ca = ovpn_make_cert("doctor-dns CA", "ca")
+#        srv = ovpn_make_cert(OVPN_SERVER_CN, "server", ca)
+#        pki = {"ca": ca[0], "ca_key": ca[1], "cert": srv[0], "key": srv[1],
+#               "tc": ovpn_tls_crypt_key()}
+#        # OR IGNORE: the other panel may have made one a moment ago; theirs stays.
+#        store.run("INSERT OR IGNORE INTO ovpn_pki (name, value) VALUES ('set', ?)",
+#                  (seal(json.dumps(pki).encode("utf-8")),))
+#        row = store.one("SELECT value FROM ovpn_pki WHERE name = 'set'")
+#    raw = unseal(row["value"]) if row else None
+#    try:
+#        return json.loads(raw.decode("utf-8")) if raw else None
+#    except ValueError:
+#        return None
+#
+#
+#def ovpn_pki_hash(pki):
+#    return hashlib.sha256("\n".join(pki[k] for k in ("ca", "cert", "key", "tc"))
+#                          .encode("utf-8")).hexdigest()[:32]
+#
+#
+#def ovpn_devices_of(store, uid):
+#    return store.q("SELECT * FROM ovpn_devices WHERE user_id = ? ORDER BY id", (uid,))
+#
+#
+#def ovpn_new_device(store, uid, relay):
+#    """A profile for a customer on a relay: its addresses and its certificate.
+#    {"ok", "device_id"} or {"ok": False, "error", "message"}."""
+#    if store.one("SELECT id FROM ovpn_devices WHERE user_id = ? AND relay = ?", (uid, relay)):
+#        return {"ok": False, "error": "ovpn_have", "message": "برای این سرور پروفایل OpenVPN دارید"}
+#    try:
+#        pki = ovpn_pki(store)
+#        if not pki:
+#            raise RuntimeError("no CA")
+#        cn = "dd-%d-%s" % (uid, os.urandom(6).hex())
+#        cert, key = ovpn_make_cert(cn, "client", (pki["ca"], pki["ca_key"]))
+#    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+#        return {"ok": False, "error": "ovpn_pki",
+#                "message": "گواهی OpenVPN ساخته نشد: %s" % str(e)[:150]}
+#    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+#    with store.lock:
+#        taken = {r[0] for r in store.db.execute(
+#            "SELECT ip FROM ips WHERE ip LIKE '10.67.%' UNION SELECT address FROM ovpn_devices"
+#            " UNION SELECT address_tcp FROM ovpn_devices")}
+#        pair = next((ovpn_addresses(n) for n in range(2, 128 * 256)
+#                     if n % 256 not in (0, 255) and ovpn_addresses(n)[0] not in taken
+#                     and ovpn_addresses(n)[1] not in taken), None)
+#        if pair is None:
+#            return {"ok": False, "error": "ovpn_full", "message": "جای پروفایل تازه نمانده است"}
+#        cur = store.db.execute(
+#            "INSERT INTO ovpn_devices (user_id, relay, address, address_tcp, cn, cert,"
+#            " private_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+#            (uid, relay, pair[0], pair[1], cn, cert, seal(key.encode("ascii")), stamp))
+#        for ip in pair:
+#            store.db.execute("INSERT INTO ips (user_id, ip, added_at, wg) VALUES (?, ?, ?, 2)",
+#                             (uid, ip, stamp))
+#        store.db.commit()
+#    return {"ok": True, "device_id": cur.lastrowid}
+#
+#
+#def ovpn_file_name(device_id, proto):
+#    return "doctor-dns-%d-%s.ovpn" % (device_id, proto)
+#
+#
+#def ovpn_config(store, dev, proto):
+#    """The .ovpn a customer imports, everything inline; "" when it cannot be
+#    made here - the listener off, or the key sealed on another machine."""
+#    port = ovpn_port(store, proto)
+#    pki = ovpn_pki(store, create=False)
+#    key = unseal(dev["private_key"])
+#    if not port or not pki or key is None:
+#        return ""
+#    return ("# doctor dns - OpenVPN %s\n"
+#            "client\n"
+#            "dev tun\n"
+#            "proto %s\n"
+#            "remote %s %d\n"
+#            "nobind\n"
+#            "persist-key\n"
+#            "persist-tun\n"
+#            "resolv-retry infinite\n"
+#            "remote-cert-tls server\n"
+#            "verify-x509-name %s name\n"
+#            "verb 3\n"
+#            "<ca>\n%s</ca>\n<cert>\n%s</cert>\n<key>\n%s</key>\n<tls-crypt>\n%s</tls-crypt>\n"
+#            % (proto.upper(), "udp" if proto == "udp" else "tcp-client",
+#               ovpn_endpoint_host(store, dev["relay"]), port, OVPN_SERVER_CN,
+#               pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
+#
+#
+#def ovpn_relays_for(store, user, relays):
+#    """The relays this customer may have a profile on: those they are given
+#    as DNS addresses, in the same order, where the admin left OpenVPN on."""
+#    return [r for r in shown_relays(store, user, relays)
+#            if ovpn_relay_enabled(store, r) and user["id"] not in kept_off(store, r, relays)]
+#
+#
+#def ovpn_offered(store, user, relays):
+#    return bool(ovpn_on(store) and user["status"] != "suspended"
+#                and (ovpn_port(store, "udp") or ovpn_port(store, "tcp"))
+#                and ovpn_relays_for(store, user, relays))
+#
+#
+#def ovpn_view(store, user, relays):
+#    """A customer's OpenVPN, for their page and the bot: whether it is
+#    offered, and their profiles - without the keys."""
+#    devices = ovpn_devices_of(store, user["id"])
+#    recent = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
+#    cal = calendar_of(store)
+#    shown = shown_relays(store, user, relays)
+#    devices = sorted(devices, key=lambda d: (shown.index(d["relay"]) if d["relay"] in shown
+#                                             else len(shown), d["id"]))
+#    return {"on": ovpn_offered(store, user, relays) or bool(devices and ovpn_on(store)),
+#            "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
+#            "devices": [{"id": d["id"], "relay": d["relay"],
+#                         "server": wg_server_label(store, d["relay"], relays, shown),
+#                         "note": server_note(store, user, d["relay"]),
+#                         "last": show_date(d["last_seen"], cal, True) if d["last_seen"] else "",
+#                         "online": bool(d["last_seen"] and d["last_seen"] > recent)}
+#                        for d in devices]}
+#
+#
+#def ovpn_handout_all(store, user, relays):
+#    """Every profile of the customer's, made first on each server that has
+#    none yet: for each server its UDP and its TCP file."""
+#    if not ovpn_on(store):
+#        return refused("ovpn_off", "OpenVPN روی این سرویس روشن نیست")
+#    if user["status"] == "suspended":
+#        return refused("suspended", "این حساب مسدود است")
+#    have = {d["relay"] for d in ovpn_devices_of(store, user["id"])}
+#    for r in ovpn_relays_for(store, user, relays):
+#        if r not in have:
+#            made = ovpn_new_device(store, user["id"], r)
+#            if not made.get("ok"):
+#                return made
+#            log(INFO, "OpenVPN profile %d for user %d on %s" % (made["device_id"], user["id"], r))
+#    view = ovpn_view(store, user, relays)
+#    configs = []
+#    for d in view["devices"]:
+#        dev = store.one("SELECT * FROM ovpn_devices WHERE id = ?", (d["id"],))
+#        files = {}
+#        for proto in ("udp", "tcp"):
+#            text = ovpn_config(store, dev, proto)
+#            if text:
+#                files[proto] = {"file": ovpn_file_name(d["id"], proto), "config": text}
+#        if files:
+#            configs.append(dict(d, files=files))
+#    if not configs:
+#        return refused("ovpn_not_ready", "OpenVPN هنوز روی هیچ سروری آماده نیست")
+#    return {"ok": True, "configs": configs}
+#
+#
+#def ovpn_handout(store, uid, device_id, proto):
+#    """One profile's file, UDP or TCP."""
+#    dev = store.one("SELECT * FROM ovpn_devices WHERE id = ? AND user_id = ?", (device_id, uid))
+#    text = ovpn_config(store, dev, proto) if dev and proto in ("udp", "tcp") else ""
+#    if not text:
+#        return refused("ovpn_not_found", "این پروفایل پیدا نشد")
+#    return {"ok": True, "id": dev["id"], "proto": proto, "config": text,
+#            "file": ovpn_file_name(dev["id"], proto)}
+#
+#
+#def ovpn_spec(store, relay):
+#    """What a relay's sync is told: OpenVPN on or off, its two ports, the
+#    profiles that are its, and - when the relay does not have them yet - the
+#    CA and the server's certificate and keys. A customer whose plan has
+#    ended stays connected: their addresses are off the allowed list, so the
+#    gate shows them why, as with WireGuard."""
+#    if not ovpn_on(store) or not ovpn_relay_enabled(store, relay):
+#        return {"on": False}
+#    try:
+#        pki = ovpn_pki(store)
+#    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+#        log(WARN, "OpenVPN certificates not made: %s" % e)
+#        pki = None
+#    if not pki:
+#        return {"on": False}
+#    digest = ovpn_pki_hash(pki)
+#    # Bound - the same setting as WireGuard's - each profile carries its
+#    # customer's registered addresses: the relay lets only those reach the
+#    # listeners and cuts off a profile used from anywhere else. Unbound, a
+#    # profile worked from any address in the world.
+#    bind = wg_bind(store)
+#    rows = store.q("SELECT cn, address, address_tcp, user_id FROM ovpn_devices"
+#                   " WHERE relay = ? ORDER BY id", (relay,))
+#    typed = {}
+#    if bind:
+#        for r in store.q("SELECT i.user_id, i.ip FROM ips i JOIN ovpn_devices d"
+#                         " ON d.user_id = i.user_id WHERE d.relay = ? AND i.wg = 0", (relay,)):
+#            typed.setdefault(r["user_id"], set()).add(r["ip"])
+#    out = {"on": True, "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
+#           "relay": relay, "pki_hash": digest, "bind": bind,
+#           "clients": [dict({"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"]},
+#                            **({"ips": sorted(typed.get(r["user_id"], ()))} if bind else {}))
+#                       for r in rows]}
+#    if store.setting("ovpn_pki:" + relay) != digest:
+#        out["pki"] = {k: pki[k] for k in ("ca", "cert", "key", "tc")}
+#    return out
+#
+#
+#def record_ovpn_state(store, relay, state):
+#    """What a relay says of its OpenVPN: which certificates it has, what went
+#    wrong, and the profiles connected now and from where."""
+#    if not isinstance(state, dict):
+#        return
+#    digest = str(state.get("pki") or "")[:64]
+#    if store.setting("ovpn_pki:" + relay) != digest:
+#        store.set_setting("ovpn_pki:" + relay, digest)
+#    error = str(state.get("error") or "")[:300]
+#    if store.setting("ovpn_error:" + relay) != error:
+#        store.set_setting("ovpn_error:" + relay, error)
+#    clients = state.get("clients")
+#    if not isinstance(clients, dict):
+#        return
+#    stamp = now()
+#    for cn, seen in list(clients.items())[:5000]:
+#        if not isinstance(seen, dict) or not re.fullmatch(r"dd-\d{1,12}-[0-9a-f]{12}", str(cn)):
+#            continue
+#        ep = str(seen.get("ep") or "")
+#        store.run("UPDATE ovpn_devices SET last_seen = ?, last_endpoint = ? WHERE cn = ?"
+#                  " AND relay = ?", (stamp, ep if valid_ip(ep) else None, str(cn), relay))
+#
+#
 ## ---------------------------------------------------------------- at rest
 ## The pictures customers send - bank slips, and screenshots in tickets - are
 ## kept sealed with AES-256-GCM, so a copied database or a backup that got
@@ -8148,9 +8764,11 @@ exit 0
 #
 #
 #def count_sealed(db):
-#    """How many pictures in this database are sealed."""
+#    """How many things in this database are sealed - pictures and keys both,
+#    because db_key() makes a new key only when this is 0, and a new key would
+#    leave every sealed WireGuard and OpenVPN key unreadable for good."""
 #    n = 0
-#    for table, col in SEALED_COLUMNS:
+#    for table, col in SEALED_COLUMNS + SEALED_KEYS:
 #        try:
 #            n += db.execute("SELECT count(*) FROM %s WHERE substr(%s, 1, 4) = ?"
 #                            % (table, col), (SEALED,)).fetchone()[0]
@@ -8161,6 +8779,10 @@ exit 0
 #
 ## Where the pictures are kept.
 #SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_blob"))
+## Where the sealed keys are kept. Counted with the pictures, never resealed by
+## seal_existing - each is sealed as it is written.
+#SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
+#               ("ovpn_pki", "value"))
 #
 #
 #def seal_existing(store):
@@ -8907,12 +9529,15 @@ exit 0
 #    whenever they liked. None when it matches, else the refusal."""
 #    if not user["password_hash"]:
 #        return refused("no_password", "این حساب رمز ندارد؛ با پشتیبانی تماس بگیرید")
-#    if check_password(user, password or ""):
-#        THROTTLE.clear("pw:%d" % user["id"])
-#        return None
+#    # The limit is asked first. Asked only after a wrong guess, it never
+#    # stopped the right one - whoever held a borrowed session could guess on
+#    # for as long as they liked and be let in the moment they got it.
 #    ok, wait = THROTTLE.check("pw:%d" % user["id"], limit=8, window=900)
 #    if not ok:
 #        return refused("slow_down", "تلاش زیاد بوده. %d دقیقه دیگر." % max(1, wait // 60))
+#    if check_password(user, password or ""):
+#        THROTTLE.clear("pw:%d" % user["id"])
+#        return None
 #    THROTTLE.hit("pw:%d" % user["id"])
 #    return refused("wrong_password", "رمز فعلی درست نیست")
 #
@@ -9911,6 +10536,59 @@ exit 0
 #    return {"version": job["version"], "sha": job["sha"]}
 #
 #
+#def catalogue_services(store, per=2, most=80):
+#    """The catalogue's routed services and their first domains - the groups
+#    the admin's diagnosis would check: never the bypass list, never a group
+#    that is off unless a template has turned it on."""
+#    try:
+#        ticked = {(r["service_key"], r["group_key"]) for r in store.q(
+#            "SELECT DISTINCT service_key, group_key FROM template_services")}
+#    except sqlite3.OperationalError:
+#        ticked = set()
+#    out = []
+#    for svc in CATALOGUE:
+#        if svc.get("key") == "bypass" or len(out) >= most:
+#            continue
+#        hosts = []
+#        for g in svc.get("groups") or []:
+#            if g.get("locked") or g.get("opt_in") and (svc["key"], g.get("key")) not in ticked:
+#                continue
+#            for d in g.get("domains") or []:
+#                if len(hosts) < per and d not in hosts:
+#                    hosts.append(d)
+#        if hosts:
+#            out.append({"key": svc["key"], "label": svc.get("label") or svc["key"],
+#                        "hosts": hosts})
+#    return out
+#
+#
+#def probe_services(store, per=2, most=80):
+#    """The panel's own services - the catalogue the templates route - each
+#    with a couple of its hosts, for the customer's ping page to try from
+#    their own browser: the hosts the admin's last diagnosis found answering,
+#    or before any diagnosis the catalogue's own domains."""
+#    try:
+#        job = json.loads(store.setting("probe_job") or "null")
+#    except ValueError:
+#        job = None
+#    if not isinstance(job, dict) or not job.get("items"):
+#        return catalogue_services(store, per, most)
+#    out, by_key = [], {}
+#    for item in job.get("items") or []:
+#        if not isinstance(item, list) or len(item) < 4 or not item[3]:
+#            continue
+#        key, label, host = str(item[0]), str(item[1]), str(item[3])
+#        svc = by_key.get(key)
+#        if svc is None:
+#            if len(out) >= most:
+#                continue
+#            svc = by_key[key] = {"key": key, "label": label, "hosts": []}
+#            out.append(svc)
+#        if len(svc["hosts"]) < per and host not in svc["hosts"]:
+#            svc["hosts"].append(host)
+#    return out
+#
+#
 #def domain_order(store, who):
 #    """The domain the admin gave this relay or single server, and the
 #    installer that turns DoH and DoT on for it - until it has it."""
@@ -10229,6 +10907,53 @@ exit 0
 #        if isinstance(spec, dict) and spec.get("transport") and spec.get("slot"):
 #            out[(r_ip, n_ip)] = spec
 #    return out
+#
+#
+## The admin's own site: the name and logo the customer pages carry, and
+## their own HTML for the front page (the sales page) and the page the
+## subscription link opens, with one stylesheet - the relays fetch it when
+## its version changes, with the plans on sale for the front page's {{plans}}.
+#SITE_KEYS = ("site_brand", "site_logo", "site_logo_type", "site_css", "site_tpl_landing",
+#             "site_tpl_sub")
+#
+#
+#def site_bundle(store):
+#    """The site as the relays draw it, or None while nothing is set."""
+#    out = {k: store.setting(k) or "" for k in SITE_KEYS}
+#    if not any(out.values()):
+#        return None
+#    out["plans"] = [{k: p.get(k) for k in ("name", "days", "quota_bytes", "price", "devices",
+#                                           "note", "games")} for p in store.plans_for_sale()]
+#    trial = store.trial_plan()
+#    out["trial"] = ({k: trial.get(k) for k in ("name", "days", "quota_bytes")}
+#                    if trial else None)
+#    return out
+#
+#
+#def site_version(store):
+#    """A short hash of the site, so a relay asks for it only when it changed."""
+#    bundle = site_bundle(store)
+#    if not bundle:
+#        return ""
+#    return hashlib.sha256(json.dumps(bundle, sort_keys=True, ensure_ascii=False)
+#                          .encode("utf-8")).hexdigest()[:16]
+#
+#
+#def sub_info(store, token):
+#    """What the subscription page may show of its customer: found by the
+#    token the link itself carries, which is all that opened the page.
+#
+#    The allowance and its end, and nothing that says who they are. A DoH
+#    address is set in a phone's settings, handed to a family member, pasted
+#    into chats - whoever holds it used to be shown the account's username and
+#    name as well."""
+#    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", token):
+#        return {"ok": False}
+#    u = store.one("SELECT status, used_bytes, quota_bytes, expires_at"
+#                  " FROM users WHERE doh_token = ?", (token,))
+#    if not u:
+#        return {"ok": False}
+#    return dict(dict(u), ok=True)
 #
 #
 #def relay_tunnel(store, relay, relays, installer_tunnel):
@@ -10732,6 +11457,10 @@ exit 0
 #                wg_prune_unused(self.store)
 #            except Exception as e:
 #                log_exception("WireGuard state not recorded: %r" % e)
+#            try:
+#                record_ovpn_state(self.store, who, body.get("ovpn_state"))
+#            except Exception as e:
+#                log_exception("OpenVPN state not recorded: %r" % e)
 #            report = body.get("upstream")
 #            if isinstance(report, dict):
 #                text = json.dumps(report, ensure_ascii=False, sort_keys=True)[:2000]
@@ -10836,6 +11565,8 @@ exit 0
 #                                    # opens only for somebody who goes to it.
 #                                    # How dates are shown on its pages.
 #                                    "calendar": calendar_of(self.store),
+#                                    # The admin's own site, by its version.
+#                                    "site": site_version(self.store),
 #                                    "portal_open": self.store.setting("portal_open")
 #                                    != "0",
 #                                    # Its tunnels to the nodes, by node.
@@ -10851,11 +11582,18 @@ exit 0
 #                                    # relay's - none on a single machine.
 #                                    "wg": wg_spec(self.store, who)
 #                                    if who in self.relays else {"on": False},
+#                                    # OpenVPN, the same way.
+#                                    "ovpn": ovpn_spec(self.store, who)
+#                                    if who in self.relays else {"on": False},
 #                                    })
 #
 #        # ---- user panel, served by the relay on the customer's behalf ----
 #        if self.path == "/user-info":
 #            return self.reply(200, self.do_user_info(body))
+#        if self.path == "/site-bundle":
+#            return self.reply(200, site_bundle(self.store) or {})
+#        if self.path == "/sub-info":
+#            return self.reply(200, sub_info(self.store, body.get("token")))
 #        if self.path == "/user-claim":
 #            return self.reply(200, self.do_user_claim(body))
 #        if self.path == "/user-signup":
@@ -10907,6 +11645,19 @@ exit 0
 #                res = wg_handout_all(self.store, user, self.relays)
 #            else:
 #                res = wg_handout(self.store, user["id"], dev)
+#            res.pop("error", None)
+#            return self.reply(200, res)
+#        if self.path in ("/user-ovpn-all", "/user-ovpn-config"):
+#            user = self._session_user(body.get("session"))
+#            if not user:
+#                return self.reply(200, {"ok": False, "message": "نشست معتبر نیست"})
+#            try:
+#                dev = int(body.get("id") or 0)
+#            except (TypeError, ValueError):
+#                dev = 0
+#            res = (ovpn_handout_all(self.store, user, self.relays)
+#                   if self.path == "/user-ovpn-all"
+#                   else ovpn_handout(self.store, user["id"], dev, str(body.get("proto") or "")))
 #            res.pop("error", None)
 #            return self.reply(200, res)
 #        if self.path == "/user-doh-reset":
@@ -11184,13 +11935,14 @@ exit 0
 #        if not user["password_hash"]:
 #            return {"ok": False,
 #                    "message": "این حساب رمز ندارد؛ با پشتیبانی تماس بگیرید"}
+#        # Same throttle as signing in: this is a password guess like any
+#        # other, and a stolen session should not buy unlimited attempts. Asked
+#        # before the password, so that the right guess is held up too.
+#        ok, wait = THROTTLE.check("pw:%d" % user["id"], limit=8, window=900)
+#        if not ok:
+#            return {"ok": False, "message":
+#                    "تلاش زیاد بوده. %d دقیقه دیگر." % max(1, wait // 60)}
 #        if not check_password(user, body.get("current") or ""):
-#            # Same throttle as signing in: this is a password guess like any
-#            # other, and a stolen session should not buy unlimited attempts.
-#            ok, wait = THROTTLE.check("pw:%d" % user["id"], limit=8, window=900)
-#            if not ok:
-#                return {"ok": False, "message":
-#                        "تلاش زیاد بوده. %d دقیقه دیگر." % max(1, wait // 60)}
 #            THROTTLE.hit("pw:%d" % user["id"])
 #            return {"ok": False, "message": "رمز فعلی درست نیست"}
 #
@@ -11273,6 +12025,7 @@ exit 0
 #            "ip": ips[0]["ip"] if ips else None,
 #            # WireGuard: offered or not, and the customer's configs.
 #            "wg": wg_view(self.store, user, self.relays),
+#            "ovpn": ovpn_view(self.store, user, self.relays),
 #            "used": user["used_bytes"],
 #            "quota": user["quota_bytes"],
 #            "status": user["status"],
@@ -11303,6 +12056,13 @@ exit 0
 #            "seller_stopped": seller_stopped(self.store, seller_of(user)),
 #            # Devices: how many addresses at once, and an extra one to buy.
 #            "ips": [r["ip"] for r in ips],
+#            # The same addresses with when each was added and when its DNS
+#            # last reached a relay, for the list of connected addresses.
+#            # What the ping page tries: the services the last diagnosis checked.
+#            "probe_services": probe_services(self.store),
+#            "ip_list": [{"ip": r["ip"], "added_at": r["added_at"],
+#                         "dns_seen_at": r["dns_seen_at"] if "dns_seen_at" in r.keys() else None}
+#                        for r in ips],
 #            "devices": user["max_ips"] or 1,
 #            "device_offer": device_offer(self.store, user),
 #            # The wallet: whether it can be topped up, and its last moves.
@@ -11547,6 +12307,8 @@ exit 0
 #        # already theirs to fetch.
 #        "wg_on": bool(wg_on(store) and (wg_offered(store, user, relays)
 #                                        or wg_devices_of(store, user["id"]))),
+#        "ovpn_on": bool(ovpn_on(store) and (ovpn_offered(store, user, relays)
+#                                            or ovpn_devices_of(store, user["id"]))),
 #        "max_ips": user["max_ips"],
 #        "extra_devices": user["extra_devices"] or 0,
 #        "device_offer": device_offer(store, user),
@@ -11863,6 +12625,7 @@ exit 0
 #        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/wg/all$"), "wg_all"),
 #        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_get"),
 #        ("DELETE", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_delete"),
+#        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/ovpn$"), "ovpn_all"),
 #        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/credentials$"), "credentials"),
 #        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/password$"), "password"),
 #        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/login-link$"), "login_link"),
@@ -12254,6 +13017,15 @@ exit 0
 #            return err
 #        res = wg_customer_delete(self.store, user, int(dev))
 #        return (200 if res.get("ok") else {"wg_admin_only": 403}.get(res["error"], 404)), res
+#
+#    def api_ovpn_all(self, body, tg):
+#        """Every OpenVPN profile of the customer's - made on each server that
+#        has none yet - each with its UDP and TCP file."""
+#        user, err = self.customer(tg)
+#        if err:
+#            return err
+#        res = ovpn_handout_all(self.store, user, self.relays)
+#        return (200 if res.get("ok") else 409), res
 #
 #    def api_doh_reset(self, body, tg):
 #        user, err = self.customer(tg)
@@ -15078,7 +15850,11 @@ exit 0
 #    node = carried is not None
 #    if carried is None:
 #        carried = list(TUNNEL_PORTS[:2]) + [("api", API_TUNNEL_PORT, API_PORT)] + list(TUNNEL_PORTS[2:])
-#    ports = ", ".join('"127.0.0.1:%d=%d"' % (local, port) for _, local, port in carried)
+#    ports = ", ".join(['"127.0.0.1:%d=%d"' % (local, port) for _, local, port in carried]
+#                      + ['"%s"' % c for c in spec.get("custom") or []])
+#    # UDP on the admin's custom ports too, where the transport does not
+#    # carry UDP of itself.
+#    udp = 'accept_udp = true\n' if spec.get("custom_udp") and spec["transport"] != "udp" else ""
 #    out = ["# written by doctor dns: the installer, or the admin panel's relays card\n"]
 #    me = (CFG or {}).get("SELF_IP") or ""
 #    token = tunnel_token(secret, spec, me, exit_ip)
@@ -15091,12 +15867,13 @@ exit 0
 #        out.append(tunnel_tuning(spec, "l3"))
 #        return "".join(out)
 #    if spec["direction"] == "reverse":
-#        out.append('[server]\nbind_addr = "0.0.0.0:%d"\nports = [%s]\n' % (spec["port"], ports))
+#        out.append('[server]\nbind_addr = "0.0.0.0:%d"\nports = [%s]\n%s'
+#                   % (spec["port"], ports, udp))
 #        if spec["transport"] in ("wss", "wssmux"):
 #            out.append('tls_cert = "%s"\ntls_key = "%s"\n' % tunnel_cert())
 #    else:
-#        out.append('[direct]\nrole = "iran"\naddr = "%s:%d"\nports = [%s]\n'
-#                   % (exit_ip, spec["port"], ports))
+#        out.append('[direct]\nrole = "iran"\naddr = "%s:%d"\nports = [%s]\n%s'
+#                   % (exit_ip, spec["port"], ports, udp))
 #    out.append('transport = "%s"\ntoken = "%s"\n' % (spec["transport"], token))
 #    out.append(tunnel_tuning(spec, "server" if spec["direction"] == "reverse" else "direct"))
 #    if spec["direction"] == "reverse":
@@ -15126,7 +15903,129 @@ exit 0
 #    out = {"direction": direction, "transport": transport, "port": port}
 #    if preset:
 #        out["preset"] = preset
+#    # The admin's own ports, carried beside the service's (the admin panel's
+#    # custom tunnel): only entries of the one shape, and never the tunnel's
+#    # own port or one this relay serves on itself.
+#    custom = spec.get("custom")
+#    if isinstance(custom, list):
+#        good = [c for c in custom[:CUSTOM_PORTS_MAX]
+#                if isinstance(c, str) and custom_ok(c, port)]
+#        if good:
+#            out["custom"] = good
+#            if spec.get("custom_udp") and direction != "l3":
+#                out["custom_udp"] = True
 #    return out
+#
+#
+#CUSTOM_PORT_RE = re.compile(
+#    r"^(\d{1,5})(?:-(\d{1,5}))?(?:=(?:((?:\d{1,3}\.){3}\d{1,3}):)?(\d{1,5}))?$")
+#CUSTOM_PORTS_MAX = 20
+## The ports this relay serves on, or its tunnels' ends take.
+#CUSTOM_NEVER = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 1119, 4070, 3478, 18119,
+#                18443, 18080, 18843, 14070, 11119}
+## The far end's own services, never a custom port's destination there (the
+## admin panel checks the same): a custom port is open on this relay.
+#CUSTOM_DEST_NEVER = {22, 8443, 8445, 8446, 8449, 18119, 18843, 9443}
+#CUSTOM_NFT = "/etc/nftables.d/44-smartdns-custom.conf"
+#CUSTOM_TABLE = "smartdns_custom"
+#
+#
+#def custom_ok(entry, tunnel_port):
+#    m = CUSTOM_PORT_RE.match(entry)
+#    if not m:
+#        return False
+#    a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+#    if not 1 <= a <= b <= 65535 or b - a >= 1000 or (m.group(2) and m.group(4)):
+#        return False
+#    if m.group(4) and not 1 <= int(m.group(4)) <= 65535:
+#        return False
+#    if m.group(3):
+#        try:
+#            if not ipaddress.IPv4Address(m.group(3)).is_global:
+#                return False
+#        except ValueError:
+#            return False
+#    else:
+#        dests = [int(m.group(4))] if m.group(4) else range(a, b + 1)
+#        if any(d in CUSTOM_DEST_NEVER for d in dests):
+#            return False
+#    return not any(p in CUSTOM_NEVER or p == tunnel_port or 5299 <= p <= 5999
+#                   or NODE_TUNNEL_BASE <= p < NODE_TUNNEL_BASE + 1000 for p in range(a, b + 1))
+#
+#
+#def custom_listening():
+#    """The custom ports this relay's tunnels listen on now, from the configs
+#    they run with: ({"tcp": [(a, b)], "udp": [...]}). Read from the files,
+#    not the panel's answer, so a sync that said nothing of tunnels does not
+#    leave them ungated."""
+#    tcp, udp = set(), set()
+#    try:
+#        peers = os.listdir(RELAY_TUNNEL_DIR)
+#    except OSError:
+#        peers = []
+#    files = [TUNNEL_TOML] + [os.path.join(RELAY_TUNNEL_DIR, p, "tunnel.toml") for p in peers]
+#    for path in files:
+#        text = read_text(path) or ""
+#        m = re.search(r"^ports = \[(.*)\]$", text, re.M)
+#        if not m:
+#            continue
+#        with_udp = bool(re.search(r"^accept_udp = true$", text, re.M)) \
+#            or re.search(r'^transport = "udp"$', text, re.M)
+#        for entry in re.findall(r'"([^"]*)"', m.group(1)):
+#            if entry.startswith("127.0.0.1:"):
+#                continue
+#            mm = CUSTOM_PORT_RE.match(entry)
+#            if not mm:
+#                continue
+#            span = (int(mm.group(1)), int(mm.group(2) or mm.group(1)))
+#            tcp.add(span)
+#            if with_udp:
+#                udp.add(span)
+#    return {"tcp": sorted(tcp), "udp": sorted(udp)}
+#
+#
+#def custom_gate_text(ports, ok):
+#    """The custom ports answer the registered addresses only, as the
+#    service's own ports do. They used to answer anybody at all - a port of
+#    the far end's on a machine in Iran, free to whoever found it."""
+#    def spans(xs):
+#        return ", ".join("%d-%d" % s if s[0] != s[1] else str(s[0]) for s in xs)
+#    rules = ""
+#    for proto in ("tcp", "udp"):
+#        if ports.get(proto):
+#            rules += ("        %s dport { %s } ip saddr != @ok drop\n"
+#                      "        meta nfproto ipv6 %s dport { %s } drop\n"
+#                      % (proto, spans(ports[proto]), proto, spans(ports[proto])))
+#    return ("# written by smartdns-sync: the custom tunnel ports answer registered addresses\n"
+#            "table inet %s\n"
+#            "delete table inet %s\n"
+#            "table inet %s {\n"
+#            "    set ok {\n        type ipv4_addr\n%s    }\n"
+#            "    chain input {\n"
+#            "        type filter hook input priority -5 ; policy accept ;\n"
+#            "        iif \"lo\" accept\n"
+#            "%s"
+#            "    }\n"
+#            "}\n" % (CUSTOM_TABLE, CUSTOM_TABLE, CUSTOM_TABLE,
+#                     ("        elements = { %s }\n" % ", ".join(sorted(ok))) if ok else "",
+#                     rules))
+#
+#
+#def apply_custom_gate(allowed):
+#    """Gate the custom ports like the relay's own: while access control is on,
+#    only registered addresses; while it is off, nothing to gate."""
+#    ports = custom_listening()
+#    if not (ports["tcp"] or ports["udp"]) or not os.path.exists(ENFORCE_FILE):
+#        if os.path.exists(CUSTOM_NFT):
+#            os.unlink(CUSTOM_NFT)
+#            nft("delete", "table", "inet", CUSTOM_TABLE)
+#        return
+#    os.makedirs(os.path.dirname(CUSTOM_NFT), exist_ok=True)
+#    if write_if_changed(CUSTOM_NFT, custom_gate_text(ports, set(allowed))) \
+#            or nft("list", "table", "inet", CUSTOM_TABLE).returncode:
+#        done = nft("-f", CUSTOM_NFT)
+#        if done.returncode:
+#            log(ERROR, "custom tunnel ports not gated: %s" % done.stderr.strip()[:200])
 #
 #
 #def write_if_changed(path, text, mode=0o644):
@@ -16143,6 +17042,333 @@ exit 0
 #    WG_REPORT["state"] = {"on": True, "pub": pub, "port": port, "peers": seen}
 #
 #
+## ------------------------------------------------------------- OpenVPN
+## OpenVPN beside WireGuard, split the same way: a customer's phone reaches
+## this relay over UDP or TCP, and through it only this relay - its DNS and the
+## services its DNS sends here. Each profile has two addresses the panel
+## registers like any other (one per listener), so the allowed list, counters
+## and gate treat them the same. The panel holds the CA and makes every
+## certificate; a listener lets in only the profiles it is told of
+## (ccd-exclusive), and nothing arriving on its tun is forwarded anywhere.
+#OVPN_BIN = "/usr/sbin/openvpn"
+#OVPN_DIR = "/etc/openvpn/server"
+#OVPN_KEYS = os.path.join(OVPN_DIR, "smartdns")
+#OVPN_NFT = "/etc/nftables.d/43-smartdns-ovpn.conf"
+#OVPN_TABLE = "smartdns_ovpn"
+## proto: (systemd instance, tun, the server's net)
+#OVPN_SIDES = {"udp": ("smartdns-udp", "ovpn-udp", "10.67.0.0"),
+#              "tcp": ("smartdns-tcp", "ovpn-tcp", "10.67.128.0")}
+#OVPN_MASK = "255.255.128.0"
+#OVPN_CN_RE = re.compile(r"^dd-\d{1,12}-[0-9a-f]{12}$")
+#OVPN_REPORT = {"state": None}
+## Addresses kept off OpenVPN for a while, as WG_DENY is for WireGuard.
+#OVPN_DENY = {}
+#
+#
+#def ovpn_nft_text(ports=None, bind=False, ok=()):
+#    """The lock that keeps it from being a VPN, whatever ip_forward says -
+#    and, bound to registered addresses, the door, as WireGuard has: only the
+#    addresses the profiles' customers registered reach the two listeners,
+#    and none that used somebody else's profile lately. Without it a profile
+#    worked from anywhere in the world, so it could be handed on or sold."""
+#    door = ""
+#    ports = {p: n for p, n in (ports or {}).items() if p in OVPN_SIDES and 1 <= n <= 65535}
+#    if bind and ports:
+#        rules = "".join("        %s dport %d ip saddr @deny drop\n"
+#                        "        %s dport %d ip saddr != @ok drop\n"
+#                        % (p, n, p, n) for p, n in sorted(ports.items()))
+#        door = ("    set ok {\n        type ipv4_addr\n%s    }\n"
+#                "    set deny {\n        type ipv4_addr\n        flags timeout\n    }\n"
+#                "    chain input {\n"
+#                "        type filter hook input priority -5 ; policy accept ;\n"
+#                "%s"
+#                "    }\n" % (("        elements = { %s }\n" % ", ".join(sorted(ok))) if ok
+#                             else "", rules))
+#    return ("# written by smartdns-sync: OpenVPN reaches this relay and nothing else\n"
+#            "table inet %s\n"
+#            "delete table inet %s\n"
+#            "table inet %s {\n%s"
+#            "    chain forward {\n"
+#            "        type filter hook forward priority -10 ; policy accept ;\n"
+#            "        iifname \"ovpn-*\" drop\n"
+#            "        oifname \"ovpn-*\" drop\n"
+#            "    }\n"
+#            "}\n" % (OVPN_TABLE, OVPN_TABLE, OVPN_TABLE, door))
+#
+#
+#def ovpn_peer_ips(raw):
+#    """{profile's common name: its customer's registered addresses}."""
+#    out = {}
+#    for c in raw if isinstance(raw, list) else []:
+#        if not isinstance(c, dict) or not OVPN_CN_RE.fullmatch(str(c.get("cn") or "")):
+#            continue
+#        ips = set()
+#        for ip in c.get("ips") or []:
+#            try:
+#                ips.add(str(ipaddress.IPv4Address(str(ip))))
+#            except ValueError:
+#                pass
+#        out[str(c["cn"])] = ips
+#    return out
+#
+#
+#def ovpn_police(peer_ips, seen, stamp=None):
+#    """A bound profile connected from an address that is not its customer's:
+#    the session cut off and that address kept off OpenVPN for a while.
+#    Returns the addresses newly kept off."""
+#    stamp = stamp or time.time()
+#    for ip in [ip for ip, until in OVPN_DENY.items() if until <= stamp]:
+#        del OVPN_DENY[ip]
+#    caught = []
+#    for cn, st in seen.items():
+#        ep = st.get("ep") or ""
+#        if cn in peer_ips and ep and ep not in peer_ips[cn]:
+#            for proto in OVPN_SIDES:
+#                ovpn_kill(proto, [cn])
+#            if ep in OVPN_DENY:
+#                continue
+#            OVPN_DENY[ep] = stamp + WG_DENY_SECONDS
+#            caught.append(ep)
+#            nft("add", "element", "inet", OVPN_TABLE, "deny",
+#                "{ %s timeout %ds }" % (ep, WG_DENY_SECONDS))
+#            log(WARN, "an OpenVPN profile was used from %s, not its customer's address -"
+#                      " cut off, and that address is off OpenVPN for %d minutes"
+#                % (ep, WG_DENY_SECONDS // 60))
+#    return caught
+#
+#
+#def ovpn_server_addr(proto):
+#    """The listener's own address on its tun: the first of its net."""
+#    return OVPN_SIDES[proto][2].rsplit(".", 1)[0] + ".1"
+#
+#
+#def ovpn_in_net(addr, proto):
+#    try:
+#        return ipaddress.IPv4Address(addr) in ipaddress.ip_network(
+#            "%s/17" % OVPN_SIDES[proto][2])
+#    except ValueError:
+#        return False
+#
+#
+#def clean_ovpn_clients(raw):
+#    """{common name: {"udp": address, "tcp": address}} - valid names, and
+#    addresses of the right half of 10.67.0.0/16."""
+#    out = {}
+#    for c in raw if isinstance(raw, list) else []:
+#        if not isinstance(c, dict) or not OVPN_CN_RE.fullmatch(str(c.get("cn") or "")):
+#            continue
+#        pair = {p: str(c.get(p) or "") for p in ("udp", "tcp")}
+#        if all(ovpn_in_net(pair[p], p) and pair[p].split(".")[3] not in ("0", "255")
+#               and pair[p] != ovpn_server_addr(p) for p in pair):
+#            out[str(c["cn"])] = pair
+#    return out
+#
+#
+#def ovpn_conf_text(proto, port, relay):
+#    unit, tun, net = OVPN_SIDES[proto]
+#    return ("# written by smartdns-sync: OpenVPN (%s) to this relay and nothing else\n"
+#            "port %d\n"
+#            "proto %s\n"
+#            "dev %s\n"
+#            "dev-type tun\n"
+#            "topology subnet\n"
+#            "server %s %s\n"
+#            "ca %s/ca.crt\n"
+#            "cert %s/server.crt\n"
+#            "key %s/server.key\n"
+#            "dh none\n"
+#            "tls-crypt %s/tc.key\n"
+#            "tls-version-min 1.2\n"
+#            "remote-cert-tls client\n"
+#            "client-config-dir %s/smartdns-ccd-%s\n"
+#            "ccd-exclusive\n"
+#            "push \"route %s 255.255.255.255\"\n"
+#            "push \"dhcp-option DNS %s\"\n"
+#            "keepalive 10 60\n"
+#            "persist-key\n"
+#            "persist-tun\n"
+#            "user nobody\n"
+#            "group nogroup\n"
+#            "management /run/openvpn-server/%s.sock unix\n"
+#            "verb 2\n"
+#            "%s"
+#            % (proto.upper(), port, "udp" if proto == "udp" else "tcp-server", tun, net,
+#               OVPN_MASK, OVPN_KEYS, OVPN_KEYS, OVPN_KEYS, OVPN_KEYS, OVPN_DIR, proto,
+#               relay, relay, unit, "explicit-exit-notify 1\n" if proto == "udp" else ""))
+#
+#
+#def ovpn_have_pki():
+#    """The hash of the certificates here, as the panel makes it, or ""."""
+#    parts = [read_text(os.path.join(OVPN_KEYS, n)) for n in
+#             ("ca.crt", "server.crt", "server.key", "tc.key")]
+#    if not all(parts):
+#        return ""
+#    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:32]
+#
+#
+#def ovpn_write_pki(pki):
+#    """The CA, the server's certificate and keys, as the panel sent them.
+#    True when anything changed."""
+#    if not isinstance(pki, dict):
+#        return False
+#    files = {"ca.crt": "ca", "server.crt": "cert", "server.key": "key", "tc.key": "tc"}
+#    texts = {n: str(pki.get(k) or "") for n, k in files.items()}
+#    if not all("-----BEGIN" in t for t in texts.values()):
+#        return False
+#    os.makedirs(OVPN_KEYS, mode=0o700, exist_ok=True)
+#    changed = False
+#    for name, text in texts.items():
+#        changed |= write_if_changed(os.path.join(OVPN_KEYS, name), text,
+#                                    0o644 if name == "ca.crt" else 0o600)
+#    return changed
+#
+#
+#def ovpn_ccd(proto, clients):
+#    """One file for each profile this listener lets in, its fixed address in
+#    it; the rest removed. Returns the common names removed."""
+#    d = os.path.join(OVPN_DIR, "smartdns-ccd-" + proto)
+#    os.makedirs(d, mode=0o755, exist_ok=True)
+#    os.chmod(d, 0o755)
+#    for cn, pair in clients.items():
+#        write_if_changed(os.path.join(d, cn), "ifconfig-push %s %s\n" % (pair[proto], OVPN_MASK),
+#                         0o644)
+#    gone = [n for n in os.listdir(d) if n not in clients]
+#    for n in gone:
+#        os.unlink(os.path.join(d, n))
+#    return gone
+#
+#
+#def ovpn_kill(proto, cns):
+#    """Profiles deleted at the panel, cut off now rather than at their next
+#    connection: through the listener's management socket."""
+#    if not cns:
+#        return
+#    path = "/run/openvpn-server/%s.sock" % OVPN_SIDES[proto][0]
+#    try:
+#        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+#        s.settimeout(5)
+#        s.connect(path)
+#        for cn in cns:
+#            s.sendall(("kill %s\n" % cn).encode("ascii"))
+#        s.sendall(b"quit\n")
+#        s.close()
+#    except OSError as e:
+#        log(WARN, "OpenVPN (%s): profiles not cut off: %s" % (proto, e))
+#
+#
+#def ovpn_status(proto):
+#    """{common name: {"ep": the address it came from}} for every profile
+#    connected to this listener now, from its status file."""
+#    out = {}
+#    text = read_text("/run/openvpn-server/status-%s.log" % OVPN_SIDES[proto][0]) or ""
+#    cols = []
+#    for line in text.splitlines():
+#        f = line.split(",")
+#        if f[0] == "HEADER" and len(f) > 1 and f[1] == "CLIENT_LIST":
+#            cols = f[2:]
+#        elif f[0] == "CLIENT_LIST" and cols:
+#            row = dict(zip(cols, f[1:]))
+#            cn, real = row.get("Common Name", ""), row.get("Real Address", "")
+#            if OVPN_CN_RE.fullmatch(cn):
+#                ep = real.rsplit(":", 1)[0] if ":" in real else real
+#                out[cn] = {"ep": ep.strip("[]")}
+#    return out
+#
+#
+#def ovpn_seen():
+#    seen = {}
+#    for proto in OVPN_SIDES:
+#        seen.update(ovpn_status(proto))
+#    return seen
+#
+#
+#def ovpn_unit(proto, action):
+#    return sh("systemctl", action, "openvpn-server@%s" % OVPN_SIDES[proto][0])
+#
+#
+#def ovpn_down(proto=None):
+#    for side in ([proto] if proto else list(OVPN_SIDES)):
+#        conf = os.path.join(OVPN_DIR, OVPN_SIDES[side][0] + ".conf")
+#        if os.path.exists(conf):
+#            sh("systemctl", "disable", "--now", "openvpn-server@%s" % OVPN_SIDES[side][0])
+#            os.unlink(conf)
+#            log(INFO, "OpenVPN (%s) off, as the admin panel says" % side)
+#    if not proto:
+#        if os.path.exists(OVPN_NFT):
+#            os.unlink(OVPN_NFT)
+#        nft("delete", "table", "inet", OVPN_TABLE)
+#
+#
+#def apply_ovpn(raw):
+#    """Bring OpenVPN here to what the panel says: on with these profiles and
+#    ports, or off. A panel too old to say leaves it as it is."""
+#    if raw is None:
+#        return
+#    if not isinstance(raw, dict) or not raw.get("on") or is_single():
+#        ovpn_down()
+#        OVPN_REPORT["state"] = {"on": False}
+#        return
+#    if not os.access(OVPN_BIN, os.X_OK):
+#        OVPN_REPORT["state"] = {"on": False, "error": "openvpn روی این رله نصب نیست؛ "
+#                                                      "نصب‌کننده را یک بار دیگر روی رله اجرا کنید"}
+#        return
+#    new_pki = ovpn_write_pki(raw.get("pki"))
+#    have = ovpn_have_pki()
+#    if not have:
+#        OVPN_REPORT["state"] = {"on": False, "pki": "", "error": "گواهی‌ها هنوز نرسیده‌اند"}
+#        return
+#    relay = CFG["SELF_IP"]
+#    clients = clean_ovpn_clients(raw.get("clients"))
+#    bind = bool(raw.get("bind"))
+#    peer_ips = ovpn_peer_ips(raw.get("clients")) if bind else {}
+#    ok = set().union(*peer_ips.values()) if peer_ips else set()
+#    wanted = {}
+#    for proto in OVPN_SIDES:
+#        try:
+#            wanted[proto] = int(raw.get(proto) or 0)
+#        except (TypeError, ValueError):
+#            wanted[proto] = 0
+#    # The lock first: without it, better no OpenVPN than a VPN.
+#    os.makedirs(os.path.dirname(OVPN_NFT), exist_ok=True)
+#    if write_if_changed(OVPN_NFT, ovpn_nft_text(wanted, bind, ok)) \
+#            or nft("list", "table", "inet", OVPN_TABLE).returncode:
+#        locked = nft("-f", OVPN_NFT)
+#        if locked.returncode:
+#            ovpn_down()
+#            OVPN_REPORT["state"] = {"on": False, "pki": have,
+#                                    "error": "قفل فوروارد OpenVPN بار نشد: %s"
+#                                             % locked.stderr.strip()[:200]}
+#            return
+#    errors, ports = [], {}
+#    for proto in OVPN_SIDES:
+#        port = wanted[proto]
+#        if not 1 <= port <= 65535:
+#            ovpn_down(proto)
+#            continue
+#        ports[proto] = port
+#        gone = ovpn_ccd(proto, clients)
+#        conf = os.path.join(OVPN_DIR, OVPN_SIDES[proto][0] + ".conf")
+#        changed = write_if_changed(conf, ovpn_conf_text(proto, port, relay), 0o644)
+#        running = ovpn_unit(proto, "is-active").returncode == 0
+#        if changed or new_pki or not running:
+#            ovpn_unit(proto, "enable")
+#            done = ovpn_unit(proto, "restart")
+#            if done.returncode:
+#                errors.append("%s: %s" % (proto.upper(), (done.stderr or done.stdout).strip()[:150]))
+#                continue
+#            log(INFO, "OpenVPN (%s) on port %d, %d profile(s)" % (proto, port, len(clients)))
+#        else:
+#            ovpn_kill(proto, gone)
+#    seen = ovpn_seen()
+#    if bind:
+#        try:
+#            ovpn_police(peer_ips, seen)
+#        except Exception as e:
+#            log(WARN, "OpenVPN profiles not checked against their addresses: %s" % e)
+#    OVPN_REPORT["state"] = {"on": not errors, "pki": have, "ports": ports,
+#                            "error": "؛ ".join(errors), "clients": seen}
+#
+#
 #def sync_once():
 #    rows = current_state()
 #    counters = {r["ip"]: r["total"] for r in rows}
@@ -16217,6 +17443,13 @@ exit 0
 #            except Exception as e:
 #                log(WARN, "WireGuard not read: %s" % e)
 #        payload["wg_state"] = WG_REPORT["state"]
+#    if OVPN_REPORT["state"] is not None:
+#        if OVPN_REPORT["state"].get("on"):
+#            try:
+#                OVPN_REPORT["state"]["clients"] = ovpn_seen()
+#            except Exception as e:
+#                log(WARN, "OpenVPN not read: %s" % e)
+#        payload["ovpn_state"] = OVPN_REPORT["state"]
 #    if NODE_TUNNEL_REPORT["state"] is not None:
 #        payload["node_tunnel_state"] = NODE_TUNNEL_REPORT["state"]
 #    try:
@@ -16253,6 +17486,11 @@ exit 0
 #        log(INFO, "addresses not let in are sent to %s" % (target or "nowhere"))
 #        PORTAL["url"] = target
 #    CALENDAR["v"] = "jalali" if answer.get("calendar") == "jalali" else "gregorian"
+#    if "site" in answer:
+#        try:
+#            site_heard(answer.get("site"))
+#        except Exception as e:
+#            log(WARN, "the admin's site not fetched: %s" % e)
 #    # A panel from before says nothing, and meant open.
 #    opened = answer.get("portal_open") is not False
 #    if opened != PORTAL["open"]:
@@ -16298,7 +17536,17 @@ exit 0
 #    except Exception as e:
 #        log(WARN, "user names not saved: %s" % e)
 #
-#    names = {a["ip"]: a.get("name", "") for a in answer.get("allowed", [])}
+#    # An answer with no list of addresses is a broken answer, not an empty
+#    # list: read as one, it took every customer off the relay at once - the
+#    # one thing a sync that goes wrong must never do. Stop here instead, with
+#    # the allowlist as it is, and try again next cycle. An empty list ([])
+#    # still means nobody, as it always did.
+#    allowed = answer.get("allowed")
+#    if not isinstance(allowed, list):
+#        raise RuntimeError("the panel's answer has no list of allowed addresses"
+#                           " - the allowlist is left as it is")
+#    allowed = [a for a in allowed if isinstance(a, dict) and a.get("ip")]
+#    names = {a["ip"]: a.get("name") or "" for a in allowed}
 #    want = set(names)
 #    have = {r["ip"] for r in rows}
 #
@@ -16342,6 +17590,11 @@ exit 0
 #        WG_REPORT["state"] = {"on": False, "error": str(e)[:300]}
 #        log_exception("WireGuard not applied: %s" % e)
 #    try:
+#        apply_ovpn(answer.get("ovpn"))
+#    except Exception as e:
+#        OVPN_REPORT["state"] = {"on": False, "pki": "", "error": str(e)[:300]}
+#        log_exception("OpenVPN not applied: %s" % e)
+#    try:
 #        maybe_bench(answer.get("bench"))
 #    except Exception as e:
 #        log(WARN, "resolvers not timed: %s" % e)
@@ -16358,7 +17611,7 @@ exit 0
 #        custom = answer.get("extra_domains") or []
 #        changed = apply_custom_domains(custom)
 #        assignment = {a["ip"]: a.get("profile", "")
-#                      for a in answer.get("allowed", []) if a.get("profile")}
+#                      for a in allowed if a.get("profile")}
 #        profiles = dict(answer.get("profiles") or {})
 #        stand_in = default_profile(answer.get("default_rules"), custom)
 #        if stand_in:
@@ -16386,7 +17639,7 @@ exit 0
 #        log_exception("the way back for unregistered addresses not set: %s" % e)
 #
 #    try:
-#        apply_speeds(answer.get("allowed") or [])
+#        apply_speeds(allowed)
 #    except Exception as e:
 #        log_exception("speeds failed: %s" % e)
 #
@@ -16406,6 +17659,10 @@ exit 0
 #            apply_gate_dns()
 #        except Exception as e:
 #            log_exception("the way back for unregistered addresses not set: %s" % e)
+#    try:
+#        apply_custom_gate(want)
+#    except Exception as e:
+#        log_exception("custom tunnel ports not gated: %s" % e)
 #    return len(want), len(want - have), len(have - want)
 #
 #
@@ -16436,22 +17693,33 @@ exit 0
 ## be left dark in one of them. Until the customer picks, their browser's own
 ## setting decides; the button in the corner overrides it for that browser.
 #DARK = """color-scheme:dark;
-# --bg:#0f1115;--card:#171a21;--line:#262b36;--line2:#30363d;--row:#1c2029;
-# --track:#0f1115;--fg:#e6e8eb;--head:#c9d1d9;--muted:#8b949e;--dim:#9aa4b2;
-# --faint:#6e7681;--accent:#7dd3a0;--accent2:#58a6ff;--btn:#238636;
-# --btn-hover:#2ea043;--on-btn:#ffffff;--danger:#6e2c2c;--warn:#e3b341;
-# --bad:#f85149;--good-bg:#12261a;--err-bg:#2b1416;--warn-bg:#2b2411;
+# --bg:#040706;--card:#0a0f0d;--line:#16211c;--line2:#223129;--row:#101814;
+# --track:#0c1310;--fg:#ecfbf3;--head:#ffffff;--muted:#7b9488;--dim:#a6bcb1;
+# --faint:#53665d;--accent:#2ff5a8;--accent2:#8b5cf6;--btn:#14cf8c;
+# --btn-hover:#2ee8a4;--on-btn:#03140c;--danger:#6e2c2c;--warn:#fbbf24;
+# --bad:#ff5a5f;--good-bg:#07241a;--err-bg:#2a1013;--warn-bg:#271f08;
 # --warn-line:#6e5a2c;--sun:inline;--moon:none;
-# --shadow:0 1px 2px rgba(0,0,0,.35);--pop:0 10px 30px rgba(0,0,0,.45)"""
+# --btn-grad:linear-gradient(180deg,#2bef9f,#0fb87d);
+# --btn-grad-h:linear-gradient(180deg,#5dfbbb,#14cf8c);
+# --glow:rgba(47,245,168,.42);--glow-bg:rgba(20,207,140,.16);
+# --violet-bg:rgba(139,92,246,.13);--grid:rgba(255,255,255,.028);
+# --sheen:rgba(255,255,255,.035);
+# --shadow:inset 0 1px 0 rgba(255,255,255,.04),0 24px 48px -28px rgba(0,0,0,.9);
+# --pop:0 24px 60px -12px rgba(0,0,0,.75)"""
 #LIGHT = """color-scheme:light;
-# --bg:#f6f8fa;--card:#ffffff;--line:#d0d7de;--line2:#afb8c1;--row:#eaeef2;
-# --track:#eaeef2;--fg:#1f2328;--head:#24292f;--muted:#59636e;--dim:#57606a;
-# --faint:#6e7781;--accent:#1a7f37;--accent2:#0969da;--btn:#1f883d;
-# --btn-hover:#1a7f37;--on-btn:#ffffff;--danger:#cf222e;--warn:#9a6700;
-# --bad:#cf222e;--good-bg:#dafbe1;--err-bg:#ffebe9;--warn-bg:#fff8c5;
+# --bg:#f3faf6;--card:#ffffff;--line:#d6eadf;--line2:#b6d8c5;--row:#e8f5ee;
+# --track:#e0efe7;--fg:#0d2219;--head:#06170f;--muted:#537062;--dim:#47604f;
+# --faint:#7c9487;--accent:#059669;--accent2:#7c3aed;--btn:#10b981;
+# --btn-hover:#059669;--on-btn:#ffffff;--danger:#cf222e;--warn:#b45309;
+# --bad:#dc2626;--good-bg:#d1fae5;--err-bg:#fee2e2;--warn-bg:#fef3c7;
 # --warn-line:#d4a72c;--sun:none;--moon:inline;
-# --shadow:0 1px 2px rgba(31,35,40,.04),0 4px 14px rgba(31,35,40,.05);
-# --pop:0 10px 30px rgba(31,35,40,.15)"""
+# --btn-grad:linear-gradient(180deg,#14c98b,#059669);
+# --btn-grad-h:linear-gradient(180deg,#27dc9c,#068a60);
+# --glow:rgba(16,185,129,.30);--glow-bg:rgba(16,185,129,.12);
+# --violet-bg:rgba(124,58,237,.07);--grid:rgba(6,95,70,.05);
+# --sheen:rgba(255,255,255,0);
+# --shadow:0 1px 2px rgba(10,60,40,.05),0 10px 28px -14px rgba(10,60,40,.18);
+# --pop:0 20px 50px -12px rgba(10,60,40,.25)"""
 #THEME_CSS = (":root{%s}\n"
 #             "@media (prefers-color-scheme: light){:root:not([data-theme=dark]){%s}}\n"
 #             ":root[data-theme=light]{%s}\n" % (DARK, LIGHT, LIGHT))
@@ -16472,6 +17740,781 @@ exit 0
 #    "(document.documentElement.lang=='en'?'fa':'en')+"
 #    "'; path=/; max-age=31536000; samesite=lax';location.reload()\">"
 #    "<span class='fa-only'>EN</span><span class='en-only'>فا</span></button>")
+#
+## Look and feel on top of the rules above: soft, rounded controls with a green
+## glow, and something visible every time a form is sent - the button spins, a
+## thin bar runs along the top, and the answer that comes back pops in (a tick
+## for done, a shake for refused). Nothing here changes what a page does; with
+## "reduce motion" on in the system, the movement is switched off.
+#FX_CSS = """
+#html{scroll-behavior:smooth}
+#body{background:radial-gradient(900px 520px at 85% -140px,var(--glow-bg),transparent 70%),
+# radial-gradient(760px 460px at 0% 110%,var(--glow-bg),transparent 70%),var(--bg);
+# background-attachment:fixed}
+#::selection{background:color-mix(in srgb,var(--accent) 35%,transparent)}
+#*{scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
+#::-webkit-scrollbar{width:10px;height:10px}
+#::-webkit-scrollbar-thumb{background:var(--line2);border-radius:99px;
+# border:3px solid transparent;background-clip:padding-box}
+#::-webkit-scrollbar-thumb:hover{background:var(--accent);background-clip:padding-box}
+#a{transition:color .2s}
+#button,a.btn,a.dl{position:relative;overflow:hidden;border-radius:12px;--spin:#fff;
+# -webkit-tap-highlight-color:transparent;
+# transition:transform .2s cubic-bezier(.2,.8,.2,1),box-shadow .25s,background .25s,
+# color .2s,border-color .2s}
+#button:hover,a.btn:hover,a.dl:hover{transform:translateY(-1px);
+# box-shadow:0 10px 24px -8px var(--glow),inset 0 1px 0 rgba(255,255,255,.18)}
+#button:active,a.btn:active,a.dl:active{transform:translateY(0) scale(.96);
+# transition-duration:.07s}
+#button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--accent);
+# outline-offset:2px}
+#button.ghost,button.del,button.danger,a.btn.ghost,.pick button,.gtools button{
+# box-shadow:none;--spin:var(--accent)}
+#button.ghost:hover,a.btn.ghost:hover{border-color:var(--accent);color:var(--accent);
+# background:color-mix(in srgb,var(--accent) 8%,transparent)}
+#button.danger:hover,button.del:hover{box-shadow:0 10px 24px -10px rgba(248,81,73,.55)}
+#button.theme{box-shadow:none;transition:transform .35s cubic-bezier(.2,.8,.2,1),background .2s,
+# border-color .2s}
+#button.theme:hover{transform:rotate(18deg) scale(1.06);border-color:var(--accent)}
+#button.theme.lang:hover{transform:scale(1.06)}
+#button[disabled]{opacity:.55;cursor:not-allowed;transform:none;box-shadow:none}
+#.rip{position:absolute;border-radius:50%;pointer-events:none;background:currentColor;
+# opacity:.3;transform:scale(0);animation:fx-rip .6s ease-out forwards}
+#button.busy{color:transparent!important;pointer-events:none}
+#button.busy::after{content:'';position:absolute;inset:0;margin:auto;width:16px;height:16px;
+# border-radius:50%;border:2px solid color-mix(in srgb,var(--spin) 30%,transparent);
+# border-top-color:var(--spin);animation:fx-spin .7s linear infinite}
+#html.fx-loading body::before{content:'';position:fixed;top:0;left:0;right:0;height:3px;
+# z-index:9999;background:linear-gradient(90deg,transparent,var(--accent),var(--accent2),
+# transparent) no-repeat;background-size:45% 100%;animation:fx-load 1.1s ease-in-out infinite;
+# box-shadow:0 0 12px var(--glow)}
+#input,select,textarea{border-radius:12px;transition:border-color .2s,box-shadow .2s,background .2s}
+#input:hover,select:hover,textarea:hover{
+# border-color:color-mix(in srgb,var(--accent) 45%,var(--line2))}
+#input:focus,select:focus,textarea:focus{outline:0;border-color:var(--accent);
+# box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 18%,transparent)}
+#input[type=checkbox],input[type=radio]{accent-color:var(--btn)}
+#.card{border-radius:18px;animation:fx-rise .5s cubic-bezier(.2,.8,.2,1) both}
+#.card+.card{animation-delay:.05s}.card+.card+.card{animation-delay:.1s}
+#.card+.card+.card+.card{animation-delay:.15s}
+#header{position:sticky;top:10px;z-index:40;border-radius:18px;
+# background:color-mix(in srgb,var(--card) 82%,transparent);
+# -webkit-backdrop-filter:blur(14px) saturate(140%);backdrop-filter:blur(14px) saturate(140%);
+# animation:fx-rise .4s cubic-bezier(.2,.8,.2,1) both}
+#nav a{border-radius:10px;transition:background .2s,color .2s,box-shadow .2s}
+#nav a.on{background:var(--btn-grad);color:#fff;box-shadow:0 6px 16px -6px var(--glow)}
+#.login .card,.shell>.card{box-shadow:var(--pop),
+# 0 0 0 1px color-mix(in srgb,var(--accent) 10%,transparent)}
+#.stat,.tile,.receipt,a.tk,.ping{transition:transform .25s cubic-bezier(.2,.8,.2,1),
+# border-color .25s,box-shadow .25s}
+#.stat:hover,.tile:hover,a.tk:hover{transform:translateY(-2px);
+# border-color:color-mix(in srgb,var(--accent) 45%,var(--line));
+# box-shadow:0 12px 26px -16px var(--glow)}
+#.stat,.tile{border-radius:14px}
+#.bar,.svc .track{border-radius:99px}
+#.bar i,.svc .track i{border-radius:99px;transform-origin:right;
+# animation:fx-grow .9s cubic-bezier(.2,.8,.2,1) both}
+#.bar i{background:linear-gradient(270deg,var(--btn),var(--accent))}
+#html[dir=ltr] .bar i,html[dir=ltr] .svc .track i{transform-origin:left}
+#tr:hover>td{background:color-mix(in srgb,var(--accent) 5%,transparent)}
+#label.plan,details.svc,details.pw{transition:border-color .2s,background .2s,box-shadow .2s}
+#label.plan:hover,details.svc:hover{border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
+#label.plan:has(input:checked){background:var(--good-bg);
+# box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 16%,transparent)}
+#.pill.ok{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}
+#.dot.on{animation:fx-pulse 2s ease-in-out infinite}
+#.msg{border-radius:14px;animation:fx-pop .5s cubic-bezier(.2,.9,.3,1.3) both}
+#.msg.good{border-color:color-mix(in srgb,var(--accent) 55%,transparent);
+# animation:fx-pop .5s cubic-bezier(.2,.9,.3,1.3) both,fx-glow 1.4s .35s ease-out}
+#.msg.err{animation:fx-pop .3s ease both,fx-shake .45s .25s ease}
+#.ic{display:inline-block;width:1.15em;height:1.15em;vertical-align:-.22em;flex:none;
+# margin-inline-end:.2em}
+#h2 .ic,h3 .ic{color:var(--accent);width:1.2em;height:1.2em}
+#.ic-live{color:var(--accent);filter:drop-shadow(0 0 4px var(--glow))}
+#.ic-alert,.ic-shield-alert{color:var(--warn)}.ic-ban,.ic-x{color:var(--bad)}
+#.ic-check,.ic-check-circle{color:var(--accent)}
+#.theme .ic{width:18px;height:18px;margin:0;vertical-align:middle}
+#.brand .mark{color:var(--accent);filter:drop-shadow(0 0 10px var(--glow))}
+#.brand .mark .ic{width:1em;height:1em;margin:0}
+#.icon{color:var(--accent)}.icon .ic{width:1em;height:1em;margin:0}
+#button .ic,a.btn .ic,a.dl .ic{margin-inline-end:.4em}
+#.msg.good::before,.msg.err::before{content:'';display:inline-block;flex:none;width:20px;height:20px;
+# border-radius:50%;margin-inline-end:9px;vertical-align:-5px;
+# animation:fx-check .5s .15s cubic-bezier(.2,.9,.3,1.5) both}
+#.msg.good::before{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center/12px no-repeat,var(--btn-grad)}
+#.msg.err::before{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.4' stroke-linecap='round'%3E%3Cpath d='M18 6 6 18M6 6l12 12'/%3E%3C/svg%3E") center/10px no-repeat,var(--bad)}
+#button,a.btn,a.dl{min-height:40px;padding-inline:20px;font-weight:600;letter-spacing:.1px;
+# display:inline-flex;align-items:center;justify-content:center;gap:2px;line-height:1.4}
+#td button,.pick button,.gtools button,.copy button,button.small,form.codebox button{min-height:32px;
+# padding-inline:14px;border-radius:10px}
+#button.theme{min-height:0;padding:0}
+#button.ghost,a.btn.ghost{background:color-mix(in srgb,var(--row) 75%,transparent);
+# border:1px solid var(--line2);color:var(--fg);font-weight:500}
+#button.ghost.go{border-color:color-mix(in srgb,var(--accent) 55%,transparent);color:var(--accent)}
+#button.ghost.go:hover{background:var(--btn-grad);border-color:transparent;color:#fff}
+#button.danger,button.del{background:color-mix(in srgb,var(--bad) 12%,transparent);
+# border:1px solid color-mix(in srgb,var(--bad) 40%,transparent);color:var(--bad);font-weight:500}
+#button.danger:hover,button.del:hover{background:var(--bad);border-color:var(--bad);color:#fff}
+#td input,td select,form.reserve input,.resetdays input{border-radius:10px;padding:6px 10px}
+#input,select,textarea{border-radius:12px}
+#select{cursor:pointer}
+#html body input[type=checkbox]{-webkit-appearance:none;appearance:none;width:38px;min-width:38px;
+# height:22px;padding:0;margin:0 0 0 2px;border:0;border-radius:99px;background:var(--line2);
+# position:relative;cursor:pointer;vertical-align:middle;flex:none;
+# box-shadow:inset 0 1px 3px rgba(0,0,0,.35);transition:background .25s,box-shadow .25s}
+#html body input[type=checkbox]::before{content:'';position:absolute;top:3px;right:3px;width:16px;
+# height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.4);
+# transition:transform .28s cubic-bezier(.3,1.4,.5,1)}
+#html body input[type=checkbox]:checked{background:var(--btn-grad);
+# box-shadow:0 0 12px -2px var(--glow),inset 0 1px 2px rgba(0,0,0,.2)}
+#html body input[type=checkbox]:checked::before{transform:translateX(-16px)}
+#html[dir=ltr] body input[type=checkbox]::before{right:auto;left:3px}
+#html[dir=ltr] body input[type=checkbox]:checked::before{transform:translateX(16px)}
+#html body input[type=checkbox]:hover{border:0}
+#html body input[type=checkbox]:focus{box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 22%,transparent)}
+#html body input[type=checkbox]:disabled{opacity:.45;cursor:not-allowed}
+#html body input[type=radio]{width:18px;height:18px;accent-color:var(--btn);cursor:pointer}
+#body{background:radial-gradient(900px 460px at 50% -160px,var(--glow-bg),transparent 70%),
+# radial-gradient(700px 480px at 100% 100%,var(--violet-bg),transparent 70%),
+# linear-gradient(var(--grid) 1px,transparent 1px) 0 0/44px 44px,
+# linear-gradient(90deg,var(--grid) 1px,transparent 1px) 0 0/44px 44px,var(--bg);
+# background-attachment:fixed}
+#.card{border-radius:20px;border-color:var(--line);box-shadow:var(--shadow);
+# background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
+#.card h2{font-size:15.5px;font-weight:800;letter-spacing:-.1px;display:flex;align-items:center;gap:8px}
+#.card h2 .ic{margin:0}
+#.stat,.tile{border-radius:16px;background:linear-gradient(180deg,var(--sheen),transparent),var(--bg);
+# position:relative;overflow:hidden}
+#.stat .n,.tile .v{font-weight:800;letter-spacing:-.4px;font-variant-numeric:tabular-nums}
+#.stat .n{font-size:25px}
+#.bar{height:9px;border-radius:3px;background:repeating-linear-gradient(270deg,var(--line) 0 9px,
+# transparent 9px 12px)}
+#.bar i{border-radius:2px;-webkit-mask:repeating-linear-gradient(270deg,#000 0 9px,transparent 9px 12px);
+# mask:repeating-linear-gradient(270deg,#000 0 9px,transparent 9px 12px);
+# box-shadow:0 0 12px var(--glow)}
+#html[dir=ltr] .bar{background:repeating-linear-gradient(90deg,var(--line) 0 9px,transparent 9px 12px)}
+#html[dir=ltr] .bar i{-webkit-mask:repeating-linear-gradient(90deg,#000 0 9px,transparent 9px 12px);
+# mask:repeating-linear-gradient(90deg,#000 0 9px,transparent 9px 12px)}
+#.brand .name{background:none;-webkit-text-fill-color:currentColor;color:var(--head);
+# letter-spacing:1px;text-shadow:0 0 28px var(--glow)}
+#.brand .mark{color:var(--accent)}
+#.chip{display:inline-flex;align-items:center;gap:6px;font:500 11.5px/1 ui-monospace,'Cascadia Code',
+# Consolas,monospace;padding:6px 11px;border-radius:99px;border:1px solid var(--line2);
+# color:var(--accent);background:color-mix(in srgb,var(--accent) 7%,transparent);direction:ltr}
+#.chip::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--accent);
+# box-shadow:0 0 8px var(--accent)}
+#code{font-family:ui-monospace,'Cascadia Code',Consolas,monospace}
+#button,a.btn,a.dl{--spin:var(--on-btn);border-radius:14px}
+#button:hover,a.btn:hover,a.dl:hover{box-shadow:0 10px 28px -8px var(--glow),
+# inset 0 1px 0 rgba(255,255,255,.25)}
+#button.ghost,a.btn.ghost{background:var(--row);border:1px solid var(--line2)}
+#button.ghost:hover,a.btn.ghost:hover{background:color-mix(in srgb,var(--accent) 10%,var(--row))}
+#button.ghost.go:hover{color:var(--on-btn)}
+#.msg.good::before{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2303140c' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center/12px no-repeat,var(--btn-grad)}
+#.msg{border-radius:16px;border-width:1px}
+#.msg.good{background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 12%,transparent),transparent),var(--good-bg)}
+#.app{display:grid;grid-template-columns:250px minmax(0,1fr);gap:22px;max-width:1560px;
+# margin:0 auto;padding:18px;align-items:start}
+#.app>.wrap{max-width:none;margin:0;padding:0;min-width:0}
+#.side{position:sticky;top:18px;height:calc(100vh - 36px);display:flex;flex-direction:column;
+# gap:8px;padding:16px 12px 12px;border:1px solid var(--line);border-radius:24px;
+# background:linear-gradient(180deg,var(--sheen),transparent 160px),
+# color-mix(in srgb,var(--card) 86%,transparent);
+# -webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);box-shadow:var(--shadow);
+# animation:fx-rise .45s cubic-bezier(.2,.8,.2,1) both}
+#.side .brand{margin:2px 0 12px;padding:0 6px 14px;border-bottom:1px solid var(--line);
+# display:flex;align-items:center;justify-content:center;gap:2px}
+#.side .brand .mark{font-size:24px;margin:0 6px 0 0;line-height:1}
+#.side .brand .name{font-size:22px;letter-spacing:.6px}
+#.side nav{display:flex;flex-direction:column;flex-wrap:nowrap;gap:2px;flex:1;overflow-y:auto;margin:0 -6px;
+# padding:0 6px;scrollbar-width:none}
+#.side nav::-webkit-scrollbar{display:none}
+#.side nav a{position:relative;display:flex;align-items:center;gap:11px;
+# padding:9px 12px;border-radius:12px;color:var(--dim);font-size:13.5px;white-space:nowrap;
+# transition:background .2s,color .2s,box-shadow .2s}
+#.side nav a .ic{width:18px;height:18px;margin:0;opacity:.75;
+# transition:opacity .2s,transform .2s}
+#.side nav a:hover{background:var(--row);color:var(--fg)}
+#.side nav a:hover .ic{opacity:1;transform:scale(1.08)}
+#.side nav a.on{background:color-mix(in srgb,var(--accent) 11%,transparent);color:var(--accent);
+# font-weight:700;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 22%,transparent)}
+#.side nav a.on .ic{opacity:1;filter:drop-shadow(0 0 6px var(--glow))}
+#.side nav a.on::before{content:'';position:absolute;inset-inline-start:-6px;top:9px;bottom:9px;
+# width:3px;border-radius:3px;background:var(--accent);box-shadow:0 0 10px var(--accent)}
+#html .side nav a.out{margin:auto 0 0;color:var(--muted)}
+#html .side nav a.out:hover{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad)}
+#.top-tools{display:flex;gap:8px;margin-inline-start:auto}
+#.top-tools button.theme{position:static;width:38px;height:38px;border-radius:12px;
+# background:var(--row)}
+#.topbar{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:8px 4px 18px}
+#.topbar h1{font-size:23px;font-weight:800;letter-spacing:-.3px;color:var(--head);margin:0}
+#.app footer{padding:30px 0 10px}
+#@media (max-width:900px){
+# .app{grid-template-columns:minmax(0,1fr);padding:10px;gap:14px}
+# .side{top:8px;z-index:50;height:auto;flex-direction:row;align-items:center;gap:6px;
+#  padding:6px;border-radius:18px}
+# .side .brand{display:none}
+# .side nav{flex-direction:row;overflow-x:auto;margin:0;padding:0}
+# .side nav a{padding:8px 11px}
+# .side nav a.on::before{display:none}
+# html .side nav a.out{margin:0}
+# .top-tools button.theme{width:34px;height:34px}
+# .topbar h1{font-size:19px}
+#}
+#/* Phones. Nothing may push the page sideways - a wide table scrolls inside
+#   its own card instead - and a tap must not leave a hover look stuck on. */
+#body{overflow-x:hidden}
+#.app,.app>.wrap,.side,.side nav,.card{min-width:0;max-width:100%}
+#.card{overflow-x:auto;-webkit-overflow-scrolling:touch}
+#@media (max-width:900px){
+# .side nav{-webkit-mask:linear-gradient(90deg,transparent,#000 22px,#000 calc(100% - 22px),transparent);
+#  mask:linear-gradient(90deg,transparent,#000 22px,#000 calc(100% - 22px),transparent);
+#  padding:0 14px;scroll-padding:0 40px}
+# .topbar{margin:4px 2px 14px}
+# .top-tools{gap:6px}
+# .card{padding:14px;border-radius:16px}
+# .card h2{font-size:14.5px}
+# .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+# .stat{padding:12px}
+# .stat .n{font-size:21px}
+# .msg{font-size:13px;padding:11px 12px;display:flex;align-items:center;gap:0}
+# table{font-size:12.5px}
+# td.acts{white-space:nowrap}
+#}
+#@media (max-width:340px){.grid{grid-template-columns:minmax(0,1fr)}}
+#@media (max-width:900px){td:first-child{white-space:nowrap}}
+#@media (hover:none){
+# button:hover,a.btn:hover,a.dl:hover,.stat:hover,.tile:hover,a.tk:hover{transform:none}
+# button.theme:hover,button.theme.lang:hover{transform:none;border-color:var(--line2)}
+# .top-tools button.theme:hover{background:var(--row)}
+# input:hover,select:hover,textarea:hover{border-color:var(--line2)}
+# .side nav a:hover .ic{transform:none}
+#}
+#/* The account page: a frosted card over slow, soft colour behind it, so the
+#   blur has something to blur. */
+#.shell::before{content:'';position:fixed;inset:-10%;z-index:-1;pointer-events:none;
+# background:radial-gradient(36vmax 36vmax at 20% 22%,color-mix(in srgb,var(--accent) 24%,transparent),transparent 65%),
+# radial-gradient(32vmax 32vmax at 84% 30%,color-mix(in srgb,var(--accent2) 26%,transparent),transparent 65%),
+# radial-gradient(40vmax 28vmax at 55% 96%,color-mix(in srgb,var(--btn) 18%,transparent),transparent 65%);
+# filter:blur(40px);animation:fx-drift 20s ease-in-out infinite alternate}
+#@keyframes fx-drift{to{transform:translate3d(3%,-3%,0) scale(1.08)}}
+#.shell>.card{background:color-mix(in srgb,var(--card) 55%,transparent);
+# -webkit-backdrop-filter:blur(24px) saturate(160%);backdrop-filter:blur(24px) saturate(160%);
+# border-color:color-mix(in srgb,var(--fg) 10%,transparent)}
+#.shell>.card .dns,.shell>.card .tile,.shell>.card details.pw,.shell>.card .ipbox,
+#.shell>.card .big,.shell>.card .ping,.shell>.card input,.shell>.card textarea{
+# background:color-mix(in srgb,var(--bg) 45%,transparent)}
+#.ipbox{margin:16px 0 4px;padding:12px 14px;border:1px solid var(--line);border-radius:16px}
+#.ipbox-h{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;
+# font-weight:700;margin-bottom:4px}
+#.ipbox-h .count{font-size:11.5px;font-weight:500;color:var(--muted)}
+#.iprow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 0;
+# border-top:1px solid var(--row);font-size:13px}
+#.ipbox-h+.iprow{border-top:0}
+#.iprow code{direction:ltr;font-size:13.5px;background:none;padding:0}
+#.iprow .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--faint);
+# flex:none;margin:0}
+#.iprow .dot.on{background:var(--accent);box-shadow:0 0 0 3px var(--good-bg),0 0 10px var(--accent);
+# animation:fx-pulse 2s ease-in-out infinite}
+#.iprow .me{font-size:11px;padding:2px 9px;border-radius:99px;
+# background:color-mix(in srgb,var(--accent2) 20%,transparent);
+# color:color-mix(in srgb,var(--accent2) 55%,var(--fg))}
+#.iprow small{margin-inline-start:auto;color:var(--muted);font-size:11.5px}
+#.iprow.live small{color:var(--accent)}
+##live-rows,#live-ips{border-radius:14px}
+#/* The account's menu: a column beside the card on a wide screen, a bar of
+#   icons along the bottom on a phone. One section of the page at a time. */
+#body:has(.uapp){align-items:flex-start}
+#.uapp{display:flex;align-items:flex-start;gap:22px;width:100%;max-width:960px;margin:0 auto}
+#.uapp>.shell{flex:1;min-width:0;max-width:620px}
+#.uapp>.shell:has(.usage){max-width:640px}
+#.uside{position:sticky;top:76px;margin-top:56px;flex:none;width:224px;display:flex;
+# flex-direction:column;gap:4px;padding:12px 10px;border:1px solid var(--line);border-radius:22px;
+# background:color-mix(in srgb,var(--card) 70%,transparent);
+# -webkit-backdrop-filter:blur(20px) saturate(150%);backdrop-filter:blur(20px) saturate(150%);
+# box-shadow:var(--shadow);animation:fx-rise .45s cubic-bezier(.2,.8,.2,1) both;z-index:20}
+#.uside-h{padding:4px 12px 8px;font-size:12px;font-weight:700;color:var(--muted)}
+#.uside nav{display:flex;flex-direction:column;gap:2px}
+#.uside a{position:relative;display:flex;align-items:center;gap:11px;padding:10px 12px;
+# border-radius:12px;color:var(--dim);font-size:14px;text-decoration:none;white-space:nowrap;
+# transition:background .2s,color .2s,box-shadow .2s}
+#.uside a .ic{width:18px;height:18px;margin:0;flex:none;opacity:.8}
+#.uside a:hover{background:var(--row);color:var(--fg)}
+#.uside a.on{background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);
+# font-weight:700;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 24%,transparent)}
+#.uside a.on .ic{opacity:1;filter:drop-shadow(0 0 6px var(--glow))}
+#.uside a.out{margin-top:6px;border-top:1px solid var(--line);border-radius:0 0 12px 12px;
+# color:var(--muted)}
+#.uside a.out:hover{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad)}
+#html.usec-js .usec:not(.on){display:none}
+#html.usec-js .usec.on{animation:fx-rise .35s cubic-bezier(.2,.8,.2,1) both}
+#h2.usec-h{font-size:17px;font-weight:800;margin:4px 0 14px;color:var(--head)}
+#@media (max-width:860px){
+# body:has(.uapp){padding:20px 12px 96px}
+# .uapp{flex-direction:column;gap:0}
+# .uapp>.shell{max-width:none;width:100%}
+# .uside{position:fixed;top:auto;bottom:10px;left:10px;right:10px;margin:0;width:auto;
+#  flex-direction:row;align-items:stretch;gap:2px;padding:6px;border-radius:20px;z-index:60;
+#  box-shadow:var(--pop)}
+# .uside-h{display:none}
+# .uside nav{flex:1;flex-direction:row;gap:2px;overflow-x:auto;scrollbar-width:none}
+# .uside nav::-webkit-scrollbar{display:none}
+# .uside a{flex-direction:column;justify-content:center;gap:3px;min-width:62px;padding:7px 6px;
+#  font-size:10.5px;border-radius:14px}
+# .uside a .ic{width:20px;height:20px}
+# .uside a.out{margin:0;border:0;border-radius:14px;border-inline-start:1px solid var(--line)}
+#}
+#/* The account page's header: a badge with the first letter, the greeting
+#   and name, and the state as a pill. */
+#.uhead{display:flex;align-items:center;gap:12px;margin:-4px 0 14px;padding:4px 2px 14px;
+# border-bottom:1px solid var(--line)}
+#.uhead .av{flex:none;width:46px;height:46px;border-radius:14px;display:grid;place-items:center;
+# font-size:20px;font-weight:800;color:var(--on-btn);background:var(--btn-grad);
+# box-shadow:0 6px 18px -6px var(--glow);direction:ltr}
+#.uhead-t{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.3}
+#.uhead-t small{font-size:11.5px;color:var(--muted)}
+#.uhead-t h1{margin:0;font-size:18px;font-weight:800;color:var(--head);overflow:hidden;
+# text-overflow:ellipsis;white-space:nowrap;direction:ltr;text-align:right}
+#.upill{flex:none;display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:99px;
+# font-size:12px;font-weight:700;background:var(--row);color:var(--dim)}
+#.upill::before{content:'';width:7px;height:7px;border-radius:50%;background:currentColor;
+# box-shadow:0 0 8px currentColor}
+#.upill.ok{background:var(--good-bg);color:var(--accent)}
+#.upill.warn{background:var(--warn-bg);color:var(--warn)}
+#.upill.bad{background:var(--err-bg);color:var(--bad)}
+#/* The account page's summary - a ring of what is left beside four numbers -
+#   and the ping box, one row per service with its time and a bar. */
+#.hero{display:flex;align-items:center;gap:16px;margin:6px 0 14px;padding:14px;
+# border:1px solid var(--line);border-radius:18px;
+# background:linear-gradient(135deg,color-mix(in srgb,var(--accent) 8%,transparent),
+# color-mix(in srgb,var(--accent2) 8%,transparent)),color-mix(in srgb,var(--bg) 45%,transparent)}
+#.ring{--c:var(--accent);flex:none;width:112px;height:112px;border-radius:50%;display:grid;
+# place-items:center;background:conic-gradient(var(--c) calc(var(--p)*1%),var(--track) 0);
+# box-shadow:0 0 28px -8px var(--glow);animation:ring-in 1s cubic-bezier(.2,.8,.2,1) both}
+#.ring.mid{--c:var(--warn)}.ring.low{--c:var(--bad)}
+#.ring>div{width:88px;height:88px;border-radius:50%;background:var(--card);display:flex;
+# flex-direction:column;align-items:center;justify-content:center;line-height:1.2}
+#.ring b{font-size:22px;font-weight:800;color:var(--head);font-variant-numeric:tabular-nums}
+#.ring small{font-size:11px;color:var(--muted)}
+#@keyframes ring-in{from{transform:rotate(-90deg) scale(.85);opacity:0}}
+#.hero-tiles{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:8px;min-width:0}
+#.ht{padding:8px 10px;border-radius:12px;background:color-mix(in srgb,var(--bg) 55%,transparent);
+# border:1px solid var(--line);min-width:0}
+#.ht small{display:block;font-size:11px;color:var(--muted)}
+#.ht b{display:block;font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;
+# text-overflow:ellipsis}
+#@media (max-width:420px){.hero{flex-direction:column}.hero-tiles{width:100%}}
+#.pingbox .ipbox-h button{width:auto;margin:0;min-height:30px;padding:0 12px;font-size:12px}
+#.pgs{display:flex;flex-direction:column;gap:2px}
+#.pg{display:grid;grid-template-columns:minmax(90px,1fr) auto;grid-template-rows:auto auto;
+# column-gap:10px;padding:8px 0;border-top:1px solid var(--row);font-size:13px}
+#.pg:first-child{border-top:0}
+#.pg-v{font-weight:700;font-variant-numeric:tabular-nums;direction:ltr;color:var(--muted)}
+#.pg-bar{grid-column:1/3;height:4px;margin-top:6px;border-radius:99px;background:var(--track);
+# overflow:hidden}
+#.pg-bar b{display:block;height:100%;width:0;border-radius:99px;background:var(--muted);
+# transition:width .6s cubic-bezier(.2,.8,.2,1)}
+#.pg.ok .pg-v{color:var(--accent)}.pg.ok .pg-bar b{background:var(--accent)}
+#.pg.fine .pg-v{color:color-mix(in srgb,var(--accent) 55%,var(--warn))}
+#.pg.fine .pg-bar b{background:color-mix(in srgb,var(--accent) 55%,var(--warn))}
+#.pg.slow .pg-v{color:var(--warn)}.pg.slow .pg-bar b{background:var(--warn)}
+#.pg.bad .pg-v{color:var(--bad)}.pg.bad .pg-bar b{background:var(--bad);opacity:.5}
+#.pg.run .pg-v{animation:pg-blink 1s ease-in-out infinite}
+#@keyframes pg-blink{50%{opacity:.3}}
+#/* The ping section: a meter of how many answered, the average and a
+#   progress line on top; then one row per service, opened to show its
+#   addresses one by one. */
+#.pg-top{display:flex;align-items:center;gap:14px;padding:4px 0 12px}
+#.pg-meter{position:relative;flex:none;width:84px;height:84px}
+#.pg-meter svg{width:100%;height:100%;transform:rotate(-90deg)}
+#.pg-meter circle{fill:none;stroke-width:7;stroke-linecap:round}
+#.pg-track{stroke:var(--track)}
+#.pg-fill{stroke:var(--accent);stroke-dasharray:213.6;stroke-dashoffset:213.6;
+# filter:drop-shadow(0 0 6px var(--glow));transition:stroke-dashoffset .5s cubic-bezier(.2,.8,.2,1)}
+#.pg-meter>div{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+# justify-content:center;line-height:1.1}
+#.pg-meter b{font-size:22px;font-weight:800;color:var(--head)}
+#.pg-meter small{font-size:11px;color:var(--muted)}
+#.pg-sum{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+#.pg-sum small{font-size:11px;color:var(--muted)}
+#.pg-sum>b{font-size:20px;font-weight:800;direction:ltr;text-align:start;color:var(--accent)}
+##pg-state{font-size:12px;color:var(--dim)}
+#.pg-prog{display:block;height:4px;margin-top:6px;border-radius:99px;background:var(--track);overflow:hidden}
+#.pg-prog b{display:block;height:100%;width:0;border-radius:99px;
+# background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .3s}
+#.pingbox.running .pg-prog b{box-shadow:0 0 10px var(--glow)}
+#.pg-top button{width:auto;margin:0;flex:none}
+#.pg-filter{margin:0 0 8px}
+#.pg-filter button{width:auto;min-height:0;margin:0;padding:6px 14px;border:0;border-radius:9px;
+# background:transparent;color:var(--dim);font-size:12.5px;font-weight:500;box-shadow:none}
+#.pg-filter button:hover{background:var(--row);transform:none;box-shadow:none}
+#.pg-filter button.on{background:var(--btn-grad);color:var(--on-btn);font-weight:700}
+#.pgs[data-f=slow] .pg:not(.slow):not(.bad),.pgs[data-f=bad] .pg:not(.bad){display:none}
+#.pg{display:block;padding:9px 6px;border-radius:12px;border-top:0;transition:background .2s}
+#.pg+.pg{border-top:1px solid var(--row)}
+#.pg:hover{background:color-mix(in srgb,var(--row) 60%,transparent)}
+#.pg-row{display:flex;align-items:center;gap:10px;cursor:pointer}
+#.pg-logo{flex:none;width:30px;height:30px;border-radius:10px;display:grid;place-items:center;
+# font-size:13px;font-weight:800;color:var(--accent);
+# background:color-mix(in srgb,var(--accent) 12%,transparent);
+# box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 22%,transparent)}
+#.pg.bad .pg-logo{color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent);
+# box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bad) 25%,transparent)}
+#.pg.slow .pg-logo{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}
+#.pg-n{flex:1;min-width:0;display:flex;flex-direction:column;font-weight:600;direction:ltr;
+# text-align:right}
+#.pg-n small{font-size:10.5px;color:var(--muted);font-weight:400;direction:rtl}
+#.pg .pg-bar{margin-top:8px}
+#.pg.run .pg-bar b{width:35%;background:linear-gradient(90deg,transparent,var(--accent),transparent);
+# animation:pg-sweep 1s linear infinite}
+#@keyframes pg-sweep{from{transform:translateX(-120%)}to{transform:translateX(320%)}}
+#html[dir=rtl] .pg.run .pg-bar b{animation-direction:reverse}
+#.pg:not(.run) .pg-v{animation:pg-pop .35s cubic-bezier(.2,.9,.3,1.4)}
+#@keyframes pg-pop{from{transform:scale(.7);opacity:0}}
+#.pg-hosts{display:none;margin-top:8px;padding:6px 10px;border-radius:10px;background:var(--bg)}
+#.pg.open .pg-hosts{display:block;animation:fx-rise .25s ease both}
+#.pgh{display:flex;justify-content:space-between;gap:10px;padding:5px 0;font-size:12px;direction:ltr}
+#.pgh+.pgh{border-top:1px solid var(--row)}
+#.pgh code{background:none;padding:0;color:var(--dim);font-size:12px;overflow:hidden;
+# text-overflow:ellipsis;white-space:nowrap}
+#.pgh b{flex:none;font-weight:700}
+#.pgh.ok b{color:var(--accent)}.pgh.fine b{color:color-mix(in srgb,var(--accent) 55%,var(--warn))}
+#.pgh.slow b{color:var(--warn)}.pgh.bad b{color:var(--bad)}
+#.fx-flash{animation:fx-flash 1.2s ease-out}
+#@keyframes fx-flash{from{box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 45%,transparent),
+# 0 0 24px -4px var(--glow)}to{box-shadow:0 0 0 0 transparent}}
+#/* Number boxes with - and + beside them, the same height as everything
+#   else in a row; and the sign-in cards, with a slow light running round
+#   their edge. */
+#.step{display:inline-flex;align-items:stretch;height:36px;border:1px solid var(--line2);
+# border-radius:12px;background:var(--bg);overflow:hidden;vertical-align:middle;
+# transition:border-color .2s,box-shadow .2s}
+#.step:hover{border-color:color-mix(in srgb,var(--accent) 40%,var(--line2))}
+#.step:focus-within{border-color:var(--accent);
+# box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 16%,transparent)}
+#.step input,td .step input{width:52px;min-width:0;height:100%;border:0;border-radius:0;
+# background:transparent;text-align:center;padding:0 2px;font-weight:700;
+# font-variant-numeric:tabular-nums;box-shadow:none}
+#.step input:focus,.step input:hover{box-shadow:none;border:0}
+#.step input[name=days]{width:58px}
+#.step input[name=devices]{width:36px}
+#.step .st,td .step .st{width:30px;min-width:30px;min-height:0;height:auto;padding:0;margin:0;
+# border:0;border-radius:0;background:transparent;color:var(--muted);font-size:17px;
+# font-weight:600;line-height:1;box-shadow:none;transform:none}
+#.step .st:hover{background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent);
+# transform:none;box-shadow:none}
+#.step .st:active{background:color-mix(in srgb,var(--accent) 26%,transparent);transform:none}
+#.step .st[data-d='-1']{border-inline-end:1px solid var(--line)}
+#.step .st[data-d='1']{border-inline-start:1px solid var(--line)}
+#.step.bump input{animation:fx-bump .25s ease}
+#@keyframes fx-bump{50%{transform:scale(1.18);color:var(--accent)}}
+#table.users td{vertical-align:middle}
+#table.users select,td select{height:36px;padding:0 12px;border-radius:12px;min-width:96px}
+#table.users details>summary{height:36px;padding:0 14px;border-radius:12px}
+#table.users td.acts button,table.users td.acts details.more>summary{height:36px;min-height:36px}
+#table.users td.acts details.more>summary{width:40px;justify-content:center;padding:0}
+#table.users td.who code{font-size:13px}
+#button.copy-sub{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;width:auto;min-height:0;height:24px;
+# margin:4px 0 2px;padding:0 9px;border-radius:99px;font-size:11px;font-weight:500;
+# background:color-mix(in srgb,var(--accent2) 14%,transparent);
+# color:color-mix(in srgb,var(--accent2) 55%,var(--fg));
+# border:1px solid color-mix(in srgb,var(--accent2) 30%,transparent);box-shadow:none}
+#button.copy-sub .ic{width:12px;height:12px;margin:0}
+#button.copy-sub:hover{background:color-mix(in srgb,var(--accent2) 24%,transparent);
+# transform:none;box-shadow:0 4px 14px -6px var(--accent2)}
+#button.copy-sub.copied{background:var(--good-bg);color:var(--accent);
+# border-color:color-mix(in srgb,var(--accent) 45%,transparent)}
+#button.copy-sub.copied span{font-size:0}
+#button.copy-sub.copied span::after{content:'\\2713  کپی شد';font-size:11px}
+#.copy button.copied,[data-copy].copied{color:var(--accent)}
+#.login .card,.shell>.card:has(>form input[type=password]){position:relative;isolation:isolate;
+# overflow:hidden;background:transparent;border-color:transparent;
+# animation:fx-auth .7s cubic-bezier(.2,.8,.2,1) both}
+#.login .card::before,.shell>.card:has(>form input[type=password])::before{content:'';
+# position:absolute;inset:-60%;z-index:-2;background:conic-gradient(from 0deg,
+# transparent 0 62%,var(--accent) 78%,var(--accent2) 90%,transparent 100%);
+# animation:fx-spin 5s linear infinite}
+#.login .card::after,.shell>.card:has(>form input[type=password])::after{content:'';
+# position:absolute;inset:1.5px;z-index:-1;border-radius:inherit;
+# background:color-mix(in srgb,var(--card) 90%,transparent);
+# -webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px)}
+#.login{position:relative}
+#.login::before{content:'';position:fixed;inset:-10%;z-index:-1;pointer-events:none;
+# background:radial-gradient(34vmax 34vmax at 25% 30%,color-mix(in srgb,var(--accent) 22%,transparent),transparent 65%),
+# radial-gradient(30vmax 30vmax at 78% 65%,color-mix(in srgb,var(--accent2) 24%,transparent),transparent 65%);
+# filter:blur(40px);animation:fx-drift 18s ease-in-out infinite alternate}
+#.login .card input,.shell>.card:has(>form input[type=password]) input{height:46px}
+#.login .card button[type=submit],.shell>.card:has(>form input[type=password]) form>button{
+# height:48px;font-size:15px}
+#html.fx-loading .login .card,html.fx-loading .shell>.card:has(>form input[type=password]){
+# transform:scale(.985);filter:saturate(1.3);transition:transform .4s,filter .4s}
+#html.fx-loading .login .card::before,
+#html.fx-loading .shell>.card:has(>form input[type=password])::before{animation-duration:1.1s}
+#@keyframes fx-auth{from{opacity:0;transform:translateY(16px) scale(.97);filter:blur(6px)}
+# to{opacity:1;transform:none;filter:none}}
+#@keyframes fx-drift{to{transform:translate3d(3%,-3%,0) scale(1.08)}}
+#/* The page's own dropdowns, settings drawn as rows, choices as segmented
+#   buttons and chips, and code and configs in a box of their own. */
+#.csel{position:relative;display:inline-flex;vertical-align:middle;max-width:100%;min-width:110px}
+#.csel>select{position:absolute;inset:0;width:100%;height:100%;opacity:0;pointer-events:none}
+#html button.csel-btn{display:inline-flex;align-items:center;justify-content:space-between;gap:12px;
+# width:100%;min-height:38px;height:auto;margin:0;padding:0 12px;background:var(--bg);
+# color:var(--fg);border:1px solid var(--line2);border-radius:12px;font-weight:500;font-size:13px;
+# box-shadow:none;text-align:start;line-height:1.3;transform:none}
+#html button.csel-btn:hover{background:var(--bg);border-color:color-mix(in srgb,var(--accent) 45%,var(--line2));
+# box-shadow:none;transform:none}
+#html button.csel-btn.open,html button.csel-btn:focus-visible{border-color:var(--accent);outline:0;
+# box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 16%,transparent)}
+#html button.csel-btn:disabled{opacity:.5;cursor:not-allowed}
+#.csel-t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#.csel-ch{flex:none;width:7px;height:7px;border-right:2px solid var(--muted);
+# border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(45deg);transition:transform .2s}
+#.csel-btn.open .csel-ch{transform:translateY(2px) rotate(-135deg);border-color:var(--accent)}
+#td .csel-btn{min-height:36px}
+#.csel-list{position:fixed;z-index:1000;max-height:320px;max-width:min(380px,92vw);overflow:auto;
+# padding:6px;font-size:13px;background:color-mix(in srgb,var(--card) 94%,transparent);
+# -webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border:1px solid var(--line2);
+# border-radius:14px;box-shadow:var(--pop),0 0 0 1px color-mix(in srgb,var(--accent) 6%,transparent);
+# animation:csel-in .16s cubic-bezier(.2,.8,.2,1);scrollbar-width:thin}
+#.csel-o{position:relative;padding:9px 12px;padding-inline-end:34px;border-radius:10px;cursor:pointer;
+# color:var(--fg);white-space:nowrap;outline:0;transition:background .12s,color .12s}
+#.csel-o:hover,.csel-o:focus{background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent)}
+#.csel-o.on{color:var(--accent);font-weight:700}
+#.csel-o.on::after{content:'';position:absolute;inset-inline-end:13px;top:50%;width:9px;height:5px;
+# border-left:2px solid currentColor;border-bottom:2px solid currentColor;
+# transform:translateY(-70%) rotate(-45deg)}
+#.csel-o.off{opacity:.4;cursor:not-allowed}
+#.csel-g{padding:9px 12px 4px;font-size:11px;font-weight:700;color:var(--muted)}
+#@keyframes csel-in{from{opacity:0;transform:translateY(-4px) scale(.98)}}
+#form.settings{display:flex;flex-direction:column;gap:14px}
+#.set-group{border:1px solid var(--line);border-radius:16px;padding:4px 16px;
+# background:color-mix(in srgb,var(--bg) 55%,transparent)}
+#.set-group h3{font-size:12px;font-weight:700;color:var(--muted);margin:12px 0 4px}
+#.set-row{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:0;
+# padding:12px 0;border-top:1px solid var(--row);color:var(--fg);font-size:13.5px;cursor:pointer}
+#.set-group h3+.set-row{border-top:0}
+#.set-row>span{display:flex;flex-direction:column;gap:2px}
+#.set-row small{color:var(--muted);font-size:11.5px;font-weight:400}
+#.set-row input:not([type=checkbox]):not([type=radio]){width:150px;text-align:center}
+#.set-list{display:flex;flex-wrap:wrap;gap:8px;padding:6px 0 14px}
+#label.tick{display:inline-flex;align-items:center;gap:10px;margin:0;padding:8px 12px;
+# border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--fg);
+# font-size:12.5px;cursor:pointer;transition:border-color .2s,background .2s}
+#label.tick:has(input:checked){border-color:color-mix(in srgb,var(--accent) 45%,transparent);
+# background:color-mix(in srgb,var(--accent) 8%,var(--card))}
+#.seg{display:inline-flex;flex-wrap:wrap;gap:3px;padding:3px;margin:6px 0;border:1px solid var(--line2);
+# border-radius:12px;background:var(--bg)}
+#.seg label{position:relative;display:inline-flex;align-items:center;margin:0;padding:7px 14px;border-radius:9px;
+# color:var(--dim);font-size:12.5px;cursor:pointer;transition:background .2s,color .2s,box-shadow .2s}
+#html body .seg input{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}
+#.seg label:has(input:checked){background:var(--btn-grad);color:var(--on-btn);font-weight:700;
+# box-shadow:0 4px 12px -4px var(--glow)}
+#.seg label:has(input:focus-visible){outline:2px solid var(--accent);outline-offset:2px}
+#.set-save{display:flex;justify-content:flex-end}
+#details.help{margin-top:14px}
+#details.help>summary{cursor:pointer;color:var(--accent);font-size:13px;font-weight:600}
+#textarea.conf{width:100%;font:12.5px/1.65 ui-monospace,'Cascadia Code',Consolas,monospace;
+# color:var(--dim);background:var(--bg);border-radius:14px;padding:12px 14px;resize:vertical}
+#.conf-acts{margin-top:10px;gap:8px}
+#.card pre{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:12px 14px;
+# font:12px/1.65 ui-monospace,'Cascadia Code',Consolas,monospace;color:var(--dim);overflow:auto;
+# direction:ltr;text-align:left}
+#@media (max-width:640px){
+# .set-row{flex-wrap:wrap}
+# .set-row input:not([type=checkbox]):not([type=radio]){width:100%}
+# .set-group{padding:4px 12px}
+#}
+#@keyframes fx-rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+#@keyframes fx-pop{from{opacity:0;transform:translateY(-8px) scale(.98)}to{opacity:1;transform:none}}
+#@keyframes fx-glow{from{box-shadow:0 0 0 0 var(--glow)}to{box-shadow:0 0 0 16px transparent}}
+#@keyframes fx-check{from{transform:scale(0) rotate(-60deg)}to{transform:none}}
+#@keyframes fx-shake{0%,100%{transform:none}20%{transform:translateX(-6px)}
+# 40%{transform:translateX(5px)}60%{transform:translateX(-3px)}80%{transform:translateX(2px)}}
+#@keyframes fx-rip{to{transform:scale(1);opacity:0}}
+#@keyframes fx-spin{to{transform:rotate(360deg)}}
+#@keyframes fx-load{from{background-position:-60% 0}to{background-position:160% 0}}
+#@keyframes fx-grow{from{transform:scaleX(0)}to{transform:none}}
+#@keyframes fx-pulse{50%{box-shadow:0 0 0 6px color-mix(in srgb,var(--accent) 12%,transparent)}}
+#@media (max-width:700px){header{top:6px}}
+#@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;
+# animation-iteration-count:1!important;transition-duration:.01ms!important;
+# scroll-behavior:auto!important}}
+#"""
+## The other half: a ripple where a button is pressed, and the busy state once
+## a form really goes (after any confirm() has said yes). The button is only
+## marked, never disabled - a disabled button's name and value would be left
+## out of what the form sends. Coming back with the browser's Back button, or a
+## form that answers with a download and never leaves the page, clears it.
+#FX_JS = """<script>(function(){var d=document,h=d.documentElement;
+#function clear(){h.classList.remove('fx-loading');
+#[].forEach.call(d.querySelectorAll('button.busy'),function(b){b.classList.remove('busy')})}
+#d.addEventListener('pointerdown',function(e){var b=e.target.closest&&
+#e.target.closest('button,a.btn,a.dl');if(!b||b.classList.contains('theme'))return;
+#var r=b.getBoundingClientRect(),s=Math.max(r.width,r.height)*2.2,i=d.createElement('span');
+#i.className='rip';i.style.width=i.style.height=s+'px';
+#i.style.left=(e.clientX-r.left-s/2)+'px';i.style.top=(e.clientY-r.top-s/2)+'px';
+#b.appendChild(i);setTimeout(function(){i.remove()},650)},{passive:true});
+#d.addEventListener('submit',function(e){if(e.defaultPrevented)return;var f=e.target;
+#if(f.target&&f.target!='_self')return;var b=e.submitter||f.querySelector('button:not([type=button])');
+#h.classList.add('fx-loading');if(b&&b.tagName=='BUTTON')b.classList.add('busy');
+#setTimeout(clear,8000)});
+#d.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('.step .st');
+#if(b){var s=b.parentNode,i=s.querySelector('input');if(!i)return;
+#var v=parseFloat((i.value||'0').replace(/[\u06f0-\u06f9]/g,function(c){return c.charCodeAt(0)-1776})
+#.replace(/[\u0660-\u0669]/g,function(c){return c.charCodeAt(0)-1632}))||0,
+#st=parseFloat(s.dataset.step)||1,lo=parseFloat(s.dataset.min),hi=parseFloat(s.dataset.max);
+#v=Math.round((v+st*(+b.dataset.d))*100)/100;if(!isNaN(lo))v=Math.max(lo,v);
+#if(!isNaN(hi))v=Math.min(hi,v);i.value=v;i.dispatchEvent(new Event('input',{bubbles:true}));
+#i.dispatchEvent(new Event('change',{bubbles:true}));s.classList.remove('bump');
+#void s.offsetWidth;s.classList.add('bump');return}
+#var c=e.target.closest&&e.target.closest('[data-copy]');if(!c)return;e.preventDefault();
+#var t=c.getAttribute('data-copy');function ok(){c.classList.add('copied');
+#setTimeout(function(){c.classList.remove('copied')},1600)}
+#if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(ok,old)}
+#else old();function old(){var a=d.createElement('textarea');a.value=t;
+#a.style.position='fixed';a.style.opacity='0';d.body.appendChild(a);a.select();
+#try{d.execCommand('copy');ok()}catch(x){prompt('',t)}a.remove()}});
+#var cur=null;function cclose(){if(cur){cur.l.remove();cur.b.classList.remove('open');cur=null}}
+#function copen(sel,b){if(cur&&cur.b===b){cclose();return}cclose();var l=d.createElement('div'),items=[];
+#l.className='csel-list';l.setAttribute('role','listbox');
+#function add(o){var it=d.createElement('div');it.className='csel-o'+(o.selected?' on':'')+(o.disabled?' off':'');
+#it.textContent=o.text;it.tabIndex=-1;it.setAttribute('role','option');it.addEventListener('click',function(){
+#if(o.disabled)return;var ch=sel.selectedIndex!==o.index;sel.selectedIndex=o.index;cclose();b.focus();
+#if(ch)sel.dispatchEvent(new Event('change',{bubbles:true}))});l.appendChild(it);items.push(it)}
+#[].forEach.call(sel.children,function(n){if(n.tagName=='OPTGROUP'){var g=d.createElement('div');
+#g.className='csel-g';g.textContent=n.label;l.appendChild(g);[].forEach.call(n.children,add)}else add(n)});
+#d.body.appendChild(l);var r=b.getBoundingClientRect(),vw=d.documentElement.clientWidth;
+#l.style.minWidth=r.width+'px';var hh=Math.min(l.scrollHeight,320),below=innerHeight-r.bottom;
+#l.style.top=((below<hh+12&&r.top>below)?Math.max(6,r.top-hh-6):r.bottom+6)+'px';
+#if(h.dir=='rtl')l.style.right=Math.max(6,vw-r.right)+'px';else l.style.left=Math.max(6,r.left)+'px';
+#b.classList.add('open');cur={l:l,b:b};var on=l.querySelector('.csel-o.on')||items[0];
+#if(on){on.scrollIntoView({block:'nearest'});on.focus({preventScroll:true})}
+#l.addEventListener('keydown',function(e){var i=items.indexOf(d.activeElement);
+#if(e.key=='ArrowDown'){e.preventDefault();(items[i+1]||items[0]).focus()}
+#else if(e.key=='ArrowUp'){e.preventDefault();(items[i-1]||items[items.length-1]).focus()}
+#else if(e.key=='Enter'||e.key==' '){e.preventDefault();if(i>=0)items[i].click()}
+#else if(e.key=='Escape'||e.key=='Tab'){e.preventDefault();cclose();b.focus()}})}
+#function csel(sel){if(sel.dataset.csel||sel.multiple||sel.size>1)return;sel.dataset.csel='1';
+#var w=d.createElement('span'),b=d.createElement('button'),t=d.createElement('span'),c=d.createElement('i');
+#w.className='csel';b.type='button';b.className='csel-btn';b.setAttribute('aria-haspopup','listbox');
+#t.className='csel-t';c.className='csel-ch';b.appendChild(t);b.appendChild(c);
+#if(sel.style.width)w.style.width=sel.style.width;sel.parentNode.insertBefore(w,sel);w.appendChild(b);
+#w.appendChild(sel);sel.tabIndex=-1;function sync(){var o=sel.options[sel.selectedIndex];
+#t.textContent=o?o.text:'';b.disabled=sel.disabled}sync();sel.addEventListener('change',sync);
+#b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();copen(sel,b)});
+#b.addEventListener('keydown',function(e){if(e.key=='ArrowDown'||e.key=='ArrowUp'){e.preventDefault();
+#copen(sel,b)}})}
+#function cselAll(n){[].forEach.call((n||d).querySelectorAll('select'),csel)}
+#if(d.readyState=='loading')d.addEventListener('DOMContentLoaded',function(){cselAll()});else cselAll();
+#new MutationObserver(function(ms){ms.forEach(function(m){[].forEach.call(m.addedNodes,function(n){
+#if(n.nodeType!=1)return;if(n.tagName=='SELECT')csel(n);else if(n.querySelector)cselAll(n)})})})
+#.observe(h,{childList:true,subtree:true});
+#d.addEventListener('click',function(e){if(cur&&!cur.l.contains(e.target))cclose()});
+#addEventListener('resize',cclose);addEventListener('scroll',function(e){if(cur&&!cur.l.contains(e.target))cclose()},true);
+#addEventListener('pageshow',clear);
+#var on=d.querySelector('.side nav a.on');if(on&&innerWidth<=900){var n=on.parentNode;
+#n.scrollLeft+=on.getBoundingClientRect().left-n.getBoundingClientRect().left
+#-(n.clientWidth-on.offsetWidth)/2}})()</script>"""
+#THEME_BUTTON += FX_JS
+#
+## Icons in place of emoji. Pages are written with emoji all through them, and
+## an emoji looks different on every phone and every desktop; a line icon in
+## the panel's own colour looks the same everywhere. So rather than touch every
+## string, a finished page has each known emoji swapped for its icon on the way
+## out - only in the text of the page, never inside a tag, a script, a style or
+## a textarea, where markup would break something. In an <option> or the
+## <title>, where markup cannot go, the emoji is simply dropped.
+## The same pass writes Persian digits in the page's text as English ones.
+#ICON_PATHS = {
+#    "check": "<path d='M20 6 9 17l-5-5'/>",
+#    "x": "<path d='M18 6 6 18M6 6l12 12'/>",
+#    "check-circle": "<circle cx='12' cy='12' r='10'/><path d='m8.5 12 2.5 2.5 4.5-5'/>",
+#    "ban": "<circle cx='12' cy='12' r='10'/><path d='m4.9 4.9 14.2 14.2'/>",
+#    "database": "<ellipse cx='12' cy='5' rx='9' ry='3'/><path d='M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5'/>"
+#                "<path d='M3 12c0 1.7 4 3 9 3s9-1.3 9-3'/>",
+#    "globe": "<circle cx='12' cy='12' r='10'/><path d='M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 "
+#             "10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z'/>",
+#    "live": "<circle cx='12' cy='12' r='5' fill='currentColor' stroke='none'/>"
+#            "<circle cx='12' cy='12' r='9' opacity='.35'/>",
+#    "alert": "<path d='M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z'/>"
+#             "<path d='M12 9v4M12 17h.01'/>",
+#    "sun": "<circle cx='12' cy='12' r='4'/><path d='M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 "
+#           "1.4M2 12h2M20 12h2M6.3 17.7l-1.4 1.4M19.1 4.9l-1.4 1.4'/>",
+#    "moon": "<path d='M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z'/>",
+#    "stethoscope": "<path d='M5 2H4a2 2 0 0 0-2 2v5a6 6 0 0 0 12 0V4a2 2 0 0 0-2-2h-1'/>"
+#                   "<path d='M8 15v1a6 6 0 0 0 12 0v-4'/><circle cx='20' cy='10' r='2'/>",
+#    "phone": "<rect x='5' y='2' width='14' height='20' rx='3'/><path d='M11 18h2'/>",
+#    "shield": "<path d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/>",
+#    "shield-alert": "<path d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/><path d='M12 8v4M12 16h.01'/>",
+#    "tag": "<path d='M12.6 2.6A2 2 0 0 0 11.2 2H4a2 2 0 0 0-2 2v7.2a2 2 0 0 0 .6 1.4l8.7 8.7a2.4 2.4 "
+#           "0 0 0 3.4 0l6.6-6.6a2.4 2.4 0 0 0 0-3.4z'/><circle cx='7.5' cy='7.5' r='1.2' "
+#           "fill='currentColor'/>",
+#    "sparkles": "<path d='M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z'/>"
+#                "<path d='M19 3v4M17 5h4M5 17v4M3 19h4'/>",
+#    "wallet": "<path d='M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 "
+#              "4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1'/><path d='M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 "
+#              "1-1v-4'/>",
+#    "gift": "<rect x='3' y='8' width='18' height='4' rx='1'/><path d='M12 8v13M19 12v7a2 2 0 0 1-2 "
+#            "2H7a2 2 0 0 1-2-2v-7'/><path d='M7.5 8a2.5 2.5 0 0 1 0-5C10 3 12 8 12 8s2-5 4.5-5a2.5 "
+#            "2.5 0 0 1 0 5'/>",
+#    "image": "<rect x='3' y='3' width='18' height='18' rx='3'/><circle cx='9' cy='9' r='2'/>"
+#             "<path d='m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21'/>",
+#    "film": "<rect x='2' y='2' width='20' height='20' rx='3'/><path d='M7 2v20M17 2v20M2 12h20M2 "
+#            "7h5M2 17h5M17 17h5M17 7h5'/>",
+#    "megaphone": "<path d='m3 11 18-5v12L3 14v-3z'/><path d='M11.6 16.8a3 3 0 1 1-5.8-1.6'/>",
+#    "eye": "<path d='M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z'/><circle cx='12' cy='12' r='3'/>",
+#    "card": "<rect x='2' y='5' width='20' height='14' rx='3'/><path d='M2 10h20M6 15h4'/>",
+#    "link": "<path d='M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7'/><path d='M14 11a5 5 0 0 "
+#            "0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7'/>",
+#    "key": "<circle cx='7.5' cy='15.5' r='5.5'/><path d='m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3'/>",
+#    "mail": "<rect x='2' y='4' width='20' height='16' rx='3'/><path d='m22 7-10 6L2 7'/>",
+#    "pin": "<path d='M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0z'/><circle cx='12' cy='10' r='3'/>",
+#    "search": "<circle cx='11' cy='11' r='8'/><path d='m21 21-4.3-4.3'/>",
+#    "lock": "<rect x='3' y='11' width='18' height='11' rx='3'/><path d='M7 11V7a5 5 0 0 1 10 0v4'/>",
+#    "download": "<path d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3'/>",
+#    "help": "<circle cx='12' cy='12' r='10'/><path d='M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01'/>",
+#    "chart": "<path d='M3 3v18h18'/><path d='M18 17V9M13 17V5M8 17v-3'/>",
+#    "hourglass": "<path d='M5 22h14M5 2h14M17 22v-4.2a2 2 0 0 0-.6-1.4L12 12l-4.4 4.4a2 2 0 0 "
+#                 "0-.6 1.4V22M7 2v4.2a2 2 0 0 0 .6 1.4L12 12l4.4-4.4a2 2 0 0 0 .6-1.4V2'/>",
+#}
+#EMOJI_ICONS = {
+#    "✓": "check", "✗": "x", "✅": "check-circle", "⛔": "ban", "🚫": "ban",
+#    "🗄": "database", "🌍": "globe", "🌐": "globe", "🟢": "live", "⚠": "alert",
+#    "☀": "sun", "🌙": "moon", "🩺": "stethoscope", "📱": "phone", "🛡": "shield",
+#    "🔞": "shield-alert", "🏷": "tag", "🎉": "sparkles", "🆕": "sparkles", "💰": "wallet",
+#    "🎁": "gift", "🖼": "image", "🎬": "film", "📣": "megaphone", "📢": "megaphone",
+#    "👁": "eye", "💳": "card", "🔗": "link", "🔑": "key", "✉": "mail", "📍": "pin",
+#    "🔎": "search", "🔒": "lock", "📥": "download", "❔": "help", "📊": "chart",
+#    "⏳": "hourglass",
+#}
+#
+#
+#def svg_icon(name):
+#    return ("<svg class='ic ic-%s' viewBox='0 0 24 24' aria-hidden='true' fill='none' "
+#            "stroke='currentColor' stroke-width='2' stroke-linecap='round' "
+#            "stroke-linejoin='round'>%s</svg>" % (name, ICON_PATHS[name]))
+#
+#
+#_EMOJI_RE = re.compile("(%s)️?" % "|".join(
+#    re.escape(e) for e in sorted(EMOJI_ICONS, key=len, reverse=True)))
+#_RAW_RE = re.compile(r"(<script\b.*?</script>|<style\b.*?</style>|<textarea\b.*?</textarea>"
+#                     r"|<title\b.*?</title>|<option\b.*?</option>|<!--.*?-->|<[^>]*>)",
+#                     re.S | re.I)
+#EN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫٬", "01234567890123456789.,")
+#
+#
+#def polish_html(page):
+#    """Icons for emoji and English digits, in the page's own text only."""
+#    parts = _RAW_RE.split(page)
+#    for i, part in enumerate(parts):
+#        if not part:
+#            continue
+#        if i % 2 == 0:
+#            parts[i] = _EMOJI_RE.sub(lambda m: svg_icon(EMOJI_ICONS[m.group(1)]),
+#                                     part.translate(EN_DIGITS))
+#        elif part[:7].lower() in ("<option", "<title>") or part[:6].lower() == "<title":
+#            parts[i] = re.sub(r"\s{2,}", " ", _EMOJI_RE.sub("", part.translate(EN_DIGITS)))
+#    return "".join(parts)
 #
 ## Vazirmatn, served by this panel: every font host worth using is blocked or
 ## slow from Iran. swap: the page is readable in the system font at once, on a
@@ -16517,8 +18560,9 @@ exit 0
 #.bar i.hot{background:var(--bad)}
 #button,a.btn{display:block;width:100%;margin-top:18px;padding:13px;font:inherit;
 # font-weight:600;text-align:center;text-decoration:none;
-# background:var(--btn);color:var(--on-btn);border:0;border-radius:10px;cursor:pointer}
-#button:hover,a.btn:hover{background:var(--btn-hover)}
+# background:var(--btn-grad);color:var(--on-btn);border:0;border-radius:14px;cursor:pointer;
+# box-shadow:0 6px 18px -6px var(--glow),inset 0 1px 0 rgba(255,255,255,.18)}
+#button:hover,a.btn:hover{background:var(--btn-grad-h)}
 #button.ghost,a.btn.ghost{background:transparent;border:1px solid var(--line2);
 # color:var(--dim);font-weight:400}
 #button.ghost:hover,a.btn.ghost:hover{background:var(--row)}
@@ -16650,7 +18694,7 @@ exit 0
 #.theme .sun{display:var(--sun)}.theme .moon{display:var(--moon)}
 #.theme.lang{left:auto;right:14px;font-size:12px;font-weight:700;letter-spacing:.5px}
 #html[lang=en] .fa-only,html:not([lang=en]) .en-only{display:none}
-#"""
+#""" + FX_CSS
 #
 ## Where the installer writes the version it installed. Read per page rather
 ## than once, so it can never disagree with what is on disk.
@@ -16666,6 +18710,10 @@ exit 0
 #
 #
 #def brand_html():
+#    if site().get("site_brand") or site().get("site_logo"):
+#        return ("<div class='brand'>%s<span class='name'>%s</span></div>"
+#                % (site_logo_html() or "<span class='mark'>🩺</span>",
+#                   html.escape(site().get("site_brand") or "doctor dns")))
 #    return ("<div class='brand'><span class='mark'>🩺</span>"
 #            "<span class='name'>doctor dns</span></div>")
 #
@@ -16676,13 +18724,182 @@ exit 0
 #
 #
 #def brand():
-#    """What to call the service on the customer's pages.
+#    """What to call the service on the customer's pages: the name the admin
+#    gave it on the panel's site page, or else the domain they typed to get
+#    here."""
+#    return site().get("site_brand") or (CFG or {}).get("PANEL_DOMAIN") or "سرویس"
 #
-#    The domain they typed to get here. Nothing to configure, nothing that can
-#    disagree with the address in the browser bar, and no second place to
-#    rename the service and forget.
-#    """
-#    return (CFG or {}).get("PANEL_DOMAIN") or "سرویس"
+#
+## ------------------------------------------------------------ the admin's site
+## The name, logo, stylesheet and HTML the admin panel's site page keeps: the
+## front page (the sales page) and the page the subscription link opens, drawn
+## from the admin's own HTML with its {{tags}} filled in. Fetched from the panel
+## when the version it sends changes, and kept on disk for a restart.
+#SITE_FILE = "/var/lib/smart-dns/site.json"
+#SITE = {}
+#SITE_LIMITS = {"site_brand": 60, "site_logo": 120 * 1024, "site_logo_type": 20,
+#               "site_css": 64 * 1024, "site_tpl_landing": 128 * 1024,
+#               "site_tpl_sub": 128 * 1024}
+#SITE_TAG = re.compile(r"\{\{\s*([a-z_]+)\s*\}\}")
+## The account's own tags on the subscription page: its allowance and its end.
+## Never who it is - the page opens for whoever holds the DoH address.
+#SUB_USER_TAGS = ("status", "used", "quota", "remaining", "expires", "days_left", "percent")
+#
+#
+#def site():
+#    if "ver" not in SITE:
+#        try:
+#            with open(SITE_FILE, encoding="utf-8") as fh:
+#                got = json.load(fh)
+#            SITE.update(got if isinstance(got, dict) else {})
+#        except (OSError, ValueError):
+#            pass
+#        SITE.setdefault("ver", "")
+#    return SITE
+#
+#
+#def site_clean(bundle, ver):
+#    """What the panel sent, each field cut to its size, the plans to theirs."""
+#    out = {k: str(bundle.get(k) or "")[:n] for k, n in SITE_LIMITS.items()}
+#    plans = []
+#    for p in bundle.get("plans") or []:
+#        if isinstance(p, dict):
+#            plans.append({"name": str(p.get("name") or "")[:60],
+#                          "days": int(p.get("days") or 0),
+#                          "quota_bytes": int(p.get("quota_bytes") or 0),
+#                          "price": int(p.get("price") or 0),
+#                          "devices": int(p.get("devices") or 1),
+#                          "note": str(p.get("note") or "")[:200],
+#                          "games": [str(g)[:40] for g in (p.get("games") or [])][:30]})
+#    out["plans"] = plans[:40]
+#    t = bundle.get("trial")
+#    out["trial"] = ({"name": str(t.get("name") or "")[:60], "days": int(t.get("days") or 0),
+#                     "quota_bytes": int(t.get("quota_bytes") or 0)}
+#                    if isinstance(t, dict) else None)
+#    out["ver"] = ver
+#    return out
+#
+#
+#def site_heard(ver):
+#    """The panel's word on the site: fetch it when its version changed."""
+#    ver = ver if isinstance(ver, str) and re.fullmatch(r"[0-9a-f]{0,16}", ver) else ""
+#    if ver == site().get("ver"):
+#        return
+#    if not ver:
+#        SITE.clear()
+#        SITE["ver"] = ""
+#        try:
+#            os.remove(SITE_FILE)
+#        except OSError:
+#            pass
+#        log(INFO, "the customer pages are the panel's own again")
+#        return
+#    bundle = post("/site-bundle", {})
+#    if not isinstance(bundle, dict) or not bundle:
+#        return
+#    fresh = site_clean(bundle, ver)
+#    SITE.clear()
+#    SITE.update(fresh)
+#    tmp = SITE_FILE + ".tmp"
+#    with open(tmp, "w", encoding="utf-8") as fh:
+#        json.dump(fresh, fh, ensure_ascii=False)
+#    os.replace(tmp, SITE_FILE)
+#    log(INFO, "the admin's site, version %s" % ver)
+#
+#
+#def site_logo_html():
+#    if not site().get("site_logo"):
+#        return ""
+#    return "<img class='site-logo' src='/site-logo' alt='%s'>" % html.escape(brand(), quote=True)
+#
+#
+#def site_plans_html():
+#    """The plans on sale, for {{plans}}: plain markup with classes to style."""
+#    out = ["<div class='dd-plans'>"]
+#    for p in site().get("plans") or []:
+#        size = ("%g گیگابایت" % round(p["quota_bytes"] / 1e9, 1)) if p["quota_bytes"] \
+#            else "نامحدود"
+#        out.append(
+#            "<div class='dd-plan'><div class='dd-plan-name'>%s</div>"
+#            "<div class='dd-plan-size'>%s</div><div class='dd-plan-days'>%d روز</div>%s"
+#            "<div class='dd-plan-price'>%s تومان</div>%s"
+#            "<a class='dd-plan-buy' href='/signup'>خرید</a></div>"
+#            % (html.escape(p["name"]), size, p["days"],
+#               "<div class='dd-plan-devices'>%d دستگاه</div>" % p["devices"]
+#               if p["devices"] > 1 else "", money(p["price"]),
+#               "<div class='dd-plan-note'>%s</div>" % html.escape(p["note"])
+#               if p["note"] else ""))
+#    out.append("</div>")
+#    return "".join(out)
+#
+#
+#def site_common():
+#    """The tags every page of the site has."""
+#    return {"brand": html.escape(brand()), "logo": site_logo_html(),
+#            "logo_url": "/site-logo" if site().get("site_logo") else "",
+#            "domain": html.escape((CFG or {}).get("PANEL_DOMAIN") or ""),
+#            "login_url": "/login", "signup_url": "/signup", "account_url": "/",
+#            "year": str(datetime.now().year), "panel_css": "<style>%s</style>" % USER_CSS}
+#
+#
+#def site_landing_values():
+#    plans = site().get("plans") or []
+#    trial = site().get("trial")
+#    return dict(site_common(), plans=site_plans_html(), plans_count=str(len(plans)),
+#                min_price=money(min((p["price"] for p in plans), default=0)),
+#                trial=html.escape("تست رایگان: %s، %d روز" % (
+#                    ("%g گیگابایت" % round(trial["quota_bytes"] / 1e9, 1))
+#                    if trial["quota_bytes"] else "نامحدود", trial["days"])) if trial else "")
+#
+#
+#def site_sub_values(info, token, user=None):
+#    """The subscription page's tags: its addresses, and - when the template
+#    asks for them - its customer's figures."""
+#    values = dict(site_common(), doh_url=html.escape(doh_url(info)),
+#                  dot_host=html.escape(doh_public_name() or ""),
+#                  profile_url="/doh-setup/%s.mobileconfig" % token,
+#                  setup=doh_box(info, profile="/doh-setup/%s.mobileconfig" % token, setup=True))
+#    if user and user.get("ok"):
+#        used, quota = int(user.get("used_bytes") or 0), int(user.get("quota_bytes") or 0)
+#        exp = user.get("expires_at") or ""
+#        left = ""
+#        try:
+#            when = datetime.fromisoformat(exp)
+#            if when.tzinfo is None:
+#                when = when.replace(tzinfo=timezone.utc)
+#            left = str(max(0, (when - datetime.now(timezone.utc)).days))
+#        except (TypeError, ValueError):
+#            pass
+#        values.update(
+#            status=html.escape(STATUS_WORDS.get(user.get("status"), user.get("status") or "")),
+#            used=html.escape(human_fa(used)),
+#            quota=html.escape(human_fa(quota) if quota else "نامحدود"),
+#            remaining=html.escape(human_fa(max(0, quota - used)) if quota else "نامحدود"),
+#            expires=html.escape(show_date(exp) if exp else "بدون پایان"),
+#            days_left=left or ("∞" if not exp else "0"),
+#            percent=str(min(100, round(100.0 * used / quota))) if quota else "0")
+#    return values
+#
+#
+#STATUS_WORDS = {"active": "فعال", "pending": "در انتظار پلن", "over_quota": "حجم تمام شده",
+#                "expired": "دوره تمام شده", "suspended": "مسدود"}
+#
+#
+#def site_page(kind, values):
+#    """The admin's HTML for this page, its tags filled in, as a whole
+#    document: their own <html> as it is (their stylesheet put in its head),
+#    or their markup put in one."""
+#    tpl = site().get("site_tpl_" + kind) or ""
+#    body = SITE_TAG.sub(lambda m: values.get(m.group(1), ""), tpl)
+#    css = "<style>%s</style>" % site().get("site_css", "").replace("</", "<\\/")
+#    if re.search(r"<html[\s>]", body, re.I):
+#        if re.search(r"</head>", body, re.I):
+#            return re.sub(r"</head>", lambda m: css + m.group(0), body, count=1, flags=re.I)
+#        return css + body
+#    return ("<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'>"
+#            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+#            "<title>%s</title>%s</head><body>%s</body></html>"
+#            % (html.escape(brand()), css, body))
 #
 #
 ## On a single machine there is no server in Iran and none abroad, only this
@@ -16803,15 +19020,72 @@ exit 0
 #
 #
 #
-#def user_page(inner):
+#ICON_PATHS.update({
+#    "home": "<path d='M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z'/>",
+#    "activity": "<path d='M22 12h-4l-3 9L9 3l-3 9H2'/>",
+#    "ticket": "<path d='M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'/>"
+#              "<path d='M8 9h8M8 13h5'/>",
+#    "user": "<circle cx='12' cy='8' r='4'/><path d='M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1'/>",
+#    "logout": "<path d='M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9'/>",
+#})
+#
+## The account page's menu: each section of it, in the order a customer
+## needs them. "usage" is a page of its own; the rest are parts of the
+## account page, shown one at a time by the menu.
+#USER_SECTIONS = (("home", "خانه", "home"), ("setup", "اتصال و DNS", "globe"),
+#                 ("ping", "پینگ", "activity"), ("usage", "مصرف", "chart"),
+#                 ("buy", "خرید و تمدید", "card"), ("wallet", "کیف پول و دعوت", "wallet"),
+#                 ("support", "پشتیبانی", "ticket"), ("account", "حساب کاربری", "user"))
+#
+#
+#def user_nav(active, present=None):
+#    """The menu beside the page (a bar along the bottom on a phone). Only
+#    the sections in `present`, when given - an empty one has no entry."""
+#    links = []
+#    for key, label, icon in USER_SECTIONS:
+#        if present is not None and key != "usage" and key not in present:
+#            continue
+#        href = "/usage" if key == "usage" else "/#" + key
+#        links.append("<a href='%s' data-sec='%s'%s>%s<span>%s</span></a>"
+#                     % (href, key, " class='on'" if key == active else "",
+#                        svg_icon(icon), label))
+#    return ("<aside class='uside'><div class='uside-h'>منو</div><nav>%s</nav>"
+#            "<a class='out' href='/logout'>%s<span>خروج</span></a></aside>"
+#            % ("".join(links), svg_icon("logout")))
+#
+#
+## Shows one section of the account page at a time, by the address's #part,
+## so a section can be bookmarked and Back works. Without script every
+## section simply shows, one under the other, as before.
+#USEC_JS = """<script>(function(){var h=document.documentElement,secs=document.querySelectorAll('.usec');
+#if(!secs.length)return;h.classList.add('usec-js');var pinged=false;
+#function show(){var want=(location.hash||'').slice(1),found=false;
+#if(!want){try{want=sessionStorage.getItem('usec')||'';sessionStorage.removeItem('usec')}catch(e){}}
+#[].forEach.call(secs,function(s){if(s.id=='sec-'+want)found=true});if(!found)want='home';
+#[].forEach.call(secs,function(s){s.classList.toggle('on',s.id=='sec-'+want)});
+#[].forEach.call(document.querySelectorAll('.uside a[data-sec]'),function(a){
+#a.classList.toggle('on',a.getAttribute('data-sec')==want)});
+#if(want=='ping'&&!pinged&&window.usecPing){pinged=true;window.usecPing()}}
+#addEventListener('hashchange',function(){show();scrollTo(0,0)});
+#document.addEventListener('submit',function(e){var s=document.querySelector('.usec.on');
+#if(s&&s.id!='sec-home'){try{sessionStorage.setItem('usec',s.id.slice(4))}catch(x){}}},true);
+#show()})()</script>"""
+#
+#
+#def user_page(inner, nav=""):
 #    if is_single():
 #        inner = one_server_words(inner)
+#    shell = ("<div class=\"shell\">%s<div class=\"card\">%s</div>%s</div>"
+#             % (brand_html(), inner, footer_html()))
+#    if nav:
+#        shell = "<div class=\"uapp\">%s%s</div>" % (nav, shell)
 #    return ("""<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
 #<meta name="viewport" content="width=device-width,initial-scale=1">
 #<title>%s</title>%s<style>%s</style></head><body>%s
-#<div class="shell">%s<div class="card">%s</div>%s</div></body></html>"""
-#            % (html.escape(brand()), THEME_HEAD, USER_CSS, THEME_BUTTON,
-#               brand_html(), inner, footer_html()))
+#%s</body></html>"""
+#            % (html.escape(site().get("site_brand") or "doctor dns"), THEME_HEAD,
+#               USER_CSS + ".brand .site-logo{height:1.4em;width:auto;vertical-align:middle;"
+#               "margin-inline-end:8px;border-radius:6px}", THEME_BUTTON, shell))
 #
 #
 ## A Persian keyboard types these, and the address box should not care.
@@ -17462,6 +19736,197 @@ exit 0
 #    return "%d روز پیش" % (seconds // 86400)
 #
 #
+## The account page keeps itself current: every LIVE_SECONDS it fetches
+## itself again - the same real figures the panel sends, rendered the same way
+## - and swaps in the parts with a live- id, so usage, what is left and which
+## addresses are connected move without a reload, and nothing the customer is
+## typing elsewhere on the page is touched. A hidden tab does not ask; it asks
+## once when it is looked at again. The relays report every half minute, so
+## asking more often than this would only fetch the same numbers.
+#LIVE_SECONDS = 20
+#LIVE_JS = """<script>(function(){var ids=['live-rows','live-ips'],busy=false;
+#function pull(){if(busy||document.hidden)return;busy=true;
+#fetch('/',{credentials:'same-origin',cache:'no-store'}).then(function(r){
+#return r.ok&&!r.redirected?r.text():null}).then(function(t){busy=false;if(!t)return;
+#var doc=new DOMParser().parseFromString(t,'text/html');ids.forEach(function(id){
+#var a=document.getElementById(id),b=doc.getElementById(id);
+#if(a&&b&&a.innerHTML!==b.innerHTML){a.innerHTML=b.innerHTML;a.classList.remove('fx-flash');
+#void a.offsetWidth;a.classList.add('fx-flash')}})}).catch(function(){busy=false})}
+#setInterval(pull,%d000);
+#document.addEventListener('visibilitychange',function(){if(!document.hidden)pull()})})()</script>
+#""" % LIVE_SECONDS
+#
+#ACCOUNT_STATE = {"active": ("ok", "فعال"), "pending": ("warn", "در انتظار فعال‌سازی"),
+#                 "over_quota": ("warn", "سهمیه تمام شده"), "expired": ("warn", "دوره تمام شده")}
+#
+#
+#def account_head(info):
+#    """The top of the account page: a round badge with the name's first
+#    letter, a greeting and the name, and the account's state beside them."""
+#    name = info.get("name") or "حساب شما"
+#    cls, word = ACCOUNT_STATE.get(info.get("status"), ("bad", "غیرفعال"))
+#    return ("<div class='uhead'><span class='av'>%s</span><div class='uhead-t'>"
+#            "<small>خوش آمدید</small><h1>%s</h1></div><span class='upill %s'>%s</span></div>"
+#            % (html.escape(name.strip()[:1].upper() or "?"), html.escape(name), cls, word))
+#
+#
+#def summary_tiles(info):
+#    """The top of the account page: what is left of the allowance as a ring,
+#    and beside it the four numbers a customer looks for first."""
+#    used, quota = info.get("used") or 0, info.get("quota") or 0
+#    if quota:
+#        left = max(0, quota - used)
+#        pct = int(round(100.0 * left / quota))
+#        cls = " low" if pct <= 10 else " mid" if pct <= 25 else ""
+#        ring = ("<div class='ring%s' style='--p:%d'><div><b>%d%%</b><small>باقی‌مانده</small>"
+#                "</div></div>" % (cls, pct, pct))
+#        left_txt = human_fa(left)
+#    else:
+#        ring = ("<div class='ring' style='--p:100'><div><b>∞</b><small>نامحدود</small>"
+#                "</div></div>")
+#        left_txt = "نامحدود"
+#    kbps = info.get("speed_kbps") or 0
+#    tiles = (("حجم باقی‌مانده", left_txt), ("مصرف شده", human_fa(used)),
+#             ("زمان باقی‌مانده", time_left_fa(info.get("expires_at")))
+#             if time_left_fa(info.get("expires_at")) else ("مدت", "بدون پایان"),
+#             ("سرعت", ("%g مگابیت" % (kbps / 1000.0)) if kbps else "بدون محدودیت"))
+#    return ("<div class='hero'>%s<div class='hero-tiles'>%s</div></div>"
+#            % (ring, "".join("<div class='ht'><small>%s</small><b>%s</b></div>" % t
+#                             for t in tiles)))
+#
+#
+## What the ping section measures, from the customer's own browser: this
+## server, and the panel's own services by the names and domains in its
+## catalogue - the hosts the admin's last diagnosis found for each, or the
+## catalogue's domains before one has run (www. tried when the bare name does
+## not answer). Nothing outside the panel's list. A
+## browser cannot send a real ping, so each is the time of a small request
+## once the connection is open - the path their traffic really takes,
+## through this service where it routes it.
+#PING_JS = """<script>(function(){var box=document.getElementById('pings');if(!box)return;
+#var ring=document.getElementById('pg-ring'),okEl=document.getElementById('pg-ok'),
+#avgEl=document.getElementById('pg-avg'),prog=document.getElementById('pg-prog'),
+#stateEl=document.getElementById('pg-state'),C=2*Math.PI*34;
+#function url(h){return h.charAt(0)=='/'?h:'https://'+h+'/favicon.ico'}
+#function one(u){var c=window.AbortController?new AbortController():null,
+#t=setTimeout(function(){if(c)c.abort()},5000),s=performance.now(),own=u.charAt(0)=='/',
+#o={cache:'no-store',referrerPolicy:'no-referrer'};if(c)o.signal=c.signal;
+#if(!own)o.mode='no-cors';
+#return fetch(u+(u.indexOf('?')<0?'?':'&')+'_='+Math.random().toString(36).slice(2),o)
+#.then(function(){clearTimeout(t);return performance.now()-s},function(){clearTimeout(t);return null})}
+#function twice(u){return one(u).then(function(w){if(w==null)return null;
+#return one(u).then(function(a){return a==null?w:Math.min(a,w)})})}
+#function hostMs(h){return twice(url(h)).then(function(ms){
+#if(ms!=null||h.charAt(0)=='/'||h.indexOf('www.')==0)return ms;return twice(url('www.'+h))})}
+#function cls(ms){return ms==null?'bad':ms<80?'ok':ms<160?'fine':'slow'}
+#function word(ms){return ms==null?'\\u062f\\u0631 \\u062f\\u0633\\u062a\\u0631\\u0633 \\u0646\\u06cc\\u0633\\u062a':Math.round(ms)+' ms'}
+#var done=0,ok=0,sum=0,total=0;
+#function tally(ms){done++;if(ms!=null){ok++;sum+=ms}
+#okEl.textContent=ok;prog.style.width=(100*done/total)+'%';
+#ring.style.strokeDashoffset=C*(1-(total?ok/total:0));
+#avgEl.textContent=ok?Math.round(sum/ok)+' ms':'\\u2014';
+#if(done==total){box.parentNode.classList.remove('running');stateEl.textContent=
+#ok==total?'\\u0647\\u0645\\u0647 \\u062f\\u0631 \\u062f\\u0633\\u062a\\u0631\\u0633':
+#(total-ok)+' \\u0633\\u0631\\u0648\\u06cc\\u0633 \\u062c\\u0648\\u0627\\u0628 \\u0646\\u062f\\u0627\\u062f'}}
+#function test(el){var hs=JSON.parse(el.getAttribute('data-h')),v=el.querySelector('.pg-v'),
+#list=el.querySelector('.pg-hosts');el.className='pg run';v.textContent='\\u2026';
+#el.querySelector('.pg-bar b').style.width='';list.innerHTML='';
+#return Promise.all(hs.map(hostMs)).then(function(r){var best=null;r.forEach(function(x){
+#if(x!=null&&(best==null||x<best))best=x});el.className='pg '+cls(best)+(el.classList.contains('open')?' open':'');
+#v.textContent=word(best);el.querySelector('.pg-bar b').style.width=
+#best==null?'100%':Math.max(8,Math.min(100,100-best/5))+'%';
+#list.innerHTML=hs.map(function(h,i){var s=document.createElement('span');s.textContent=h;
+#return '<div class=\\'pgh '+cls(r[i])+'\\'><code>'+s.innerHTML+'</code><b>'+word(r[i])+'</b></div>'}).join('');
+#tally(best)})}
+#var busy=false;function run(){if(busy)return;busy=true;var els=[].slice.call(box.querySelectorAll('.pg'));
+#done=ok=sum=0;total=els.length;okEl.textContent='0';prog.style.width='0';avgEl.textContent='\\u2014';
+#ring.style.strokeDashoffset=C;stateEl.textContent='\\u062f\\u0631 \\u062d\\u0627\\u0644 \\u0627\\u0646\\u062f\\u0627\\u0632\\u0647\\u200c\\u06af\\u06cc\\u0631\\u06cc\\u2026';
+#box.parentNode.classList.add('running');var i=0,left=6;
+#function nx(){var el=els[i++];if(!el){if(--left==0)busy=false;return}test(el).then(nx)}
+#for(var k=0;k<6;k++)nx()}
+#box.addEventListener('click',function(e){var r=e.target.closest('.pg-row');if(r)r.parentNode.classList.toggle('open')});
+#[].forEach.call(document.querySelectorAll('.pg-filter button'),function(b){b.onclick=function(){
+#box.setAttribute('data-f',b.getAttribute('data-f'));[].forEach.call(b.parentNode.children,function(x){
+#x.classList.toggle('on',x===b)})}});
+#var go=document.getElementById('pings-go');if(go)go.onclick=run;
+#window.usecPing=run})()</script>"""
+#
+#
+#def ping_box(info=None):
+#    services = [(s.get("label") or s.get("key") or "?", list(s.get("hosts") or []))
+#                for s in (info or {}).get("probe_services") or [] if s.get("hosts")]
+#    # Only the panel's own services: none of its list, no list - just this
+#    # server, until the panel sends one.
+#    services = [("سرور سرویس", ["/ping"])] + services
+#    rows = "".join(
+#        "<div class='pg' data-h='%s'><div class='pg-row'><span class='pg-logo'>%s</span>"
+#        "<span class='pg-n'>%s<small>%d آدرس</small></span><span class='pg-v'>…</span></div>"
+#        "<i class='pg-bar'><b></b></i><div class='pg-hosts'></div></div>"
+#        % (html.escape(json.dumps(hosts), quote=True),
+#           html.escape((name.strip()[:1] or "?").upper()), html.escape(name), len(hosts))
+#        for name, hosts in services)
+#    return (
+#        "<div class='ipbox pingbox'>"
+#        "<div class='pg-top'><div class='pg-meter'><svg viewBox='0 0 80 80'>"
+#        "<circle cx='40' cy='40' r='34' class='pg-track'/>"
+#        "<circle cx='40' cy='40' r='34' class='pg-fill' id='pg-ring'/></svg>"
+#        "<div><b id='pg-ok'>0</b><small>از %d</small></div></div>"
+#        "<div class='pg-sum'><small>میانگین</small><b id='pg-avg'>—</b>"
+#        "<span id='pg-state'>برای شروع «اندازه‌گیری» را بزنید</span>"
+#        "<i class='pg-prog'><b id='pg-prog'></b></i></div>"
+#        "<button type='button' class='small' id='pings-go'>اندازه‌گیری</button></div>"
+#        "<div class='seg pg-filter'><button type='button' class='on' data-f='all'>همه</button>"
+#        "<button type='button' data-f='slow'>کند</button>"
+#        "<button type='button' data-f='bad'>قطع</button></div>"
+#        "<div class='pgs' id='pings' data-f='all'>%s</div>"
+#        "<p class='note'>از همین مرورگر و همین اینترنت، با همان مسیری که ترافیک شما می‌رود. "
+#        "روی هر سرویس بزنید تا آدرس‌هایش را جدا ببینید. «در دسترس نیست» یعنی در ۵ ثانیه "
+#        "جوابی نیامد.</p></div>%s" % (len(services), rows, PING_JS))
+#
+#
+## An address counts as connected now while its DNS reached a relay within
+## this long - a phone left alone still looks something up every few minutes.
+#IP_LIVE_SECONDS = 600
+#
+#
+#def connected_ips(info):
+#    """The account's addresses as [{ip, dns_seen_at}]: the panel's list with
+#    times when it sends one, the bare addresses from an older panel."""
+#    items = info.get("ip_list")
+#    if items is None:
+#        items = [{"ip": x} for x in (info.get("ips") or [info.get("ip")])]
+#    return [i for i in items if i.get("ip")]
+#
+#
+#def connected_ips_box(info, here):
+#    """Every address on the account, which of them is in use now, and which
+#    one this browser is on."""
+#    items = connected_ips(info)
+#    if not items:
+#        return ""
+#    live_count = 0
+#    rows = []
+#    for item in items:
+#        secs = seconds_since(item.get("dns_seen_at"))
+#        live = secs is not None and secs < IP_LIVE_SECONDS
+#        live_count += live
+#        if live:
+#            when = "وصل · " + ago(secs)
+#        elif secs is not None:
+#            when = "آخرین استفاده " + ago(secs)
+#        else:
+#            when = "هنوز استفاده‌ای دیده نشده"
+#        mine = "<span class='me'>این دستگاه</span>" if item["ip"] == here else ""
+#        rows.append("<div class='iprow%s'><span class='dot%s'></span><code>%s</code>%s"
+#                    "<small>%s</small></div>"
+#                    % (" live" if live else "", " on" if live else "",
+#                       html.escape(item["ip"]), mine, when))
+#    return ("<div class='ipbox'><div class='ipbox-h'><span>آی‌پی‌های متصل</span>"
+#            "<span class='count'>%d وصل · %d از %d</span></div>%s</div>"
+#            % (live_count, len(items), max(len(items), info.get("devices") or 1),
+#               "".join(rows)))
+#
+#
 ## How the report says where a name went, and why.
 #QLOG_VERDICT = {"via relay": "✅ از رله", "no such name": "چنین اسمی نیست",
 #                "filtered in Iran": "⛔ فیلتر داخل ایران", "no answer": "جوابی نیامد",
@@ -17882,6 +20347,52 @@ exit 0
 #               % ("📥 کانفیگ سرورهای تازه" if configs else "📥 دریافت کانفیگ وایرگارد")
 #               if res.get("self") and res.get("room") else "")
 #            + WG_HELP + "<a class='btn ghost' href='/#wg'>برگشت</a>")
+#
+#
+#OVPN_HELP = ("<h3>نصب</h3>"
+#             "<p class='note'>۱. برنامهٔ <b>OpenVPN Connect</b> را از App Store یا Google Play "
+#             "نصب کنید.<br>۲. فایل UDP را دانلود کنید و با OpenVPN Connect باز کنید (Import). "
+#             "اگر وصل نشد، فایل TCP را امتحان کنید.<br>۳. پروفایل را روشن کنید.</p>"
+#             "<p class='note'>فقط سرویس‌هایی که این سرویس باز می‌کند از OpenVPN می‌روند؛ بقیهٔ "
+#             "اینترنت شما مثل همیشه مستقیم است. برای هر سرور یک پروفایل؛ اگر یکی کار نکرد، "
+#             "دیگری را روشن کنید. فایل را به کسی ندهید.</p>")
+#
+#
+#def ovpn_box(info):
+#    """OpenVPN on the account page, when it is offered: how each profile is
+#    doing, and one button to the page with every server's two files."""
+#    ov = info.get("ovpn") or {}
+#    if not ov.get("on"):
+#        return ""
+#    out = ["<details class='pw' id='ovpn'><summary>🔒 OpenVPN</summary>",
+#           "<p class='note'>یک راه دیگر کنار DNS و وایرگارد: برنامهٔ OpenVPN Connect را "
+#           "نصب می‌کنید و فایل را به آن می‌دهید؛ برای هر سرور یک فایل UDP و یک فایل TCP.</p>"]
+#    for d in ov.get("devices") or []:
+#        out.append("<p class='note' style='margin:2px 16px'><b>%s</b>%s: %s</p>"
+#                   % (html.escape(d.get("server") or d["relay"]),
+#                      " — %s" % html.escape(d["note"]) if d.get("note") else "", wg_state(d)))
+#    out.append("<a class='btn' href='/ovpn'>📥 دریافت فایل‌های OpenVPN</a>")
+#    out.append(OVPN_HELP + "</details>")
+#    return "".join(out)
+#
+#
+#def ovpn_all_page(res):
+#    """Every server's profile on one page, each with its UDP and TCP file."""
+#    configs = res.get("configs") or []
+#    out = ["<div class='icon'>🔒</div><h1>OpenVPN</h1>",
+#           "<p class='note' style='text-align:center'>برای هر سرور یک پروفایل. اول UDP را "
+#           "امتحان کنید؛ اگر وصل نشد TCP.</p>"]
+#    for c in configs:
+#        out.append("<div class='dns'><h3 style='margin:0 0 4px'>🔒 %s</h3>%s"
+#                   % (html.escape(c.get("server") or "OpenVPN"),
+#                      "<p class='note' style='margin-top:0'>%s</p>" % html.escape(c["note"])
+#                      if c.get("note") else ""))
+#        for proto in ("udp", "tcp"):
+#            if proto in (c.get("files") or {}):
+#                out.append("<a class='btn%s' href='/ovpn/%d-%s.ovpn'>دانلود فایل %s</a>"
+#                           % ("" if proto == "udp" else " ghost", c["id"], proto, proto.upper()))
+#        out.append("</div>")
+#    return "".join(out) + OVPN_HELP + "<a class='btn ghost' href='/#ovpn'>برگشت</a>"
 #
 #
 #def doh_box(info, profile="/doh.mobileconfig", setup=False):
@@ -18375,8 +20886,8 @@ exit 0
 #        # anyone register any address by sending one.
 #        return self.client_address[0]
 #
-#    def send_html(self, body, code=200, headers=None):
-#        page = user_page(body)
+#    def send_html(self, body, code=200, headers=None, nav=""):
+#        page = polish_html(user_page(body, nav))
 #        if wants_english(getattr(self, "headers", None)):
 #            page = english_page(page)
 #        blob = page.encode("utf-8")
@@ -18520,6 +21031,8 @@ exit 0
 #
 #        if path == "/vazirmatn.woff2":
 #            return self.send_font()
+#        if path == "/site-logo":
+#            return self.send_site_logo()
 #
 #        if path in ("/signup", "/login"):
 #            # Whether a cookie is here decides only whether to offer a way back
@@ -18571,6 +21084,31 @@ exit 0
 #                    "Content-Disposition": "attachment; filename=%s" % res["file"],
 #                    "Cache-Control": "no-store"})
 #            return self.send_html(wg_config_page(res))
+#
+#        if path == "/ovpn":
+#            if not self.session():
+#                return self.redirect("/login")
+#            res = self.ask_panel("/user-ovpn-all", {})
+#            if res is None:
+#                return self.send_html(NOT_NOW, 502)
+#            if not res.get("ok"):
+#                return self.redirect("/", res.get("message", ""), bad=True)
+#            return self.send_html(self.banner() + ovpn_all_page(res))
+#
+#        m = re.fullmatch(r"/ovpn/(\d{1,12})-(udp|tcp)\.ovpn", path)
+#        if m:
+#            if not self.session():
+#                return self.redirect("/login")
+#            res = self.ask_panel("/user-ovpn-config", {"id": int(m.group(1)),
+#                                                       "proto": m.group(2)})
+#            if res is None:
+#                return self.send_html(NOT_NOW, 502)
+#            if not res.get("ok"):
+#                return self.redirect("/", res.get("message", ""), bad=True)
+#            return self.send(res["config"], 200, {
+#                "Content-Type": "application/x-openvpn-profile; charset=utf-8",
+#                "Content-Disposition": "attachment; filename=%s" % res["file"],
+#                "Cache-Control": "no-store"})
 #
 #        if path.startswith("/doh-setup/"):
 #            return self.doh_setup(path)
@@ -19061,7 +21599,7 @@ exit 0
 #            return self.send_html(NOT_NOW, 502)
 #        if not view.get("ok"):
 #            return self.redirect("/")
-#        return self.send_html(usage_page(view))
+#        return self.send_html(usage_page(view), nav=user_nav("usage"))
 #
 #    def doh_setup(self, path):
 #        """Where nginx sends a browser that opened the DoH address - which
@@ -19082,10 +21620,47 @@ exit 0
 #                "Content-Type": "application/x-apple-aspen-config",
 #                "Content-Disposition": "attachment; filename=doctor-dns.mobileconfig",
 #                "Cache-Control": "no-store"})
+#        tpl = site().get("site_tpl_sub")
+#        if tpl:
+#            user = None
+#            if any(re.search(r"\{\{\s*%s\s*\}\}" % t, tpl) for t in SUB_USER_TAGS):
+#                try:
+#                    user = post("/sub-info", {"token": token})
+#                except Exception as e:
+#                    log(WARN, "panel: sub-info failed: %s" % e)
+#            return self.send_site("sub", site_sub_values(info, token, user))
 #        return self.send_html(
 #            "<h1>🔒 DNS امن</h1><div class='sub'>%s</div>" % html.escape(brand())
 #            + doh_box(info, profile="/doh-setup/%s.mobileconfig" % token, setup=True)
 #            + "<p class='alt'><a href='/'>ورود به حساب</a></p>")
+#
+#    def send_site(self, kind, values):
+#        """A page of the admin's own site, as they wrote it."""
+#        blob = site_page(kind, values).encode("utf-8")
+#        self._headers_buffer = []
+#        self.send_response(200)
+#        self.send_header("Content-Type", "text/html; charset=utf-8")
+#        self.send_header("Content-Length", str(len(blob)))
+#        self.send_header("Cache-Control", "no-store")
+#        self.send_header("X-Frame-Options", "DENY")
+#        self.send_header("X-Content-Type-Options", "nosniff")
+#        self.end_headers()
+#        self.wfile.write(blob)
+#
+#    def send_site_logo(self):
+#        try:
+#            blob = base64.b64decode(site().get("site_logo") or "", validate=True)
+#        except ValueError:
+#            blob = b""
+#        if not blob:
+#            return self.send("", 404, {"Content-Type": "text/plain"})
+#        svg = site().get("site_logo_type") == "image/svg+xml"
+#        return self.send(blob, 200, {
+#            "Content-Type": "image/svg+xml" if svg else "image/png",
+#            "Cache-Control": "public, max-age=300",
+#            # An SVG runs nothing: no script, nothing fetched.
+#            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+#            "X-Content-Type-Options": "nosniff"})
 #
 #    def send_profile(self):
 #        token = self.session()
@@ -19110,6 +21685,8 @@ exit 0
 #    def dashboard(self):
 #        token = self.session()
 #        if not token:
+#            if site().get("site_tpl_landing") and not self.banner():
+#                return self.send_site("landing", site_landing_values())
 #            return self.send_html(landing(self.banner()))
 #        code = (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("code")
 #                or [""])[0][:40]
@@ -19138,28 +21715,15 @@ exit 0
 #        if info.get("reserved"):
 #            rows.append(("پلن رزرو", "%s <small>— بعد از تمام شدن پلن فعلی خودکار فعال "
 #                         "می‌شود</small>" % html.escape("، ".join(info["reserved"]))))
-#        rows += [("قالب", html.escape(info.get("plan") or "-")),
-#                ("آی‌پی ثبت‌شده", " ".join("<code>%s</code>" % html.escape(x)
-#                                           for x in (info.get("ips") or [info["ip"]])
-#                                           if x) or "<code>ثبت نشده</code>")]
-#        if (info.get("devices") or 1) > 1:
-#            rows.append(("دستگاه", "%d از %d" % (len(info.get("ips") or []),
-#                                                 info["devices"])))
-#        rows += [
-#                ("مصرف", human_fa(used))]
-#        if quota:
-#            rows.append(("سهمیه", human_fa(quota)))
-#            rows.append(("باقی‌مانده", human_fa(max(0, quota - used))))
-#        else:
-#            rows.append(("سهمیه", "نامحدود"))
-#        kbps = info.get("speed_kbps") or 0
-#        rows.append(("سرعت", ("%g مگابیت بر ثانیه" % (kbps / 1000.0)) if kbps
-#                     else "بدون محدودیت"))
+#        rows.append(("قالب", html.escape(info.get("plan") or "-")))
+#        # The addresses themselves get a list of their own below the rows.
+#        if not connected_ips(info):
+#            rows.append(("آی‌پی ثبت‌شده", "<code>ثبت نشده</code>"))
+#        # What is used and left, the speed and the days left are in the
+#        # summary above the rows; the rows keep the rest.
+#        rows.append(("سهمیه", human_fa(quota) if quota else "نامحدود"))
 #        if info.get("expires"):
 #            rows.append(("پایان دوره", info["expires"]))
-#            left = time_left_fa(info.get("expires_at"))
-#            if left:
-#                rows.append(("زمان باقی‌مانده", left))
 #        elif info.get("renews"):
 #            rows.append(("تمدید", info["renews"]))
 #        rows.append(("کیف پول", "%s تومان" % format(info.get("wallet") or 0, ",")))
@@ -19177,16 +21741,21 @@ exit 0
 #            gauge = ("<div class='bar'><i class='%s' style='width:%d%%'></i></div>"
 #                     % (cls, pct))
 #
-#        body = ["<h1>%s</h1>" % html.escape(info.get("name") or "حساب شما"),
-#                "<div class='sub'>%s</div>" % html.escape(brand()),
-#                banner, account_notice(info)]
+#        body = [account_head(info), "", banner, account_notice(info)]
+#        # The parts that change while the page is open carry an id, and the
+#        # script at the foot fetches this same page again and swaps them in.
+#        body.append("<div id='live-rows'>" + summary_tiles(info))
 #        for k, v in rows:
 #            body.append("<div class='row'><span class='k'>%s</span>"
 #                        "<span class='v'>%s</span></div>" % (k, v))
-#        body.append(gauge)
-#        body.append("<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>")
-#        body.append(dns_box(info))
-#        body.append(qlog_box(info))
+#        body.append(gauge + "</div>")
+#        body.append("<div id='live-ips'>%s</div>" % connected_ips_box(info, seen))
+#        # The rest goes into the menu's sections; what is above stays on top
+#        # of every one of them as the home section's own part.
+#        # The name, the message from the last form and any warning stay above
+#        # every section; the rest of what is here is the home section.
+#        header, home, sections = body[:4], body[4:], {}
+#        body = []
 #
 #        if not info["ip"]:
 #            body.append(
@@ -19205,17 +21774,16 @@ exit 0
 #                "ثبت دوباره همین آی‌پی</a>"
 #                "<p class='note'>آی‌پی شما درست ثبت شده. اگر مودم را ریست کردید و "
 #                "سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.</p>")
-#        body.append(manual_ip_box("/"))
-#        body.append(doh_box(info))
-#        body.append(wg_box(info))
-#        body.append(trial_box(info))
-#        body.append(receipt_box(info))
-#        body.append(wallet_box(info))
-#        body.append(device_box(info))
-#        body.append(ref_box(info, (self.headers.get("Host") or "").strip()))
-#        body.append(support_box(info))
-#        if not info.get("telegram_required"):
-#            body.append(telegram_box(info))
+#        home += body + ["<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>"]
+#        sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"),
+#                             doh_box(info), wg_box(info), ovpn_box(info)]
+#        sections["ping"] = [ping_box(info)]
+#        sections["buy"] = [trial_box(info), receipt_box(info), device_box(info)]
+#        sections["wallet"] = [wallet_box(info),
+#                              ref_box(info, (self.headers.get("Host") or "").strip())]
+#        sections["support"] = [support_box(info), "" if info.get("telegram_required")
+#                               else telegram_box(info)]
+#        body = []
 #        body.append(
 #            "<details class='pw'><summary>تغییر رمز عبور</summary>"
 #            "<form method='post' action='/password'>"
@@ -19232,7 +21800,19 @@ exit 0
 #            "<p class='note'>اگر جای دیگری وارد حسابتان باشید، با تغییر رمز "
 #            "از آنجا خارج می‌شوید.</p></details>")
 #        body.append("<p class='alt'><a href='/logout'>خروج از حساب</a></p>")
-#        return self.send_html("".join(body))
+#        sections["account"] = body
+#        titles = {k: t for k, t, _ in USER_SECTIONS}
+#        page = header + ["<section class='usec on' id='sec-home'>%s</section>" % "".join(home)]
+#        present = {"home"}
+#        for key in ("setup", "ping", "buy", "wallet", "support", "account"):
+#            inner = "".join(x for x in sections[key] if x)
+#            if not inner.strip():
+#                continue
+#            present.add(key)
+#            page.append("<section class='usec' id='sec-%s'><h2 class='usec-h'>%s</h2>%s"
+#                        "</section>" % (key, titles[key], inner))
+#        page.append(LIVE_JS + USEC_JS)
+#        return self.send_html("".join(page), nav=user_nav("home", present))
 #
 #
 #class PortalPage(http.server.BaseHTTPRequestHandler):
@@ -20738,6 +23318,27 @@ exit 0
 #            self.db.execute(
 #                "CREATE TRIGGER IF NOT EXISTS wg_device_gone AFTER DELETE ON wg_devices"
 #                " BEGIN DELETE FROM ips WHERE ip = OLD.address AND wg = 1; END")
+#        # OpenVPN profiles, their two addresses (ips.wg = 2) and the CA - the
+#        # panel's too.
+#        self.db.execute(
+#            "CREATE TABLE IF NOT EXISTS ovpn_devices ("
+#            " id INTEGER PRIMARY KEY,"
+#            " user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+#            " relay TEXT NOT NULL, address TEXT NOT NULL UNIQUE,"
+#            " address_tcp TEXT NOT NULL UNIQUE, cn TEXT NOT NULL UNIQUE, cert TEXT NOT NULL,"
+#            " private_key BLOB NOT NULL, created_at TEXT NOT NULL, last_seen TEXT,"
+#            " last_endpoint TEXT)")
+#        self.db.execute("CREATE TABLE IF NOT EXISTS ovpn_pki ("
+#                        " name TEXT PRIMARY KEY, value BLOB NOT NULL)")
+#        if have:
+#            self.db.execute(
+#                "CREATE TRIGGER IF NOT EXISTS ovpn_ip_gone AFTER DELETE ON ips WHEN OLD.wg = 2"
+#                " BEGIN DELETE FROM ovpn_devices WHERE address = OLD.ip"
+#                " OR address_tcp = OLD.ip; END")
+#            self.db.execute(
+#                "CREATE TRIGGER IF NOT EXISTS ovpn_device_gone AFTER DELETE ON ovpn_devices"
+#                " BEGIN DELETE FROM ips WHERE wg = 2 AND ip IN (OLD.address, OLD.address_tcp);"
+#                " END")
 #        # Plans bought to start when the running one ends - the panel's too.
 #        self.db.execute(
 #            "CREATE TABLE IF NOT EXISTS reserved_plans ("
@@ -20986,7 +23587,7 @@ exit 0
 #        # another machine needs that machine's key file as well.
 #        out["sealed"] = count_sealed(db)
 #        out["sealed_opens"] = True
-#        for table, col in SEALED_COLUMNS:
+#        for table, col in SEALED_COLUMNS + SEALED_KEYS:
 #            try:
 #                row = db.execute("SELECT %s FROM %s WHERE substr(%s, 1, 4) = ? LIMIT 1"
 #                                 % (col, table, col), (SEALED,)).fetchone()
@@ -21391,6 +23992,114 @@ exit 0
 #    return "".join(out), rows
 #
 #
+#def bars_chart(days, n):
+#    """The last n days as tall rounded bars, download below and upload on top,
+#    with a dashed grid - the home page's usage at a glance."""
+#    now_day = datetime.now(TEHRAN).date()
+#    by = {b: (u, d) for b, u, d in days}
+#    rows = []
+#    for i in range(n - 1, -1, -1):
+#        day = now_day - timedelta(days=i)
+#        u, d = by.get(day.strftime("%Y-%m-%d"), (0, 0))
+#        rows.append((day, u, d))
+#    W, H, L, B, T = 560, 240, 56, 28, 10
+#    top = nice_bytes(max((u + d) for _, u, d in rows) or 1)
+#    slot = (W - L - 6) / float(n)
+#    bw = min(38.0, max(5.0, slot * (0.62 if n <= 14 else 0.7)))
+#    out = ["<svg viewBox='0 0 %d %d' class='chart bars' role='img' aria-label='مصرف روزانه'>"
+#           % (W, H)]
+#    for k in range(5):
+#        frac = k / 4.0
+#        y = (H - B) - frac * (H - B - T)
+#        out.append("<line x1='%d' x2='%d' y1='%.1f' y2='%.1f' class='%s'/>"
+#                   "<text x='%d' y='%.1f' class='axis' text-anchor='end'>%s</text>"
+#                   % (L, W, y, y, "base" if k == 0 else "grid dash", L - 8, y + 4,
+#                      short_size(top * frac) if k else "0"))
+#    scale = (H - B - T) / float(top)
+#    every = 1 if n <= 7 else 2 if n <= 14 else 5
+#    for i, (day, u, d) in enumerate(rows):
+#        x = L + 3 + i * slot + (slot - bw) / 2
+#        base = H - B
+#        hd, hu = d * scale, u * scale
+#        tip = "%s — دانلود %s، آپلود %s" % (month_day(day), human(d), human(u))
+#        out.append("<g class='bar-g'><title>%s</title>" % html.escape(tip))
+#        out.append("<rect x='%.1f' y='%d' width='%.1f' height='%d' rx='6' class='bar-bg'/>"
+#                   % (x, T, bw, base - T))
+#        if hd + hu >= 1:
+#            r = min(6, bw / 2)
+#            if hu >= 1:
+#                out.append("<path d='%s' fill='%s'/>" % (top_rounded(x, base - hd - hu, bw,
+#                                                                     hu + min(hd, r), r), UP))
+#            if hd >= 1:
+#                out.append("<path d='%s' fill='%s'/>"
+#                           % (top_rounded(x, base - hd, bw, hd, 0 if hu >= 1 else r), DOWN))
+#        out.append("</g>")
+#        if (n - 1 - i) % every == 0:
+#            edge = x + bw / 2 + 18 > W
+#            out.append("<text x='%.1f' y='%d' class='axis' text-anchor='%s'>%s</text>"
+#                       % (min(x + bw / 2, W - 1) if edge else x + bw / 2, H - 8,
+#                          "end" if edge else "middle", month_day(day)))
+#    out.append("</svg>")
+#    return "".join(out), rows
+#
+#
+#def bars_panel(days, n):
+#    """A period's bars, with what it came to and how that compares with the
+#    period before it."""
+#    svg, rows = bars_chart(days, n)
+#    total = sum(u + d for _, u, d in rows)
+#    today = datetime.now(TEHRAN).date()
+#    by = {b: u + d for b, u, d in days}
+#    before = sum(by.get((today - timedelta(days=i)).strftime("%Y-%m-%d"), 0)
+#                 for i in range(n, 2 * n))
+#    trend = ""
+#    if before:
+#        pct = 100.0 * (total - before) / before
+#        trend = ("<span class='trend %s'>%s %d٪ %s از %d روز قبل</span>"
+#                 % ("up" if pct >= 0 else "down", "▲" if pct >= 0 else "▼", abs(round(pct)),
+#                    "بیشتر" if pct >= 0 else "کمتر", n))
+#    return ("<div class='upanel p%d'>%s<div class='usum'>%s<span>مصرف این %d روز: "
+#            "<b dir='ltr'>%s</b></span><span class='muted'>دانلود %s · آپلود %s</span></div></div>"
+#            % (n, svg, trend, n, human(total), human(sum(d for _, _, d in rows)),
+#               human(sum(u for _, u, _ in rows))))
+#
+#
+#def status_list(owner=None):
+#    """The customers by how they stand - each with a dot of its colour, its
+#    share and its count - for the home page beside the usage."""
+#    where, args = "", ()
+#    if owner == "own":
+#        where = " AND owner_admin IS NULL"
+#    elif owner:
+#        where, args = " AND owner_admin = ?", (owner,)
+#    by = {r["status"]: r["c"] for r in STORE.q(
+#        "SELECT status, count(*) c FROM users WHERE 1 = 1" + where + " GROUP BY status", args)}
+#    try:
+#        online = STORE.one("SELECT count(*) c FROM users WHERE last_seen >= ?" + where,
+#                           (online_since(),) + args)["c"]
+#    except sqlite3.OperationalError:
+#        online = 0
+#    total = sum(by.values())
+#    rows = [("users", "همهٔ کاربرها", total, ""),
+#            ("active", "فعال", by.get("active", 0), "var(--accent)"),
+#            ("online", "آنلاین", online, "#22c55e"),
+#            ("expired", "دوره تمام شده", by.get("expired", 0), "#f97316"),
+#            ("over_quota", "حجم تمام شده", by.get("over_quota", 0), "var(--bad)"),
+#            ("pending", "در انتظار پلن", by.get("pending", 0), "var(--accent2)"),
+#            ("suspended", "مسدود", by.get("suspended", 0), "var(--faint)")]
+#    out = ["<div class='slist'><div class='slist-h'><b>کاربرها</b><small>به تفکیک وضعیت</small>"
+#           "</div>"]
+#    for key, label, n, colour in rows:
+#        mark = (svg_icon("users") if key == "users" else
+#                "<i class='sdot' style='background:%s'></i>" % colour)
+#        pct = ("<span class='spct'>%d٪</span>" % round(100.0 * n / total)
+#               if total and key != "users" else "")
+#        out.append("<div class='srow'>%s<span class='slabel'>%s</span>%s<b dir='ltr'>%s</b></div>"
+#                   % (mark, label, pct, format(n, ",")))
+#    out.append("</div>")
+#    return "".join(out)
+#
+#
 #def speed_chart(five):
 #    """The last day's average speed, five minutes at a time."""
 #    now_t = datetime.now(TEHRAN).replace(second=0, microsecond=0)
@@ -21418,7 +24127,10 @@ exit 0
 #
 #    for idx, colour in ((2, DOWN), (1, UP)):
 #        line = " ".join("%.1f,%.1f" % xy(i, p[idx]) for i, p in enumerate(pts))
-#        out.append("<polyline points='%s' fill='none' stroke='%s' stroke-width='2'"
+#        # A light fill under each line, so the shape reads before the numbers.
+#        out.append("<polygon points='%.1f,%d %s %.1f,%d' fill='%s' fill-opacity='.12'/>"
+#                   % (xy(0, 0)[0], H - B, line, xy(len(pts) - 1, 0)[0], H - B, colour))
+#        out.append("<polyline points='%s' fill='none' stroke='%s' stroke-width='1.8'"
 #                   " stroke-linejoin='round'/>" % (line, colour))
 #    # One hit target per half hour, with both numbers, so the hover reads the
 #    # pair at once instead of making the reader find the other line.
@@ -21720,13 +24432,18 @@ exit 0
 #                  " WHERE g.grain = '1d' AND g.bucket >= ?" + mine_only + " GROUP BY u.id"
 #                  " ORDER BY SUM(g.down) + SUM(g.up) DESC LIMIT 10",
 #                  (since,) + ((owner,) if owner and owner != "own" else ()))
-#    card = usage_card(p, title, view, top)
+#    card = usage_card(p, title, view, top, status_list(owner))
 #    if extra and card.endswith("</div>"):
 #        card = card[:-len("</div>")] + extra + "</div>"
 #    return card
 #
 #
-#def usage_card(p, title, view, top):
+#def zlib_crc(text):
+#    import zlib
+#    return zlib.crc32(text.encode("utf-8"))
+#
+#
+#def usage_card(p, title, view, top, side=""):
 #    """Usage drawn as the home page draws it - now, today, the week and the
 #    month, then the charts and who used the most - for any set of figures:
 #    the whole service, or one server."""
@@ -21762,10 +24479,24 @@ exit 0
 #        out.append("<div class='stat'><div class='n' dir='ltr'>%s</div><div class='l'>%s</div>"
 #                   "<div class='l'>%s</div></div>" % (html.escape(n), l, html.escape(note)))
 #    out.append("</div>")
-#    days_svg, _ = days_chart(view["days"])
-#    out.append("<h3 class='chart-h'>روزانه</h3>" + legend() + days_svg)
-#    out.append("<h3 class='chart-h'>سرعت کل ۲۴ ساعت اخیر</h3>" + legend() + speed_chart(view["five"]))
-#    out.append("<h3 class='chart-h'>ساعت‌های پرمصرف — ۷ روز اخیر</h3>" + heat_chart(view["hours"]))
+#    # The daily usage beside the customers by status (when there are any to
+#    # show), then the day's speed beside the busy hours - two by two, so the
+#    # charts fill the card instead of leaving half of it empty.
+#    name = "uper%x" % (zlib_crc(title) & 0xffffff)
+#    toggle = "".join("<label><input type='radio' name='%s' value='%d'%s>%s</label>"
+#                     % (name, n, " checked" if n == 7 else "", word)
+#                     for n, word in ((7, "۷ روز"), (14, "۱۴ روز"), (30, "۳۰ روز")))
+#    bars = ("<div class='ubox ubars'><div class='ubox-h'><div><b>مصرف روزانه</b>%s</div>"
+#            "<div class='seg useg'>%s</div></div>%s%s%s</div>"
+#            % (legend(), toggle, bars_panel(view["days"], 7), bars_panel(view["days"], 14),
+#               bars_panel(view["days"], 30)))
+#    out.append("<div class='ucols%s'>%s%s</div>" % ("" if side else " one",
+#                                                     "<div class='ubox'>%s</div>" % side
+#                                                     if side else "", bars))
+#    out.append("<div class='ucols'><div class='ubox'><div class='ubox-h'><div><b>سرعت کل ۲۴ "
+#               "ساعت اخیر</b>%s</div></div>%s</div><div class='ubox'><div class='ubox-h'><div>"
+#               "<b>ساعت‌های پرمصرف — ۷ روز اخیر</b></div></div>%s</div></div>"
+#               % (legend(), speed_chart(view["five"]), heat_chart(view["hours"])))
 #    if top:
 #        total = sum(week) or 1
 #        out.append("<h3 class='chart-h'>پرمصرف‌ترین‌ها — ۷ روز اخیر</h3><table><tr><th>مشتری</th>"
@@ -21949,9 +24680,11 @@ exit 0
 #
 #
 #def count_sealed(db):
-#    """How many pictures in this database are sealed."""
+#    """How many things in this database are sealed - pictures and keys both,
+#    because db_key() makes a new key only when this is 0, and a new key would
+#    leave every sealed WireGuard and OpenVPN key unreadable for good."""
 #    n = 0
-#    for table, col in SEALED_COLUMNS:
+#    for table, col in SEALED_COLUMNS + SEALED_KEYS:
 #        try:
 #            n += db.execute("SELECT count(*) FROM %s WHERE substr(%s, 1, 4) = ?"
 #                            % (table, col), (SEALED,)).fetchone()[0]
@@ -21962,6 +24695,9 @@ exit 0
 #
 ## Where the pictures are kept.
 #SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_blob"))
+## Where the sealed keys are kept - counted with the pictures.
+#SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
+#               ("ovpn_pki", "value"))
 #
 #
 ## ---------------------------------------------------------------- resolvers
@@ -22323,6 +25059,16 @@ exit 0
 #        return "درگاه %d مال همین پنل است" % port
 #    to = to or exit_address()
 #    listens = ip if direction == "reverse" else to
+#    if direction == "reverse":
+#        # The relay listens: not on a port its WireGuard or OpenVPN has, nor
+#        # on one of its other tunnels' custom ports.
+#        what = vpn_ports().get(port)
+#        if what:
+#            return "درگاه %d روی رله مال %s است" % (port, what)
+#        for relay, exit_, spec in all_tunnels():
+#            if relay == ip and (relay, exit_) != (ip, to) and any(
+#                    port in custom_span(c) for c in spec.get("custom") or []):
+#                return "درگاه %d روی رله را تونل دلخواه به %s گرفته است" % (port, exit_)
 #    for relay, exit_, spec in all_tunnels():
 #        if (relay, exit_) == (ip, to) or spec.get("port") != port:
 #            continue
@@ -22330,6 +25076,182 @@ exit 0
 #            return "درگاه %d روی %s را تونل رلهٔ %s به %s گرفته است" % (port, listens, relay,
 #                                                                       exit_)
 #    return ""
+#
+#
+## A custom tunnel: the admin's own ports carried by a relay's tunnel beside
+## the service's - each "P", "A-B", "P=Q" or "P=host:Q": listened on at the
+## relay, sent through the tunnel to that port (or Q, or host:Q) at the far end.
+#CUSTOM_PORT_RE = re.compile(
+#    r"^(\d{1,5})(?:-(\d{1,5}))?(?:=(?:((?:\d{1,3}\.){3}\d{1,3}):)?(\d{1,5}))?$")
+#CUSTOM_PORTS_MAX = 20
+#CUSTOM_RANGE_MAX = 1000
+## The far end's own services, never a custom port's destination there: a
+## custom port is open on the relay, so "2083=8443" put the exit's sync API -
+## or its ssh, or the bot API - on a port of a machine in Iran for anybody.
+#CUSTOM_DEST_NEVER = {22: "ssh", 8443: "API همگام‌سازی", 8445: "API ربات",
+#                     8446: "راه گوگل روی IPv6", 8449: "API همگام‌سازی", 18119: "Battle.net",
+#                     18843: "سر تونل", 9443: "پنل ادمین"}
+#
+#
+## The relay's own UDP listeners; TUNNEL_RESERVED is its TCP ones.
+#RELAY_UDP_RESERVED = {53: "DNS", 3478: "STUN"}
+#
+#
+#def vpn_ports(proto=None):
+#    """{port: what} the relays' own WireGuard (UDP) and OpenVPN listeners
+#    take - on that protocol only, when one is given."""
+#    out = {}
+#    if proto in (None, "udp"):
+#        try:
+#            out[wg_port()] = "وایرگارد"
+#        except Exception:
+#            pass
+#    for side in ("udp", "tcp"):
+#        if proto not in (None, side):
+#            continue
+#        try:
+#            p = ovpn_port(STORE, side)
+#        except Exception:
+#            p = 0
+#        if p:
+#            out.setdefault(p, "OpenVPN %s" % side.upper())
+#    return out
+#
+#
+#def relay_port_taken(port, skip="", proto="tcp"):
+#    """What already listens on this port on the relays, on this protocol, or
+#    "": their own services, a tunnel that listens there, a custom tunnel port,
+#    WireGuard ("wg" skips it) or OpenVPN ("ovpn" skips it). WireGuard, OpenVPN
+#    and the tunnels were each checked only against their own kind, so two of
+#    them could be given one port and one of the two failed to start."""
+#    own = TUNNEL_RESERVED if proto == "tcp" else RELAY_UDP_RESERVED
+#    if port in own:
+#        return own[port]
+#    if skip != "wg" and proto == "udp":
+#        try:
+#            if port == wg_port():
+#                return "وایرگارد"
+#        except Exception:
+#            pass
+#    if skip != "ovpn":
+#        try:
+#            if port == ovpn_port(STORE, proto):
+#                return "OpenVPN %s" % proto.upper()
+#        except Exception:
+#            pass
+#    for relay, exit_, spec in all_tunnels():
+#        if spec.get("direction") == "reverse" and spec.get("port") == port:
+#            return "تونل رلهٔ %s به %s" % (relay, exit_)
+#        if (proto == "tcp" or spec.get("custom_udp")) and any(
+#                port in custom_span(c) for c in spec.get("custom") or []):
+#            return "تونل دلخواه رلهٔ %s" % relay
+#    return ""
+#
+#
+#def custom_dest_problem(m):
+#    """Why a custom entry's destination at the far end is refused, or ""."""
+#    host = m.group(3)
+#    if host:
+#        try:
+#            if not ipaddress.ip_address(host).is_global:
+#                return "مقصد %s نشانی داخلی است" % host
+#        except ValueError:
+#            return "مقصد %s نشانی درستی نیست" % host
+#        return ""
+#    a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+#    dests = [int(m.group(4))] if m.group(4) else range(a, b + 1)
+#    admin = str((CFG or {}).get("ADMIN_PORT") or "")
+#    for d in dests:
+#        why = CUSTOM_DEST_NEVER.get(d) or ("پنل ادمین" if str(d) == admin else "")
+#        if why:
+#            return "درگاه %d سرور مقصد مال %s خود آن است" % (d, why)
+#    return ""
+#
+#
+#def custom_ports(text, ip, to=None, tunnel_port=None):
+#    """The custom tunnel's ports as typed - separated by spaces, commas or
+#    lines - checked: (the list, "") or (None, why not)."""
+#    items = [x for x in re.split(r"[\s,،]+", text or "") if x]
+#    if len(items) > CUSTOM_PORTS_MAX:
+#        return None, "حداکثر %d مورد" % CUSTOM_PORTS_MAX
+#    to = to or exit_address()
+#    taken = dict(vpn_ports())
+#    for relay, exit_, spec in all_tunnels():
+#        if relay == ip and exit_ != to:
+#            for c in spec.get("custom") or []:
+#                for p in custom_span(c):
+#                    taken[p] = "تونل دلخواه به %s" % exit_
+#            # Another tunnel of this relay that listens here: its own port.
+#            if spec.get("direction") == "reverse" and spec.get("port"):
+#                taken.setdefault(int(spec["port"]), "تونل به %s" % exit_)
+#    out, mine = [], set()
+#    for it in items:
+#        m = CUSTOM_PORT_RE.match(it)
+#        if not m:
+#            return None, ("«%s» درست نیست؛ مثل 2083، 2000-2010، 8080=80 یا 2096=1.2.3.4:443 "
+#                          "بنویسید" % it)
+#        a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+#        if not 1 <= a <= b <= 65535 or b - a >= CUSTOM_RANGE_MAX:
+#            return None, "بازهٔ «%s» درست نیست (حداکثر %d درگاه)" % (it, CUSTOM_RANGE_MAX)
+#        if m.group(2) and m.group(4):
+#            return None, "یک بازه را نمی‌شود به درگاه دیگری برد: «%s»" % it
+#        if m.group(4) and not 1 <= int(m.group(4)) <= 65535:
+#            return None, "درگاه مقصد «%s» درست نیست" % it
+#        why = custom_dest_problem(m)
+#        if why:
+#            return None, "«%s»: %s" % (it, why)
+#        for p in range(a, b + 1):
+#            why = (TUNNEL_RESERVED.get(p) or ("DNS قالب‌ها" if 5299 <= p <= 5999 else "")
+#                   or ("سر تونل نودها" if NODE_TUNNEL_BASE <= p < NODE_TUNNEL_BASE + 1000
+#                       else "") or ("خود تونل" if p == tunnel_port else "")
+#                   or taken.get(p) or ("دو بار آمده" if p in mine else ""))
+#            if why:
+#                return None, "درگاه %d روی رله گرفته است: %s" % (p, why)
+#            mine.add(p)
+#        out.append(it)
+#    return out, ""
+#
+#
+#def custom_span(entry):
+#    """The relay's ports one custom entry listens on."""
+#    m = CUSTOM_PORT_RE.match(str(entry))
+#    if not m:
+#        return range(0)
+#    return range(int(m.group(1)), int(m.group(2) or m.group(1)) + 1)
+#
+#
+#def custom_spec(one, ip, to, direction, tunnel_port):
+#    """The custom tunnel from a tunnel form: ({} for none, or its ports and
+#    whether UDP rides too), "") or (None, why not)."""
+#    if one("custom_on") != "1":
+#        return {}, ""
+#    ports, why = custom_ports(one("custom_ports") or "", ip, to, tunnel_port)
+#    if why:
+#        return None, why
+#    if not ports:
+#        return None, "درگاه‌های تونل دلخواه را بنویسید"
+#    udp = one("custom_proto") == "both"
+#    if udp and direction == "l3":
+#        return None, "UDP در تونل دلخواه فقط در حالت معکوس است"
+#    return dict({"custom": ports}, **({"custom_udp": True} if udp else {})), ""
+#
+#
+#def custom_fields(spec):
+#    """The custom tunnel's part of a tunnel form."""
+#    on = bool(spec.get("custom"))
+#    return ("<label class='tick tun-custom-on'><input type='checkbox' name='custom_on' value='1'%s> "
+#            "تونل دلخواه — درگاه‌های خودتان را هم از همین تونل رد کنید</label>"
+#            "<div class='tun-custom'><label>درگاه‌ها<textarea name='custom_ports' dir='ltr' "
+#            "rows='2' placeholder='2083, 2000-2010, 8080=80, 2096=1.2.3.4:443'>%s</textarea>"
+#            "</label><label>پروتکل<select name='custom_proto'><option value='tcp'%s>TCP</option>"
+#            "<option value='both'%s>TCP و UDP</option></select></label>"
+#            "<p class='muted'>هر درگاه روی رله باز می‌شود و از تونل به همان درگاه روی سرور "
+#            "خارج می‌رود؛ با = مقصد دیگری بدهید (8080=80 یا 2096=1.2.3.4:443). درگاه‌هایی که "
+#            "خود سرویس روی رله دارد (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳ و…) را نمی‌شود گرفت. UDP فقط در "
+#            "حالت معکوس.</p></div>"
+#            % (" checked" if on else "", html.escape(", ".join(spec.get("custom") or [])),
+#               "" if spec.get("custom_udp") else " selected",
+#               " selected" if spec.get("custom_udp") else ""))
 #
 #
 #def tunnel_token(secret, spec=None, relay="", far=""):
@@ -22631,6 +25553,9 @@ exit 0
 #        else:
 #            state = "<span class='warn'>%s</span>" % (
 #                "سرویس روی سرور خارج کار نمی‌کند" if not there else "سرویس روی رله کار نمی‌کند")
+#        if spec.get("custom"):
+#            summary += " + دلخواه: %s (%s)" % (", ".join(spec["custom"]),
+#                                                "TCP و UDP" if spec.get("custom_udp") else "TCP")
 #        summary = "%s — %s" % (html.escape(summary), state)
 #    else:
 #        summary = "خاموش — مستقیم" + (
@@ -22674,7 +25599,7 @@ exit 0
 #        "می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck، sni، udp و quic را "
 #        "دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی "
 #        "رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش "
-#        "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>"
+#        "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>%s"
 #        "<button class='ghost'>ذخیرهٔ تونل</button></form>%s</details>"
 #        % (label, summary, p, ip, html.escape(to), "" if spec else " checked",
 #           " checked" if spec else "",
@@ -22684,7 +25609,7 @@ exit 0
 #           # The old direct, only for a tunnel that already has it.
 #           "<option value='direct' selected>مستقیم قدیمی — دیگر انتخاب نمی‌شود</option>"
 #           if direction == "direct" else "", options,
-#           spec.get("port") or 8444, presets, TUNNEL_PICK))
+#           spec.get("port") or 8444, presets, custom_fields(spec), TUNNEL_PICK))
 #
 #def preset_problem(direction, transport, preset):
 #    """Why this tunnel cannot have this preset, or "" when it can."""
@@ -22731,8 +25656,12 @@ exit 0
 #            if version_key(row["value"] if row else "") < version_key(NODE_L3_SINCE):
 #                return ("nodes?m=!مستقیم تا نود از نسخهٔ %s است؛ اول %s را آپدیت کنید"
 #                        % (NODE_L3_SINCE, h))
+#    custom, why = custom_spec(one, ip, to, direction, port)
+#    if why:
+#        return "nodes?m=!%s" % why
 #    spec = {"transport": transport, "direction": direction, "port": port, "exit": to,
 #            "slot": node_slot(to)}
+#    spec.update(custom)
 #    if one("preset"):
 #        spec["preset"] = one("preset")
 #    STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
@@ -22769,7 +25698,7 @@ exit 0
 #    gone = seen and (datetime.now(timezone.utc) - seen).total_seconds() > 120
 #    return ("<td>%s%%%s</td><td>%s</td><td>%s</td><td class='muted' dir='ltr'>"
 #            "↓%s/s ↑%s/s</td>"
-#            % (m["cpu"] if m["cpu"] is not None else "-",
+#            % ("%d" % round(m["cpu"]) if m["cpu"] is not None else "-",
 #               " <span class='bad'>قطع</span>" if gone else "",
 #               bar(m["mem_used"], m["mem_total"]), bar(m["disk_used"], m["disk_total"]),
 #               human(m["rx_bps"] or 0), human(m["tx_bps"] or 0)))
@@ -23414,16 +26343,1159 @@ exit 0
 #    return "".join(out)
 #
 #
-#def nodes_page():
+#def nodes_page(host=""):
 #    """The relays this exit serves and their tunnels - a page of its own, not
-#    part of the settings."""
+#    part of the settings. On top, a card for each server with how it is now,
+#    kept current like the home page; under it the tables that configure them.
+#    `host` is what the admin's browser called this panel, for the join link."""
 #    if one_server():
 #        return ("<div class='card'><h2>نود</h2><p class='muted'>این سرور تک‌سرور است و رلهٔ "
 #                "جدایی ندارد.</p></div>")
-#    return (alerts_card() + servers_card() + nodes_card(CFG["ADMIN_PATH"])
-#            + singles_card(CFG["ADMIN_PATH"]) + relays_card(CFG["ADMIN_PATH"])
-#            + customer_servers_card(CFG["ADMIN_PATH"])
-#            + standby_card(CFG["ADMIN_PATH"]))
+#    p = CFG["ADMIN_PATH"]
+#    return (fleet_section(p, host) + alerts_card() + servers_card() + nodes_card(p)
+#            + singles_card(p) + relays_card(p) + customer_servers_card(p)
+#            + standby_card(p) + FLEET_LIVE_JS)
+#
+#
+## ------------------------------------------------------------ joining a server
+## Adding a server makes a one-line command for it: curl fetches /join/<token>
+## from this panel, which answers once with a short script carrying the
+## installer this exit keeps and the pairing token, and runs it. The token is
+## random, good for JOIN_TTL, bound to the address the server was added with
+## (the panel refuses it from anywhere else) and gone once used. curl pins this
+## panel's own key, so a self-signed certificate is checked too, not skipped.
+## The pairing token itself is the one the Node page always showed; nothing the
+## relays and nodes check of each other changes.
+#JOIN_TTL = 30 * 60
+#JOIN_WORDS = {"relay": "رله", "node": "نود خارج", "single": "تک‌سرور"}
+#
+#
+#JOIN_EXTRA = ("PANEL_DOMAIN", "SWAP_GB", "ENABLE_BBR", "ASSUME_YES")
+#
+#
+#def new_join(role, ip, extra=None):
+#    """A fresh join token for this server; any older one of its is gone. A
+#    server added without one can still get it from its card. `extra`: the
+#    installer's other answers, given ahead (JOIN_EXTRA only)."""
+#    token = secrets.token_urlsafe(24)
+#    record = {"role": role, "ip": ip, "exp": int(time.time()) + JOIN_TTL}
+#    extra = {k: str(v) for k, v in (extra or {}).items()
+#             if k in JOIN_EXTRA and re.fullmatch(r"[A-Za-z0-9.-]{1,253}", str(v))}
+#    if extra:
+#        record["env"] = extra
+#    try:
+#        drop_joins(ip)
+#        put_setting("join:" + token, json.dumps(record, sort_keys=True))
+#    except (sqlite3.Error, AttributeError) as e:
+#        log(WARN, "no join command for %s: %r" % (ip, e))
+#        return ""
+#    return token
+#
+#
+#def drop_joins(ip):
+#    STORE.run("DELETE FROM settings WHERE key LIKE 'join:%' AND value LIKE ?",
+#              ('%"ip": "' + ip + '"%',))
+#
+#
+#def live_joins():
+#    """{ip: (token, seconds left)} for the join commands still good; the
+#    others are thrown away."""
+#    out, now_s = {}, time.time()
+#    for r in STORE.q("SELECT key, value FROM settings WHERE key LIKE 'join:%'"):
+#        try:
+#            j = json.loads(r["value"] or "{}")
+#        except ValueError:
+#            j = {}
+#        left = int(j.get("exp", 0) - now_s)
+#        # A used or expired one is kept a day, to say why it no longer works.
+#        if not j.get("ip") or left < -86400:
+#            STORE.run("DELETE FROM settings WHERE key = ?", (r["key"],))
+#            continue
+#        if left > 0 and not j.get("used"):
+#            out[j["ip"]] = (r["key"][len("join:"):], left)
+#    return out
+#
+#
+#def take_join(token, who):
+#    """The join a server asks for: (its record, "") once; then (record,
+#    "used"); (record, "expired") after JOIN_TTL; (record, "ip") from another
+#    address, which does not use it up; (None, "") for a token never made,
+#    or a day after it stopped working."""
+#    if not re.fullmatch(r"[A-Za-z0-9_-]{20,64}", token or ""):
+#        return None, ""
+#    key = "join:" + token
+#    row = STORE.one("SELECT value FROM settings WHERE key = ?", (key,))
+#    try:
+#        j = json.loads(row["value"]) if row else None
+#    except ValueError:
+#        j = None
+#    if not j:
+#        return None, ""
+#    if j.get("used"):
+#        return j, "used"
+#    if j.get("exp", 0) < time.time():
+#        return j, "expired"
+#    if who.startswith("::ffff:"):
+#        who = who[len("::ffff:"):]
+#    if who != j.get("ip"):
+#        return j, "ip"
+#    # Single use even with two asking at once: only one update finds it
+#    # unused.
+#    used = dict(j, used=int(time.time()))
+#    if STORE.run("UPDATE settings SET value = ? WHERE key = ? AND value = ?",
+#                 (json.dumps(used, sort_keys=True), key, row["value"])).rowcount != 1:
+#        return j, "used"
+#    return j, ""
+#
+#
+#JOIN_WHY = {
+#    "used": "this command was used already - make a new one on the panel's Node page",
+#    "expired": "this command expired (30 minutes) - make a new one on the panel's Node page",
+#    "ip": "this command is for %s - run it on that server, or add this server's IP on the panel",
+#}
+#
+#
+#def join_link(host, token):
+#    """The link the installer's 'join with a link' takes: the panel, the
+#    token, and after # the key curl pins - nothing secret in it but the
+#    token, which is good once."""
+#    pin = cert_pin(CFG.get("ADMIN_CERT") or "")
+#    return "%s/join/%s%s" % (join_origin(host), token, "#" + pin if pin else "")
+#
+#
+#def join_env_text(j, why):
+#    """What the installer asks for with ?env=1: KEY=value lines, or ERROR=."""
+#    if why:
+#        return "ERROR=%s\n" % (JOIN_WHY[why] % j.get("ip") if why == "ip" else JOIN_WHY[why])
+#    env = join_env(j["role"], j)
+#    if not env["SYNC_TOKEN"]:
+#        return "ERROR=this panel has no pairing token yet\n"
+#    return "".join("%s=%s\n" % (k, v) for k, v in sorted(env.items()))
+#
+#
+#def der_item(blob, at):
+#    """One DER element at `at`: (tag, where its content starts, where it ends)."""
+#    tag, size, at = blob[at], blob[at + 1], at + 2
+#    if size & 0x80:
+#        n = size & 0x7f
+#        size, at = int.from_bytes(blob[at:at + n], "big"), at + n
+#    return tag, at, at + size
+#
+#
+#def cert_pin(path):
+#    """curl's --pinnedpubkey for the first certificate in this PEM file, or
+#    "": the sha256 of its public key, which a renewal with the same key keeps."""
+#    try:
+#        with open(path, encoding="utf-8") as fh:
+#            m = re.search(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----",
+#                          fh.read(), re.S)
+#        der = ssl.PEM_cert_to_DER_cert(m.group(0))
+#        _, at, _ = der_item(der, 0)             # Certificate
+#        _, at, end = der_item(der, at)          # tbsCertificate
+#        parts = []
+#        while at < end:
+#            tag, start, stop = der_item(der, at)
+#            parts.append((tag, at, stop))
+#            at = stop
+#        if parts and parts[0][0] == 0xa0:       # [0] version
+#            parts = parts[1:]
+#        _, a, b = parts[5]                      # serial, alg, issuer, validity, subject, key
+#        return "sha256//" + base64.b64encode(hashlib.sha256(der[a:b]).digest()).decode()
+#    except (OSError, ValueError, AttributeError, IndexError):
+#        return ""
+#
+#
+#def join_origin(host):
+#    """https://name:port of this panel, as the admin's browser reached it, or
+#    by this exit's address."""
+#    host = (host or "").strip()
+#    if not re.fullmatch(r"[A-Za-z0-9.\-]+(:\d{1,5})?|\[[0-9A-Fa-f:.]+\](:\d{1,5})?", host):
+#        host = "%s:%s" % (exit_address() or "127.0.0.1", CFG.get("ADMIN_PORT") or "443")
+#    return "https://" + host
+#
+#
+#def join_command(host, token):
+#    pin = cert_pin(CFG.get("ADMIN_CERT") or "")
+#    return "curl -fsSL%s %s/join/%s | sudo bash" % (
+#        " -k --pinnedpubkey '%s'" % pin if pin else "", join_origin(host), token)
+#
+#
+#def join_env(role, j=None):
+#    """The installer's settings for joining a server of this role here: its
+#    own address, and whatever else was answered ahead for it."""
+#    token, here = pairing_token(), exit_address()
+#    if role == "relay":
+#        env = {"ROLE": "relay", "PEER_IP": here, "SYNC_TOKEN": token}
+#    else:
+#        env = {"ROLE": role, "PANEL_IP": here, "SYNC_TOKEN": token}
+#    if j:
+#        env["SELF_IP"] = j.get("ip") or ""
+#        env.update({k: v for k, v in (j.get("env") or {}).items() if k in JOIN_EXTRA})
+#    return env
+#
+#
+#def join_script(j):
+#    """What /join/<token> answers: the installer, checked against its hash,
+#    run with the role and the pairing token - on the terminal it was started
+#    from, so its questions can still be answered."""
+#    env = join_env(j["role"], j)
+#    if not env["SYNC_TOKEN"] or not env.get("PANEL_IP", env.get("PEER_IP")):
+#        return ("#!/bin/bash\necho 'doctor dns: this panel has no pairing token yet' >&2\n"
+#                "exit 1\n").encode()
+#    head = ("#!/bin/bash\n# doctor dns: join %s to the panel on %s as a %s\n"
+#            "[ \"$(id -u)\" = 0 ] || { echo 'run it with sudo' >&2; exit 1; }\n"
+#            "f=\"$(mktemp /tmp/doctor-dns.XXXXXX)\" || exit 1\n"
+#            % (j["ip"], exit_address(), j["role"]))
+#    try:
+#        with open(INSTALLER_COPY, "rb") as fh:
+#            blob = fh.read()
+#    except OSError:
+#        blob = b""
+#    if blob and b"\nDOCTOR_DNS_JOIN_EOF\n" not in blob:
+#        if not blob.endswith(b"\n"):
+#            blob += b"\n"
+#        body = (head.encode() + b"cat > \"$f\" <<'DOCTOR_DNS_JOIN_EOF'\n" + blob
+#                + b"DOCTOR_DNS_JOIN_EOF\n" + ("echo '%s  '\"$f\" | sha256sum -c --status || "
+#                                              "{ echo 'installer damaged on the way' >&2; "
+#                                              "rm -f \"$f\"; exit 1; }\n"
+#                                              % hashlib.sha256(blob).hexdigest()).encode())
+#    else:
+#        body = (head + "curl -fsSL '%s' -o \"$f\" || { rm -f \"$f\"; exit 1; }\n"
+#                % GITHUB_RAW).encode()
+#    tail = "".join("export %s='%s'\n" % (k, v) for k, v in sorted(env.items())
+#                   if re.fullmatch(r"[A-Za-z0-9.:_-]*", v))
+#    tail += ("if [ -r /dev/tty ] && : < /dev/tty 2>/dev/null; then bash \"$f\" < /dev/tty\n"
+#             "else ASSUME_YES=1 bash \"$f\" < /dev/null; fi\nrc=$?\nrm -f \"$f\"\nexit $rc\n")
+#    return body + tail.encode()
+#
+#
+## -------------------------------------------------------- the servers' cards
+#def metrics_view(hostkey, since_s=86400, points=36):
+#    """A server's last day from its health samples: (latest row or None,
+#    bytes moved, sparkline values)."""
+#    since = (datetime.now(timezone.utc) - timedelta(seconds=since_s)).isoformat(
+#        timespec="seconds")
+#    try:
+#        rows = STORE.q("SELECT at, cpu, mem_used, mem_total, rx_bps, tx_bps, uptime"
+#                       " FROM metrics WHERE host = ? AND at >= ? ORDER BY at",
+#                       (hostkey, since))
+#    except sqlite3.OperationalError:
+#        rows = []
+#    last = rows[-1] if rows else STORE.one(
+#        "SELECT * FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1", (hostkey,))
+#    moved, prev, spark = 0.0, None, [0.0] * points
+#    counts = [0] * points
+#    start = datetime.now(timezone.utc) - timedelta(seconds=since_s)
+#    for r in rows:
+#        t = parse_ts(r["at"])
+#        if not t:
+#            continue
+#        rate = ((r["rx_bps"] or 0) + (r["tx_bps"] or 0)) / 8.0
+#        if prev is not None:
+#            moved += rate * min(300.0, max(0.0, (t - prev).total_seconds()))
+#        prev = t
+#        slot = min(points - 1, max(0, int((t - start).total_seconds() * points / since_s)))
+#        spark[slot] += rate
+#        counts[slot] += 1
+#    return last, moved, [s / c if c else None for s, c in zip(spark, counts)]
+#
+#
+#def sparkline(values):
+#    """A small line of the last day's traffic, with the area under it."""
+#    pts = [(i, v) for i, v in enumerate(values) if v is not None]
+#    if len(pts) < 2:
+#        return "<span class='spk-empty'>هنوز نموداری نیست — چند دقیقه بعد از اولین گزارش</span>"
+#    top = max(v for _, v in pts) or 1.0
+#    span = max(1, len(values) - 1)
+#    xy = ["%.1f,%.1f" % (100.0 * i / span, 28 - 24.0 * v / top) for i, v in pts]
+#    return ("<svg class='spk' viewBox='0 0 100 30' preserveAspectRatio='none' aria-hidden='true'>"
+#            "<polygon points='%s,28 %s %s,28'/><polyline points='%s'/></svg>"
+#            % (xy[0].split(",")[0], " ".join(xy), xy[-1].split(",")[0], " ".join(xy)))
+#
+#
+#def long_time(secs):
+#    secs = int(secs or 0)
+#    if secs >= 86400:
+#        return "%d روز %d ساعت" % (secs // 86400, secs % 86400 // 3600)
+#    if secs >= 3600:
+#        return "%d ساعت %d دقیقه" % (secs // 3600, secs % 3600 // 60)
+#    return "%d دقیقه" % (secs // 60)
+#
+#
+#def short_time(secs):
+#    """An uptime that fits a small tile: "۴۱ روز", "۱۳ ساعت", "۲۰ دقیقه"."""
+#    secs = int(secs or 0)
+#    if secs >= 86400:
+#        return "%d روز" % (secs // 86400)
+#    if secs >= 3600:
+#        return "%d ساعت" % (secs // 3600)
+#    return "%d دقیقه" % (secs // 60)
+#
+#
+#def silence(secs):
+#    secs = int(secs)
+#    if secs < 120:
+#        return "%d ثانیه" % secs
+#    if secs < 7200:
+#        return "%d دقیقه" % (secs // 60)
+#    if secs < 172800:
+#        return "%d ساعت" % (secs // 3600)
+#    return "%d روز" % (secs // 86400)
+#
+#
+#def open_alerts(hostkey):
+#    keys = [r["key"] for r in STORE.q(
+#        "SELECT key FROM settings WHERE key LIKE 'alert_state:%' AND value = 'down'")]
+#    return sum(1 for k in keys if k.endswith(":" + hostkey) or (":" + hostkey + ":") in k)
+#
+#
+#def month_text(host):
+#    try:
+#        cap = json.loads(setting("cap:" + host) or "{}")
+#        state = json.loads(setting("net_month:" + host) or "{}")
+#    except (ValueError, TypeError):
+#        return ""
+#    used = state.get("out", 0) + (0 if cap.get("count") == "out" else state.get("in", 0))
+#    if not state:
+#        return ""
+#    gb = float(cap.get("gb") or 0)
+#    if gb:
+#        pct = int(100 * used / (gb * 1e9))
+#        return "<span class='%s'>این ماه %s از %s GB</span>" % (
+#            "bad" if pct >= 100 else "warn" if pct >= 80 else "", "%.0f" % (used / 1e9),
+#            cap.get("gb"))
+#    return "این ماه %s" % human(used)
+#
+#
+#def online_on(ip):
+#    try:
+#        row = STORE.one("SELECT COUNT(*) n FROM users WHERE last_server = ? AND last_seen >= ?",
+#                        (ip, online_since()))
+#        return row["n"] if row else 0
+#    except sqlite3.OperationalError:
+#        return 0
+#
+#
+#def icon_button(icon, title, extra=""):
+#    return ("<button type='button' class='ib' title='%s' aria-label='%s'%s>%s</button>"
+#            % (title, title, extra, svg_icon(icon)))
+#
+#
+#def join_box(token, left):
+#    """A server's install command and join link, each with its copy button."""
+#    cmd = html.escape(join_command(REQ_HOST.get(), token), quote=True)
+#    link = html.escape(join_link(REQ_HOST.get(), token), quote=True)
+#    return ("<div class='joinbox'><div class='jb-top'><b>دستور نصب</b>"
+#            "<small>%d دقیقه · یک‌بار</small></div>"
+#            "<div class='jb-h'><span>روی خود سرور اجرا کنید</span>%s</div>"
+#            "<code class='jb-code' dir='ltr'>%s</code>"
+#            "<div class='jb-h'><span>یا لینک اتصال — گزینهٔ ۵ نصب‌کننده</span>%s</div>"
+#            "<code class='jb-code' dir='ltr'>%s</code></div>"
+#            % (max(1, left // 60), icon_button("copy", "کپی", " data-copy='%s'" % cmd), cmd,
+#               icon_button("copy", "کپی", " data-copy='%s'" % link), link))
+#
+#
+#def server_tile(p, ip, roles, joins, have):
+#    """One server's card: how it is now and what can be done to it."""
+#    here = "exit" in roles
+#    hostkey = "exit" if here else ip
+#    last, moved, spark = metrics_view(hostkey)
+#    seen = parse_ts(last["at"]) if last else None
+#    quiet = (datetime.now(timezone.utc) - seen).total_seconds() if seen else None
+#    if quiet is not None and quiet < 120:
+#        state, word = "on", "آنلاین"
+#    elif quiet is not None:
+#        state, word = "late", "بی‌خبر %s" % silence(quiet)
+#    else:
+#        state, word = "wait", "منتظر نصب"
+#    name = setting("server_name:" + ip) if ip else ""
+#    tags = "".join("<span class='rb rb-%s'>%s</span>" % (r, w) for r, w in (
+#        ("panel", "پنل"), ("exit", "خروجی"), ("node", "نود"), ("relay", "رله"),
+#        ("single", "تک‌سرور")) if r in roles)
+#    version = app_version() if here else setting("version:" + ip)
+#    behind = bool(version and have and version_key(version) < version_key(have))
+#    cpu = "%d٪" % round(last["cpu"]) if last and last["cpu"] is not None else "—"
+#    mem = ("%d٪" % round(100.0 * last["mem_used"] / last["mem_total"])
+#           if last and last["mem_total"] else "—")
+#
+#    def kpi(label, value, cls="", ltr=True):
+#        return "<div class='k%s'><span>%s</span><b%s>%s</b></div>" % (
+#            " " + cls if cls else "", label, " dir='ltr'" if ltr else "", value)
+#
+#    kpis = (kpi("پردازنده · رم", "%s · %s" % (cpu, mem))
+#            + kpi("ترافیک ۲۴ساعت", human(moved) if last else "—")
+#            + kpi("روشن از", short_time(last["uptime"]) if last and last["uptime"] else "—",
+#                  ltr=False)
+#            + kpi("نسخه", html.escape(version or "—"), "old" if behind else ""))
+#    meta = []
+#    if last and state == "on":
+#        meta.append("<span dir='ltr'>↓%s/s ↑%s/s</span>" % (human((last["rx_bps"] or 0) // 8),
+#                                                         human((last["tx_bps"] or 0) // 8)))
+#    month = month_text(hostkey)
+#    if month:
+#        meta.append(month)
+#    if "relay" in roles or "single" in roles:
+#        n = online_on(ip)
+#        if n:
+#            meta.append("%d مشتری آنلاین" % n)
+#    alerts = open_alerts(hostkey)
+#    if alerts:
+#        meta.append("<span class='bad'>%d هشدار باز</span>" % alerts)
+#    if behind:
+#        meta.append("<span class='warn'>نسخهٔ %s آماده است</span>" % html.escape(have))
+#    join = ""
+#    if not here:
+#        if ip in joins:
+#            join = join_box(*joins[ip])
+#        elif state == "wait":
+#            join = ("<form method='post' action='/%s/join-new' class='joinbox jb-new'>"
+#                    "<input type='hidden' name='ip' value='%s'><span>دستور نصب منقضی شد.</span>"
+#                    "<button class='ghost go'>ساخت دستور تازه</button></form>" % (p, ip))
+#    acts = ["<a class='ib' title='نمودارها' href='/%s/server?k=%s&amp;h=%s'>%s</a>"
+#            % (p, "exit" if ("exit" in roles or "node" in roles) else "relay", ip,
+#               svg_icon("chart"))]
+#    acts.append("<details class='ib-pop'><summary class='ib' title='نام'>%s</summary>"
+#                "<form method='post' action='/%s/server-name'><input type='hidden' name='ip' "
+#                "value='%s'><input name='name' maxlength='40' value='%s' placeholder='نام دلخواه'>"
+#                "<button>ذخیره</button></form></details>"
+#                % (svg_icon("pencil"), p, ip, html.escape(name or "", quote=True)))
+#    if behind:
+#        acts.append("<form method='post' action='/%s/upgrade-start' onsubmit=\"return confirm("
+#                    "'همهٔ سرورهای عقب‌مانده یکی‌یکی به نسخهٔ %s برده شوند؟')\">"
+#                    "<button class='ib' title='به‌روزرسانی'>%s</button></form>"
+#                    % (p, html.escape(have), svg_icon("refresh")))
+#    if not here and state != "wait":
+#        acts.append("<form method='post' action='/%s/join-new'><input type='hidden' name='ip' "
+#                    "value='%s'><button class='ib' title='دستور نصب دوباره'>%s</button></form>"
+#                    % (p, ip, svg_icon("terminal")))
+#    if "node" in roles:
+#        acts.append("<form method='post' action='/%s/node-del' onsubmit=\"return confirm("
+#                    "'این سرور از پنل جدا می‌شود و رله‌هایی که از آن می‌روند به این سرور "
+#                    "برمی‌گردند. ادامه؟')\"><input type='hidden' name='ip' value='%s'>"
+#                    "<button class='ib del' title='برداشتن'>%s</button></form>"
+#                    % (p, ip, svg_icon("trash")))
+#    elif not here and len(relay_list()) > 1:
+#        acts.append("<form method='post' action='/%s/relay-del' onsubmit=\"return confirm("
+#                    "'این سرور از پنل جدا می‌شود و مشتری‌هایی که DNS را رویش گذاشته‌اند "
+#                    "قطع می‌شوند. ادامه؟')\"><input type='hidden' name='ip' value='%s'>"
+#                    "<button class='ib del' title='برداشتن'>%s</button></form>"
+#                    % (p, ip, svg_icon("trash")))
+#    return ("<article class='srv s-%s' id='srv-%s'>"
+#            "<div class='srv-top'><span class='srv-ic'>%s</span><div class='srv-id'>"
+#            "<b>%s</b><span class='srv-sub'><code dir='ltr'>%s</code>%s</span></div>"
+#            "<span class='srv-st'><i></i>%s</span></div>"
+#            "%s<div class='srv-meta'>%s</div>%s"
+#            "<div class='srv-act'><small>%s</small><span>%s</span></div></article>"
+#            % (state, (ip or "exit").replace(".", "-"), svg_icon("server"),
+#               html.escape(name or ("این سرور" if here else JOIN_WORDS.get(
+#                   "single" if "single" in roles else "node" if "node" in roles else "relay"))),
+#               html.escape(ip or "?"), tags, word,
+#               "" if state == "wait" else "<div class='srv-kpi'>%s</div><div class='srv-spark'>%s"
+#               "</div>" % (kpis, sparkline(spark)),
+#               " · ".join(meta) or "<span class='muted'>%s</span>" % (
+#                   "هنوز گزارشی نداده" if state == "wait" else "بدون هشدار"),
+#               join, "آخرین گزارش: %s" % ago(last["at"]) if last else "", "".join(acts)))
+#
+#
+#def add_tile(p):
+#    """The dashed card at the end: a new server's address and what it is."""
+#    token, here = pairing_token(), exit_address() or "IP"
+#    manual = ""
+#    if token:
+#        manual = ("<details class='jb-manual'><summary>نصب دستی، بدون لینک</summary><pre>"
+#                  "sudo env ROLE=relay PEER_IP=%s SYNC_TOKEN=%s bash doctor-dns.sh\n\n"
+#                  "sudo env ROLE=node PANEL_IP=%s SYNC_TOKEN=%s bash doctor-dns.sh\n\n"
+#                  "sudo env ROLE=single PANEL_IP=%s SYNC_TOKEN=%s bash doctor-dns.sh</pre>"
+#                  "<small>توکن جفت‌کردن را فقط به خودتان بدهید — با آن هر کسی می‌تواند سروری "
+#                  "بسازد که به این پنل وصل شود.</small></details>"
+#                  % ((html.escape(here), html.escape(token)) * 3))
+#    return ("<div class='srv srv-add'><form method='post' action='/%s/relay-add'>"
+#            "<span class='add-ic'>%s</span><b>افزودن سرور</b>"
+#            "<input name='ip' dir='ltr' placeholder='آی‌پی سرور تازه' required "
+#            "inputmode='decimal' autocomplete='off'>"
+#            "<div class='add-roles'><button formaction='/%s/relay-add' title='سرور داخل ایران "
+#            "که مشتری DNS را رویش می‌گذارد'>رله در ایران</button>"
+#            "<button class='ghost' formaction='/%s/node-add' title='سرور خارج دیگری که رله‌ها "
+#            "از آن بیرون می‌روند'>نود خارج</button>"
+#            "<button class='ghost' formaction='/%s/single-add' title='یک سرور خارج که هم ورودی "
+#            "است هم خروجی'>تک‌سرور</button></div>"
+#            "<small>بعد از افزودن، دستور یک‌خطی نصب در کارت همان سرور می‌آید: ۳۰ دقیقه "
+#            "اعتبار دارد، یک‌بار مصرف است و فقط از همان آی‌پی پذیرفته می‌شود.</small></form>%s</div>"
+#            % (p, svg_icon("plus"), p, p, p, manual))
+#
+#
+#def fleet_section(p, host=""):
+#    """Every server on a card of its own, this exit first."""
+#    if host:
+#        REQ_HOST.set(host)
+#    here, nodes = exit_address(), node_list()
+#    singles = [ip for ip in relay_list() if is_single_server(ip)]
+#    relays = [ip for ip in relay_list() if ip not in singles]
+#    joins, have = live_joins(), installer_version()
+#    tiles = [server_tile(p, here, ("panel", "exit"), joins, have)]
+#    tiles += [server_tile(p, ip, ("node",), joins, have) for ip in nodes]
+#    tiles += [server_tile(p, ip, ("relay",), joins, have) for ip in relays]
+#    tiles += [server_tile(p, ip, ("single",), joins, have) for ip in singles]
+#    well = sum(1 for t in tiles if "class='srv s-on'" in t)
+#    return ("<section class='fleet-sec'><div class='fleet-head'><h2>%s سرورها</h2>"
+#            "<span class='fh-pill%s'><span class='dot%s'></span>%d از %d آنلاین</span>%s</div>"
+#            "<div class='fleet' id='fleet'>%s%s</div></section>"
+#            % (svg_icon("server"), "" if well == len(tiles) else " warn",
+#               " on" if well == len(tiles) else "", well, len(tiles),
+#               "<span class='fh-pill'>نصب‌کننده %s</span>" % html.escape(have) if have else "",
+#               "".join(tiles), add_tile(p)))
+#
+#
+## ------------------------------------------------------------- quick DNS
+## A whole setup from one form: the relay in Iran and the exit it goes out of
+## (this one, or a node added on the way). The panel adds them, points the
+## relay at that exit, sets a tunnel between them, and makes each its join
+## command; the page then follows them step by step until the relay answers
+## through the exit - from what the servers report, refreshed every 20 s.
+#QUICK_MAX = 6
+#QUICK_PORTS = range(8444, 8500)
+#
+#
+#def ever_reported(host):
+#    return bool(STORE.one("SELECT 1 FROM metrics WHERE host = ? LIMIT 1", (host,)))
+#
+#
+#def quick_tunnel(ip, to, direction="reverse", transport="stealth", port="", preset="",
+#                 form=None):
+#    """The tunnel from relay `ip` to exit `to` as the form picked it - by
+#    default reverse stealth, on the first free port from 8444 - with the
+#    form's custom tunnel if it asked for one; "" or why not."""
+#    form = form or (lambda k: "")
+#    custom, why = custom_spec(form, ip, to, direction, None)
+#    if why:
+#        return why
+#    spans = {p for c in custom.get("custom", []) for p in custom_span(c)}
+#    if direction not in ("reverse", "l3"):
+#        return "جهت تونل را انتخاب کنید"
+#    if transport not in TUNNEL_TRANSPORTS[direction]:
+#        return TRANSPORT_LIMIT[direction]
+#    why = preset_problem(direction, transport, preset)
+#    if why:
+#        return why
+#    if str(port).strip():
+#        try:
+#            port = int(str(port).strip())
+#        except ValueError:
+#            return "درگاه را عددی بنویسید"
+#        why = tunnel_port_problem(port, ip, direction, to) or (
+#            "درگاه تونل جزو درگاه‌های تونل دلخواه است" if port in spans else "")
+#        if why:
+#            return why
+#    else:
+#        for port in QUICK_PORTS:
+#            if port not in spans and not tunnel_port_problem(port, ip, direction, to):
+#                break
+#        else:
+#            return "درگاه آزادی برای تونل پیدا نشد"
+#    if to != exit_address():
+#        fields = {"on": "1", "direction": direction, "transport": transport,
+#                  "port": str(port), "preset": preset}
+#        where = save_node_tunnel(ip, to, lambda k: fields[k] if k in fields else form(k))
+#        return where[len("nodes?m=!"):] if where.startswith("nodes?m=!") else ""
+#    mine = installer_tunnel()
+#    if mine and ip == mine["relay"]:
+#        return ""                   # the installer's own tunnel is already there
+#    spec = {"transport": transport, "direction": direction, "port": port, "exit": to}
+#    spec.update(custom)
+#    if preset:
+#        spec["preset"] = preset
+#    STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+#              " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+#              ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
+#    STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel_state:" + ip,))
+#    return apply_exit_tunnel(ip)
+#
+#
+#def quick_tunnel_fields():
+#    """The tunnel's kind on the quick form: direction, transport, port and
+#    speed profile - the choices the Node page's tunnel form has, each
+#    transport and profile shown only under the directions that have it."""
+#    transports = "".join(
+#        "<option value='%s' data-d='%s'%s>%s — %s</option>"
+#        % (t, " ".join(d for d in ("reverse", "l3") if t in TUNNEL_TRANSPORTS[d]),
+#           " selected" if t == "stealth" else "", t, TRANSPORT_WORDS.get(t, ""))
+#        for t in TUNNEL_TRANSPORTS["reverse"] + ("sni",))
+#    presets = "".join(
+#        "<option value='%s' data-d='%s'>%s</option>"
+#        % (k, " ".join(d for d in ("reverse", "l3") if preset_ok(d, "kcp", k)), PRESET_WORDS[k])
+#        for k in ("",) + TUNNEL_PRESETS)
+#    return ("<div class='qk-tun'>"
+#            "<label><span>جهت</span><select name='direction'>"
+#            "<option value='reverse' selected>معکوس — سرور خارج به رله وصل می‌شود</option>"
+#            "<option value='l3'>مستقیم — رله به سرور خارج وصل می‌شود</option></select></label>"
+#            "<label><span>ترنسپورت</span><select name='transport'>%s</select></label>"
+#            "<label><span>درگاه</span><input name='port' dir='ltr' inputmode='numeric' "
+#            "placeholder='خالی = خودکار از ۸۴۴۴'></label>"
+#            "<label><span>پروفایل سرعت</span><select name='preset'>%s</select></label>"
+#            "<div class='qk-custom'>%s</div>"
+#            "</div>" % (transports, presets, custom_fields({})))
+#
+#
+#def quick_setups():
+#    """The setups made here, newest first, while their relay is still on the panel."""
+#    try:
+#        rows = json.loads(setting("quick_setups") or "[]")
+#    except ValueError:
+#        rows = []
+#    relays = relay_list()
+#    return [s for s in rows if isinstance(s, dict) and s.get("relay") in relays]
+#
+#
+#def remove_node(ip):
+#    """A node off the panel: its relays, customers and plans back to this
+#    exit, its tunnels and settings gone, the panel told."""
+#    drop_joins(ip)
+#    # Its relays go back to this exit first.
+#    STORE.run("DELETE FROM settings WHERE key LIKE 'relay_exit:%' AND value = ?", (ip,))
+#    STORE.run("UPDATE users SET exit = NULL WHERE exit = ?", (ip,))
+#    STORE.run("UPDATE plans SET exit = NULL WHERE exit = ?", (ip,))
+#    # A plan picked for it is on automatic again.
+#    STORE.run("UPDATE plans SET exit_pick = '' WHERE exit_pick = ?", (ip,))
+#    for pl in STORE.q("SELECT id, relay_exits FROM plans WHERE relay_exits LIKE ?",
+#                      ("%" + ip + "%",)):
+#        try:
+#            route = json.loads(pl["relay_exits"])
+#        except ValueError:
+#            continue
+#        route = {r: ("auto" if e == ip else e) for r, e in route.items()}
+#        STORE.run("UPDATE plans SET relay_exits = ? WHERE id = ?",
+#                  (json.dumps(route, sort_keys=True), pl["id"]))
+#    STORE.run("UPDATE settings SET value = '' WHERE key = 'standby' AND value = ?", (ip,))
+#    for u in STORE.q("SELECT id, relay_exits FROM users WHERE relay_exits LIKE ?",
+#                     ("%" + ip + "%",)):
+#        try:
+#            own = {r: e for r, e in json.loads(u["relay_exits"]).items() if e != ip}
+#        except (ValueError, AttributeError):
+#            own = {}
+#        STORE.run("UPDATE users SET relay_exits = ? WHERE id = ?",
+#                  (json.dumps(own, sort_keys=True) if own else None, u["id"]))
+#    STORE.run("DELETE FROM settings WHERE key IN (?, ?)",
+#              ("node_resolvers:" + ip, "resolver_bench:" + ip))
+#    STORE.run("DELETE FROM settings WHERE key LIKE ? OR key LIKE ? OR key LIKE ?"
+#              " OR key = ?", ("relay_tunnel:%%:" + ip, "relay_tunnel_state:%%:" + ip,
+#                              "node_tunnel_state:%s:%%" % ip, "node_slot:" + ip))
+#    set_nodes([n for n in node_list() if n != ip])
+#    forget_server(ip)
+#
+#
+#def remove_relay(ip):
+#    """A relay or single server off the panel - "" or why not. Never the
+#    last one."""
+#    ips = relay_list()
+#    if ip not in ips:
+#        return "این رله در فهرست نیست"
+#    if len(ips) < 2:
+#        return "آخرین رله را نمی‌شود برداشت"
+#    why = set_relays([x for x in ips if x != ip])
+#    if why:
+#        return why
+#    STORE.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?)",
+#              ("relay_tunnel:" + ip, "relay_tunnel_state:" + ip, "single:" + ip,
+#               "relay_exit:" + ip))
+#    STORE.run("DELETE FROM settings WHERE key LIKE ? OR key LIKE ?",
+#              ("relay_tunnel:%s:%%" % ip, "relay_tunnel_state:%s:%%" % ip))
+#    apply_exit_tunnel(ip)
+#    forget_server(ip)
+#    return ""
+#
+#
+#def quick_remove(ip):
+#    """A quick setup taken back: off the page, and what it added that was
+#    never installed off the panel too - its relay, and the node it added
+#    if no other relay goes out of it. Servers that are running stay."""
+#    setups = quick_setups()
+#    s = next((x for x in setups if x.get("relay") == ip), None)
+#    if not s:
+#        return "quick?m=!این مورد در فهرست نیست"
+#    put_setting("quick_setups", json.dumps([x for x in setups if x is not s]))
+#    gone, kept = [], []
+#    if ever_reported(ip):
+#        kept.append(ip)
+#    else:
+#        why = remove_relay(ip)
+#        (kept if why else gone).append(ip)
+#    to = s.get("exit") or exit_address()
+#    if to != exit_address() and to in node_list() and not ever_reported(to) and not STORE.one(
+#            "SELECT 1 FROM settings WHERE key LIKE 'relay_exit:%' AND value = ?", (to,)):
+#        remove_node(to)
+#        gone.append(to)
+#    log(INFO, "quick DNS taken back: %s" % (", ".join(gone) or "nothing removed"))
+#    if gone:
+#        return "quick?m=برداشته شد: %s%s" % ("، ".join(gone), "؛ %s نصب شده بود و ماند — از صفحهٔ "
+#                                                              "نود برش دارید" % kept[0] if kept else "")
+#    return ("quick?m=از این فهرست برداشته شد؛ %s نصب شده و کار می‌کند، پس روی پنل ماند" % ip)
+#
+#
+#def quick_extra(ip):
+#    """The answers a quick setup gave ahead for this server, for a fresh
+#    join command: its domain too if it is the relay. None if not from there."""
+#    for s in quick_setups():
+#        if s.get("relay") == ip:
+#            env = dict(s.get("env") or {})
+#            if s.get("domain"):
+#                env["PANEL_DOMAIN"] = s["domain"]
+#            return env or None
+#        if s.get("exit") == ip:
+#            return dict(s.get("env") or {}) or None
+#    return None
+#
+#
+#def quick_start(one):
+#    """The form's work: where to go next, with what happened."""
+#    here = exit_address()
+#
+#    def public(a):
+#        try:
+#            x = ipaddress.ip_address(a)
+#            return x.version == 4 and x.is_global
+#        except ValueError:
+#            return False
+#
+#    ip, far = one("relay").strip(), one("exit").strip()
+#    to = far or here
+#    if not public(ip):
+#        return "quick?m=!آی‌پی عمومی سرور ایران را بنویسید، مثل 5.6.7.8"
+#    if to != here and not public(to):
+#        return "quick?m=!آی‌پی سرور خارج درست نیست؛ خالی بگذارید تا همین سرور پنل باشد"
+#    if ip in (here, to) or ip in node_list():
+#        return "quick?m=!سرور ایران و سرور خارج باید دو سرور جدا باشند"
+#    if to in relay_list():
+#        return "quick?m=!%s یکی از رله‌هاست، نه سرور خارج" % to
+#    if ip in relay_list() and is_single_server(ip):
+#        return "quick?m=!%s تک‌سرور است، نه رله" % ip
+#    domain = one("domain").strip().lower().rstrip(".")
+#    if domain and not re.fullmatch(r"(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+"
+#                                   r"[a-z]{2,63}", domain):
+#        return "quick?m=!دامنه درست نیست؛ مثل dns.example.ir بنویسید، بدون http"
+#    swap = one("swap").strip() or "0"
+#    if swap not in ("0", "1", "2", "4"):
+#        swap = "0"
+#    # The installer's other questions, answered here: it asks nothing there.
+#    extra = {"ASSUME_YES": "1", "SWAP_GB": swap,
+#             "ENABLE_BBR": "yes" if one("bbr") == "1" else "no"}
+#    if to != here and to not in node_list():
+#        set_nodes(node_list() + [to])
+#        node_slot(to)
+#    if to != here and not ever_reported(to):
+#        new_join("node", to, extra)
+#    if ip not in relay_list():
+#        why = set_relays(relay_list() + [ip])
+#        if why:
+#            return "quick?m=!%s" % why
+#    relay_extra = dict(extra, PANEL_DOMAIN=domain) if domain else extra
+#    if not ever_reported(ip):
+#        new_join("relay", ip, relay_extra)
+#    if to == here:
+#        STORE.run("DELETE FROM settings WHERE key = ?", ("relay_exit:" + ip,))
+#    else:
+#        put_setting("relay_exit:" + ip, to)
+#    note = ""
+#    if one("tunnel") == "1":
+#        why = quick_tunnel(ip, to, one("direction") or "reverse", one("transport") or "stealth",
+#                           one("port") or "", one("preset") or "", form=one)
+#        if why:
+#            note = "؛ تونل روشن نشد: %s — از صفحهٔ نود تنظیمش کنید" % why
+#    setups = [s for s in quick_setups() if s.get("relay") != ip]
+#    setups.insert(0, {"relay": ip, "exit": to, "at": now(), "env": extra, "domain": domain})
+#    put_setting("quick_setups", json.dumps(setups[:QUICK_MAX]))
+#    log(INFO, "quick DNS: relay %s through %s" % (ip, to))
+#    return "quick?m=ساخته شد: حالا دستور هر سرور را روی خودش اجرا کنید%s" % note
+#
+#
+#def report_age(host):
+#    """Seconds since this server last reported, or None if it never has."""
+#    row = STORE.one("SELECT MAX(at) at FROM metrics WHERE host = ?", (host,))
+#    seen = parse_ts(row["at"]) if row and row["at"] else None
+#    return (datetime.now(timezone.utc) - seen).total_seconds() if seen else None
+#
+#
+#def quick_step(state, title, text, extra=""):
+#    marks = {"done": "check", "now": "terminal", "wait": "hourglass", "bad": "alert",
+#             "off": "dot"}
+#    return ("<li class='qs qs-%s'><span class='qs-m'>%s</span><div class='qs-b'><b>%s</b>"
+#            "<small>%s</small>%s</div></li>"
+#            % (state, svg_icon(marks[state]), title, text, extra))
+#
+#
+#def install_step(p, host, role, word, joins, age):
+#    """The step of one server's install: its command, how long ago it
+#    reported, or that it has stopped."""
+#    if age is not None and age < 120:
+#        return quick_step("done", "%s نصب و وصل شد" % word,
+#                          "<span dir='ltr'>%s</span> — آخرین گزارش همین الان" % host)
+#    if age is not None:
+#        return quick_step("bad", "%s گزارش نمی‌دهد" % word,
+#                          "<span dir='ltr'>%s</span> — %s است که خبری نیست؛ روشن است؟"
+#                          % (host, silence(age)))
+#    if host in joins:
+#        extra = join_box(*joins[host])
+#    else:
+#        extra = ("<form method='post' action='/%s/join-new' class='joinbox jb-new'>"
+#                 "<input type='hidden' name='ip' value='%s'><input type='hidden' name='back' "
+#                 "value='quick'><span>دستور نصب منقضی یا مصرف شد.</span>"
+#                 "<button class='ghost go'>ساخت دستور تازه</button></form>" % (p, host))
+#    return quick_step("now", "%s را نصب کنید" % word,
+#                      "روی سرور <span dir='ltr'>%s</span> با root اجرا کنید؛ چیزی نمی‌پرسد"
+#                      % host, extra)
+#
+#
+#def quick_progress(p, s, joins):
+#    """One setup, step by step, and the address to hand out once it works."""
+#    here = exit_address()
+#    relay, to = s["relay"], s.get("exit") or here
+#    r_age = report_age(relay)
+#    r_on = r_age is not None and r_age < 120
+#    steps = []
+#    if to == here:
+#        steps.append(quick_step("done", "سرور خارج آماده است",
+#                                "همین سرور پنل — <span dir='ltr'>%s</span>" % here))
+#        x_on = True
+#    else:
+#        x_age = report_age(to)
+#        x_on = x_age is not None and x_age < 120
+#        steps.append(install_step(p, to, "node", "سرور خارج", joins, x_age))
+#    steps.append(install_step(p, relay, "relay", "سرور ایران", joins, r_age))
+#    spec = relay_tunnel(relay) if to == here else relay_tunnel(relay, to)
+#    key = ("relay_tunnel_state:" + relay if to == here
+#           else "relay_tunnel_state:%s:%s" % (relay, to))
+#    try:
+#        seen = json.loads(setting(key) or "{}")
+#    except ValueError:
+#        seen = {}
+#    if not spec:
+#        tun = ("off", "بدون تونل", "رله مستقیم به سرور خارج وصل می‌شود")
+#    elif seen.get("error"):
+#        tun = ("bad", "تونل خطا دارد", html.escape(seen["error"]))
+#    elif seen.get("on") and seen.get("running"):
+#        tun = ("done", "تونل روشن است", "%s، درگاه %s" % (spec["transport"], spec["port"]))
+#    else:
+#        tun = ("wait", "تونل", "منتظر رله — بعد از نصب، تا یک دقیقه خودش برپا می‌شود")
+#    steps.append(quick_step(*tun))
+#    probe = setting("alert_state:exit:%s:%s" % (relay, to))
+#    if not (r_on and x_on):
+#        route = ("wait", "خروج از راه سرور خارج", "بعد از نصب هر دو سرور آزمایش می‌شود")
+#    elif probe == "down":
+#        route = ("bad", "رله از سرور خارج جواب نمی‌گیرد",
+#                 "فایروال سرور خارج یا تونل را نگاه کنید؛ هر نیم دقیقه دوباره آزمایش می‌شود")
+#    elif probe:
+#        route = ("done", "خروج کار می‌کند", "رله از راه <span dir='ltr'>%s</span> به اینترنت "
+#                 "آزاد می‌رسد" % to)
+#    else:
+#        route = ("wait", "خروج از راه سرور خارج", "منتظر اولین آزمایش رله — حدود یک دقیقه")
+#    steps.append(quick_step(*route))
+#    ready = r_on and x_on and route[0] == "done" and tun[0] in ("done", "off")
+#    done = sum(1 for st in steps if "qs-done" in st)
+#    if ready:
+#        link_state, link_word = "on", ("وصل — %s، درگاه %s" % (spec["transport"], spec["port"])
+#                                       if spec else "وصل — مستقیم، بدون تونل")
+#    elif any("qs-bad" in st for st in steps):
+#        link_state, link_word = "bad", "اتصال برقرار نیست"
+#    elif r_age is None or not x_on:
+#        link_state, link_word = "wait", "منتظر نصب"
+#    else:
+#        link_state, link_word = "wait", "در حال برقراری اتصال…"
+#    link = quick_link(link_state, link_word, relay, to, to == here)
+#    head = ("<div class='qp-ready'>%s<div><b>DNS آماده است</b><small>این آی‌پی را به مشتری‌ها "
+#            "بدهید، یا از ربات و پنل مشتری خودشان می‌گیرند</small></div>"
+#            "<code dir='ltr'>%s</code>%s</div>"
+#            % (svg_icon("check-circle"), relay, icon_button("copy", "کپی", " data-copy='%s'" % relay))
+#            if ready else "")
+#    return ("<article class='qp%s' id='qp-%s'><div class='qp-h'><span class='srv-ic'>%s</span>"
+#            "<div><b dir='ltr'>%s → %s</b><small>%s</small></div>"
+#            "<span class='qp-n'>%d / %d</span>%s</div>"
+#            "<i class='qp-bar'><i style='width:%d%%'></i></i>%s%s<ol class='qs-list'>%s</ol>"
+#            "</article>"
+#            % (" qp-ok" if ready else "", relay.replace(".", "-"), svg_icon("sparkles"),
+#               relay, to, "ساخته شده " + ago(s.get("at")), done, len(steps),
+#               quick_del_button(relay, r_age is None),
+#               100 * done // len(steps), link, head, "".join(steps)))
+#
+#
+#def quick_del_button(relay, unbuilt):
+#    """Take a setup back: a server never installed is removed from the panel;
+#    one that runs only leaves this list."""
+#    ask = ("این راه‌اندازی برداشته می‌شود و سرورهایی که هنوز نصب نشده‌اند از پنل پاک "
+#           "می‌شوند. ادامه؟" if unbuilt else
+#           "فقط از این فهرست برداشته می‌شود؛ سرورها نصب شده‌اند و روی پنل می‌مانند. ادامه؟")
+#    return ("<form method='post' action='/%s/quick-del' onsubmit=\"return confirm('%s')\">"
+#            "<input type='hidden' name='ip' value='%s'><button class='ib del' title='%s'>%s"
+#            "</button></form>"
+#            % (CFG["ADMIN_PATH"], ask, relay, "پاک کردن" if unbuilt else "برداشتن از فهرست",
+#               svg_icon("trash")))
+#
+#
+#def quick_link(state, word, relay, to, panel):
+#    """The two servers and the line between them: packets running along it
+#    while it comes up, a steady line once it is up, a broken one if not."""
+#    def end(cls, title, ip):
+#        return ("<div class='qn %s'><span class='qn-ic'>%s</span><b>%s</b>"
+#                "<code dir='ltr'>%s</code></div>" % (cls, svg_icon("server"), title, ip))
+#    return ("<div class='qlink ql-%s' role='img' aria-label='%s'>%s"
+#            "<div class='ql-wire'><i class='ql-line'></i><i class='ql-p'></i><i class='ql-p'></i>"
+#            "<i class='ql-p'></i><i class='ql-p back'></i><span class='ql-tag'>%s</span></div>%s</div>"
+#            % (state, word, end("qn-ir", "ایران", relay), word,
+#               end("qn-out", "خارج — پنل" if panel else "خارج", to)))
+#
+#
+#def quick_page():
+#    """The quick DNS page: the form, then each setup made from it."""
+#    if one_server():
+#        return ("<div class='card'><h2>ساخت سریع</h2><p class='muted'>این سرور تک‌سرور است و "
+#                "رله جدا ندارد.</p></div>")
+#    p, here = CFG["ADMIN_PATH"], exit_address()
+#    joins = live_joins()
+#    setups = quick_setups()
+#    form = (
+#        "<section class='qk-hero'><div class='qk-t'><span class='add-ic'>%s</span><div>"
+#        "<h2>ساخت سریع DNS</h2><p>آی‌پی سرور ایران را بدهید؛ پنل بقیه را می‌سازد: رله را به "
+#        "سرور خارج وصل می‌کند، تونل را روشن می‌کند و برای هر سرور یک دستور یک‌خطی می‌دهد."
+#        "</p></div></div>"
+#        "<ol class='qk-steps'><li><b>۱</b>آی‌پی‌ها</li><li><b>۲</b>یک دستور روی هر سرور</li>"
+#        "<li><b>۳</b>DNS آماده</li></ol>"
+#        "<div class='qk-ir'><h3>%sتنظیمات سرور ایران — همین‌جا</h3>"
+#        "<p>نصب‌کننده این‌ها را دیگر روی سرور نمی‌پرسد؛ با دستور یک‌خطی همه‌اش با خودش می‌رود.</p>"
+#        "<label><span>دامنهٔ سرور ایران <small>(اختیاری)</small></span><input form='quickf' "
+#        "name='domain' dir='ltr' placeholder='dns.example.ir' autocomplete='off' "
+#        "spellcheck='false'></label>"
+#        "<small class='qk-hint'>برای صفحهٔ ثبت آی‌پی مشتری با HTTPS و DNS امن (DoH/DoT). اول یک "
+#        "رکورد A به آی‌پی سرور ایران بسازید و پورت ۸۰ آن باز باشد؛ گواهی خودکار گرفته "
+#        "می‌شود. خالی = بدون دامنه.</small>"
+#        "<div class='qk-two'><label><span>Swap</span><select form='quickf' name='swap'>"
+#        "<option value='0'>نسازد</option><option value='1'>۱ گیگ</option>"
+#        "<option value='2' selected>۲ گیگ</option><option value='4'>۴ گیگ</option></select>"
+#        "</label><label class='tick'><input form='quickf' type='checkbox' name='bbr' value='1' "
+#        "checked> BBR روشن (پیشنهادی)</label></div>"
+#        "<small class='qk-hint'>آی‌پی خود سرور، توکن، نقش و آدرس پنل هم خودکارند. همین‌ها "
+#        "برای سرور خارجِ تازه هم به کار می‌رود.</small></div>"
+#        "<form method='post' action='/%s/quick-start' class='qk-form' id='quickf' "
+#        "onchange='if(this.direction)tunnelPick(this)'>"
+#        "<label><span>سرور ایران (رله)</span><input name='relay' dir='ltr' required "
+#        "placeholder='5.6.7.8' inputmode='decimal' autocomplete='off'></label>"
+#        "<label><span>سرور خارج</span><input name='exit' dir='ltr' inputmode='decimal' "
+#        "autocomplete='off' placeholder='خالی = همین سرور پنل (%s)'></label>"
+#        "<label class='tick'><input type='checkbox' name='tunnel' value='1' checked> تونل "
+#        "BackPack بین دو سرور (پیشنهادی)</label>%s"
+#        "<button>%sبساز</button></form>"
+#        "<p class='muted qk-note'>سرور ایران و سرور خارج باید Ubuntu یا Debian تازه باشند و "
+#        "سرور ایران به درگاه این پنل دسترسی داشته باشد. دستورها ۳۰ دقیقه اعتبار دارند و "
+#        "یک‌بار مصرف‌اند؛ اگر گذشت، از همین‌جا دستور تازه بسازید.</p></section>"
+#        % (svg_icon("sparkles"), svg_icon("settings"), p, html.escape(here or "?"),
+#           quick_tunnel_fields(),
+#           svg_icon("sparkles")))
+#    if setups:
+#        body = "".join(quick_progress(p, s, joins) for s in setups)
+#    else:
+#        body = ("<p class='muted qk-empty'>هنوز چیزی از این‌جا ساخته نشده. هر سرور ساخته‌شده "
+#                "این‌جا قدم‌به‌قدم دنبال می‌شود.</p>")
+#    return (form + "<div id='quick-live' class='qp-list'>%s</div>" % body + TUNNEL_PICK
+#            + "<script>[].forEach.call(document.querySelectorAll('.qk-form'),tunnelPick)</script>"
+#            + QUICK_LIVE_JS)
+#
+#
+## --------------------------------------------------------- the admin's site
+## The name and logo the customer pages carry, and the admin's own HTML and
+## CSS for the front page (the sales page) and the page the subscription link
+## opens. The relays draw them, with the {{tags}} filled in; a page left empty
+## is the panel's own.
+#SITE_HTML_MAX = 128 * 1024
+#SITE_CSS_MAX = 64 * 1024
+#SITE_TAGS = (
+#    ("همه", (("brand", "نام سرویس"), ("logo", "لوگو، به‌صورت <img>"),
+#             ("logo_url", "آدرس فایل لوگو، برای src یا CSS"),
+#             ("domain", "دامنهٔ پنل مشتری"), ("login_url", "صفحهٔ ورود"),
+#             ("signup_url", "صفحهٔ ثبت‌نام"), ("account_url", "حساب مشتری"),
+#             ("year", "سال جاری، برای پانویس"),
+#             ("panel_css", "استایل خود پنل، اگر می‌خواهید {{setup}} مثل پنل دیده شود"))),
+#    ("صفحهٔ فروش", (("plans", "پلن‌های در فروش، با کلاس‌های dd-plans، dd-plan، dd-plan-name، "
+#                               "dd-plan-size، dd-plan-days، dd-plan-price، dd-plan-buy"),
+#                     ("plans_count", "تعداد پلن‌ها"), ("min_price", "ارزان‌ترین قیمت (تومان)"),
+#                     ("trial", "متن تست رایگان، اگر هست"))),
+#    ("صفحهٔ ساب", (("setup", "جعبهٔ آمادهٔ DNS امن و پروفایل iOS، همان پنل"),
+#                   ("doh_url", "آدرس DoH شخصی مشتری"), ("dot_host", "نام DoT"),
+#                   ("profile_url", "دانلود پروفایل iOS/macOS"),
+#                   ("status", "وضعیت"),
+#                   ("used", "مصرف"), ("quota", "حجم کل"), ("remaining", "حجم باقی‌مانده"),
+#                   ("expires", "تاریخ پایان"), ("days_left", "روزهای باقی‌مانده"),
+#                   ("percent", "درصد مصرف، عدد"))),
+#)
+#SITE_SAMPLE_CSS = """*{box-sizing:border-box}body{margin:0;font-family:Vazirmatn,Tahoma,sans-serif;
+#background:#0b0f0d;color:#e8f0ec;line-height:1.8}
+#.wrap{max-width:960px;margin:0 auto;padding:24px 18px}
+#header{display:flex;align-items:center;gap:12px;justify-content:space-between}
+#.logo img{height:40px;border-radius:10px}.logo{display:flex;align-items:center;gap:10px;font-weight:800}
+#.btn{display:inline-block;padding:10px 20px;border-radius:12px;background:#22c387;color:#04150e;
+#font-weight:700;text-decoration:none}.btn.ghost{background:none;color:#e8f0ec;border:1px solid #2b3630}
+#.hero{text-align:center;padding:48px 0 32px}.hero h1{font-size:32px;margin:0 0 8px}
+#.dd-plans{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
+#.dd-plan{padding:18px;border:1px solid #1f2823;border-radius:16px;background:#131816;
+#display:flex;flex-direction:column;gap:4px}
+#.dd-plan-name{font-weight:800;font-size:18px}.dd-plan-price{font-size:20px;color:#3ee0a0;font-weight:800}
+#.dd-plan-buy{margin-top:10px;text-align:center;padding:9px;border-radius:10px;background:#22c387;
+#color:#04150e;font-weight:700;text-decoration:none}
+#.card{padding:20px;border:1px solid #1f2823;border-radius:16px;background:#131816;margin:14px 0}
+#.bar{height:10px;border-radius:99px;background:#1c2420;overflow:hidden}
+#.bar i{display:block;height:100%;background:#3ee0a0}
+#code{direction:ltr;display:block;padding:10px;border-radius:10px;background:#0b0f0d;word-break:break-all}
+#footer{text-align:center;color:#859389;font-size:13px;padding:30px 0}"""
+#SITE_SAMPLE_LANDING = """<div class="wrap">
+#  <header>
+#    <div class="logo">{{logo}}<span>{{brand}}</span></div>
+#    <div><a class="btn ghost" href="{{login_url}}">ورود</a>
+#         <a class="btn" href="{{signup_url}}">ثبت‌نام</a></div>
+#  </header>
+#  <section class="hero">
+#    <h1>اینترنت آزاد، بدون فیلترشکن</h1>
+#    <p>فقط DNS گوشی یا مودم را عوض کنید. از {{min_price}} تومان.</p>
+#    <p>{{trial}}</p>
+#  </section>
+#  {{plans}}
+#  <footer>© {{year}} {{brand}}</footer>
+#</div>"""
+#SITE_SAMPLE_SUB = """<div class="wrap">
+#  <header><div class="logo">{{logo}}<span>{{brand}}</span></div>
+#    <a class="btn ghost" href="{{account_url}}">حساب من</a></header>
+#  <div class="card">
+#    <h2>اشتراک شما</h2>
+#    <p>وضعیت: <b>{{status}}</b> — {{days_left}} روز باقی مانده (تا {{expires}})</p>
+#    <p>مصرف: {{used}} از {{quota}} — باقی‌مانده {{remaining}}</p>
+#    <div class="bar"><i style="width:{{percent}}%"></i></div>
+#  </div>
+#  <div class="card">
+#    <h3>آدرس DNS امن شما</h3><code>{{doh_url}}</code>
+#    <p><a class="btn" href="{{profile_url}}">نصب پروفایل روی آیفون</a></p>
+#  </div>
+#  <footer>© {{year}} {{brand}}</footer>
+#</div>"""
+#SITE_SAMPLE_VALUES = {
+#    "brand": "سرویس من", "domain": "panel.example.com", "login_url": "#", "signup_url": "#",
+#    "account_url": "#", "year": "2026", "plans_count": "3", "min_price": "120,000",
+#    "trial": "تست رایگان: ۱ گیگابایت، ۱ روز",
+#    "doh_url": "https://dns.example.com/dns-query/AbCdEf123456", "dot_host": "dns.example.com",
+#    "profile_url": "#", "status": "فعال",
+#    "used": "۱۲٫۴ گیگابایت", "quota": "۵۰ گیگابایت", "remaining": "۳۷٫۶ گیگابایت",
+#    "expires": "1405/10/20", "days_left": "21", "percent": "25",
+#    "setup": "<p>(جعبهٔ DNS امن پنل اینجا می‌آید)</p>", "panel_css": "",
+#}
+#
+#
+#def site_preview(kind):
+#    """The saved template with sample figures, for the admin to look at."""
+#    tpl = setting("site_tpl_" + kind) or ""
+#    if not tpl:
+#        return ("<p style='font-family:sans-serif;padding:20px'>این صفحه هنوز قالب ندارد؛ "
+#                "پنل صفحهٔ خودش را نشان می‌دهد.</p>")
+#    logo = setting("site_logo")
+#    values = dict(SITE_SAMPLE_VALUES, brand=html.escape(setting("site_brand") or "سرویس من"),
+#                  logo="<img src='data:%s;base64,%s' alt=''>"
+#                       % (setting("site_logo_type") or "image/png", logo) if logo else "",
+#                  logo_url="data:%s;base64,%s" % (setting("site_logo_type") or "image/png", logo)
+#                  if logo else "")
+#    rows = STORE.q("SELECT name, days, quota_bytes, price FROM plans WHERE active = 1"
+#                   " AND is_trial = 0 AND owner_admin IS NULL ORDER BY price LIMIT 12")
+#    cards = "".join(
+#        "<div class='dd-plan'><div class='dd-plan-name'>%s</div><div class='dd-plan-size'>%s"
+#        "</div><div class='dd-plan-days'>%d روز</div><div class='dd-plan-price'>%s تومان</div>"
+#        "<a class='dd-plan-buy' href='#'>خرید</a></div>"
+#        % (html.escape(r["name"]), "%g گیگابایت" % round(r["quota_bytes"] / 1e9, 1)
+#           if r["quota_bytes"] else "نامحدود", r["days"], format(r["price"], ","))
+#        for r in rows)
+#    values["plans"] = "<div class='dd-plans'>%s</div>" % (
+#        cards or "<div class='dd-plan'><div class='dd-plan-name'>پلن نمونه</div></div>")
+#    body = re.sub(r"\{\{\s*([a-z_]+)\s*\}\}", lambda m: values.get(m.group(1), ""), tpl)
+#    css = "<style>%s</style>" % (setting("site_css") or "").replace("</", "<\\/")
+#    if re.search(r"<html[\s>]", body, re.I):
+#        return re.sub(r"</head>", lambda m: css + m.group(0), body, count=1, flags=re.I)
+#    return ("<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'>"
+#            "<meta name='viewport' content='width=device-width,initial-scale=1'>%s</head>"
+#            "<body>%s</body></html>" % (css, body))
+#
+#
+#def site_admin_page(p):
+#    """The site page: the name and logo, the two templates and the stylesheet,
+#    and the tags each may use."""
+#    logo = setting("site_logo")
+#    logo_img = ("<img class='site-logo-big' src='data:%s;base64,%s' alt=''>"
+#                % (setting("site_logo_type") or "image/png", logo) if logo else
+#                "<span class='muted'>لوگویی نگذاشته‌اید</span>")
+#    brand_card = (
+#        "<div class='card'><h2>نام و لوگو</h2>"
+#        "<form method='post' action='/%s/site-brand' enctype='multipart/form-data' "
+#        "class='site-brand'><div class='site-logo-box'>%s</div><div class='site-brand-f'>"
+#        "<label>نام سرویس<input name='brand' maxlength='40' value='%s' "
+#        "placeholder='خالی = دامنهٔ پنل مشتری'></label>"
+#        "<label>لوگو (SVG تا ۱۶ کیلوبایت یا PNG تا ۶۴ کیلوبایت و ۵۱۲×۵۱۲)"
+#        "<input type='file' name='logo' accept='image/svg+xml,image/png'></label>%s"
+#        "<button>ذخیره</button></div></form>"
+#        "<p class='muted'>نام و لوگو بالای همهٔ صفحه‌های مشتری می‌آید: پنل مشتری، صفحهٔ ساب، "
+#        "و قالب‌های شما با {{brand}} و {{logo}}.</p></div>"
+#        % (p, logo_img, html.escape(setting("site_brand") or "", quote=True),
+#           "<label class='tick'><input type='checkbox' name='drop' value='1'> برداشتن لوگو"
+#           "</label>" if logo else ""))
+#
+#    def box(key, title, hint, sample, preview=True):
+#        value = setting(key) or ""
+#        return ("<div class='site-tpl'><div class='site-tpl-h'><b>%s</b><span>%s</span>"
+#                "<span class='site-tpl-acts'>"
+#                "<button type='button' class='ghost' data-sample='%s'>نمونه</button>%s"
+#                "</span></div><textarea name='%s' dir='ltr' spellcheck='false' rows='14' "
+#                "placeholder='خالی = صفحهٔ خود پنل'>%s</textarea>"
+#                "<template id='sample-%s'>%s</template></div>"
+#                % (title, hint, key,
+#                   "<a class='btn ghost' target='_blank' rel='noopener' href='/%s/site-preview?k=%s'>"
+#                   "پیش‌نمایش</a>" % (p, key.split("_")[-1]) if preview and value else "",
+#                   key, html.escape(value), key, html.escape(sample)))
+#
+#    tpl_card = (
+#        "<div class='card'><h2>قالب‌ها</h2><form method='post' action='/%s/site-save' "
+#        "class='site-form'>%s%s%s<div class='row'><button>ذخیرهٔ قالب‌ها</button></div></form>"
+#        "<p class='muted'>HTML شما همان‌طور که نوشته‌اید نشان داده می‌شود (اسکریپت هم اجرا "
+#        "می‌شود)؛ فقط کدی بگذارید که به آن اعتماد دارید. می‌توانید یک صفحهٔ کامل با "
+#        "&lt;html&gt; بنویسید یا فقط تکه‌ای از بدنه را؛ CSS در هر دو حالت در head گذاشته "
+#        "می‌شود. هر قالبی که خالی بماند، صفحهٔ خود پنل نشان داده می‌شود. ورود، ثبت‌نام "
+#        "و حساب مشتری همان صفحه‌های پنل‌اند.</p></div>"
+#        % (p, box("site_tpl_landing", "صفحهٔ فروش", "صفحهٔ اول، برای کسی که وارد نشده",
+#                  SITE_SAMPLE_LANDING),
+#           box("site_tpl_sub", "صفحهٔ ساب", "صفحه‌ای که لینک ساب در مرورگر باز می‌کند",
+#               SITE_SAMPLE_SUB),
+#           box("site_css", "CSS مشترک", "برای هر دو قالب", SITE_SAMPLE_CSS, preview=False)))
+#    rows = []
+#    for group, tags in SITE_TAGS:
+#        rows.append("<tr><th colspan='2'>%s</th></tr>" % group)
+#        rows.extend("<tr><td><code dir='ltr'>{{%s}}</code></td><td>%s</td></tr>"
+#                    % (t, html.escape(d)) for t, d in tags)
+#    guide = ("<div class='card'><h2>تگ‌ها</h2><p class='muted'>هر تگ جای خودش با مقدارش "
+#             "پر می‌شود؛ مقدارها امن‌اند و HTML در آن‌ها اجرا نمی‌شود، جز {{logo}}، {{plans}}، "
+#             "{{setup}} و {{panel_css}} که خودشان HTML‌اند. تگ ناشناخته خالی می‌شود.</p>"
+#             "<table class='site-tags'>%s</table></div>" % "".join(rows))
+#    return brand_card + tpl_card + guide + SITE_JS
+#
+#
+#SITE_JS = """<script>(function(){document.addEventListener('click',function(e){
+#var b=e.target.closest&&e.target.closest('[data-sample]');if(!b)return;
+#var k=b.getAttribute('data-sample'),t=document.querySelector('textarea[name='+k+']'),
+#s=document.getElementById('sample-'+k);if(!t||!s)return;
+#if(t.value.trim()&&!confirm('متن فعلی با نمونه عوض شود؟'))return;
+#t.value=s.innerHTML.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"')
+#.replace(/&#x27;/g,"'").replace(/&amp;/g,'&');t.focus()})})()</script>"""
+#
+#
+#class _ReqHost(threading.local):
+#    """The Host the admin's browser sent, for the page being drawn."""
+#    value = ""
+#
+#    def set(self, v):
+#        self.value = v or ""
+#
+#    def get(self):
+#        return self.value
+#
+#
+#REQ_HOST = _ReqHost()
 #
 #
 #def node_list():
@@ -23514,6 +27586,185 @@ exit 0
 #    return sorted(out, key=lambda x: x["down_bps"] + x["up_bps"], reverse=True)
 #
 #
+## The home page keeps itself current: every HOME_LIVE_SECONDS it fetches
+## itself again and swaps in the summary, the customers online and the
+## servers' health - the same queries, rendered the same way. A card with an
+## open drawer or the focus in it is left as it is until the admin is done
+## with it, and a hidden tab does not ask until it is looked at again.
+#HOME_LIVE_SECONDS = 20
+#HOME_LIVE_JS = """<script>(function(){var ids=['live-sum','online','live-servers'],busy=false;
+#function pull(){if(busy||document.hidden)return;busy=true;
+#fetch(location.pathname,{credentials:'same-origin',cache:'no-store'}).then(function(r){
+#return r.ok&&!r.redirected?r.text():null}).then(function(t){busy=false;if(!t)return;
+#var doc=new DOMParser().parseFromString(t,'text/html');ids.forEach(function(id){
+#var a=document.getElementById(id),b=doc.getElementById(id);
+#if(!a||!b||a.innerHTML===b.innerHTML||a.querySelector('details[open]')||
+#a.contains(document.activeElement))return;
+#a.innerHTML=b.innerHTML;a.classList.remove('fx-flash');void a.offsetWidth;
+#a.classList.add('fx-flash')})}).catch(function(){busy=false})}
+#setInterval(pull,%d000);
+#document.addEventListener('visibilitychange',function(){if(!document.hidden)pull()})})()</script>
+#""" % HOME_LIVE_SECONDS
+## The Node page's server cards, the same way.
+#FLEET_LIVE_JS = HOME_LIVE_JS.replace("['live-sum','online','live-servers']", "['fleet']")
+#QUICK_LIVE_JS = HOME_LIVE_JS.replace("['live-sum','online','live-servers']", "['quick-live']")
+#
+#
+## ----------------------------------------------------------- getting started
+## What a new panel needs before it can sell, in the order it is done: each
+## step ticks itself from what the panel already holds, the next one is lit
+## with a button to it, and the card goes away once all is done or closed.
+#def onboarding_steps():
+#    def has(sql, args=()):
+#        try:
+#            return bool(STORE.one(sql, args))
+#        except sqlite3.OperationalError:
+#            return False
+#
+#    relays = relay_list()
+#    steps = [
+#        ("brand", "نام و لوگوی سرویس", "اسمی که مشتری بالای صفحه‌ها می‌بیند، و لوگو",
+#         bool(setting("site_brand") or setting("site_logo")), "site", False),
+#        ("pay", "اطلاعات پرداخت", "شمارهٔ کارتی که مشتری به آن واریز می‌کند",
+#         bool((setting("pay_text") or "").strip()), "pay", False),
+#        ("plan", "اولین پلن", "حجم، مدت و قیمتی که مشتری می‌خرد — چند نمونهٔ آماده هم هست",
+#         has("SELECT 1 FROM plans WHERE active = 1 AND is_trial = 0 AND owner_admin IS NULL"),
+#         "plans", False),
+#        ("trial", "تست رایگان", "یک پلن کوچک رایگان تا مشتری قبل از خرید امتحان کند",
+#         has("SELECT 1 FROM plans WHERE active = 1 AND is_trial = 1"), "plans", True),
+#    ]
+#    if not one_server():
+#        steps.append(("server", "سرور ایران", "رله را با «ساخت سریع» وصل کنید؛ یک دستور یک‌خطی",
+#                      any(ever_reported(ip) for ip in relays), "quick", False))
+#    steps += [
+#        ("bot", "ربات تلگرام", "فروش، تمدید و پشتیبانی از داخل تلگرام",
+#         has("SELECT 1 FROM settings WHERE key = 'bot_username' AND value != ''"), "bot", True),
+#        ("user", "اولین مشتری", "یک نفر ثبت‌نام کند یا خودتان یک حساب بسازید",
+#         has("SELECT 1 FROM users"), "users", False),
+#    ]
+#    return steps
+#
+#
+#def onboarding_card(p):
+#    """The getting-started card on the owner's home page, or nothing."""
+#    if setting("onboarding_hidden") == "1":
+#        return ""
+#    steps = onboarding_steps()
+#    done = sum(1 for s in steps if s[3])
+#    if done == len(steps):
+#        return ""
+#    nxt = next(s[0] for s in steps if not s[3] and not s[5]) \
+#        if any(not s[3] and not s[5] for s in steps) else next(s[0] for s in steps if not s[3])
+#    rows = []
+#    for n, (key, title, text, ok, page, optional) in enumerate(steps, 1):
+#        state = "done" if ok else "now" if key == nxt else "todo"
+#        mark = svg_icon("check") if ok else str(n)
+#        button = ("" if ok else
+#                  "<a class='btn%s' href='/%s/%s'>%s</a>"
+#                  % ("" if state == "now" else " ghost", p, page,
+#                     "انجام بده" if state == "now" else "رفتن"))
+#        rows.append("<li class='onb-s onb-%s'><span class='onb-m'>%s</span><div><b>%s%s</b>"
+#                    "<small>%s</small></div>%s</li>"
+#                    % (state, mark, title, " <em>اختیاری</em>" if optional else "", text, button))
+#    return ("<div class='card onb'><div class='onb-h'><div><h2>%sشروع کار</h2>"
+#            "<small>%d از %d مرحله انجام شده — قدم‌به‌قدم تا اولین فروش</small></div>"
+#            "<form method='post' action='/%s/onboarding-hide' onsubmit=\"return confirm("
+#            "'راهنمای شروع کار بسته شود؟ از تنظیمات دوباره باز می‌شود.')\">"
+#            "<button class='ib' title='بستن راهنما'>%s</button></form></div>"
+#            "<i class='qp-bar'><i style='width:%d%%'></i></i><ol class='onb-list'>%s</ol></div>"
+#            % (svg_icon("sparkles"), done, len(steps), p, svg_icon("x"),
+#               100 * done // len(steps), "".join(rows)))
+#
+#
+## Plans to start from, on an empty plans page: one click makes one, to be
+## edited after.
+#PLAN_PRESETS = (("ماهانه ۳۰ گیگ", 30, 30, 120000, 1, False),
+#                ("ماهانه ۶۰ گیگ", 30, 60, 200000, 1, False),
+#                ("سه‌ماهه ۲۰۰ گیگ", 90, 200, 550000, 2, False),
+#                ("تست رایگان", 1, 1, 0, 1, True))
+#
+#
+#def plan_presets(p, tid):
+#    cards = []
+#    for name, days, gb, price, devices, trial in PLAN_PRESETS:
+#        cards.append(
+#            "<form method='post' action='/%s/plan-save' class='preset'>"
+#            "<input type='hidden' name='id' value='0'><input type='hidden' name='name' value='%s'>"
+#            "<input type='hidden' name='template_id' value='%d'>"
+#            "<input type='hidden' name='days' value='%d'><input type='hidden' name='quota_gb' "
+#            "value='%d'><input type='hidden' name='price' value='%d'>"
+#            "<input type='hidden' name='devices' value='%d'><input type='hidden' name='speed_mb' "
+#            "value='0'>%s<b>%s</b><span>%d روز · %d گیگابایت%s</span>"
+#            "<span class='preset-price'>%s</span><button class='ghost go'>ساختن</button></form>"
+#            % (p, html.escape(name, quote=True), tid, days, gb, price, devices,
+#               "<input type='hidden' name='trial' value='1'>" if trial else "", html.escape(name),
+#               days, gb, " · %d دستگاه" % devices if devices > 1 else "",
+#               "رایگان" if trial else "%s تومان" % format(price, ",")))
+#    return ("<div class='card'><h2>%sشروع با یک پلن آماده</h2><p class='muted'>یکی را بزنید تا "
+#            "ساخته شود؛ بعد اسم، حجم و قیمتش را همین‌جا عوض کنید. قیمت‌ها فقط نمونه‌اند.</p>"
+#            "<div class='presets'>%s</div></div>" % (svg_icon("sparkles"), "".join(cards)))
+#
+#
+#def ring(pct):
+#    """A small round gauge of a percentage."""
+#    pct = max(0.0, min(100.0, float(pct or 0)))
+#    c = 2 * math.pi * 15
+#    return ("<svg class='ring%s' viewBox='0 0 36 36' aria-hidden='true'><circle cx='18' cy='18' "
+#            "r='15'/><circle class='rv' cx='18' cy='18' r='15' stroke-dasharray='%.1f %.1f'/></svg>"
+#            % (" hot" if pct >= 90 else " warm" if pct >= 75 else "", c * pct / 100, c))
+#
+#
+#def dash_card(icon, label, value, side="", foot="", cls="", ltr=True):
+#    """One figure of the home page: an icon, what it is, the number, and on
+#    the far side a gauge or a note."""
+#    return ("<div class='dcard%s'><div class='dh'><span class='di'>%s</span><span>%s</span>"
+#            "<span class='ds'>%s</span></div><div class='dv'><b%s>%s</b>%s</div></div>"
+#            % (" " + cls if cls else "", svg_icon(icon), label, side,
+#               " dir='ltr'" if ltr else "", value,
+#               "<span class='df'>%s</span>" % foot if foot else ""))
+#
+#
+#def dashboard_cards(health, moved, users, active, online, wg, ips):
+#    """The home page's figures: this server's CPU, memory, disk, traffic and
+#    uptime, then the customers - all, active, online."""
+#    out = []
+#    if health:
+#        cpu = health["cpu"] or 0
+#        mem = 100.0 * (health["mem_used"] or 0) / health["mem_total"] if health["mem_total"] else 0
+#        disk = (100.0 * (health["disk_used"] or 0) / health["disk_total"]
+#                if health["disk_total"] else 0)
+#        gb = lambda n: "%.1f" % ((n or 0) / 1e9)
+#        out.append("<div class='dash'>")
+#        out.append(dash_card("cpu", "پردازنده", "%.1f%%" % cpu, ring(cpu),
+#                             "بار %.2f" % health["load"] if health["load"] is not None else ""))
+#        out.append(dash_card("memory", "رم", "%s/%s GB" % (gb(health["mem_used"]),
+#                                                          gb(health["mem_total"])), ring(mem),
+#                             "<span dir='ltr'>%.1f%%</span>" % mem))
+#        out.append(dash_card("disk", "دیسک", "%s/%s GB" % (gb(health["disk_used"]),
+#                                                          gb(health["disk_total"])), ring(disk),
+#                             "<span dir='ltr'>%.1f%%</span>" % disk))
+#        out.append(dash_card("database", "ترافیک ۳۰ روز", human(moved["d"] + moved["up"]), "",
+#                             "<span class='dn' dir='ltr'>↓ %s</span><span class='up' dir='ltr'>"
+#                             "↑ %s</span>" % (human(moved["d"]), human(moved["up"]))))
+#        up = health["uptime"] or 0
+#        out.append(dash_card("clock", "روشن از", "%d روز و %d ساعت" % (up // 86400,
+#                                                                     up % 86400 // 3600),
+#                             cls="wide", ltr=False))
+#        out.append("</div>")
+#    total = users["c"] or 0
+#    pct = lambda n: "<span dir='ltr'>%.1f%%</span>" % (100.0 * n / total) if total else ""
+#    boxes = [dash_card("users", "کاربرها", str(total), "", "مصرف کل %s" % human(users["b"]))]
+#    boxes.append(dash_card("user-check", "فعال", str(active), "", pct(active)))
+#    if online is not None:
+#        boxes.append(dash_card("wifi", "آنلاین", str(len(online)), "", pct(len(online))))
+#    if wg is not None:
+#        boxes.append(dash_card("shield", "وایرگارد آنلاین", str(wg)))
+#    boxes.append(dash_card("pin", "آی‌پی ثبت‌شده", str(ips)))
+#    out.append("<div class='dgroup'><div class='dh'><span class='di'>%s</span><span>کاربرها</span>"
+#               "</div><div class='dusers'>%s</div></div>" % (svg_icon("users"), "".join(boxes)))
+#    return "".join(out)
+#
+#
 #def online_card(p, rows, show_seller=False, most=100):
 #    """The home page's customers online now."""
 #    out = ["<div class='card' id='online'><h2>🟢 آنلاین الان (%d)</h2>" % len(rows)]
@@ -23562,8 +27813,13 @@ exit 0
 #    # each would keep a device of its customer's.
 #    STORE.run("DELETE FROM wg_devices WHERE relay = ?", (ip,))
 #    STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("wg_pub:" + ip, "wg_error:" + ip))
+#    STORE.run("DELETE FROM ovpn_devices WHERE relay = ?", (ip,))
+#    STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("ovpn_pki:" + ip, "ovpn_error:" + ip))
 #    # And the last log it sent, which the logs page kept showing for good.
 #    STORE.run("DELETE FROM relay_logs WHERE relay = ?", (ip,))
+#    # A join command that would still let it in, and the name it was given.
+#    drop_joins(ip)
+#    STORE.run("DELETE FROM settings WHERE key = ?", ("server_name:" + ip,))
 #
 #
 #def current_hosts():
@@ -23750,23 +28006,11 @@ exit 0
 #                   % (html.escape(ip or "?"), kind, seen,
 #                      html.escape(", ".join(users)) or "<span class='muted'>-</span>", remove))
 #    out.append("</table>")
-#    out.append("<form method='post' action='/%s/node-add' class='row' style='margin-top:12px'>"
-#               "<input name='ip' dir='ltr' placeholder='آی‌پی سرور خارج تازه' "
-#               "style='min-width:200px'><button>افزودن سرور</button></form>" % p)
-#    token = pairing_token()
-#    if token:
-#        out.append(
-#            "<details style='margin-top:12px'><summary>نصب یک سرور خارج تازه</summary>"
-#            "<ol class='muted'><li>آی‌پی سرور تازه را این بالا اضافه کنید.</li>"
-#            "<li>روی آن سرور، با فایل نصب‌کنندهٔ همین نسخه، این را اجرا کنید:</li></ol>"
-#            "<pre dir='ltr' style='white-space:pre-wrap;word-break:break-all'>"
-#            "sudo env ROLE=node PANEL_IP=%s SYNC_TOKEN=%s bash doctor-dns.sh</pre>"
-#            "<p class='muted'>وقتی در این جدول «وصل» شد، از ستون «سرور خارج» جدول رله‌ها "
-#            "رله‌هایی را که باید از آن بروند انتخاب کنید. توکن را فقط به خودتان بدهید.</p>"
-#            "</details>" % (html.escape(here or "آی‌پی-همین-سرور"), html.escape(token)))
 #    out.append("<p class='muted'>هر رله از سرور خارجی که برایش انتخاب شده می‌رود؛ اگر آن "
 #               "سرور در دسترس نباشد، خودکار از بقیه می‌رود. مشتری‌ها و حجمشان بین همه "
-#               "مشترک است.</p></div>")
+#               "مشترک است. سرور خارج تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ "
+#               "وقتی وصل شد، از ستون «سرور خارج» جدول رله‌ها رله‌هایی را که باید از آن بروند "
+#               "انتخاب کنید.</p></div>")
 #    return "".join(out)
 #
 #
@@ -23786,19 +28030,8 @@ exit 0
 #            out.append("<tr><td dir='ltr'><code>%s</code></td><td>%s</td><td>%s</td></tr>"
 #                       % (ip, seen_cell(ip), remove))
 #        out.append("</table>")
-#    out.append("<form method='post' action='/%s/single-add' class='row' style='margin-top:12px'>"
-#               "<input name='ip' dir='ltr' placeholder='آی‌پی تک‌سرور تازه' "
-#               "style='min-width:200px'><button>افزودن تک‌سرور</button></form>" % p)
-#    token, here = pairing_token(), exit_address()
-#    if token:
-#        out.append(
-#            "<details style='margin-top:12px'><summary>نصب یک تک‌سرور تازه</summary>"
-#            "<ol class='muted'><li>آی‌پی آن را این بالا اضافه کنید.</li>"
-#            "<li>روی آن سرور، با فایل نصب‌کنندهٔ همین نسخه، این را اجرا کنید:</li></ol>"
-#            "<pre dir='ltr' style='white-space:pre-wrap;word-break:break-all'>sudo env ROLE=single "
-#            "PANEL_IP=%s SYNC_TOKEN=%s bash doctor-dns.sh</pre>"
-#            "<p class='muted'>توکن را فقط به خودتان بدهید.</p></details>"
-#            % (html.escape(here or "آی‌پی-همین-سرور"), html.escape(token)))
+#    else:
+#        return ""
 #    out.append("<p class='muted'>تک‌سرور یک سرور در کشوری دیگر است که هم ورودی است و هم "
 #               "خروجی: مشتری DNS را مستقیم روی خودش می‌گذارد و رله لازم ندارد. مشتری‌ها، حجمشان "
 #               "و تنظیمات همین پنل را دارد؛ مصرف روی آن از همان حجم مشترک کم می‌شود.</p></div>")
@@ -23829,26 +28062,10 @@ exit 0
 #        if len(ips) > 1:
 #            out.append("<p class='muted'>کدام رله‌ها به هر مشتری به‌عنوان DNS اول و دوم نشان "
 #                       "داده شوند، از ستون «DNS» صفحهٔ کاربران.</p>")
-#    out.append("<form method='post' action='/%s/relay-add' class='row' style='margin-top:12px'>"
-#               "<input name='ip' dir='ltr' placeholder='آی‌پی رلهٔ تازه' style='min-width:200px'>"
-#               "<button>افزودن رله</button></form>" % p)
-#    token, here = pairing_token(), exit_address()
-#    if token:
-#        out.append(
-#            "<details style='margin-top:12px'><summary>نصب یک رلهٔ تازه</summary>"
-#            "<ol class='muted'><li>آی‌پی رلهٔ تازه را این بالا اضافه کنید.</li>"
-#            "<li>روی رله نصب‌کننده را اجرا کنید و «relay» را انتخاب کنید؛ آدرس این سرور "
-#            "<code dir='ltr'>%s</code> است.</li>"
-#            "<li>وقتی توکن جفت‌کردن خواست، این را بدهید:</li></ol>"
-#            "<pre dir='ltr' style='white-space:pre-wrap;word-break:break-all'>%s</pre>"
-#            "<p class='muted'>وقتی رله در جدول «وصل» شد، اگر تونل می‌خواهد، از ستون «تونل» "
-#            "روشنش کنید؛ رله تا یک دقیقه بعد خودش آن را برپا می‌کند.</p>"
-#
-#            "<p class='muted'>توکن را فقط به خودتان بدهید — با آن هر کسی می‌تواند رله‌ای بسازد "
-#            "که به این پنل وصل شود.</p></details>"
-#            % (html.escape(here or "آی‌پی همین سرور"), html.escape(token)))
 #    out.append("<p class='muted'>هر رله یک در ورود مشتری‌هاست؛ همهٔ رله‌ها مشتری‌ها و حجم "
-#               "مشترک دارند. مشتری می‌تواند یکی را DNS اول و دیگری را DNS دوم بگذارد.</p></div>")
+#               "مشترک دارند. مشتری می‌تواند یکی را DNS اول و دیگری را DNS دوم بگذارد. رلهٔ "
+#               "تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، اگر تونل "
+#               "می‌خواهد، از ستون «تونل» روشنش کنید.</p></div>")
 #    return "".join(out)
 #
 #
@@ -24255,22 +28472,33 @@ exit 0
 ## somebody picks, the browser's own setting decides; the button in the corner
 ## overrides it, and the choice is kept in that browser.
 #DARK = """color-scheme:dark;
-# --bg:#0f1115;--card:#171a21;--line:#262b36;--line2:#30363d;--row:#1c2029;
-# --track:#0f1115;--fg:#e6e8eb;--head:#c9d1d9;--muted:#8b949e;--dim:#9aa4b2;
-# --faint:#6e7681;--accent:#7dd3a0;--accent2:#58a6ff;--btn:#238636;
-# --btn-hover:#2ea043;--on-btn:#ffffff;--danger:#6e2c2c;--warn:#e3b341;
-# --bad:#f85149;--good-bg:#12261a;--err-bg:#2b1416;--warn-bg:#2b2411;
+# --bg:#0c0f0e;--card:#131816;--line:#1f2823;--line2:#2b3630;--row:#18201c;
+# --track:#1c2420;--fg:#e8f0ec;--head:#fbfffd;--muted:#859389;--dim:#b2beb7;
+# --faint:#5c6963;--accent:#3ee0a0;--accent2:#8b8bf5;--btn:#22c387;
+# --btn-hover:#34d398;--on-btn:#04150e;--danger:#6e2c2c;--warn:#e9b949;
+# --bad:#f0616d;--good-bg:#0f2a1f;--err-bg:#2c1517;--warn-bg:#2a2210;
 # --warn-line:#6e5a2c;--sun:inline;--moon:none;
-# --shadow:0 1px 2px rgba(0,0,0,.35);--pop:0 10px 30px rgba(0,0,0,.45)"""
+# --btn-grad:linear-gradient(180deg,#36dca0,#1fb67f);
+# --btn-grad-h:linear-gradient(180deg,#4fe9b0,#25c58b);
+# --glow:rgba(62,224,160,.28);--glow-bg:rgba(30,190,130,.07);
+# --violet-bg:rgba(139,139,245,.1);--grid:transparent;
+# --sheen:rgba(255,255,255,.022);
+# --shadow:inset 0 1px 0 rgba(255,255,255,.03),0 10px 30px -18px rgba(0,0,0,.85);
+# --pop:0 16px 40px -10px rgba(0,0,0,.7)"""
 #LIGHT = """color-scheme:light;
-# --bg:#f6f8fa;--card:#ffffff;--line:#d0d7de;--line2:#afb8c1;--row:#eaeef2;
-# --track:#eaeef2;--fg:#1f2328;--head:#24292f;--muted:#59636e;--dim:#57606a;
-# --faint:#6e7781;--accent:#1a7f37;--accent2:#0969da;--btn:#1f883d;
-# --btn-hover:#1a7f37;--on-btn:#ffffff;--danger:#cf222e;--warn:#9a6700;
-# --bad:#cf222e;--good-bg:#dafbe1;--err-bg:#ffebe9;--warn-bg:#fff8c5;
+# --bg:#f5f5f7;--card:#ffffff;--line:#e4e4e8;--line2:#d4d4da;--row:#f0f0f3;
+# --track:#e8e8ec;--fg:#18181b;--head:#09090b;--muted:#6b6b74;--dim:#4a4a52;
+# --faint:#9a9aa3;--accent:#0e7350;--accent2:#5b5bd6;--btn:#11744f;
+# --btn-hover:#0d6545;--on-btn:#ffffff;--danger:#cf222e;--warn:#a35d07;
+# --bad:#d42a2a;--good-bg:#e3f4ec;--err-bg:#fde8e8;--warn-bg:#fdf3dc;
 # --warn-line:#d4a72c;--sun:none;--moon:inline;
-# --shadow:0 1px 2px rgba(31,35,40,.04),0 4px 14px rgba(31,35,40,.05);
-# --pop:0 10px 30px rgba(31,35,40,.15)"""
+# --btn-grad:linear-gradient(180deg,#14875e,#0e7350);
+# --btn-grad-h:linear-gradient(180deg,#169468,#0d6545);
+# --glow:rgba(14,115,80,.22);--glow-bg:rgba(16,185,129,.06);
+# --violet-bg:rgba(91,91,214,.07);--grid:transparent;
+# --sheen:rgba(255,255,255,0);
+# --shadow:0 1px 2px rgba(10,40,30,.05),0 8px 24px -16px rgba(10,40,30,.18);
+# --pop:0 12px 32px -10px rgba(0,0,0,.18)"""
 #THEME_CSS = (":root{%s}\n"
 #             "@media (prefers-color-scheme: light){:root:not([data-theme=dark]){%s}}\n"
 #             ":root[data-theme=light]{%s}\n" % (DARK, LIGHT, LIGHT))
@@ -24291,6 +28519,975 @@ exit 0
 #    "(document.documentElement.lang=='en'?'fa':'en')+"
 #    "'; path=/; max-age=31536000; samesite=lax';location.reload()\">"
 #    "<span class='fa-only'>EN</span><span class='en-only'>فا</span></button>")
+#
+## Look and feel on top of the rules above: soft, rounded controls with a green
+## glow, and something visible every time a form is sent - the button spins, a
+## thin bar runs along the top, and the answer that comes back pops in (a tick
+## for done, a shake for refused). Nothing here changes what a page does; with
+## "reduce motion" on in the system, the movement is switched off.
+#FX_CSS = """
+#html{scroll-behavior:smooth}
+#body{background:radial-gradient(900px 520px at 85% -140px,var(--glow-bg),transparent 70%),
+# radial-gradient(760px 460px at 0% 110%,var(--glow-bg),transparent 70%),var(--bg);
+# background-attachment:fixed}
+#::selection{background:color-mix(in srgb,var(--accent) 35%,transparent)}
+#*{scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
+#::-webkit-scrollbar{width:10px;height:10px}
+#::-webkit-scrollbar-thumb{background:var(--line2);border-radius:99px;
+# border:3px solid transparent;background-clip:padding-box}
+#::-webkit-scrollbar-thumb:hover{background:var(--accent);background-clip:padding-box}
+#a{transition:color .2s}
+#button,a.btn,a.dl{position:relative;overflow:hidden;border-radius:12px;--spin:#fff;
+# -webkit-tap-highlight-color:transparent;
+# transition:transform .2s cubic-bezier(.2,.8,.2,1),box-shadow .25s,background .25s,
+# color .2s,border-color .2s}
+#button:hover,a.btn:hover,a.dl:hover{transform:translateY(-1px);
+# box-shadow:0 10px 24px -8px var(--glow),inset 0 1px 0 rgba(255,255,255,.18)}
+#button:active,a.btn:active,a.dl:active{transform:translateY(0) scale(.96);
+# transition-duration:.07s}
+#button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--accent);
+# outline-offset:2px}
+#button.ghost,button.del,button.danger,a.btn.ghost,.pick button,.gtools button{
+# box-shadow:none;--spin:var(--accent)}
+#button.ghost:hover,a.btn.ghost:hover{border-color:var(--accent);color:var(--accent);
+# background:color-mix(in srgb,var(--accent) 8%,transparent)}
+#button.danger:hover,button.del:hover{box-shadow:0 10px 24px -10px rgba(248,81,73,.55)}
+#button.theme{box-shadow:none;transition:transform .35s cubic-bezier(.2,.8,.2,1),background .2s,
+# border-color .2s}
+#button.theme:hover{transform:rotate(18deg) scale(1.06);border-color:var(--accent)}
+#button.theme.lang:hover{transform:scale(1.06)}
+#button[disabled]{opacity:.55;cursor:not-allowed;transform:none;box-shadow:none}
+#.rip{position:absolute;border-radius:50%;pointer-events:none;background:currentColor;
+# opacity:.3;transform:scale(0);animation:fx-rip .6s ease-out forwards}
+#button.busy{color:transparent!important;pointer-events:none}
+#button.busy::after{content:'';position:absolute;inset:0;margin:auto;width:16px;height:16px;
+# border-radius:50%;border:2px solid color-mix(in srgb,var(--spin) 30%,transparent);
+# border-top-color:var(--spin);animation:fx-spin .7s linear infinite}
+#html.fx-loading body::before{content:'';position:fixed;top:0;left:0;right:0;height:3px;
+# z-index:9999;background:linear-gradient(90deg,transparent,var(--accent),var(--accent2),
+# transparent) no-repeat;background-size:45% 100%;animation:fx-load 1.1s ease-in-out infinite;
+# box-shadow:0 0 12px var(--glow)}
+#input,select,textarea{border-radius:12px;transition:border-color .2s,box-shadow .2s,background .2s}
+#input:hover,select:hover,textarea:hover{
+# border-color:color-mix(in srgb,var(--accent) 45%,var(--line2))}
+#input:focus,select:focus,textarea:focus{outline:0;border-color:var(--accent);
+# box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 18%,transparent)}
+#input[type=checkbox],input[type=radio]{accent-color:var(--btn)}
+#.card{border-radius:18px;animation:fx-rise .5s cubic-bezier(.2,.8,.2,1) both}
+#.card+.card{animation-delay:.05s}.card+.card+.card{animation-delay:.1s}
+#.card+.card+.card+.card{animation-delay:.15s}
+#header{position:sticky;top:10px;z-index:40;border-radius:18px;
+# background:color-mix(in srgb,var(--card) 82%,transparent);
+# -webkit-backdrop-filter:blur(14px) saturate(140%);backdrop-filter:blur(14px) saturate(140%);
+# animation:fx-rise .4s cubic-bezier(.2,.8,.2,1) both}
+#nav a{border-radius:10px;transition:background .2s,color .2s,box-shadow .2s}
+#nav a.on{background:var(--btn-grad);color:#fff;box-shadow:0 6px 16px -6px var(--glow)}
+#.login .card,.shell>.card{box-shadow:var(--pop),
+# 0 0 0 1px color-mix(in srgb,var(--accent) 10%,transparent)}
+#.stat,.tile,.receipt,a.tk,.ping{transition:transform .25s cubic-bezier(.2,.8,.2,1),
+# border-color .25s,box-shadow .25s}
+#.stat:hover,.tile:hover,a.tk:hover{transform:translateY(-2px);
+# border-color:color-mix(in srgb,var(--accent) 45%,var(--line));
+# box-shadow:0 12px 26px -16px var(--glow)}
+#.stat,.tile{border-radius:14px}
+#.bar,.svc .track{border-radius:99px}
+#.bar i,.svc .track i{border-radius:99px;transform-origin:right;
+# animation:fx-grow .9s cubic-bezier(.2,.8,.2,1) both}
+#.bar i{background:linear-gradient(270deg,var(--btn),var(--accent))}
+#html[dir=ltr] .bar i,html[dir=ltr] .svc .track i{transform-origin:left}
+#tr:hover>td{background:color-mix(in srgb,var(--accent) 5%,transparent)}
+#label.plan,details.svc,details.pw{transition:border-color .2s,background .2s,box-shadow .2s}
+#label.plan:hover,details.svc:hover{border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
+#label.plan:has(input:checked){background:var(--good-bg);
+# box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 16%,transparent)}
+#.pill.ok{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}
+#.dot.on{animation:fx-pulse 2s ease-in-out infinite}
+#.msg{border-radius:14px;animation:fx-pop .5s cubic-bezier(.2,.9,.3,1.3) both}
+#.msg.good{border-color:color-mix(in srgb,var(--accent) 55%,transparent);
+# animation:fx-pop .5s cubic-bezier(.2,.9,.3,1.3) both,fx-glow 1.4s .35s ease-out}
+#.msg.err{animation:fx-pop .3s ease both,fx-shake .45s .25s ease}
+#.ic{display:inline-block;width:1.15em;height:1.15em;vertical-align:-.22em;flex:none;
+# margin-inline-end:.2em}
+#h2 .ic,h3 .ic{color:var(--accent);width:1.2em;height:1.2em}
+#.ic-live{color:var(--accent);filter:drop-shadow(0 0 4px var(--glow))}
+#.ic-alert,.ic-shield-alert{color:var(--warn)}.ic-ban,.ic-x{color:var(--bad)}
+#.ic-check,.ic-check-circle{color:var(--accent)}
+#.theme .ic{width:18px;height:18px;margin:0;vertical-align:middle}
+#.brand .mark{color:var(--accent);filter:drop-shadow(0 0 10px var(--glow))}
+#.brand .mark .ic{width:1em;height:1em;margin:0}
+#.icon{color:var(--accent)}.icon .ic{width:1em;height:1em;margin:0}
+#button .ic,a.btn .ic,a.dl .ic{margin-inline-end:.4em}
+#.msg.good::before,.msg.err::before{content:'';display:inline-block;flex:none;width:20px;height:20px;
+# border-radius:50%;margin-inline-end:9px;vertical-align:-5px;
+# animation:fx-check .5s .15s cubic-bezier(.2,.9,.3,1.5) both}
+#.msg.good::before{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center/12px no-repeat,var(--btn-grad)}
+#.msg.err::before{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.4' stroke-linecap='round'%3E%3Cpath d='M18 6 6 18M6 6l12 12'/%3E%3C/svg%3E") center/10px no-repeat,var(--bad)}
+#button,a.btn,a.dl{min-height:40px;padding-inline:20px;font-weight:600;letter-spacing:.1px;
+# display:inline-flex;align-items:center;justify-content:center;gap:2px;line-height:1.4}
+#td button,.pick button,.gtools button,.copy button,button.small,form.codebox button{min-height:32px;
+# padding-inline:14px;border-radius:10px}
+#button.theme{min-height:0;padding:0}
+#button.ghost,a.btn.ghost{background:color-mix(in srgb,var(--row) 75%,transparent);
+# border:1px solid var(--line2);color:var(--fg);font-weight:500}
+#button.ghost.go{border-color:color-mix(in srgb,var(--accent) 55%,transparent);color:var(--accent)}
+#button.ghost.go:hover{background:var(--btn-grad);border-color:transparent;color:#fff}
+#button.danger,button.del{background:color-mix(in srgb,var(--bad) 12%,transparent);
+# border:1px solid color-mix(in srgb,var(--bad) 40%,transparent);color:var(--bad);font-weight:500}
+#button.danger:hover,button.del:hover{background:var(--bad);border-color:var(--bad);color:#fff}
+#td input,td select,form.reserve input,.resetdays input{border-radius:10px;padding:6px 10px}
+#input,select,textarea{border-radius:12px}
+#select{cursor:pointer}
+#html body input[type=checkbox]{-webkit-appearance:none;appearance:none;width:38px;min-width:38px;
+# height:22px;padding:0;margin:0 0 0 2px;border:0;border-radius:99px;background:var(--line2);
+# position:relative;cursor:pointer;vertical-align:middle;flex:none;
+# box-shadow:inset 0 1px 3px rgba(0,0,0,.35);transition:background .25s,box-shadow .25s}
+#html body input[type=checkbox]::before{content:'';position:absolute;top:3px;right:3px;width:16px;
+# height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.4);
+# transition:transform .28s cubic-bezier(.3,1.4,.5,1)}
+#html body input[type=checkbox]:checked{background:var(--btn-grad);
+# box-shadow:0 0 12px -2px var(--glow),inset 0 1px 2px rgba(0,0,0,.2)}
+#html body input[type=checkbox]:checked::before{transform:translateX(-16px)}
+#html[dir=ltr] body input[type=checkbox]::before{right:auto;left:3px}
+#html[dir=ltr] body input[type=checkbox]:checked::before{transform:translateX(16px)}
+#html body input[type=checkbox]:hover{border:0}
+#html body input[type=checkbox]:focus{box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 22%,transparent)}
+#html body input[type=checkbox]:disabled{opacity:.45;cursor:not-allowed}
+#html body input[type=radio]{width:18px;height:18px;accent-color:var(--btn);cursor:pointer}
+#body{background:radial-gradient(900px 460px at 50% -160px,var(--glow-bg),transparent 70%),
+# radial-gradient(700px 480px at 100% 100%,var(--violet-bg),transparent 70%),
+# linear-gradient(var(--grid) 1px,transparent 1px) 0 0/44px 44px,
+# linear-gradient(90deg,var(--grid) 1px,transparent 1px) 0 0/44px 44px,var(--bg);
+# background-attachment:fixed}
+#.card{border-radius:20px;border-color:var(--line);box-shadow:var(--shadow);
+# background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
+#.card h2{font-size:15.5px;font-weight:800;letter-spacing:-.1px;display:flex;align-items:center;gap:8px}
+#.card h2 .ic{margin:0}
+#.stat,.tile{border-radius:16px;background:linear-gradient(180deg,var(--sheen),transparent),var(--bg);
+# position:relative;overflow:hidden}
+#.stat .n,.tile .v{font-weight:800;letter-spacing:-.4px;font-variant-numeric:tabular-nums}
+#.stat .n{font-size:25px}
+#.bar{height:9px;border-radius:3px;background:repeating-linear-gradient(270deg,var(--line) 0 9px,
+# transparent 9px 12px)}
+#.bar i{border-radius:2px;-webkit-mask:repeating-linear-gradient(270deg,#000 0 9px,transparent 9px 12px);
+# mask:repeating-linear-gradient(270deg,#000 0 9px,transparent 9px 12px);
+# box-shadow:0 0 12px var(--glow)}
+#html[dir=ltr] .bar{background:repeating-linear-gradient(90deg,var(--line) 0 9px,transparent 9px 12px)}
+#html[dir=ltr] .bar i{-webkit-mask:repeating-linear-gradient(90deg,#000 0 9px,transparent 9px 12px);
+# mask:repeating-linear-gradient(90deg,#000 0 9px,transparent 9px 12px)}
+#.brand .name{background:none;-webkit-text-fill-color:currentColor;color:var(--head);
+# letter-spacing:1px;text-shadow:0 0 28px var(--glow)}
+#.brand .mark{color:var(--accent)}
+#.chip{display:inline-flex;align-items:center;gap:6px;font:500 11.5px/1 ui-monospace,'Cascadia Code',
+# Consolas,monospace;padding:6px 11px;border-radius:99px;border:1px solid var(--line2);
+# color:var(--accent);background:color-mix(in srgb,var(--accent) 7%,transparent);direction:ltr}
+#.chip::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--accent);
+# box-shadow:0 0 8px var(--accent)}
+#code{font-family:ui-monospace,'Cascadia Code',Consolas,monospace}
+#button,a.btn,a.dl{--spin:var(--on-btn);border-radius:14px}
+#button:hover,a.btn:hover,a.dl:hover{box-shadow:0 10px 28px -8px var(--glow),
+# inset 0 1px 0 rgba(255,255,255,.25)}
+#button.ghost,a.btn.ghost{background:var(--row);border:1px solid var(--line2)}
+#button.ghost:hover,a.btn.ghost:hover{background:color-mix(in srgb,var(--accent) 10%,var(--row))}
+#button.ghost.go:hover{color:var(--on-btn)}
+#.msg.good::before{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2303140c' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center/12px no-repeat,var(--btn-grad)}
+#.msg{border-radius:16px;border-width:1px}
+#.msg.good{background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 12%,transparent),transparent),var(--good-bg)}
+#.app{display:grid;grid-template-columns:250px minmax(0,1fr);gap:22px;max-width:1560px;
+# margin:0 auto;padding:18px;align-items:start}
+#.app>.wrap{max-width:none;margin:0;padding:0;min-width:0}
+#.side{position:sticky;top:18px;height:calc(100vh - 36px);display:flex;flex-direction:column;
+# gap:8px;padding:16px 12px 12px;border:1px solid var(--line);border-radius:24px;
+# background:linear-gradient(180deg,var(--sheen),transparent 160px),
+# color-mix(in srgb,var(--card) 86%,transparent);
+# -webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);box-shadow:var(--shadow);
+# animation:fx-rise .45s cubic-bezier(.2,.8,.2,1) both}
+#.side .brand{margin:2px 0 12px;padding:0 6px 14px;border-bottom:1px solid var(--line);
+# display:flex;align-items:center;justify-content:center;gap:2px}
+#.side .brand .mark{font-size:24px;margin:0 6px 0 0;line-height:1}
+#.side .brand .name{font-size:22px;letter-spacing:.6px}
+#.side nav{display:flex;flex-direction:column;flex-wrap:nowrap;gap:2px;flex:1;overflow-y:auto;margin:0 -6px;
+# padding:0 6px;scrollbar-width:none}
+#.side nav::-webkit-scrollbar{display:none}
+#.side nav a{position:relative;display:flex;align-items:center;gap:11px;
+# padding:9px 12px;border-radius:12px;color:var(--dim);font-size:13.5px;white-space:nowrap;
+# transition:background .2s,color .2s,box-shadow .2s}
+#.side nav a .ic{width:18px;height:18px;margin:0;opacity:.75;
+# transition:opacity .2s,transform .2s}
+#.side nav a:hover{background:var(--row);color:var(--fg)}
+#.side nav a:hover .ic{opacity:1;transform:scale(1.08)}
+#.side nav a.on{background:color-mix(in srgb,var(--accent) 11%,transparent);color:var(--accent);
+# font-weight:700;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 22%,transparent)}
+#.side nav a.on .ic{opacity:1;filter:drop-shadow(0 0 6px var(--glow))}
+#.side nav a.on::before{content:'';position:absolute;inset-inline-start:-6px;top:9px;bottom:9px;
+# width:3px;border-radius:3px;background:var(--accent);box-shadow:0 0 10px var(--accent)}
+#html .side nav a.out{margin:auto 0 0;color:var(--muted)}
+#html .side nav a.out:hover{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad)}
+#.top-tools{display:flex;gap:8px;margin-inline-start:auto}
+#.top-tools button.theme{position:static;width:38px;height:38px;border-radius:12px;
+# background:var(--row)}
+#.topbar{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:8px 4px 18px}
+#.topbar h1{font-size:23px;font-weight:800;letter-spacing:-.3px;color:var(--head);margin:0}
+#.app footer{padding:30px 0 10px}
+#@media (max-width:900px){
+# .app{grid-template-columns:minmax(0,1fr);padding:10px;gap:14px}
+# .side{top:8px;z-index:50;height:auto;flex-direction:row;align-items:center;gap:6px;
+#  padding:6px;border-radius:18px}
+# .side .brand{display:none}
+# .side nav{flex-direction:row;overflow-x:auto;margin:0;padding:0}
+# .side nav a{padding:8px 11px}
+# .side nav a.on::before{display:none}
+# html .side nav a.out{margin:0}
+# .top-tools button.theme{width:34px;height:34px}
+# .topbar h1{font-size:19px}
+#}
+#/* Phones. Nothing may push the page sideways - a wide table scrolls inside
+#   its own card instead - and a tap must not leave a hover look stuck on. */
+#body{overflow-x:hidden}
+#.app,.app>.wrap,.side,.side nav,.card{min-width:0;max-width:100%}
+#.card{overflow-x:auto;-webkit-overflow-scrolling:touch}
+#@media (max-width:900px){
+# .side nav{-webkit-mask:linear-gradient(90deg,transparent,#000 22px,#000 calc(100% - 22px),transparent);
+#  mask:linear-gradient(90deg,transparent,#000 22px,#000 calc(100% - 22px),transparent);
+#  padding:0 14px;scroll-padding:0 40px}
+# .topbar{margin:4px 2px 14px}
+# .top-tools{gap:6px}
+# .card{padding:14px;border-radius:16px}
+# .card h2{font-size:14.5px}
+# .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+# .stat{padding:12px}
+# .stat .n{font-size:21px}
+# .msg{font-size:13px;padding:11px 12px;display:flex;align-items:center;gap:0}
+# table{font-size:12.5px}
+# td.acts{white-space:nowrap}
+#}
+#@media (max-width:340px){.grid{grid-template-columns:minmax(0,1fr)}}
+#@media (max-width:900px){td:first-child{white-space:nowrap}}
+#@media (hover:none){
+# button:hover,a.btn:hover,a.dl:hover,.stat:hover,.tile:hover,a.tk:hover{transform:none}
+# button.theme:hover,button.theme.lang:hover{transform:none;border-color:var(--line2)}
+# .top-tools button.theme:hover{background:var(--row)}
+# input:hover,select:hover,textarea:hover{border-color:var(--line2)}
+# .side nav a:hover .ic{transform:none}
+#}
+#.fx-flash{animation:fx-flash 1.2s ease-out}
+#@keyframes fx-flash{from{box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 45%,transparent),
+# 0 0 24px -4px var(--glow)}to{box-shadow:var(--shadow)}}
+#/* Number boxes with - and + beside them, the same height as everything
+#   else in a row; and the sign-in cards, with a slow light running round
+#   their edge. */
+#.step{display:inline-flex;align-items:stretch;height:36px;border:1px solid var(--line2);
+# border-radius:12px;background:var(--bg);overflow:hidden;vertical-align:middle;
+# transition:border-color .2s,box-shadow .2s}
+#.step:hover{border-color:color-mix(in srgb,var(--accent) 40%,var(--line2))}
+#.step:focus-within{border-color:var(--accent);
+# box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 16%,transparent)}
+#.step input,td .step input{width:52px;min-width:0;height:100%;border:0;border-radius:0;
+# background:transparent;text-align:center;padding:0 2px;font-weight:700;
+# font-variant-numeric:tabular-nums;box-shadow:none}
+#.step input:focus,.step input:hover{box-shadow:none;border:0}
+#.step input[name=days]{width:58px}
+#.step input[name=devices]{width:36px}
+#.step .st,td .step .st{width:30px;min-width:30px;min-height:0;height:auto;padding:0;margin:0;
+# border:0;border-radius:0;background:transparent;color:var(--muted);font-size:17px;
+# font-weight:600;line-height:1;box-shadow:none;transform:none}
+#.step .st:hover{background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent);
+# transform:none;box-shadow:none}
+#.step .st:active{background:color-mix(in srgb,var(--accent) 26%,transparent);transform:none}
+#.step .st[data-d='-1']{border-inline-end:1px solid var(--line)}
+#.step .st[data-d='1']{border-inline-start:1px solid var(--line)}
+#.step.bump input{animation:fx-bump .25s ease}
+#@keyframes fx-bump{50%{transform:scale(1.18);color:var(--accent)}}
+#table.users td{vertical-align:middle}
+#table.users select,td select{height:36px;padding:0 12px;border-radius:12px;min-width:96px}
+#table.users details>summary{height:36px;padding:0 14px;border-radius:12px}
+#table.users td.acts button,table.users td.acts details.more>summary{height:36px;min-height:36px}
+#table.users td.acts details.more>summary{width:40px;justify-content:center;padding:0}
+#table.users td.who code{font-size:13px}
+#button.copy-sub{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;width:auto;min-height:0;height:24px;
+# margin:4px 0 2px;padding:0 9px;border-radius:99px;font-size:11px;font-weight:500;
+# background:color-mix(in srgb,var(--accent2) 14%,transparent);
+# color:color-mix(in srgb,var(--accent2) 55%,var(--fg));
+# border:1px solid color-mix(in srgb,var(--accent2) 30%,transparent);box-shadow:none}
+#button.copy-sub .ic{width:12px;height:12px;margin:0}
+#button.copy-sub:hover{background:color-mix(in srgb,var(--accent2) 24%,transparent);
+# transform:none;box-shadow:0 4px 14px -6px var(--accent2)}
+#button.copy-sub.copied{background:var(--good-bg);color:var(--accent);
+# border-color:color-mix(in srgb,var(--accent) 45%,transparent)}
+#button.copy-sub.copied span{font-size:0}
+#button.copy-sub.copied span::after{content:'\\2713  کپی شد';font-size:11px}
+#.copy button.copied,[data-copy].copied{color:var(--accent)}
+#.login .card,.shell>.card:has(>form input[type=password]){position:relative;isolation:isolate;
+# overflow:hidden;background:transparent;border-color:transparent;
+# animation:fx-auth .7s cubic-bezier(.2,.8,.2,1) both}
+#.login .card::before,.shell>.card:has(>form input[type=password])::before{content:'';
+# position:absolute;inset:-60%;z-index:-2;background:conic-gradient(from 0deg,
+# transparent 0 62%,var(--accent) 78%,var(--accent2) 90%,transparent 100%);
+# animation:fx-spin 5s linear infinite}
+#.login .card::after,.shell>.card:has(>form input[type=password])::after{content:'';
+# position:absolute;inset:1.5px;z-index:-1;border-radius:inherit;
+# background:color-mix(in srgb,var(--card) 90%,transparent);
+# -webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px)}
+#.login{position:relative}
+#.login::before{content:'';position:fixed;inset:-10%;z-index:-1;pointer-events:none;
+# background:radial-gradient(34vmax 34vmax at 25% 30%,color-mix(in srgb,var(--accent) 22%,transparent),transparent 65%),
+# radial-gradient(30vmax 30vmax at 78% 65%,color-mix(in srgb,var(--accent2) 24%,transparent),transparent 65%);
+# filter:blur(40px);animation:fx-drift 18s ease-in-out infinite alternate}
+#.login .card input,.shell>.card:has(>form input[type=password]) input{height:46px}
+#.login .card button[type=submit],.shell>.card:has(>form input[type=password]) form>button{
+# height:48px;font-size:15px}
+#html.fx-loading .login .card,html.fx-loading .shell>.card:has(>form input[type=password]){
+# transform:scale(.985);filter:saturate(1.3);transition:transform .4s,filter .4s}
+#html.fx-loading .login .card::before,
+#html.fx-loading .shell>.card:has(>form input[type=password])::before{animation-duration:1.1s}
+#@keyframes fx-auth{from{opacity:0;transform:translateY(16px) scale(.97);filter:blur(6px)}
+# to{opacity:1;transform:none;filter:none}}
+#@keyframes fx-drift{to{transform:translate3d(3%,-3%,0) scale(1.08)}}
+#/* The page's own dropdowns, settings drawn as rows, choices as segmented
+#   buttons and chips, and code and configs in a box of their own. */
+#.csel{position:relative;display:inline-flex;vertical-align:middle;max-width:100%;min-width:110px}
+#.csel>select{position:absolute;inset:0;width:100%;height:100%;opacity:0;pointer-events:none}
+#html button.csel-btn{display:inline-flex;align-items:center;justify-content:space-between;gap:12px;
+# width:100%;min-height:38px;height:auto;margin:0;padding:0 12px;background:var(--bg);
+# color:var(--fg);border:1px solid var(--line2);border-radius:12px;font-weight:500;font-size:13px;
+# box-shadow:none;text-align:start;line-height:1.3;transform:none}
+#html button.csel-btn:hover{background:var(--bg);border-color:color-mix(in srgb,var(--accent) 45%,var(--line2));
+# box-shadow:none;transform:none}
+#html button.csel-btn.open,html button.csel-btn:focus-visible{border-color:var(--accent);outline:0;
+# box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 16%,transparent)}
+#html button.csel-btn:disabled{opacity:.5;cursor:not-allowed}
+#.csel-t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#.csel-ch{flex:none;width:7px;height:7px;border-right:2px solid var(--muted);
+# border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(45deg);transition:transform .2s}
+#.csel-btn.open .csel-ch{transform:translateY(2px) rotate(-135deg);border-color:var(--accent)}
+#td .csel-btn{min-height:36px}
+#.csel-list{position:fixed;z-index:1000;max-height:320px;max-width:min(380px,92vw);overflow:auto;
+# padding:6px;font-size:13px;background:color-mix(in srgb,var(--card) 94%,transparent);
+# -webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border:1px solid var(--line2);
+# border-radius:14px;box-shadow:var(--pop),0 0 0 1px color-mix(in srgb,var(--accent) 6%,transparent);
+# animation:csel-in .16s cubic-bezier(.2,.8,.2,1);scrollbar-width:thin}
+#.csel-o{position:relative;padding:9px 12px;padding-inline-end:34px;border-radius:10px;cursor:pointer;
+# color:var(--fg);white-space:nowrap;outline:0;transition:background .12s,color .12s}
+#.csel-o:hover,.csel-o:focus{background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent)}
+#.csel-o.on{color:var(--accent);font-weight:700}
+#.csel-o.on::after{content:'';position:absolute;inset-inline-end:13px;top:50%;width:9px;height:5px;
+# border-left:2px solid currentColor;border-bottom:2px solid currentColor;
+# transform:translateY(-70%) rotate(-45deg)}
+#.csel-o.off{opacity:.4;cursor:not-allowed}
+#.csel-g{padding:9px 12px 4px;font-size:11px;font-weight:700;color:var(--muted)}
+#@keyframes csel-in{from{opacity:0;transform:translateY(-4px) scale(.98)}}
+#form.settings{display:flex;flex-direction:column;gap:14px}
+#.set-group{border:1px solid var(--line);border-radius:16px;padding:4px 16px;
+# background:color-mix(in srgb,var(--bg) 55%,transparent)}
+#.set-group h3{font-size:12px;font-weight:700;color:var(--muted);margin:12px 0 4px}
+#.set-row{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:0;
+# padding:12px 0;border-top:1px solid var(--row);color:var(--fg);font-size:13.5px;cursor:pointer}
+#.set-group h3+.set-row{border-top:0}
+#.set-row>span{display:flex;flex-direction:column;gap:2px}
+#.set-row small{color:var(--muted);font-size:11.5px;font-weight:400}
+#.set-row input:not([type=checkbox]):not([type=radio]){width:150px;text-align:center}
+#.set-list{display:flex;flex-wrap:wrap;gap:8px;padding:6px 0 14px}
+#label.tick{display:inline-flex;align-items:center;gap:10px;margin:0;padding:8px 12px;
+# border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--fg);
+# font-size:12.5px;cursor:pointer;transition:border-color .2s,background .2s}
+#label.tick:has(input:checked){border-color:color-mix(in srgb,var(--accent) 45%,transparent);
+# background:color-mix(in srgb,var(--accent) 8%,var(--card))}
+#.seg{display:inline-flex;flex-wrap:wrap;gap:3px;padding:3px;margin:6px 0;border:1px solid var(--line2);
+# border-radius:12px;background:var(--bg)}
+#.seg label{position:relative;display:inline-flex;align-items:center;margin:0;padding:7px 14px;border-radius:9px;
+# color:var(--dim);font-size:12.5px;cursor:pointer;transition:background .2s,color .2s,box-shadow .2s}
+#html body .seg input{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}
+#.seg label:has(input:checked){background:var(--btn-grad);color:var(--on-btn);font-weight:700;
+# box-shadow:0 4px 12px -4px var(--glow)}
+#.seg label:has(input:focus-visible){outline:2px solid var(--accent);outline-offset:2px}
+#.set-save{display:flex;justify-content:flex-end}
+#details.help{margin-top:14px}
+#details.help>summary{cursor:pointer;color:var(--accent);font-size:13px;font-weight:600}
+#textarea.conf{width:100%;font:12.5px/1.65 ui-monospace,'Cascadia Code',Consolas,monospace;
+# color:var(--dim);background:var(--bg);border-radius:14px;padding:12px 14px;resize:vertical}
+#.conf-acts{margin-top:10px;gap:8px}
+#.card pre{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:12px 14px;
+# font:12px/1.65 ui-monospace,'Cascadia Code',Consolas,monospace;color:var(--dim);overflow:auto;
+# direction:ltr;text-align:left}
+#/* The Node page: a card per server, and a dashed one to add another. */
+#.fleet-sec{margin:0 0 18px}
+#.fleet-head{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:4px 2px 12px}
+#.fleet-head h2{display:flex;align-items:center;gap:8px;margin:0;font-size:17px;font-weight:800;
+# margin-inline-end:auto}
+#.fleet-head h2 .ic{color:var(--accent)}
+#.fh-pill{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:99px;
+# font-size:12px;font-weight:600;color:var(--dim);background:color-mix(in srgb,var(--card) 80%,transparent);
+# border:1px solid var(--line)}
+#.fh-pill .dot{margin:0}
+#.fh-pill.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 35%,transparent);
+# background:var(--warn-bg)}
+#.fh-pill.warn .dot{background:var(--warn)}
+#.fleet{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:14px;
+# border-radius:20px}
+#.srv{position:relative;display:flex;flex-direction:column;gap:12px;padding:16px;border-radius:20px;
+# border:1px solid var(--line);background:linear-gradient(180deg,var(--sheen),transparent 40%),
+# color-mix(in srgb,var(--card) 88%,transparent);-webkit-backdrop-filter:blur(14px);
+# backdrop-filter:blur(14px);box-shadow:var(--shadow);min-width:0;
+# animation:fx-rise .5s cubic-bezier(.2,.8,.2,1) both;transition:border-color .25s,transform .25s}
+#.srv:hover{border-color:color-mix(in srgb,var(--accent) 35%,var(--line))}
+#.srv::before{content:'';position:absolute;inset-inline-start:16px;top:0;width:44px;height:2px;
+# border-radius:0 0 4px 4px;background:var(--accent);opacity:.8}
+#.srv.s-late{border-color:color-mix(in srgb,var(--warn) 45%,var(--line))}
+#.srv.s-late::before{background:var(--warn)}
+#.srv.s-wait{border-style:dashed}
+#.srv.s-wait::before{background:var(--muted);opacity:.5}
+#.srv-top{display:flex;align-items:center;gap:10px;min-width:0}
+#.srv-ic{flex:none;display:grid;place-items:center;width:36px;height:36px;border-radius:12px;
+# color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent)}
+#.srv-ic .ic{width:18px;height:18px;margin:0}
+#.s-late .srv-ic{color:var(--warn);background:var(--warn-bg)}
+#.s-wait .srv-ic{color:var(--muted);background:var(--row)}
+#.srv-id{display:flex;flex-direction:column;min-width:0;flex:1}
+#.srv-id b{font-size:14.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#.srv-id code{font-size:12px;color:var(--dim);background:none;padding:0;text-align:start;
+# direction:ltr;unicode-bidi:isolate}
+#.srv-st{flex:none;display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;
+# color:var(--accent)}
+#.srv-st i{width:8px;height:8px;border-radius:50%;background:currentColor;
+# box-shadow:0 0 0 3px color-mix(in srgb,currentColor 18%,transparent)}
+#.s-on .srv-st i{animation:fx-pulse 2s ease-in-out infinite}
+#.s-late .srv-st{color:var(--warn)}
+#.s-wait .srv-st{color:var(--muted)}
+#.srv-tags{display:flex;flex-wrap:wrap;gap:5px;margin-top:-4px}
+#.rb{padding:2px 9px;border-radius:99px;font-size:11px;font-weight:700;color:var(--dim);
+# background:var(--row);border:1px solid var(--line)}
+#.rb-panel{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 35%,transparent);
+# background:color-mix(in srgb,var(--accent) 10%,transparent)}
+#.rb-relay,.rb-single{color:var(--accent2);border-color:color-mix(in srgb,var(--accent2) 35%,transparent);
+# background:color-mix(in srgb,var(--accent2) 10%,transparent)}
+#.srv-kpi{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+#.srv-kpi .k{display:flex;flex-direction:column;gap:3px;padding:8px 10px;border-radius:12px;
+# background:color-mix(in srgb,var(--bg) 70%,transparent);border:1px solid var(--line);min-width:0}
+#.srv-kpi span{font-size:11px;color:var(--muted)}
+#.srv-kpi b{font-size:13.5px;font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap;
+# overflow:hidden;text-overflow:ellipsis;text-align:start;unicode-bidi:isolate}
+#.srv-kpi .old{border-color:color-mix(in srgb,var(--warn) 40%,transparent);background:var(--warn-bg)}
+#.srv-kpi .old b{color:var(--warn)}
+#.srv-spark{height:38px;border-radius:12px;overflow:hidden;
+# background:linear-gradient(180deg,transparent,color-mix(in srgb,var(--accent) 5%,transparent))}
+#.spk{display:block;width:100%;height:100%}
+#.spk polyline{fill:none;stroke:var(--accent);stroke-width:1.6;vector-effect:non-scaling-stroke;
+# stroke-linejoin:round}
+#.spk polygon{fill:color-mix(in srgb,var(--accent) 16%,transparent);stroke:none}
+#.s-late .spk polyline{stroke:var(--warn)}
+#.s-late .spk polygon{fill:color-mix(in srgb,var(--warn) 14%,transparent)}
+#.srv-meta{font-size:12px;color:var(--dim);line-height:1.7;min-height:20px}
+#.srv-act{display:flex;align-items:center;gap:8px;margin-top:auto;padding-top:10px;
+# border-top:1px solid var(--line)}
+#.srv-act small{color:var(--muted);font-size:11.5px;margin-inline-end:auto}
+#.srv-act>span{display:flex;align-items:center;gap:4px}
+#.srv-act form{display:inline;margin:0}
+#html .ib,html details.ib-pop>summary.ib{display:inline-grid;place-items:center;width:32px;height:32px;
+# min-height:32px;padding:0;margin:0;border-radius:10px;background:transparent;border:1px solid transparent;
+# color:var(--dim);box-shadow:none;cursor:pointer;list-style:none}
+#html .ib::-webkit-details-marker{display:none}
+#html .ib .ic{width:16px;height:16px;margin:0}
+#html .ib:hover{transform:none;box-shadow:none;color:var(--accent);border-color:var(--line2);
+# background:color-mix(in srgb,var(--accent) 8%,transparent)}
+#html .ib.del:hover{color:var(--bad);background:var(--err-bg);border-color:transparent}
+#details.ib-pop{position:relative;display:inline-block}
+#details.ib-pop[open]>summary.ib{color:var(--accent);border-color:var(--line2)}
+#details.ib-pop>form{position:absolute;bottom:40px;inset-inline-end:0;z-index:20;display:flex;gap:6px;
+# width:250px;padding:8px;border-radius:14px;border:1px solid var(--line2);
+# background:color-mix(in srgb,var(--card) 96%,transparent);box-shadow:var(--pop);
+# animation:fx-pop .16s ease both}
+#details.ib-pop input{flex:1;min-width:0;height:36px}
+#details.ib-pop button{min-height:36px;padding-inline:12px}
+#.joinbox{display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:14px;
+# border:1px solid color-mix(in srgb,var(--accent) 30%,transparent);
+# background:color-mix(in srgb,var(--accent) 6%,var(--bg))}
+#.joinbox{gap:6px}
+#.jb-top{display:flex;align-items:baseline;gap:8px}
+#.jb-top b{font-size:13px;font-weight:800;color:var(--accent)}
+#.jb-top small{margin-inline-start:auto;font-size:11px;color:var(--muted);white-space:nowrap}
+#.jb-h{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;
+# color:var(--dim)}
+#html .jb-h .ib{width:28px;height:28px;min-height:28px;border-color:var(--line2);flex:none}
+#html .jb-h .ib .ic{width:14px;height:14px}
+#html code.jb-code{display:block;margin:0;padding:8px 10px;border-radius:10px;border:1px solid var(--line);
+# background:var(--bg);color:var(--fg);font:10.5px/1.6 ui-monospace,'Cascadia Code',Consolas,monospace;
+# white-space:pre-wrap;word-break:break-all;text-align:left;direction:ltr;user-select:all}
+#.jb-new{flex-direction:row;align-items:center;justify-content:space-between;font-size:12px;
+# color:var(--dim);border-style:dashed}
+#.jb-new button{min-height:34px;padding-inline:14px}
+#.srv-add{justify-content:center;border:1.5px dashed var(--line2);background:transparent;
+# -webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:none}
+#.srv-add::before{display:none}
+#.srv-add:hover{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 4%,transparent)}
+#.srv-add form{display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;margin:0}
+#.add-ic{display:grid;place-items:center;width:44px;height:44px;border-radius:14px;color:var(--accent);
+# border:1.5px dashed color-mix(in srgb,var(--accent) 55%,transparent)}
+#.add-ic .ic{width:20px;height:20px;margin:0}
+#.srv-add b{font-size:15px}
+#.srv-add input{width:100%;max-width:260px;text-align:center;direction:ltr}
+#.add-roles{display:flex;flex-wrap:wrap;justify-content:center;gap:6px}
+#.add-roles button{min-height:36px;padding-inline:14px;font-size:12.5px}
+#.srv-add small{color:var(--muted);font-size:11.5px;line-height:1.7;max-width:300px}
+#.jb-manual{width:100%;font-size:12px}
+#.jb-manual>summary{cursor:pointer;color:var(--accent);text-align:center;font-weight:600}
+#.jb-manual pre{white-space:pre-wrap;word-break:break-all;font-size:11px;margin:8px 0}
+#/* Quick DNS: the form on top, then each setup as a list of steps. */
+#.qk-hero{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:14px 22px;padding:20px;
+# margin-bottom:16px;border-radius:22px;border:1px solid color-mix(in srgb,var(--accent) 28%,var(--line));
+# background:radial-gradient(520px 220px at 100% 0%,color-mix(in srgb,var(--accent) 12%,transparent),transparent 70%),
+# color-mix(in srgb,var(--card) 90%,transparent);box-shadow:var(--shadow);
+# animation:fx-rise .5s cubic-bezier(.2,.8,.2,1) both}
+#.qk-t{display:flex;gap:14px;align-items:flex-start}
+#.qk-t h2{margin:0 0 6px;font-size:19px;font-weight:800}
+#.qk-t p{margin:0;color:var(--dim);font-size:13px;line-height:1.9}
+#.qk-t .add-ic{flex:none;border-style:solid;background:color-mix(in srgb,var(--accent) 10%,transparent)}
+#.qk-steps{grid-column:1;display:flex;flex-wrap:wrap;align-items:center;align-self:end;gap:8px;
+# margin:0;padding:0;list-style:none}
+#.qk-steps li{display:flex;align-items:center;gap:8px;padding:6px 12px 6px 8px;border-radius:99px;
+# font-size:12px;color:var(--dim);background:var(--row);border:1px solid var(--line)}
+#.qk-steps b{display:grid;place-items:center;width:20px;height:20px;border-radius:50%;font-size:11px;
+# background:var(--btn-grad);color:var(--on-btn)}
+#.qk-ir{grid-column:1;display:flex;flex-direction:column;gap:8px;padding:14px;border-radius:10px;
+# border:1px solid var(--line);background:var(--bg)}
+#.qk-ir h3{display:flex;align-items:center;gap:8px;margin:0;font-size:13.5px;font-weight:700;color:var(--head)}
+#html .qk-ir h3 .ic{width:16px;height:16px;margin:0;color:var(--accent)}
+#.qk-ir p{margin:0 0 4px;font-size:12px;color:var(--dim)}
+#.qk-ir label:not(.tick){display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;color:var(--muted)}
+#.qk-ir label small{color:var(--faint)}
+#.qk-ir input:not([type=checkbox]){height:40px;text-align:left;direction:ltr}
+#.qk-hint{font-size:11.5px;line-height:1.8;color:var(--muted)}
+#.qk-two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;align-items:end}
+#.qk-two label.tick{height:40px;margin:0}
+#.qk-form{grid-column:2;grid-row:1 / span 3;display:flex;flex-direction:column;gap:10px;margin:0;
+# padding:14px;border-radius:16px;background:color-mix(in srgb,var(--bg) 70%,transparent);
+# border:1px solid var(--line)}
+#.qk-form label:not(.tick){display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;
+# color:var(--muted)}
+#.qk-form input:not([type=checkbox]){height:42px;text-align:center;direction:ltr}
+#.qk-form label.tick{justify-content:flex-start}
+#.qk-tun{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:12px;
+# border-radius:10px;border:1px dashed var(--line2)}
+#.qk-tun label{display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;color:var(--muted)}
+#.qk-tun select,.qk-tun .csel{width:100%}
+#.qk-form:has(input[name=tunnel]:not(:checked)) .qk-tun{display:none}
+#.qk-custom{grid-column:1 / -1;display:flex;flex-direction:column;gap:8px}
+#form:has(input[name=custom_on]:not(:checked)) .tun-custom{display:none}
+#.tun-custom{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:10px;
+# border:1px dashed var(--line2);background:color-mix(in srgb,var(--accent) 3%,transparent)}
+#.tun-custom label{display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;color:var(--muted)}
+#.tun-custom textarea{direction:ltr;text-align:left;font:12px/1.6 ui-monospace,Consolas,monospace;
+# min-height:52px;resize:vertical;width:100%;box-sizing:border-box}
+#.tun-custom select,.tun-custom .csel{width:100%;max-width:220px}
+#.tun-custom p{margin:0;font-size:11.5px;line-height:1.8}
+#label.tun-custom-on{margin:8px 0 4px}
+#@media (max-width:640px){.qk-tun{grid-template-columns:1fr}}
+#.qk-form button{height:44px}
+#.qk-note{grid-column:1 / -1;margin:0;font-size:12px}
+#.qp-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px;
+# align-items:start}
+#.qk-empty{grid-column:1 / -1;text-align:center;padding:24px}
+#.qp{display:flex;flex-direction:column;gap:12px;padding:16px;border-radius:20px;border:1px solid var(--line);
+# background:color-mix(in srgb,var(--card) 88%,transparent);box-shadow:var(--shadow);min-width:0;
+# animation:fx-rise .5s cubic-bezier(.2,.8,.2,1) both}
+#.qp.qp-ok{border-color:color-mix(in srgb,var(--accent) 45%,var(--line))}
+#.qp-h{display:flex;align-items:center;gap:10px}
+#.qp-h>div{display:flex;flex-direction:column;flex:1;min-width:0}
+#.qp-h b{font-size:14px;font-weight:800;text-align:start;unicode-bidi:isolate}
+#.qp-h small{font-size:11.5px;color:var(--muted)}
+#.qp-n{font-size:12px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums}
+#.qp-h form{margin:0}
+#.qp-bar{display:block;height:4px;border-radius:99px;background:var(--row);overflow:hidden}
+#.qp-bar>i{display:block;height:100%;border-radius:inherit;background:var(--btn-grad);
+# transition:width .6s cubic-bezier(.2,.8,.2,1)}
+#.qp-ready{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;padding:12px;border-radius:14px;
+# background:var(--good-bg);border:1px solid color-mix(in srgb,var(--accent) 40%,transparent)}
+#html .qp-ready>.ic{flex:none;width:22px;height:22px;margin:0;color:var(--accent)}
+#.qp-ready>div{display:flex;flex-direction:column;gap:2px;flex:1 1 180px;min-width:0}
+#.qp-ready b{color:var(--accent);font-size:14px}
+#.qp-ready small{font-size:11.5px;color:var(--dim);line-height:1.6}
+#html .qp-ready code{flex:1 1 100%;order:3;padding:8px 12px;border-radius:10px;font-size:17px;
+# font-weight:800;color:var(--fg);background:var(--bg);text-align:center;letter-spacing:.5px}
+#.qp-ready .ib{order:2}
+#/* The two servers and the link between them. */
+#.qlink{display:flex;align-items:center;gap:10px;padding:16px 14px;border-radius:10px;
+# border:1px solid var(--line);background:var(--bg)}
+#.qn{flex:none;display:flex;flex-direction:column;align-items:center;gap:4px;width:92px;text-align:center}
+#.qn b{font-size:12px;font-weight:700;color:var(--fg)}
+#.qn code{font-size:10.5px;color:var(--muted);background:none;padding:0}
+#.qn-ic{position:relative;display:grid;place-items:center;width:42px;height:42px;border-radius:10px;
+# color:var(--muted);background:var(--card);border:1px solid var(--line2)}
+#html .qn-ic .ic{width:20px;height:20px;margin:0;color:inherit}
+#.ql-wire{position:relative;flex:1;height:44px;min-width:60px}
+#.ql-line{position:absolute;inset-inline:0;top:50%;height:2px;margin-top:-1px;border-radius:2px;
+# background:repeating-linear-gradient(90deg,var(--line2) 0 8px,transparent 8px 14px);
+# background-size:14px 2px}
+#.ql-p{position:absolute;top:50%;width:7px;height:7px;margin:-3.5px 0 0 -3.5px;border-radius:50%;
+# background:var(--accent);opacity:0;inset-inline-start:0}
+#.ql-tag{position:absolute;left:50%;top:0;transform:translate(-50%,-62%);white-space:nowrap;
+# padding:2px 9px;border-radius:99px;font-size:11px;font-weight:600;color:var(--dim);
+# background:var(--card);border:1px solid var(--line)}
+#/* Coming up: the line marches, packets go out slowly and fade, Iran pulses. */
+#.ql-wait .ql-line{animation:ql-march .9s linear infinite}
+#.ql-wait .ql-p:not(.back){animation:ql-go 2.4s ease-in-out infinite}
+#.ql-wait .ql-p:nth-of-type(3){animation-delay:.8s}
+#.ql-wait .ql-p:nth-of-type(4){animation-delay:1.6s}
+#.ql-wait .qn-ir .qn-ic{color:var(--accent);animation:ql-ping 1.8s ease-out infinite}
+#.ql-wait .ql-tag::before{content:'';display:inline-block;width:8px;height:8px;margin-inline-end:6px;
+# vertical-align:-1px;border-radius:50%;border:1.5px solid var(--muted);border-top-color:transparent;
+# animation:fx-spin .8s linear infinite}
+#/* Up: a steady green line with traffic both ways. */
+#.ql-on .ql-line{background:var(--accent);opacity:.75}
+#.ql-on .ql-p{animation:ql-go 1.6s linear infinite}
+#.ql-on .ql-p:nth-of-type(3){animation-delay:.53s}
+#.ql-on .ql-p:nth-of-type(4){animation-delay:1.06s}
+#.ql-on .ql-p.back{background:var(--accent2);animation:ql-back 2.1s linear infinite .3s}
+#.ql-on .qn-ic{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,var(--line2));
+# background:color-mix(in srgb,var(--accent) 10%,var(--card))}
+#.ql-on .ql-tag{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
+#/* Down: a broken red line, the far end greyed out. */
+#.ql-bad .ql-line{background:repeating-linear-gradient(90deg,var(--bad) 0 6px,transparent 6px 14px);
+# opacity:.7;-webkit-mask:linear-gradient(90deg,#000 42%,transparent 42% 58%,#000 58%);
+# mask:linear-gradient(90deg,#000 42%,transparent 42% 58%,#000 58%)}
+#.ql-bad .ql-tag{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,var(--line))}
+#.ql-bad .qn-out{opacity:.45}
+#.ql-bad .qn-ir .qn-ic{color:var(--bad)}
+#@keyframes ql-go{0%{inset-inline-start:0;opacity:0}12%{opacity:1}88%{opacity:1}
+# 100%{inset-inline-start:100%;opacity:0}}
+#@keyframes ql-back{0%{inset-inline-start:100%;opacity:0}12%{opacity:.9}88%{opacity:.9}
+# 100%{inset-inline-start:0;opacity:0}}
+#@keyframes ql-march{to{background-position:-14px 0}}
+#@keyframes ql-ping{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--accent) 40%,transparent)}
+# 100%{box-shadow:0 0 0 10px transparent}}
+#@media (max-width:420px){.qn{width:70px}.qn code{font-size:9.5px}}
+#.qs-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+#.qs{position:relative;display:flex;gap:12px;padding:0 0 14px}
+#.qs:last-child{padding-bottom:0}
+#.qs:not(:last-child)::before{content:'';position:absolute;inset-inline-start:13px;top:30px;bottom:2px;
+# width:2px;border-radius:2px;background:var(--line)}
+#.qs-done:not(:last-child)::before{background:color-mix(in srgb,var(--accent) 45%,transparent)}
+#.qs-m{flex:none;display:grid;place-items:center;width:28px;height:28px;border-radius:50%;
+# color:var(--muted);background:var(--row);border:1px solid var(--line)}
+#html .qs-m .ic{width:14px;height:14px;margin:0;color:inherit}
+#.qs-done .qs-m{color:var(--on-btn);background:var(--btn-grad);border-color:transparent}
+#.qs-now .qs-m{color:var(--accent);border-color:var(--accent);
+# box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 14%,transparent)}
+#.qs-bad .qs-m{color:var(--bad);background:var(--err-bg);border-color:transparent}
+#.qs-wait .qs-m .ic{animation:fx-spin 2.4s linear infinite}
+#.qs-b{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0;padding-top:4px}
+#.qs-b>b{font-size:13px;font-weight:700}
+#.qs-b>small{font-size:11.5px;color:var(--muted);line-height:1.7}
+#.qs-bad .qs-b>b{color:var(--bad)}
+#.qs-off .qs-b>b,.qs-wait .qs-b>b{color:var(--dim)}
+#.qs-b .joinbox{margin-top:6px}
+#@media (max-width:860px){
+# .qk-hero{grid-template-columns:1fr}
+# .qk-form{grid-column:1;grid-row:auto}
+#}
+#@media (max-width:640px){
+# .qp-list{grid-template-columns:1fr}
+# .fleet{grid-template-columns:1fr}
+# .set-row{flex-wrap:wrap}
+# .set-row input:not([type=checkbox]):not([type=radio]){width:100%}
+# .set-group{padding:4px 12px}
+#}
+#@keyframes fx-rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+#@keyframes fx-pop{from{opacity:0;transform:translateY(-8px) scale(.98)}to{opacity:1;transform:none}}
+#@keyframes fx-glow{from{box-shadow:0 0 0 0 var(--glow)}to{box-shadow:0 0 0 16px transparent}}
+#@keyframes fx-check{from{transform:scale(0) rotate(-60deg)}to{transform:none}}
+#@keyframes fx-shake{0%,100%{transform:none}20%{transform:translateX(-6px)}
+# 40%{transform:translateX(5px)}60%{transform:translateX(-3px)}80%{transform:translateX(2px)}}
+#@keyframes fx-rip{to{transform:scale(1);opacity:0}}
+#@keyframes fx-spin{to{transform:rotate(360deg)}}
+#@keyframes fx-load{from{background-position:-60% 0}to{background-position:160% 0}}
+#@keyframes fx-grow{from{transform:scaleX(0)}to{transform:none}}
+#@keyframes fx-pulse{50%{box-shadow:0 0 0 6px color-mix(in srgb,var(--accent) 12%,transparent)}}
+#@media (max-width:700px){header{top:6px}}
+#@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;
+# animation-iteration-count:1!important;transition-duration:.01ms!important;
+# scroll-behavior:auto!important}}
+#"""
+## The other half: a ripple where a button is pressed, and the busy state once
+## a form really goes (after any confirm() has said yes). The button is only
+## marked, never disabled - a disabled button's name and value would be left
+## out of what the form sends. Coming back with the browser's Back button, or a
+## form that answers with a download and never leaves the page, clears it.
+## Each cell of the customers' table carries its column's name, which a phone
+## shows above it - rows loaded later as the page scrolls included.
+#CARD_LABELS_JS = """<script>(function(){var d=document;
+#function label(t){var hs=t.querySelectorAll('tr>th');if(!hs.length)return;
+#var names=[].map.call(hs,function(x){return x.textContent.trim()});
+#[].forEach.call(t.querySelectorAll('tr'),function(r){[].forEach.call(r.children,function(c,i){
+#if(c.tagName=='TD'&&!c.hasAttribute('data-l'))c.setAttribute('data-l',names[i]||'')})})}
+#function all(){[].forEach.call(d.querySelectorAll('table.users'),label)}
+#if(d.readyState=='loading')d.addEventListener('DOMContentLoaded',all);else all();
+#var due=0;if(window.MutationObserver)new MutationObserver(function(){if(due)return;
+#due=requestAnimationFrame(function(){due=0;all()})}).observe(d.documentElement,
+#{childList:true,subtree:true})})()</script>"""
+#FX_JS = """<script>(function(){var d=document,h=d.documentElement;
+#function clear(){h.classList.remove('fx-loading');
+#[].forEach.call(d.querySelectorAll('button.busy'),function(b){b.classList.remove('busy')})}
+#d.addEventListener('pointerdown',function(e){var b=e.target.closest&&
+#e.target.closest('button,a.btn,a.dl');if(!b||b.classList.contains('theme'))return;
+#var r=b.getBoundingClientRect(),s=Math.max(r.width,r.height)*2.2,i=d.createElement('span');
+#i.className='rip';i.style.width=i.style.height=s+'px';
+#i.style.left=(e.clientX-r.left-s/2)+'px';i.style.top=(e.clientY-r.top-s/2)+'px';
+#b.appendChild(i);setTimeout(function(){i.remove()},650)},{passive:true});
+#d.addEventListener('submit',function(e){if(e.defaultPrevented)return;var f=e.target;
+#if(f.target&&f.target!='_self')return;var b=e.submitter||f.querySelector('button:not([type=button])');
+#h.classList.add('fx-loading');if(b&&b.tagName=='BUTTON')b.classList.add('busy');
+#setTimeout(clear,8000)});
+#d.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('.step .st');
+#if(b){var s=b.parentNode,i=s.querySelector('input');if(!i)return;
+#var v=parseFloat((i.value||'0').replace(/[\u06f0-\u06f9]/g,function(c){return c.charCodeAt(0)-1776})
+#.replace(/[\u0660-\u0669]/g,function(c){return c.charCodeAt(0)-1632}))||0,
+#st=parseFloat(s.dataset.step)||1,lo=parseFloat(s.dataset.min),hi=parseFloat(s.dataset.max);
+#v=Math.round((v+st*(+b.dataset.d))*100)/100;if(!isNaN(lo))v=Math.max(lo,v);
+#if(!isNaN(hi))v=Math.min(hi,v);i.value=v;i.dispatchEvent(new Event('input',{bubbles:true}));
+#i.dispatchEvent(new Event('change',{bubbles:true}));s.classList.remove('bump');
+#void s.offsetWidth;s.classList.add('bump');return}
+#var c=e.target.closest&&e.target.closest('[data-copy]');if(!c)return;e.preventDefault();
+#var t=c.getAttribute('data-copy');function ok(){c.classList.add('copied');
+#setTimeout(function(){c.classList.remove('copied')},1600)}
+#if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(ok,old)}
+#else old();function old(){var a=d.createElement('textarea');a.value=t;
+#a.style.position='fixed';a.style.opacity='0';d.body.appendChild(a);a.select();
+#try{d.execCommand('copy');ok()}catch(x){prompt('',t)}a.remove()}});
+#var cur=null;function cclose(){if(cur){cur.l.remove();cur.b.classList.remove('open');cur=null}}
+#function copen(sel,b){if(cur&&cur.b===b){cclose();return}cclose();var l=d.createElement('div'),items=[];
+#l.className='csel-list';l.setAttribute('role','listbox');
+#function add(o){var it=d.createElement('div');it.className='csel-o'+(o.selected?' on':'')+(o.disabled?' off':'');
+#it.textContent=o.text;it.tabIndex=-1;it.setAttribute('role','option');it.addEventListener('click',function(){
+#if(o.disabled)return;var ch=sel.selectedIndex!==o.index;sel.selectedIndex=o.index;cclose();b.focus();
+#if(ch)sel.dispatchEvent(new Event('change',{bubbles:true}))});l.appendChild(it);items.push(it)}
+#[].forEach.call(sel.children,function(n){if(n.tagName=='OPTGROUP'){var g=d.createElement('div');
+#g.className='csel-g';g.textContent=n.label;l.appendChild(g);[].forEach.call(n.children,add)}else add(n)});
+#d.body.appendChild(l);var r=b.getBoundingClientRect(),vw=d.documentElement.clientWidth;
+#l.style.minWidth=r.width+'px';var hh=Math.min(l.scrollHeight,320),below=innerHeight-r.bottom;
+#l.style.top=((below<hh+12&&r.top>below)?Math.max(6,r.top-hh-6):r.bottom+6)+'px';
+#if(h.dir=='rtl')l.style.right=Math.max(6,vw-r.right)+'px';else l.style.left=Math.max(6,r.left)+'px';
+#b.classList.add('open');cur={l:l,b:b};var on=l.querySelector('.csel-o.on')||items[0];
+#if(on){on.scrollIntoView({block:'nearest'});on.focus({preventScroll:true})}
+#l.addEventListener('keydown',function(e){var i=items.indexOf(d.activeElement);
+#if(e.key=='ArrowDown'){e.preventDefault();(items[i+1]||items[0]).focus()}
+#else if(e.key=='ArrowUp'){e.preventDefault();(items[i-1]||items[items.length-1]).focus()}
+#else if(e.key=='Enter'||e.key==' '){e.preventDefault();if(i>=0)items[i].click()}
+#else if(e.key=='Escape'||e.key=='Tab'){e.preventDefault();cclose();b.focus()}})}
+#function csel(sel){if(sel.dataset.csel||sel.multiple||sel.size>1)return;sel.dataset.csel='1';
+#var w=d.createElement('span'),b=d.createElement('button'),t=d.createElement('span'),c=d.createElement('i');
+#w.className='csel';b.type='button';b.className='csel-btn';b.setAttribute('aria-haspopup','listbox');
+#t.className='csel-t';c.className='csel-ch';b.appendChild(t);b.appendChild(c);
+#if(sel.style.width)w.style.width=sel.style.width;sel.parentNode.insertBefore(w,sel);w.appendChild(b);
+#w.appendChild(sel);sel.tabIndex=-1;function sync(){var o=sel.options[sel.selectedIndex];
+#t.textContent=o?o.text:'';b.disabled=sel.disabled}sync();sel.addEventListener('change',sync);
+#b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();copen(sel,b)});
+#b.addEventListener('keydown',function(e){if(e.key=='ArrowDown'||e.key=='ArrowUp'){e.preventDefault();
+#copen(sel,b)}})}
+#function cselAll(n){[].forEach.call((n||d).querySelectorAll('select'),csel)}
+#if(d.readyState=='loading')d.addEventListener('DOMContentLoaded',function(){cselAll()});else cselAll();
+#new MutationObserver(function(ms){ms.forEach(function(m){[].forEach.call(m.addedNodes,function(n){
+#if(n.nodeType!=1)return;if(n.tagName=='SELECT')csel(n);else if(n.querySelector)cselAll(n)})})})
+#.observe(h,{childList:true,subtree:true});
+#d.addEventListener('click',function(e){if(cur&&!cur.l.contains(e.target))cclose()});
+#addEventListener('resize',cclose);addEventListener('scroll',function(e){if(cur&&!cur.l.contains(e.target))cclose()},true);
+#addEventListener('pageshow',clear);
+#var on=d.querySelector('.side nav a.on');if(on&&innerWidth<=900){var n=on.parentNode;
+#n.scrollLeft+=on.getBoundingClientRect().left-n.getBoundingClientRect().left
+#-(n.clientWidth-on.offsetWidth)/2}})()</script>"""
+#THEME_BUTTON += FX_JS
+#
+## Icons in place of emoji. Pages are written with emoji all through them, and
+## an emoji looks different on every phone and every desktop; a line icon in
+## the panel's own colour looks the same everywhere. So rather than touch every
+## string, a finished page has each known emoji swapped for its icon on the way
+## out - only in the text of the page, never inside a tag, a script, a style or
+## a textarea, where markup would break something. In an <option> or the
+## <title>, where markup cannot go, the emoji is simply dropped.
+## The same pass writes Persian digits in the page's text as English ones.
+#ICON_PATHS = {
+#    "check": "<path d='M20 6 9 17l-5-5'/>",
+#    "x": "<path d='M18 6 6 18M6 6l12 12'/>",
+#    "check-circle": "<circle cx='12' cy='12' r='10'/><path d='m8.5 12 2.5 2.5 4.5-5'/>",
+#    "ban": "<circle cx='12' cy='12' r='10'/><path d='m4.9 4.9 14.2 14.2'/>",
+#    "database": "<ellipse cx='12' cy='5' rx='9' ry='3'/><path d='M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5'/>"
+#                "<path d='M3 12c0 1.7 4 3 9 3s9-1.3 9-3'/>",
+#    "globe": "<circle cx='12' cy='12' r='10'/><path d='M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 "
+#             "10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z'/>",
+#    "live": "<circle cx='12' cy='12' r='5' fill='currentColor' stroke='none'/>"
+#            "<circle cx='12' cy='12' r='9' opacity='.35'/>",
+#    "alert": "<path d='M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z'/>"
+#             "<path d='M12 9v4M12 17h.01'/>",
+#    "sun": "<circle cx='12' cy='12' r='4'/><path d='M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 "
+#           "1.4M2 12h2M20 12h2M6.3 17.7l-1.4 1.4M19.1 4.9l-1.4 1.4'/>",
+#    "moon": "<path d='M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z'/>",
+#    "stethoscope": "<path d='M5 2H4a2 2 0 0 0-2 2v5a6 6 0 0 0 12 0V4a2 2 0 0 0-2-2h-1'/>"
+#                   "<path d='M8 15v1a6 6 0 0 0 12 0v-4'/><circle cx='20' cy='10' r='2'/>",
+#    "phone": "<rect x='5' y='2' width='14' height='20' rx='3'/><path d='M11 18h2'/>",
+#    "shield": "<path d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/>",
+#    "shield-alert": "<path d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/><path d='M12 8v4M12 16h.01'/>",
+#    "tag": "<path d='M12.6 2.6A2 2 0 0 0 11.2 2H4a2 2 0 0 0-2 2v7.2a2 2 0 0 0 .6 1.4l8.7 8.7a2.4 2.4 "
+#           "0 0 0 3.4 0l6.6-6.6a2.4 2.4 0 0 0 0-3.4z'/><circle cx='7.5' cy='7.5' r='1.2' "
+#           "fill='currentColor'/>",
+#    "sparkles": "<path d='M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z'/>"
+#                "<path d='M19 3v4M17 5h4M5 17v4M3 19h4'/>",
+#    "wallet": "<path d='M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 "
+#              "4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1'/><path d='M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 "
+#              "1-1v-4'/>",
+#    "gift": "<rect x='3' y='8' width='18' height='4' rx='1'/><path d='M12 8v13M19 12v7a2 2 0 0 1-2 "
+#            "2H7a2 2 0 0 1-2-2v-7'/><path d='M7.5 8a2.5 2.5 0 0 1 0-5C10 3 12 8 12 8s2-5 4.5-5a2.5 "
+#            "2.5 0 0 1 0 5'/>",
+#    "image": "<rect x='3' y='3' width='18' height='18' rx='3'/><circle cx='9' cy='9' r='2'/>"
+#             "<path d='m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21'/>",
+#    "film": "<rect x='2' y='2' width='20' height='20' rx='3'/><path d='M7 2v20M17 2v20M2 12h20M2 "
+#            "7h5M2 17h5M17 17h5M17 7h5'/>",
+#    "megaphone": "<path d='m3 11 18-5v12L3 14v-3z'/><path d='M11.6 16.8a3 3 0 1 1-5.8-1.6'/>",
+#    "eye": "<path d='M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z'/><circle cx='12' cy='12' r='3'/>",
+#    "card": "<rect x='2' y='5' width='20' height='14' rx='3'/><path d='M2 10h20M6 15h4'/>",
+#    "link": "<path d='M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7'/><path d='M14 11a5 5 0 0 "
+#            "0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7'/>",
+#    "key": "<circle cx='7.5' cy='15.5' r='5.5'/><path d='m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3'/>",
+#    "mail": "<rect x='2' y='4' width='20' height='16' rx='3'/><path d='m22 7-10 6L2 7'/>",
+#    "pin": "<path d='M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0z'/><circle cx='12' cy='10' r='3'/>",
+#    "search": "<circle cx='11' cy='11' r='8'/><path d='m21 21-4.3-4.3'/>",
+#    "lock": "<rect x='3' y='11' width='18' height='11' rx='3'/><path d='M7 11V7a5 5 0 0 1 10 0v4'/>",
+#    "download": "<path d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3'/>",
+#    "help": "<circle cx='12' cy='12' r='10'/><path d='M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01'/>",
+#    "chart": "<path d='M3 3v18h18'/><path d='M18 17V9M13 17V5M8 17v-3'/>",
+#    "hourglass": "<path d='M5 22h14M5 2h14M17 22v-4.2a2 2 0 0 0-.6-1.4L12 12l-4.4 4.4a2 2 0 0 "
+#                 "0-.6 1.4V22M7 2v4.2a2 2 0 0 0 .6 1.4L12 12l4.4-4.4a2 2 0 0 0 .6-1.4V2'/>",
+#}
+#EMOJI_ICONS = {
+#    "✓": "check", "✗": "x", "✅": "check-circle", "⛔": "ban", "🚫": "ban",
+#    "🗄": "database", "🌍": "globe", "🌐": "globe", "🟢": "live", "⚠": "alert",
+#    "☀": "sun", "🌙": "moon", "🩺": "stethoscope", "📱": "phone", "🛡": "shield",
+#    "🔞": "shield-alert", "🏷": "tag", "🎉": "sparkles", "🆕": "sparkles", "💰": "wallet",
+#    "🎁": "gift", "🖼": "image", "🎬": "film", "📣": "megaphone", "📢": "megaphone",
+#    "👁": "eye", "💳": "card", "🔗": "link", "🔑": "key", "✉": "mail", "📍": "pin",
+#    "🔎": "search", "🔒": "lock", "📥": "download", "❔": "help", "📊": "chart",
+#    "⏳": "hourglass",
+#}
+#
+#
+#def svg_icon(name):
+#    return ("<svg class='ic ic-%s' viewBox='0 0 24 24' aria-hidden='true' fill='none' "
+#            "stroke='currentColor' stroke-width='2' stroke-linecap='round' "
+#            "stroke-linejoin='round'>%s</svg>" % (name, ICON_PATHS[name]))
+#
+#
+#_EMOJI_RE = re.compile("(%s)️?" % "|".join(
+#    re.escape(e) for e in sorted(EMOJI_ICONS, key=len, reverse=True)))
+#_RAW_RE = re.compile(r"(<script\b.*?</script>|<style\b.*?</style>|<textarea\b.*?</textarea>"
+#                     r"|<title\b.*?</title>|<option\b.*?</option>|<!--.*?-->|<[^>]*>)",
+#                     re.S | re.I)
+#EN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫٬", "01234567890123456789.,")
+#
+#
+#ICON_PATHS.update({
+#    "home": "<path d='M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z'/>",
+#    "users": "<path d='M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/><circle cx='9' cy='7' r='4'/>"
+#             "<path d='M22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8'/>",
+#    "receipt": "<path d='M4 2v20l2.5-1.5L9 22l3-1.5 3 1.5 2.5-1.5L20 22V2l-2.5 1.5L15 2l-3 1.5L9 2 "
+#               "6.5 3.5z'/><path d='M8 8h8M8 12h8M8 16h5'/>",
+#    "ticket": "<path d='M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'/>"
+#              "<path d='M8 9h8M8 13h5'/>",
+#    "layers": "<path d='m12 2 10 5-10 5L2 7z'/><path d='m2 17 10 5 10-5M2 12l10 5 10-5'/>",
+#    "file": "<path d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/>"
+#            "<path d='M14 2v6h6M8 13h8M8 17h6'/>",
+#    "bot": "<rect x='3' y='8' width='18' height='12' rx='3'/><path d='M12 8V4M8 4h8'/>"
+#           "<path d='M9 13v2M15 13v2'/>",
+#    "code": "<path d='m16 18 6-6-6-6M8 6l-6 6 6 6'/>",
+#    "server": "<rect x='2' y='3' width='20' height='8' rx='2'/><rect x='2' y='13' width='20' "
+#              "height='8' rx='2'/><path d='M6 7h.01M6 17h.01'/>",
+#    "settings": "<circle cx='12' cy='12' r='3'/><path d='M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 "
+#                "1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 "
+#                "0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 "
+#                "1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 "
+#                "1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 "
+#                "1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 "
+#                "2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 "
+#                "1.7 0 0 0-1.5 1z'/>",
+#    "list": "<path d='M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01'/>",
+#    "activity": "<path d='M22 12h-4l-3 9L9 3l-3 9H2'/>",
+#    "user-cog": "<circle cx='9' cy='7' r='4'/><path d='M3 21v-2a4 4 0 0 1 4-4h4'/>"
+#                "<circle cx='18' cy='17' r='3'/><path d='M18 12.5v1.5M18 20v1.5M22.5 17H21M15 17h-1.5'/>",
+#    "user": "<circle cx='12' cy='8' r='4'/><path d='M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1'/>",
+#    "logout": "<path d='M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9'/>",
+#    "dot": "<circle cx='12' cy='12' r='3' fill='currentColor'/>",
+#})
+## One icon for each section in the side menu.
+#NAV_ICONS = {"": "home", "users": "users", "receipts": "receipt", "tickets": "ticket",
+#             "plans": "layers", "pay": "card", "templates": "file", "domains": "globe",
+#             "bot": "bot", "api": "code", "nodes": "server", "quick": "sparkles",
+#             "site": "image",
+#             "wireguard": "shield", "openvpn": "lock",
+#             "settings": "settings", "logs": "list", "diagnose": "activity",
+#             "admins": "user-cog", "me": "user"}
+#
+#
+#ICON_PATHS["copy"] = ("<rect x='9' y='9' width='13' height='13' rx='2'/>"
+#                      "<path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/>")
+#ICON_PATHS.update({
+#    "pencil": "<path d='M17 3a2.8 2.8 0 0 1 4 4L7.5 20.5 2 22l1.5-5.5z'/><path d='m15 5 4 4'/>",
+#    "trash": "<path d='M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 "
+#             "2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6'/>",
+#    "refresh": "<path d='M21 12a9 9 0 1 1-2.6-6.4L21 8'/><path d='M21 3v5h-5'/>",
+#    "terminal": "<path d='m4 17 6-6-6-6M12 19h8'/>",
+#    "plus": "<path d='M12 5v14M5 12h14'/>",
+#    "cpu": "<rect x='5' y='5' width='14' height='14' rx='2'/><rect x='9' y='9' width='6' "
+#           "height='6' rx='1'/><path d='M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3'/>",
+#    "memory": "<rect x='2' y='7' width='20' height='10' rx='2'/><path d='M6 11v2M10 11v2M14 "
+#              "11v2M18 11v2M6 17v3M18 17v3'/>",
+#    "disk": "<path d='M22 12H2'/><path d='M5.5 5h13l3.5 7v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-6z'/>"
+#            "<path d='M6 16h.01M10 16h.01'/>",
+#    "database": "<ellipse cx='12' cy='5' rx='9' ry='3'/><path d='M3 5v14c0 1.7 4 3 9 3s9-1.3 "
+#                "9-3V5M3 12c0 1.7 4 3 9 3s9-1.3 9-3'/>",
+#    "clock": "<circle cx='12' cy='12' r='10'/><path d='M12 6v6l4 2'/>",
+#    "user-check": "<path d='M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/><circle cx='9' cy='7' "
+#                  "r='4'/><path d='m16 11 2 2 4-4'/>",
+#    "wifi": "<path d='M5 13a10 10 0 0 1 14 0M8.5 16.5a5 5 0 0 1 7 0M2 9.5a15 15 0 0 1 20 0'/>"
+#            "<path d='M12 20h.01'/>",
+#})
+#
+#
+#def stepper(field, step=1, low=0, high=None):
+#    """A number box with − and + on either side, for the fields an admin
+#    nudges rather than types. The buttons only change the number in the box;
+#    nothing is sent until the form's own button is pressed. Typing still
+#    works as before."""
+#    return ("<span class='step' dir='ltr' data-step='%g' data-min='%g'%s>"
+#            "<button type='button' class='st' data-d='-1' tabindex='-1' aria-label='-'>−</button>"
+#            "%s<button type='button' class='st' data-d='1' tabindex='-1' aria-label='+'>+</button>"
+#            "</span>" % (step, low, " data-max='%g'" % high if high is not None else "", field))
+#
+#
+#def sub_link(user):
+#    """The customer's own link - their DNS-over-HTTPS address, which opened
+#    in a browser shows the addresses and a profile to install them. Empty
+#    until the account has a token and a relay has DoH on a name."""
+#    token = user["doh_token"] if "doh_token" in user.keys() else None
+#    host = setting("doh_host")
+#    return "https://%s/dns-query/%s" % (host, token) if token and host else ""
+#
+#
+#def sub_copy_button(user):
+#    link = sub_link(user)
+#    if not link:
+#        return ""
+#    safe = html.escape(link, quote=True)
+#    return ("<button type='button' class='copy-sub' data-copy='%s' title='%s'>%s"
+#            "<span>لینک ساب</span></button>" % (safe, safe, svg_icon("copy")))
+#
+#
+#def polish_html(page):
+#    """Icons for emoji and English digits, in the page's own text only."""
+#    parts = _RAW_RE.split(page)
+#    for i, part in enumerate(parts):
+#        if not part:
+#            continue
+#        if i % 2 == 0:
+#            parts[i] = _EMOJI_RE.sub(lambda m: svg_icon(EMOJI_ICONS[m.group(1)]),
+#                                     part.translate(EN_DIGITS))
+#        elif part[:7].lower() in ("<option", "<title>") or part[:6].lower() == "<title":
+#            parts[i] = re.sub(r"\s{2,}", " ", _EMOJI_RE.sub("", part.translate(EN_DIGITS)))
+#    return "".join(parts)
 #
 #CSS = THEME_CSS + """
 #*{box-sizing:border-box}
@@ -24335,9 +29532,9 @@ exit 0
 # border:1px solid var(--line2);border-radius:8px;padding:8px 10px}
 #input:focus,select:focus,textarea:focus{outline:0;border-color:var(--accent2);
 # box-shadow:0 0 0 3px color-mix(in srgb,var(--accent2) 22%,transparent)}
-#button{background:var(--btn);border-color:var(--btn);color:var(--on-btn);cursor:pointer;font-weight:600;
-# transition:background .12s,border-color .12s}
-#button:hover{background:var(--btn-hover)}
+#button{background:var(--btn-grad);border-color:transparent;color:var(--on-btn);cursor:pointer;font-weight:600;
+# box-shadow:0 4px 14px -4px var(--glow),inset 0 1px 0 rgba(255,255,255,.18)}
+#button:hover{background:var(--btn-grad-h)}
 #button.danger{background:var(--err-bg);border-color:color-mix(in srgb,var(--bad) 55%,transparent);
 # color:var(--bad)}
 #button.danger:hover{background:var(--bad);border-color:var(--bad);color:var(--on-btn)}
@@ -24439,9 +29636,10 @@ exit 0
 #table.users input[name=days]{width:66px}
 #table.users select{max-width:120px}
 #table.users td.num{white-space:nowrap;direction:ltr;text-align:right}
-#a.dl{display:inline-block;background:var(--btn);color:var(--on-btn);font-weight:600;
-# padding:9px 16px;border-radius:7px;text-decoration:none}
-#a.dl:hover{background:var(--btn-hover)}
+#a.dl{display:inline-block;background:var(--btn-grad);color:var(--on-btn);font-weight:600;
+# padding:9px 18px;border-radius:12px;text-decoration:none;
+# box-shadow:0 4px 14px -4px var(--glow),inset 0 1px 0 rgba(255,255,255,.18)}
+#a.dl:hover{background:var(--btn-grad-h)}
 #.svc{display:inline-block;margin:0 0 8px 14px}
 #.svc label{display:inline;color:var(--fg);font-size:13px}
 #details.svc{display:block;margin:0 0 6px;border:1px solid var(--line);border-radius:9px;
@@ -24536,6 +29734,328 @@ exit 0
 # .card{padding:14px;border-radius:12px}
 # .grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
 # .stat .n{font-size:18px}
+#}
+#""" + FX_CSS + """
+#/* Plain and quiet, last so it has the last word: flat cards with a thin
+#   border, no glow, blur, sheen or floating, a side menu the full height of
+#   the window in groups, and a page title with a line under it. */
+#html *{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;text-shadow:none!important}
+#/* Between the two looks: a faint green glow in the corner, cards with a
+#   soft shadow and a sheen along their top, a glow under the main buttons
+#   - and nothing that pulses, blurs or floats. */
+#body{background:radial-gradient(900px 460px at 100% -160px,var(--glow-bg),transparent 70%),
+# radial-gradient(700px 380px at 0% 110%,var(--glow-bg),transparent 70%),var(--bg)!important;
+# background-attachment:fixed!important;font-size:13.5px}
+#.stat,.tile{box-shadow:none!important;animation:none!important}
+#.card,.srv,.qp,.qk-hero,.dcard,.dgroup{box-shadow:var(--shadow)!important;
+# animation:fx-rise .35s cubic-bezier(.2,.8,.2,1) both!important}
+#.fleet-sec{animation:none!important}
+#.card{border-radius:14px;border:1px solid var(--line);padding:20px;
+# background:linear-gradient(180deg,var(--sheen),transparent 140px),var(--card)}
+#.card h2{font-size:15px;font-weight:700;letter-spacing:0}
+#.stat,.tile{border-radius:10px;background:var(--bg);border:1px solid var(--line)}
+#.stat:hover,.tile:hover,a.tk:hover{transform:none;box-shadow:none}
+#.stat .n{font-size:24px;font-weight:700;letter-spacing:-.2px}
+#button,a.btn,a.dl{border-radius:10px;font-weight:600;box-shadow:none}
+#button:not(.ghost):not(.danger):not(.del):not(.ib):not(.theme):not(.csel-btn):not(.st):not(.copy-sub),
+#a.btn:not(.ghost),a.dl{box-shadow:0 6px 18px -10px var(--glow)}
+#button:not(.ghost):not(.danger):not(.del):not(.ib):not(.theme):not(.csel-btn):not(.st):not(.copy-sub):hover,
+#a.btn:not(.ghost):hover,a.dl:hover{box-shadow:0 8px 24px -8px var(--glow);transform:translateY(-1px)}
+#button:active,a.btn:active,a.dl:active{transform:scale(.98)}
+#input,select,textarea,html button.csel-btn{border-radius:8px}
+#input:focus,select:focus,textarea:focus{box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 16%,transparent)}
+#.msg{border-radius:10px}
+#.msg.good{background:var(--good-bg)}
+#.dot.on,.s-on .srv-st i{animation:none}
+#.chip::before{box-shadow:none}
+#.brand .mark{filter:none}
+#.pill.ok{box-shadow:none}
+#.app{grid-template-columns:232px minmax(0,1fr);gap:0;max-width:none;padding:0}
+#.side{position:sticky;top:0;height:100vh;padding:18px 12px 12px;border:0;
+# border-inline-end:1px solid var(--line);border-radius:0;animation:none;
+# background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 5%,transparent),transparent 220px),
+# var(--card)}
+#.side .brand{justify-content:flex-start;margin:0 0 10px;padding:0 8px 16px}
+#.side .brand .name{font-size:18px;letter-spacing:.3px}
+#.side .brand .mark{font-size:20px}
+#.side nav{gap:3px}
+#.side nav .nav-h{padding:14px 12px 6px;font-size:11px;font-weight:600;color:var(--faint)}
+#.side nav .nav-h:first-child{padding-top:2px}
+#/* Each item a button of its own: its icon in a small tile, a lift of colour
+#   on hover, and the current one lit - a green wash, a halo round it, its
+#   tile filled and a glowing bar at its edge. */
+#.side nav a{gap:12px;padding:6px 10px 6px 12px;border-radius:12px;font-size:13.5px;
+# color:var(--dim);border:1px solid transparent;
+# transition:background .2s,color .2s,border-color .2s,box-shadow .25s}
+#html .side nav a .ic{box-sizing:content-box;width:16px;height:16px;padding:6px;margin:0;
+# border-radius:9px;opacity:1;color:var(--muted);background:var(--row);
+# border:1px solid var(--line);transition:background .2s,color .2s,border-color .2s,box-shadow .25s}
+#.side nav a:hover{background:color-mix(in srgb,var(--accent) 5%,var(--row));color:var(--head);
+# border-color:var(--line)}
+#html .side nav a:hover .ic{transform:none;color:var(--accent);
+# border-color:color-mix(in srgb,var(--accent) 35%,var(--line))}
+#html .side nav a.on{color:var(--head);font-weight:700;
+# background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 6%,transparent),
+# color-mix(in srgb,var(--accent) 18%,transparent));
+# border-color:color-mix(in srgb,var(--accent) 34%,transparent);
+# box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 7%,transparent),
+# 0 8px 22px -10px var(--glow),inset 0 1px 0 rgba(255,255,255,.04)}
+#html[dir=rtl] .side nav a.on{background:linear-gradient(270deg,
+# color-mix(in srgb,var(--accent) 6%,transparent),color-mix(in srgb,var(--accent) 18%,transparent))}
+#html .side nav a.on .ic{filter:none;color:var(--on-btn);background:var(--btn-grad);border-color:transparent;
+# box-shadow:0 0 14px -2px var(--glow)}
+#html .side nav a.on::before{display:block;inset-inline-start:-13px;top:10px;bottom:10px;width:3px;
+# border-radius:3px;background:var(--accent);box-shadow:0 0 10px var(--accent)}
+#html .side nav a.out .ic{background:none;border-color:transparent}
+#html .side nav a.out:hover .ic{color:var(--bad)}
+#.app>.wrap{padding:22px 30px 30px}
+#.topbar{margin:0 0 22px;padding:0 0 18px;border-bottom:1px solid var(--line);align-items:flex-start}
+#.topbar h1{font-size:21px;font-weight:700;letter-spacing:-.2px}
+#.topbar .sub{display:block;margin-top:4px;font-size:12.5px;font-weight:400;color:var(--muted)}
+#.top-tools button.theme{width:34px;height:34px;border-radius:8px;border:1px solid var(--line);
+# background:var(--card)}
+#.top-tools button.theme:hover{transform:none;border-color:var(--line2)}
+#.srv,.qp{border-radius:14px;background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
+#.srv::before{display:block;box-shadow:none}
+#html .dcard,html .dgroup{border-radius:14px;
+# background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
+#html .dusers .dcard{background:var(--bg);box-shadow:none!important}
+#html .di{background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 20%,transparent),
+# color-mix(in srgb,var(--accent) 8%,transparent))}
+#.topbar h1{background:none}
+#.srv-kpi .k,.joinbox,html code.jb-code{border-radius:8px}
+#.qk-hero{border-radius:12px;background:var(--card);border-color:var(--line)}
+#.qk-steps b,.qs-done .qs-m,.qp-bar>i{background:var(--accent)}
+#.login::before,.login .card::before,.login .card::after{display:none}
+#.login .card{background:var(--card);border:1px solid var(--line)}
+#/* The home page's figures. */
+#.dash{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px}
+#.dcard{display:flex;flex-direction:column;gap:16px;padding:20px 22px;border-radius:12px;
+# border:1px solid var(--line);background:var(--card);min-width:0}
+#.dcard.wide{grid-column:1 / -1}
+#.dh{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--dim)}
+#.di{flex:none;display:grid;place-items:center;width:34px;height:34px;border-radius:8px;
+# color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent)}
+#html .di .ic{width:17px;height:17px;margin:0;color:inherit}
+#.ds{margin-inline-start:auto;display:flex}
+#.dv{display:flex;align-items:flex-end;justify-content:space-between;gap:10px;flex-wrap:wrap}
+#.dv b{font-size:26px;font-weight:700;letter-spacing:-.3px;color:var(--head);
+# font-variant-numeric:tabular-nums}
+#.df{display:inline-flex;gap:10px;padding:3px 8px;border-radius:6px;font-size:11.5px;
+# color:var(--dim);background:var(--row)}
+#.df .dn{color:var(--accent)}
+#.df .up{color:var(--accent2)}
+#.ring{width:38px;height:38px;transform:rotate(-90deg)}
+#.ring circle{fill:none;stroke:var(--track);stroke-width:3.5}
+#.ring .rv{stroke:var(--accent);stroke-linecap:round}
+#.ring.warm .rv{stroke:var(--warn)}
+#.ring.hot .rv{stroke:var(--bad)}
+#.dgroup{display:flex;flex-direction:column;gap:16px;padding:20px 22px;margin-bottom:14px;
+# border-radius:12px;border:1px solid var(--line);background:var(--card)}
+#.dusers{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
+#.dusers .dcard{background:var(--bg);padding:16px 18px;gap:10px}
+#.dusers .dcard .di{width:26px;height:26px;border-radius:6px;background:none}
+#.dusers .dcard .dv b{font-size:24px}
+#@media (max-width:700px){.dash{grid-template-columns:1fr}}
+#/* The usage card: two by two, the charts filling it. */
+#.ucols{display:grid;grid-template-columns:minmax(260px,.8fr) minmax(0,1.6fr);gap:14px;margin-top:16px}
+#.ucols.one{grid-template-columns:minmax(0,1fr)}
+#.ucols:has(>.ubox:nth-child(2)):not(:has(.slist)){grid-template-columns:repeat(2,minmax(0,1fr))}
+#.ubox{min-width:0;padding:16px;border-radius:12px;border:1px solid var(--line);
+# background:color-mix(in srgb,var(--bg) 55%,transparent)}
+#.ubox-h{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;
+# margin-bottom:8px}
+#.ubox-h b{display:block;font-size:13.5px;font-weight:700;color:var(--head);margin-bottom:4px}
+#.ubox-h .legend{margin:0}
+#.useg{margin:0}
+#.useg label{padding:5px 11px;font-size:12px}
+#.ubars .upanel{display:none}
+#.ubars:has(input[value='7']:checked) .p7,.ubars:has(input[value='14']:checked) .p14,
+#.ubars:has(input[value='30']:checked) .p30{display:block}
+#html svg.chart{max-width:none}
+#svg.chart .dash{stroke-dasharray:3 4}
+#svg.chart .bar-bg{fill:var(--row);opacity:.45}
+#svg.chart .bar-g:hover .bar-bg{opacity:1}
+#.usum{display:flex;flex-direction:column;gap:3px;margin-top:10px;font-size:12.5px;color:var(--dim)}
+#.usum b{color:var(--head)}
+#.trend{font-weight:700}
+#.trend.up{color:var(--accent)}
+#.trend.down{color:var(--bad)}
+#.slist{display:flex;flex-direction:column;gap:8px}
+#.slist-h{display:flex;flex-direction:column;margin-bottom:4px}
+#.slist-h b{font-size:13.5px;color:var(--head)}
+#.slist-h small{font-size:11.5px;color:var(--muted)}
+#.srow{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;
+# border:1px solid var(--line);background:var(--card)}
+#html .srow .ic{width:17px;height:17px;margin:0;color:var(--dim)}
+#.sdot{flex:none;width:9px;height:9px;border-radius:50%;margin:0 4px}
+#.slabel{flex:1;font-size:13px;color:var(--fg)}
+#.spct{padding:2px 8px;border-radius:6px;font-size:11px;color:var(--dim);background:var(--row)}
+#.srow b{min-width:44px;text-align:end;font-size:14px;color:var(--head);font-variant-numeric:tabular-nums}
+#@media (max-width:980px){.ucols,.ucols:has(>.ubox:nth-child(2)):not(:has(.slist)){
+# grid-template-columns:minmax(0,1fr)}}
+#/* The Node page's server cards, tighter: four figures in one row, the
+#   roles beside the address, and a word where the chart is still empty. */
+#.fleet{grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:12px}
+#.srv{gap:10px;padding:14px 16px}
+#.srv-top{gap:10px}
+#.srv-ic{width:32px;height:32px;border-radius:8px}
+#.srv-id b{font-size:14px}
+#.srv-sub{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:2px}
+#.srv-sub code{font-size:12px;color:var(--dim);background:none;padding:0;direction:ltr}
+#.rb{padding:1px 7px;font-size:10px;border-radius:5px}
+#.srv-st{padding:3px 9px;border-radius:99px;background:color-mix(in srgb,currentColor 10%,transparent)}
+#.srv-kpi{grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+#.srv-kpi .k{padding:7px 9px;gap:2px;border-radius:7px}
+#.srv-kpi span{font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#.srv-kpi b{font-size:12.5px}
+#.srv-spark{height:36px;border-radius:7px;background:var(--bg);border:1px solid var(--line)}
+#.spk-empty{display:grid;place-items:center;height:100%;font-size:11px;color:var(--faint)}
+#.srv-meta{font-size:11.5px;min-height:0}
+#.srv-act{padding-top:8px}
+#.srv.s-wait .joinbox{margin-top:2px}
+#.srv{container-type:inline-size}
+#@container (max-width:400px){.srv-kpi{grid-template-columns:repeat(2,minmax(0,1fr))}}
+#@media (max-width:420px){.srv-kpi{grid-template-columns:repeat(2,minmax(0,1fr))}}
+#/* Phones and narrow windows: one column, a bar across the top with the
+#   name and a menu button, the menu opening under it in its groups. */
+#.navt,.navbtn{display:none}
+#@media (max-width:900px){
+# html .app{grid-template-columns:minmax(0,1fr);padding:0;gap:0}
+# html .side{position:sticky;top:0;z-index:60;height:auto;display:flex;flex-direction:row;
+#  flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0;padding:10px 14px;
+#  border-inline-end:0;border-bottom:1px solid var(--line);border-radius:0;
+#  background:color-mix(in srgb,var(--card) 96%,transparent)}
+# html .side .brand{display:flex;margin:0;padding:0;border:0}
+# html .side .brand .name{font-size:17px}
+# .navbtn{display:grid;place-items:center;width:40px;height:40px;margin:0;border-radius:10px;
+#  border:1px solid var(--line2);color:var(--fg);cursor:pointer;background:var(--row)}
+# html .navbtn .ic{width:20px;height:20px;margin:0}
+# .navt:checked+.navbtn{color:var(--accent);border-color:var(--accent)}
+# html .side nav{-webkit-mask:none;mask:none;scroll-padding:0;
+#  display:none;flex-basis:100%;flex-direction:column;flex-wrap:nowrap;
+#  max-height:calc(100vh - 80px);overflow-y:auto;overflow-x:hidden;margin:10px 0 0;padding:4px 0 6px;
+#  border-top:1px solid var(--line)}
+# html .navt:checked~nav{display:flex}
+# html .side nav .nav-h{display:block;padding:12px 10px 4px}
+# html .side nav a{padding:11px 12px;font-size:14px}
+# html .side nav a.on::before{display:none}
+# html .side nav a.out{margin-top:6px}
+# html .app>.wrap{padding:18px 14px 24px}
+# .topbar{gap:10px;margin-bottom:16px;padding-bottom:14px}
+# .topbar h1{font-size:20px}
+# .top-tools{margin-inline-start:auto}
+#}
+##live-servers td{white-space:nowrap}
+#/* Getting started, and the ready-made plans. */
+#.onb{border-color:color-mix(in srgb,var(--accent) 30%,var(--line))}
+#.onb-h{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:10px}
+#.onb-h h2{margin:0 0 2px}.onb-h small{color:var(--muted);font-size:12px}
+#.onb .qp-bar{margin-bottom:14px}
+#.onb-list{list-style:none;margin:0;padding:0;display:grid;
+# grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px}
+#.onb-s{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:12px;
+# border:1px solid var(--line);background:var(--bg)}
+#.onb-s>div{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}
+#.onb-s b{font-size:13.5px;color:var(--head)}
+#.onb-s em{font-style:normal;font-size:10.5px;font-weight:600;color:var(--muted);padding:1px 6px;
+# border-radius:5px;background:var(--row);margin-inline-start:4px}
+#.onb-s small{font-size:11.5px;color:var(--muted);line-height:1.7}
+#.onb-m{flex:none;display:grid;place-items:center;width:30px;height:30px;border-radius:50%;
+# font-size:12px;font-weight:800;color:var(--muted);background:var(--row);border:1px solid var(--line)}
+#html .onb-m .ic{width:15px;height:15px;margin:0;color:inherit}
+#.onb-done{opacity:.7}.onb-done .onb-m{color:var(--on-btn);background:var(--btn-grad);border-color:transparent}
+#.onb-done b{text-decoration:line-through;text-decoration-color:var(--faint)}
+#.onb-now{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));
+# background:color-mix(in srgb,var(--accent) 6%,var(--bg));
+# box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 7%,transparent)}
+#.onb-now .onb-m{color:var(--accent);border-color:var(--accent)}
+#.onb-s .btn{flex:none;min-height:34px;padding:0 14px;font-size:12.5px}
+#.presets{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px;margin-top:8px}
+#.preset{display:flex;flex-direction:column;gap:4px;margin:0;padding:14px;border-radius:12px;
+# border:1px solid var(--line);background:var(--bg)}
+#.preset b{font-size:14px;color:var(--head)}.preset span{font-size:12px;color:var(--muted)}
+#.preset .preset-price{font-size:15px;font-weight:800;color:var(--accent)}
+#.preset button{margin-top:8px}
+#/* The site page. */
+#.site-brand{display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap}
+#.site-logo-box{display:grid;place-items:center;width:112px;height:112px;border-radius:14px;
+# border:1px dashed var(--line2);background:var(--bg);text-align:center;font-size:12px}
+#.site-logo-big{max-width:96px;max-height:96px;border-radius:10px}
+#.site-brand-f{display:flex;flex-direction:column;gap:10px;flex:1;min-width:240px}
+#.site-brand-f label:not(.tick){display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;
+# color:var(--muted)}
+#.site-brand-f button{align-self:flex-start}
+#.site-form{display:flex;flex-direction:column;gap:16px}
+#.site-tpl{display:flex;flex-direction:column;gap:8px}
+#.site-tpl-h{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#.site-tpl-h b{font-size:14px;color:var(--head)}
+#.site-tpl-h>span{font-size:12px;color:var(--muted)}
+#.site-tpl-acts{margin-inline-start:auto;display:flex;gap:6px}
+#.site-tpl-acts button,.site-tpl-acts .btn{min-height:32px;padding:0 12px;font-size:12px}
+#.site-tpl textarea{width:100%;min-height:220px;direction:ltr;text-align:left;
+# font:12.5px/1.65 ui-monospace,'Cascadia Code',Consolas,monospace;tab-size:2}
+#table.site-tags th{text-align:start;color:var(--accent);background:none;padding-top:14px}
+#table.site-tags code{white-space:nowrap}
+#/* The customers on a phone: each a card of its own instead of a row of a
+#   table wider than the screen - every field under its column's name, which
+#   FX_JS copies onto the cells, and the buttons along the bottom. */
+#/* On a wide screen the table, tighter so it fits: smaller steppers, narrower
+#   lists, and the card scrolls rather than cutting the buttons off. */
+#html .card:has(table.users){overflow-x:auto}
+#table.users th,table.users td{padding-inline:6px}
+#table.users .step{height:32px;border-radius:9px}
+#table.users .step .st{width:26px}
+#table.users .step input,table.users td .step input{width:40px}
+#table.users .step input[name=days]{width:50px}
+#table.users td select,table.users td .csel{min-width:0;max-width:140px}
+#table.users td .csel-btn{min-height:32px;padding:0 10px;gap:6px}
+#table.users td.acts button,table.users td.acts details.more>summary{height:32px;min-height:32px;
+# padding-inline:10px}
+#table.users td.acts{white-space:nowrap}
+#table.users td.acts form{margin:0}
+#/* Narrower than that - a laptop, a tablet, a phone - a card per customer,
+#   side by side while they fit. */
+#@media (max-width:1400px){
+# html .card:has(>table.users),html .card:has(table.users){overflow:visible}
+# html table.users{display:block;width:100%;min-width:0;border:0;background:none}
+# html table.users>tbody{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));
+#  gap:12px}
+# html table.users tr:has(>th){display:none}
+# html table.users tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 12px;
+#  padding:14px;border:1px solid var(--line);border-radius:12px;
+#  background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
+# html table.users td{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0;
+#  padding:0;border:0;white-space:normal;text-align:start;background:none}
+# html table.users td::before{content:attr(data-l);font-size:11px;font-weight:600;color:var(--muted)}
+# html table.users td[data-l='']::before{display:none}
+# html table.users td.who{grid-column:1 / -1;padding-bottom:10px;border-bottom:1px solid var(--line)}
+# html table.users td.who code{font-size:15px}
+# html table.users td.acts{grid-column:1 / -1;flex-direction:row;flex-wrap:wrap;align-items:center;
+#  gap:8px;padding-top:10px;border-top:1px solid var(--line)}
+# html table.users td.acts::before{display:none}
+# html table.users td.acts>button,html table.users td.acts>form{flex:1}
+# html table.users td.acts>form>button{width:100%}
+# html table.users td.num{font-size:15px;font-weight:700}
+# html table.users .step{width:100%;display:flex}
+# html table.users .step input{flex:1;min-width:0}
+# html table.users td select,html table.users td .csel{width:100%;max-width:none}
+# html table.users td>form{margin:0}
+# html table.users td .pill{align-self:flex-start}
+#}
+#@media (max-width:640px){
+# html .card{padding:16px;border-radius:12px}
+# html .dcard{padding:16px 18px;gap:12px}
+# .dv b{font-size:22px}
+# .ubox{padding:12px}
+# .srow{padding:9px 10px}
+# .qk-hero{padding:14px}
+# .qk-tun,.qk-two{grid-template-columns:minmax(0,1fr)}
+# .qlink{padding:12px 8px;gap:6px}
+# .qn{width:74px}
+# .ql-tag{font-size:10px;padding:2px 7px}
+# .fleet-head{margin-top:0}
+# .srv-act span{flex-wrap:wrap}
 #}
 #"""
 #
@@ -24791,6 +30311,11 @@ exit 0
 #    wg = ("<label><a href='/%s/wg?u=%d'>🛡 کانفیگ وایرگارد: %d از %d</a></label>"
 #          % (p, r["id"], configs, max(len(wg_ready_relays()), configs))
 #          if configs or wg_on() else "")
+#    profiles = STORE.one("SELECT count(*) c FROM ovpn_devices WHERE user_id = ?",
+#                         (r["id"],))["c"]
+#    if profiles or ovpn_on(STORE):
+#        wg += ("<label><a href='/%s/ovpn?u=%d'>🔒 پروفایل OpenVPN: %d</a></label>"
+#               % (p, r["id"], profiles))
 #    # A device has an address for the DNS and a WireGuard config both: the
 #    # count beside it is the addresses'.
 #    return ("<details><summary title='دستگاه‌ها'>📱 %d/%d</summary>"
@@ -24998,8 +30523,8 @@ exit 0
 #            (n_blocked, "قطع تا فردا (سقف آی‌پی)")))]
 #
 #    def tick(name, value, checked, label):
-#        return ("<label style='display:inline-block;margin-inline-end:14px'><input "
-#                "type='checkbox' name='%s' value='%s'%s> %s</label>"
+#        return ("<label class='tick'><input "
+#                "type='checkbox' name='%s' value='%s'%s><span>%s</span></label>"
 #                % (name, html.escape(value, quote=True), " checked" if checked else "", label))
 #
 #    relay_rows = []
@@ -25017,38 +30542,49 @@ exit 0
 #                             or str(x["id"]) in picked_plans, html.escape(x["name"]))
 #                        for x in plans) or "<span class='muted'>هنوز پلنی نیست</span>"
 #    endpoint = wg_setting("wg_endpoint") or "ip"
+#    # Grouped rows - what a setting is on one side, its control on the
+#    # other - in place of one long run of labels and inputs.
 #    out.append(
 #        "<div class='card'><h2>🛡 تنظیمات وایرگارد</h2>"
-#        "<form method='post' action='/%s/wg-save'>"
-#        "<label style='display:inline'><input type='checkbox' name='on' value='1'%s> "
-#        "<b>روشن</b></label> <label style='display:inline;margin-inline-start:14px'>"
-#        "<input type='checkbox' name='self' value='1'%s> مشتری خودش در پنل و ربات کانفیگ "
-#        "بسازد و حذف کند</label> <label style='display:inline;margin-inline-start:14px'>"
-#        "<input type='checkbox' name='bind' value='1'%s> کانفیگ فقط روی آی‌پی‌های "
-#        "ثبت‌شدهٔ مشتری کار کند</label>"
-#        "<h3>رله‌هایی که وایرگارد دارند</h3><div>%s</div>"
-#        "<h3>پلن‌هایی که وایرگارد دارند</h3>"
-#        "<label style='display:inline'><input type='radio' name='plans_mode' value='all'%s> "
-#        "همهٔ پلن‌ها</label> <label style='display:inline'><input type='radio' "
-#        "name='plans_mode' value='some'%s> فقط این‌ها:</label><div>%s</div>"
-#        "<h3>کانفیگ</h3>"
-#        "<label>اسم تونل در اپ وایرگارد <input name='name' value='%s' size='16' dir='ltr' "
-#        "maxlength='15'></label>"
-#        "<label>آدرس سرور در کانفیگ "
-#        "<label style='display:inline'><input type='radio' name='endpoint' value='ip'%s> "
-#        "آی‌پی رله</label> <label style='display:inline'><input type='radio' name='endpoint' "
-#        "value='domain'%s> دامنهٔ رله</label></label>"
-#        "<label>پورت UDP <input name='port' value='%d' size='6' dir='ltr'></label>"
-#        "<label>MTU <input name='mtu' value='%s' size='6' dir='ltr' placeholder='پیش‌فرض'>"
-#        "</label>"
-#        "<label>Keepalive (ثانیه) <input name='keepalive' value='%d' size='4' dir='ltr'>"
-#        "</label>"
-#        "<h3>محدودیت‌ها</h3>"
-#        "<label>هر کانفیگ از چند آی‌پی در روز <input name='ips' value='%s' size='4' "
-#        "dir='ltr' placeholder='بی‌حد'></label>"
-#        "<label>حذف کانفیگی که چند روز وصل نشده <input name='unused' value='%s' size='4' "
-#        "dir='ltr' placeholder='هرگز'></label>"
-#        "<button>ذخیره</button></form>"
+#        "<form method='post' action='/%s/wg-save' class='settings'>"
+#        "<div class='set-group'><h3>کلی</h3>"
+#        "<label class='set-row'><span><b>روشن</b><small>وایرگارد روی رله‌های انتخاب‌شده"
+#        "</small></span><input type='checkbox' name='on' value='1'%s></label>"
+#        "<label class='set-row'><span>ساختن و حذف کانفیگ توسط خود مشتری<small>در پنل مشتری "
+#        "و ربات</small></span><input type='checkbox' name='self' value='1'%s></label>"
+#        "<label class='set-row'><span>فقط روی آی‌پی‌های ثبت‌شده<small>کانفیگ مثل DNS فقط "
+#        "از اینترنت ثبت‌شدهٔ مشتری کار کند</small></span>"
+#        "<input type='checkbox' name='bind' value='1'%s></label></div>"
+#        "<div class='set-group'><h3>رله‌هایی که وایرگارد دارند</h3>"
+#        "<div class='set-list'>%s</div></div>"
+#        "<div class='set-group'><h3>پلن‌هایی که وایرگارد دارند</h3>"
+#        "<div class='seg'><label><input type='radio' name='plans_mode' value='all'%s>"
+#        "همهٔ پلن‌ها</label><label><input type='radio' name='plans_mode' value='some'%s>"
+#        "فقط این‌ها</label></div><div class='set-list'>%s</div></div>"
+#        "<div class='set-group'><h3>کانفیگ</h3>"
+#        "<label class='set-row'><span>اسم تونل در اپ وایرگارد</span>"
+#        "<input name='name' value='%s' size='16' dir='ltr' maxlength='15'></label>"
+#        "<div class='set-row'><span>آدرس سرور در کانفیگ</span><div class='seg'>"
+#        "<label><input type='radio' name='endpoint' value='ip'%s>آی‌پی رله</label>"
+#        "<label><input type='radio' name='endpoint' value='domain'%s>دامنهٔ رله</label>"
+#        "</div></div>"
+#        "<label class='set-row'><span>پورت UDP</span>"
+#        "<input name='port' value='%d' size='6' dir='ltr' inputmode='numeric'></label>"
+#        "<label class='set-row'><span>MTU<small>خالی یعنی پیش‌فرض اپ (۱۴۲۰)</small></span>"
+#        "<input name='mtu' value='%s' size='6' dir='ltr' placeholder='پیش‌فرض'"
+#        " inputmode='numeric'></label>"
+#        "<label class='set-row'><span>Keepalive<small>ثانیه؛ صفر یعنی خاموش</small></span>"
+#        "<input name='keepalive' value='%d' size='4' dir='ltr' inputmode='numeric'></label>"
+#        "</div>"
+#        "<div class='set-group'><h3>محدودیت‌ها</h3>"
+#        "<label class='set-row'><span>هر کانفیگ از چند آی‌پی در روز</span>"
+#        "<input name='ips' value='%s' size='4' dir='ltr' placeholder='بی‌حد'"
+#        " inputmode='numeric'></label>"
+#        "<label class='set-row'><span>حذف کانفیگی که چند روز وصل نشده</span>"
+#        "<input name='unused' value='%s' size='4' dir='ltr' placeholder='هرگز'"
+#        " inputmode='numeric'></label></div>"
+#        "<div class='set-save'><button>ذخیره</button></div></form>"
+#        "<details class='help'><summary>راهنما</summary>"
 #        "<p class='muted'>گوشی مشتری با وایرگارد فقط به رلهٔ ایران وصل می‌شود و از راه "
 #        "آن فقط DNS و سرویس‌هایی که این سرویس باز می‌کند؛ بقیهٔ اینترنتش مستقیم است و "
 #        "رله چیزی را فوروارد نمی‌کند، پس VPN نیست. هر مشتری برای هر رله یک کانفیگ "
@@ -25064,10 +30600,11 @@ exit 0
 #        "آی‌پی‌های ثبت‌شده»، کانفیگ مثل DNS فقط از اینترنتی کار می‌کند که مشتری آی‌پی‌اش "
 #        "را ثبت کرده؛ کسی که کانفیگ را از کس دیگری گرفته وصل نمی‌شود، و آی‌پی مشتری‌ای "
 #        "که با کانفیگ دیگری وصل شود ۱۰ دقیقه از وایرگارد بسته می‌شود. خاموشش کنید تا "
-#        "کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند.</p></div>"
+#        "کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند. "
+#        "همین تنظیم پروفایل‌های OpenVPN را هم به آی‌پی‌های ثبت‌شده می‌بندد.</p></details></div>"
 #        % (p, " checked" if on else "", " checked" if wg_setting("wg_self") != "0" else "",
 #           " checked" if wg_setting("wg_bind_ip") != "0" else "",
-#           "<br>".join(relay_rows) or
+#           "".join(relay_rows) or
 #           "<span class='muted'>هنوز رله‌ای نیست</span>",
 #           " checked" if picked_plans is None else "",
 #           " checked" if picked_plans is not None else "", plan_rows,
@@ -25141,11 +30678,400 @@ exit 0
 #               if d["last_endpoint"] else "",
 #               " — <span class='bad'>امروز بیش از سقف آی‌پی وصل شده و تا فردا قطع است</span>"
 #               if d["blocked_day"] else "",
-#               ("<textarea readonly dir='ltr' rows='10' style='width:100%%;font-family:"
-#                "monospace'>%s</textarea><p><a href='/%s/wg-conf/%d' download>دانلود فایل "
-#                "کانفیگ</a></p>" % (html.escape(text), p, d["id"])) if text
+#               ("<textarea readonly dir='ltr' rows='10' class='conf'>%s</textarea>"
+#                "<div class='row conf-acts'><button type='button' class='ghost' data-copy='%s'>"
+#                "کپی کانفیگ</button><a class='dl' href='/%s/wg-conf/%d' download>دانلود فایل "
+#                "کانفیگ</a></div>" % (html.escape(text), html.escape(text, quote=True),
+#                                    p, d["id"])) if text
 #               else "<p class='muted'>کلید رله هنوز نرسیده؛ یک دقیقه بعد صفحه را تازه کنید.</p>",
 #               p, html.escape(json.dumps("این کانفیگ حذف شود؟ گوشی‌ای که با آن وصل است "
+#                                         "قطع می‌شود.", ensure_ascii=False), quote=True),
+#               uid, d["id"]))
+#    return "".join(out)
+#
+#
+## ---------------------------------------------------------------- OpenVPN
+## OpenVPN beside WireGuard, split the same way: a profile reaches one relay,
+## over UDP or TCP, and through it only that relay - its DNS and the services
+## it routes, which go on through the relay's tunnel to the exit as ever.
+## Nothing is forwarded, so a profile is never a VPN. Each profile has two
+## fixed addresses, one for each listener, registered in ips (ips.wg = 2) so
+## the allowed list, counters, quota and gate treat them like any other.
+## One CA for the service, kept sealed in the database; each profile its own
+## client certificate, and a relay lets in only the profiles it is told of.
+## The same block is in the admin panel and in the panel.
+#OVPN_UDP_PORT = 1194
+#OVPN_TCP_PORT = 1194
+#OVPN_PREFIX = "10.67."
+#OVPN_SERVER_CN = "doctor-dns-server"
+## Ports a listener may not take: the relay's own, and the WireGuard default.
+#OVPN_RESERVED = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 3478, 4070, 1119, 11119,
+#                 18119, 51820}
+#
+#
+#def ovpn_port_ok(port):
+#    return (1 <= port <= 65535 and port not in OVPN_RESERVED
+#            and not 5299 <= port <= 5999 and not 20000 <= port <= 20999
+#            and not 18000 <= port <= 18999 and not 14000 <= port <= 14999)
+#
+#
+#def ovpn_setting(store, key):
+#    row = store.one("SELECT value FROM settings WHERE key = ?", (key,))
+#    return row["value"] if row else ""
+#
+#
+#def ovpn_on(store):
+#    return ovpn_setting(store, "ovpn_on") == "1"
+#
+#
+#def ovpn_port(store, proto):
+#    """The listener's port, or 0 when the admin left that one off."""
+#    raw = ovpn_setting(store, "ovpn_" + proto).strip()
+#    if raw == "0":
+#        return 0
+#    default = OVPN_UDP_PORT if proto == "udp" else OVPN_TCP_PORT
+#    return int(raw) if raw.isdigit() and ovpn_port_ok(int(raw)) else default
+#
+#
+#def ovpn_relay_enabled(store, relay):
+#    try:
+#        only = json.loads(ovpn_setting(store, "ovpn_relays") or "null")
+#    except ValueError:
+#        only = None
+#    return not isinstance(only, list) or relay in [str(x) for x in only]
+#
+#
+#def ovpn_endpoint_host(store, relay):
+#    """The relay's name in a profile when the admin chose names and it has
+#    one, else its address - as WireGuard's endpoint."""
+#    if ovpn_setting(store, "ovpn_endpoint") == "domain":
+#        host = urllib.parse.urlparse(ovpn_setting(store, "panel_url:" + relay) or "").hostname
+#        if host:
+#            return host
+#    return relay
+#
+#
+#def ovpn_addresses(n):
+#    """Profile n's two addresses: UDP's in 10.67.0.0/17, TCP's in the upper half."""
+#    return ("%s%d.%d" % (OVPN_PREFIX, n // 256, n % 256),
+#            "%s%d.%d" % (OVPN_PREFIX, 128 + n // 256, n % 256))
+#
+#
+#def ovpn_openssl():
+#    return shutil.which("openssl") or "/usr/bin/openssl"
+#
+#
+#def ovpn_make_cert(cn, kind, ca=None):
+#    """(certificate, key), PEM, an EC P-256 key: the CA's own, self-signed,
+#    or a server's or a client's signed by ca = (certificate, key)."""
+#    import tempfile
+#    ext = {"ca": "basicConstraints = critical, CA:TRUE\n"
+#                 "keyUsage = critical, keyCertSign, cRLSign\n"
+#                 "subjectKeyIdentifier = hash\n",
+#           "server": "basicConstraints = CA:FALSE\n"
+#                     "keyUsage = critical, digitalSignature, keyAgreement\n"
+#                     "extendedKeyUsage = serverAuth\n",
+#           "client": "basicConstraints = CA:FALSE\n"
+#                     "keyUsage = critical, digitalSignature, keyAgreement\n"
+#                     "extendedKeyUsage = clientAuth\n"}[kind]
+#    with tempfile.TemporaryDirectory() as d:
+#        def run(*args):
+#            r = subprocess.run([ovpn_openssl()] + list(args), cwd=d, capture_output=True,
+#                               timeout=60)
+#            if r.returncode:
+#                raise RuntimeError("openssl %s: %s" % (args[0], r.stderr.decode(
+#                    "utf-8", "replace").strip()[:200]))
+#        with open(os.path.join(d, "x.cnf"), "w") as f:
+#            f.write("[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = %s\n[v3]\n%s"
+#                    % (cn, ext))
+#        run("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "k.pem")
+#        if ca is None:
+#            run("req", "-new", "-x509", "-key", "k.pem", "-config", "x.cnf", "-extensions",
+#                "v3", "-days", "7300", "-sha256", "-out", "c.pem")
+#        else:
+#            with open(os.path.join(d, "ca.pem"), "w") as f:
+#                f.write(ca[0])
+#            with open(os.path.join(d, "cak.pem"), "w") as f:
+#                f.write(ca[1])
+#            run("req", "-new", "-key", "k.pem", "-config", "x.cnf", "-out", "r.csr")
+#            run("x509", "-req", "-in", "r.csr", "-CA", "ca.pem", "-CAkey", "cak.pem",
+#                "-set_serial", "0x" + os.urandom(16).hex(), "-days", "7300", "-sha256",
+#                "-extfile", "x.cnf", "-extensions", "v3", "-out", "c.pem")
+#        with open(os.path.join(d, "c.pem")) as f:
+#            cert = f.read()
+#        with open(os.path.join(d, "k.pem")) as f:
+#            key = f.read()
+#    return cert, key
+#
+#
+#def ovpn_tls_crypt_key():
+#    """A tls-crypt key, as `openvpn --genkey` writes one: 256 random bytes."""
+#    raw = os.urandom(256).hex()
+#    return ("-----BEGIN OpenVPN Static key V1-----\n"
+#            + "".join(raw[i:i + 32] + "\n" for i in range(0, len(raw), 32))
+#            + "-----END OpenVPN Static key V1-----\n")
+#
+#
+#def ovpn_pki(store, create=True):
+#    """The service's CA, the relays' server certificate and the tls-crypt key -
+#    made once, by whichever panel needs them first, and kept sealed."""
+#    row = store.one("SELECT value FROM ovpn_pki WHERE name = 'set'")
+#    if row is None and create:
+#        ca = ovpn_make_cert("doctor-dns CA", "ca")
+#        srv = ovpn_make_cert(OVPN_SERVER_CN, "server", ca)
+#        pki = {"ca": ca[0], "ca_key": ca[1], "cert": srv[0], "key": srv[1],
+#               "tc": ovpn_tls_crypt_key()}
+#        # OR IGNORE: the other panel may have made one a moment ago; theirs stays.
+#        store.run("INSERT OR IGNORE INTO ovpn_pki (name, value) VALUES ('set', ?)",
+#                  (seal(json.dumps(pki).encode("utf-8")),))
+#        row = store.one("SELECT value FROM ovpn_pki WHERE name = 'set'")
+#    raw = unseal(row["value"]) if row else None
+#    try:
+#        return json.loads(raw.decode("utf-8")) if raw else None
+#    except ValueError:
+#        return None
+#
+#
+#def ovpn_pki_hash(pki):
+#    return hashlib.sha256("\n".join(pki[k] for k in ("ca", "cert", "key", "tc"))
+#                          .encode("utf-8")).hexdigest()[:32]
+#
+#
+#def ovpn_devices_of(store, uid):
+#    return store.q("SELECT * FROM ovpn_devices WHERE user_id = ? ORDER BY id", (uid,))
+#
+#
+#def ovpn_new_device(store, uid, relay):
+#    """A profile for a customer on a relay: its addresses and its certificate.
+#    {"ok", "device_id"} or {"ok": False, "error", "message"}."""
+#    if store.one("SELECT id FROM ovpn_devices WHERE user_id = ? AND relay = ?", (uid, relay)):
+#        return {"ok": False, "error": "ovpn_have", "message": "برای این سرور پروفایل OpenVPN دارید"}
+#    try:
+#        pki = ovpn_pki(store)
+#        if not pki:
+#            raise RuntimeError("no CA")
+#        cn = "dd-%d-%s" % (uid, os.urandom(6).hex())
+#        cert, key = ovpn_make_cert(cn, "client", (pki["ca"], pki["ca_key"]))
+#    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+#        return {"ok": False, "error": "ovpn_pki",
+#                "message": "گواهی OpenVPN ساخته نشد: %s" % str(e)[:150]}
+#    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+#    with store.lock:
+#        taken = {r[0] for r in store.db.execute(
+#            "SELECT ip FROM ips WHERE ip LIKE '10.67.%' UNION SELECT address FROM ovpn_devices"
+#            " UNION SELECT address_tcp FROM ovpn_devices")}
+#        pair = next((ovpn_addresses(n) for n in range(2, 128 * 256)
+#                     if n % 256 not in (0, 255) and ovpn_addresses(n)[0] not in taken
+#                     and ovpn_addresses(n)[1] not in taken), None)
+#        if pair is None:
+#            return {"ok": False, "error": "ovpn_full", "message": "جای پروفایل تازه نمانده است"}
+#        cur = store.db.execute(
+#            "INSERT INTO ovpn_devices (user_id, relay, address, address_tcp, cn, cert,"
+#            " private_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+#            (uid, relay, pair[0], pair[1], cn, cert, seal(key.encode("ascii")), stamp))
+#        for ip in pair:
+#            store.db.execute("INSERT INTO ips (user_id, ip, added_at, wg) VALUES (?, ?, ?, 2)",
+#                             (uid, ip, stamp))
+#        store.db.commit()
+#    return {"ok": True, "device_id": cur.lastrowid}
+#
+#
+#def ovpn_file_name(device_id, proto):
+#    return "doctor-dns-%d-%s.ovpn" % (device_id, proto)
+#
+#
+#def ovpn_config(store, dev, proto):
+#    """The .ovpn a customer imports, everything inline; "" when it cannot be
+#    made here - the listener off, or the key sealed on another machine."""
+#    port = ovpn_port(store, proto)
+#    pki = ovpn_pki(store, create=False)
+#    key = unseal(dev["private_key"])
+#    if not port or not pki or key is None:
+#        return ""
+#    return ("# doctor dns - OpenVPN %s\n"
+#            "client\n"
+#            "dev tun\n"
+#            "proto %s\n"
+#            "remote %s %d\n"
+#            "nobind\n"
+#            "persist-key\n"
+#            "persist-tun\n"
+#            "resolv-retry infinite\n"
+#            "remote-cert-tls server\n"
+#            "verify-x509-name %s name\n"
+#            "verb 3\n"
+#            "<ca>\n%s</ca>\n<cert>\n%s</cert>\n<key>\n%s</key>\n<tls-crypt>\n%s</tls-crypt>\n"
+#            % (proto.upper(), "udp" if proto == "udp" else "tcp-client",
+#               ovpn_endpoint_host(store, dev["relay"]), port, OVPN_SERVER_CN,
+#               pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
+#
+#
+#def ovpn_ready_relays():
+#    """The relays the admin left OpenVPN on."""
+#    return [r for r in relay_list() if ovpn_relay_enabled(STORE, r)]
+#
+#
+#def ovpn_create(uid, relay=None):
+#    """A new profile for a customer, on the relay chosen or the first without
+#    one: its sentence, starting with ! when it was refused."""
+#    if not ovpn_on(STORE):
+#        return "!OpenVPN خاموش است؛ اول در تب OpenVPN روشنش کنید"
+#    if not STORE.one("SELECT id FROM users WHERE id = ?", (uid,)):
+#        return "!این کاربر پیدا نشد"
+#    have = {r["relay"] for r in ovpn_devices_of(STORE, uid)}
+#    ready = ovpn_ready_relays()
+#    if relay and relay not in ready:
+#        return "!روی این رله OpenVPN روشن نیست"
+#    relay = relay or next((r for r in ready if r not in have), None)
+#    if not relay:
+#        return "!این کاربر برای همهٔ رله‌ها پروفایل دارد"
+#    res = ovpn_new_device(STORE, uid, relay)
+#    if not res.get("ok"):
+#        return "!" + res["message"]
+#    return "پروفایل OpenVPN ساخته شد؛ تا یک دقیقه دیگر روی رله فعال می‌شود"
+#
+#
+#def ovpn_admin_page(p):
+#    """The OpenVPN tab: what is happening, the admin's choices, and the
+#    profiles, newest connection first."""
+#    on = ovpn_on(STORE)
+#    try:
+#        picked = json.loads(ovpn_setting(STORE, "ovpn_relays") or "null")
+#    except ValueError:
+#        picked = None
+#    picked = [str(x) for x in picked] if isinstance(picked, list) else None
+#    recent = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
+#    n_all = STORE.one("SELECT count(*) c FROM ovpn_devices")["c"]
+#    n_on = STORE.one("SELECT count(*) c FROM ovpn_devices WHERE last_seen > ?", (recent,))["c"]
+#    n_users = STORE.one("SELECT count(DISTINCT user_id) c FROM ovpn_devices")["c"]
+#    out = ["<div class='card'><h2>🔒 OpenVPN</h2><div class='grid'>%s</div></div>" % "".join(
+#        "<div class='stat'><div class='n'>%s</div><div class='l'>%s</div></div>" % (v, l)
+#        for v, l in (("روشن" if on else "خاموش", "OpenVPN"), (n_all, "پروفایل"),
+#                     (n_on, "آنلاین الان"), (n_users, "مشتری با پروفایل")))]
+#    pki = STORE.one("SELECT value FROM ovpn_pki WHERE name = 'set'")
+#    digest = ""
+#    if pki:
+#        try:
+#            digest = ovpn_pki_hash(ovpn_pki(STORE, create=False) or {})
+#        except (KeyError, TypeError):
+#            digest = ""
+#    rows = []
+#    for r in relay_list():
+#        error = ovpn_setting(STORE, "ovpn_error:" + r)
+#        state = ("<span class='bad'>%s</span>" % html.escape(error) if error
+#                 else "خاموش" if not on
+#                 else "آماده" if digest and ovpn_setting(STORE, "ovpn_pki:" + r) == digest
+#                 else "در انتظار رله")
+#        rows.append("<label class='tick'><input type='checkbox' name='relay' value='%s'%s>"
+#                    "<span><code dir='ltr'>%s</code> — %s</span></label>"
+#                    % (html.escape(r, quote=True), " checked" if picked is None or r in picked
+#                       else "", html.escape(r), state))
+#    endpoint = ovpn_setting(STORE, "ovpn_endpoint") or "ip"
+#    out.append(
+#        "<div class='card'><h2>🔒 تنظیمات OpenVPN</h2>"
+#        "<form method='post' action='/%s/ovpn-save' class='settings'>"
+#        "<div class='set-group'><h3>کلی</h3>"
+#        "<label class='set-row'><span><b>روشن</b><small>OpenVPN روی رله‌های انتخاب‌شده"
+#        "</small></span><input type='checkbox' name='on' value='1'%s></label></div>"
+#        "<div class='set-group'><h3>رله‌هایی که OpenVPN دارند</h3>"
+#        "<div class='set-list'>%s</div></div>"
+#        "<div class='set-group'><h3>پروفایل</h3>"
+#        "<label class='set-row'><span>پورت UDP<small>صفر یعنی بدون UDP</small></span>"
+#        "<input name='udp' value='%d' size='6' dir='ltr' inputmode='numeric'></label>"
+#        "<label class='set-row'><span>پورت TCP<small>صفر یعنی بدون TCP</small></span>"
+#        "<input name='tcp' value='%d' size='6' dir='ltr' inputmode='numeric'></label>"
+#        "<div class='set-row'><span>آدرس سرور در پروفایل</span><div class='seg'>"
+#        "<label><input type='radio' name='endpoint' value='ip'%s>آی‌پی رله</label>"
+#        "<label><input type='radio' name='endpoint' value='domain'%s>دامنهٔ رله</label>"
+#        "</div></div></div>"
+#        "<div class='set-save'><button>ذخیره</button></div></form>"
+#        "<details class='help'><summary>راهنما</summary>"
+#        "<p class='muted'>مثل وایرگارد: گوشی مشتری با OpenVPN فقط به رلهٔ ایران وصل می‌شود و "
+#        "از راه آن فقط DNS و سرویس‌هایی که این سرویس باز می‌کند؛ بقیهٔ اینترنتش مستقیم است "
+#        "و رله چیزی را فوروارد نمی‌کند. هر مشتری برای هر رله یک پروفایل می‌گیرد، با دو "
+#        "فایل: UDP (سریع‌تر) و TCP (جایی که UDP بسته است). مصرف به حجم مشتری حساب می‌شود "
+#        "و با تمام شدن پلن یا حجم، مثل DNS بسته می‌شود.</p>"
+#        "<p class='muted'>پورت‌های رله (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳، ۴۰۷۰، ۱۱۱۹، ۵۲۹۹ تا ۵۹۹۹، "
+#        "۲۰۰۰۰ تا ۲۰۹۹۹ و پورت‌های تونل) را نمی‌شود گرفت. UDP و TCP می‌توانند یک عدد "
+#        "باشند. پورت و آدرس در پروفایل‌های ساخته‌شده هم هست: بعد از عوض کردنشان، "
+#        "مشتری‌ها باید فایل را دوباره بگیرند. پروفایل‌ها را مشتری خودش از پنل یا ربات "
+#        "می‌گیرد، یا شما از «کاربران ← 📱 دستگاه‌ها».</p></details></div>"
+#        % (p, " checked" if on else "",
+#           "".join(rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
+#           ovpn_port(STORE, "udp"), ovpn_port(STORE, "tcp"),
+#           " checked" if endpoint != "domain" else "", " checked" if endpoint == "domain" else ""))
+#    devs = STORE.q("SELECT d.*, u.username, u.phone, u.telegram_id FROM ovpn_devices d"
+#                   " JOIN users u ON u.id = d.user_id"
+#                   " ORDER BY d.last_seen IS NULL, d.last_seen DESC, d.id DESC LIMIT 200")
+#    if devs:
+#        out.append("<div class='card'><h2>پروفایل‌ها (%d)</h2><table><tr><th>مشتری</th>"
+#                   "<th>آدرس</th><th>رله</th><th>آخرین اتصال</th><th>از</th><th></th></tr>"
+#                   % n_all)
+#        for d in devs:
+#            who = d["username"] or d["phone"] or d["telegram_id"] or "#%d" % d["user_id"]
+#            out.append(
+#                "<tr><td><a href='/%s/ovpn?u=%d'>%s</a></td><td><code dir='ltr'>%s %s</code>"
+#                "</td><td><code dir='ltr'>%s</code></td><td>%s</td><td><code dir='ltr'>%s"
+#                "</code></td><td>%s</td></tr>"
+#                % (p, d["user_id"], html.escape(str(who)), html.escape(d["address"]),
+#                   html.escape(d["address_tcp"]), html.escape(d["relay"]),
+#                   html.escape(show_date(d["last_seen"], True)) if d["last_seen"]
+#                   else "هنوز وصل نشده", html.escape(d["last_endpoint"] or ""),
+#                   "<span class='pill ok'>آنلاین</span>"
+#                   if d["last_seen"] and d["last_seen"] > recent else ""))
+#        out.append("</table></div>")
+#    return "".join(out)
+#
+#
+#def ovpn_page(path):
+#    """A customer's OpenVPN profiles: each one's UDP and TCP file to copy or
+#    download, or delete; and a new one."""
+#    q = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+#    try:
+#        uid = int((q.get("u") or ["0"])[0])
+#    except ValueError:
+#        uid = 0
+#    extra, args = mine()
+#    user = STORE.one("SELECT * FROM users u WHERE id = ?" + extra, (uid,) + args)
+#    p = CFG["ADMIN_PATH"]
+#    if not user:
+#        return "<div class='card'><p class='muted'>این کاربر پیدا نشد.</p></div>"
+#    who = user["username"] or user["phone"] or user["telegram_id"] or "#%d" % uid
+#    ready = ovpn_ready_relays()
+#    out = ["<div class='card'><h2>🔒 پروفایل‌های OpenVPN %s</h2>"
+#           "<p class='muted'><a href='/%s/users'>‹ برگشت به کاربران</a> — برای هر رله یک "
+#           "پروفایل، با یک فایل UDP و یک فایل TCP.</p>"
+#           "<form method='post' action='/%s/user-ovpn-new'><input type='hidden' name='id' "
+#           "value='%d'>%s<button>+ پروفایل تازه</button></form></div>"
+#           % (html.escape(str(who)), p, p, uid,
+#              "<label>رله <select name='relay'>%s</select></label>" % "".join(
+#                  "<option value='%s'>%s</option>" % (html.escape(r, quote=True), html.escape(r))
+#                  for r in ready) if len(ready) > 1 else "")]
+#    for d in ovpn_devices_of(STORE, uid):
+#        files = []
+#        for proto in ("udp", "tcp"):
+#            text = ovpn_config(STORE, d, proto)
+#            if text:
+#                files.append(
+#                    "<div class='row conf-acts'><b>%s</b><button type='button' class='ghost' "
+#                    "data-copy='%s'>کپی</button><a class='dl' href='/%s/ovpn-%s/%d' download>"
+#                    "دانلود فایل %s</a></div>"
+#                    % (proto.upper(), html.escape(text, quote=True), p, proto, d["id"],
+#                       proto.upper()))
+#        seen = show_date(d["last_seen"], True) if d["last_seen"] else "هنوز وصل نشده"
+#        out.append(
+#            "<div class='card'><h2 dir='ltr' style='text-align:right'>%s · %s</h2>"
+#            "<p class='muted'>رله <code dir='ltr'>%s</code> — آخرین اتصال: %s%s</p>%s"
+#            "<form method='post' action='/%s/user-ovpn-del' onsubmit='return confirm(%s)'>"
+#            "<input type='hidden' name='id' value='%d'><input type='hidden' name='dev' "
+#            "value='%d'><button class='del'>حذف این پروفایل</button></form></div>"
+#            % (html.escape(d["address"]), html.escape(d["address_tcp"]),
+#               html.escape(d["relay"]), html.escape(seen),
+#               " از <code dir='ltr'>%s</code>" % html.escape(d["last_endpoint"])
+#               if d["last_endpoint"] else "",
+#               "".join(files) or "<p class='muted'>OpenVPN خاموش است یا کلید روی این سرور "
+#                                 "باز نمی‌شود.</p>",
+#               p, html.escape(json.dumps("این پروفایل حذف شود؟ گوشی‌ای که با آن وصل است "
 #                                         "قطع می‌شود.", ensure_ascii=False), quote=True),
 #               uid, d["id"]))
 #    return "".join(out)
@@ -26300,15 +32226,17 @@ exit 0
 #    quota = plan.get("quota_bytes")
 #    unlimited = plan and not quota
 #    kbps = plan.get("speed_kbps") or 0
-#    return (
+#    return ((
 #        "<td><input form='%s' name='name' value='%s' size='12' required"
 #        " maxlength='60' placeholder='مثلاً گیمینگ ماهانه'></td>"
 #        "<td><select form='%s' name='template_id'>%s</select></td>"
-#        "<td><input form='%s' name='days' value='%s' size='3' required"
-#        " inputmode='numeric' placeholder='۳۰'></td>"
-#        "<td><input form='%s' name='quota_gb' value='%s' size='4'"
-#        " inputmode='decimal' placeholder='گیگ'>"
-#        "<label style='display:inline;margin-right:6px'>"
+#        "<td>"
+#        + stepper("<input form='%s' name='days' value='%s' size='3' required"
+#                  " inputmode='numeric' placeholder='۳۰'>", 1)
+#        + "</td><td>"
+#        + stepper("<input form='%s' name='quota_gb' value='%s' size='4'"
+#                  " inputmode='decimal' placeholder='گیگ'>", 5)
+#        + "<label style='display:inline;margin-right:6px'>"
 #        "<input form='%s' type='checkbox' name='unlimited' value='1'%s>"
 #        " نامحدود</label></td>"
 #        "<td><input form='%s' name='price' value='%s' size='7'"
@@ -26316,12 +32244,15 @@ exit 0
 #        "<label style='display:block;margin-top:4px' title='رایگان، با یک کلیک، هر "
 #        "تلگرام و هر حساب یک بار'><input form='%s' type='checkbox' name='trial' value='1'%s>"
 #        " 🎁 تست رایگان</label></td>"
-#        "<td><input form='%s' name='speed_mb' value='%s' size='3'"
-#        " inputmode='decimal' title='مگابیت بر ثانیه؛ خالی یا ۰ یعنی بی‌حد'></td>"
-#        "<td><input form='%s' name='devices' value='%s' size='2' inputmode='numeric'"
-#        " title='چند آی‌پی هم‌زمان، ۱ تا ۵'></td>"
+#        "<td>"
+#        + stepper("<input form='%s' name='speed_mb' value='%s' size='3'"
+#                  " inputmode='decimal' title='مگابیت بر ثانیه؛ خالی یا ۰ یعنی بی‌حد'>", 1)
+#        + "</td><td>"
+#        + stepper("<input form='%s' name='devices' value='%s' size='2' inputmode='numeric'"
+#                  " title='چند آی‌پی هم‌زمان، ۱ تا ۵'>", 1, 1, 5)
+#        + "</td>"
 #        "<td><input form='%s' name='note' value='%s' size='14' maxlength='120'"
-#        " placeholder='اختیاری'></td>%s"
+#        " placeholder='اختیاری'></td>%s")
 #        % (form, html.escape(plan.get("name") or "", quote=True),
 #           form, sel,
 #           form, plan.get("days") or "",
@@ -26537,10 +32468,11 @@ exit 0
 #                  ("logs", "لاگ و عیب‌یابی"))
 #PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
 #                "users-rows": "users", "wg": "users", "wireguard": "settings",
+#                "ovpn": "users", "openvpn": "settings",
 #                "wallet": "users", "usage": "users", "receipts": "receipts",
 #                "plans": "plans", "pay": "plans", "tickets": "tickets",
 #                "templates": "templates", "domains": "templates", "bot": "bot", "api": "bot",
-#                "nodes": "nodes", "server": "nodes", "settings": "settings", "logs": "logs",
+#                "nodes": "nodes", "quick": "nodes", "server": "nodes", "settings": "settings", "logs": "logs",
 #                "diagnose": "logs", "admins": OWNER, "restore": OWNER}
 #ACTION_SECTION = {
 #    "user-save": "users", "user-status": "users", "user-template": "users",
@@ -26549,6 +32481,7 @@ exit 0
 #    "user-relays": "users", "user-exit": "users", "user-devices": "users",
 #    "user-password-reset": "users", "user-unlink-telegram": "users", "wallet-adjust": "users",
 #    "user-wg-new": "users", "user-wg-del": "users", "wg-save": "settings",
+#    "user-ovpn-new": "users", "user-ovpn-del": "users", "ovpn-save": "settings",
 #    "receipt-decide": "receipts", "ticket-reply": "tickets", "ticket-status": "tickets",
 #    "plan-save": "plans", "plan-active": "plans", "plan-delete": "plans", "pay-save": "plans",
 #    "discount-save": "plans", "discount-active": "plans", "discount-delete": "plans",
@@ -26562,7 +32495,7 @@ exit 0
 #    "broadcast-send": "bot", "api-key-new": "bot", "api-key-revoke": "bot",
 #    "api-webhook-save": "bot", "api-webhook-test": "bot",
 #    "node-add": "nodes", "node-del": "nodes", "relay-add": "nodes", "relay-del": "nodes",
-#    "single-add": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "cap-save": "nodes",
+#    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "cap-save": "nodes",
 #    "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
 #    "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
@@ -27406,21 +33339,32 @@ exit 0
 #def page(title, body, cfg, active="", msg=None, msg_kind="good"):
 #    nav = ""
 #    waiting = tickets_waiting()
-#    for path, label in (("", "خانه"), ("users", "کاربران"), ("receipts", "رسیدها"),
-#                        ("tickets", "تیکت‌ها (%d)" % waiting if waiting else "تیکت‌ها"),
-#                        ("plans", "پلن‌ها"), ("pay", "پرداخت"), ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"),
-#                        ("bot", "ربات"), ("api", "API"), ("nodes", "نود"),
-#                        ("wireguard", "وایرگارد"), ("settings", "تنظیمات"),
-#                        ("logs", "لاگ"), ("diagnose", "عیب‌یابی"), ("admins", "ادمین‌ها"),
-#                        ("me", "حساب من")):
-#        # A single machine has no relays of its own to manage.
-#        if path in ("nodes", "wireguard") and one_server():
-#            continue
-#        # Only what this admin may use; the owner has no "my account".
-#        if not page_allowed(path) or (path == "me" and is_owner()):
-#            continue
-#        cls = " class='on'" if active == path else ""
-#        nav += "<a href='/%s/%s'%s>%s</a>" % (cfg["ADMIN_PATH"], path, cls, label)
+#    # The sections in groups, each under a small heading; a group this admin
+#    # may see none of is left out, heading and all.
+#    groups = (
+#        ("اصلی", (("", "خانه"), ("users", "کاربران"), ("receipts", "رسیدها"),
+#                  ("tickets", "تیکت‌ها (%d)" % waiting if waiting else "تیکت‌ها"))),
+#        ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
+#                  ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
+#        ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
+#                    ("openvpn", "OpenVPN"), ("diagnose", "عیب‌یابی"))),
+#        ("سیستم", (("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
+#                   ("admins", "ادمین‌ها"), ("me", "حساب من"))))
+#    for heading, items in groups:
+#        links = ""
+#        for path, label in items:
+#            # A single machine has no relays of its own to manage.
+#            if path in ("nodes", "quick", "wireguard", "openvpn") and one_server():
+#                continue
+#            # Only what this admin may use; the owner has no "my account".
+#            if not page_allowed(path) or (path == "me" and is_owner()):
+#                continue
+#            cls = " class='on'" if active == path else ""
+#            links += "<a href='/%s/%s'%s>%s<span>%s</span></a>" % (
+#                cfg["ADMIN_PATH"], path, cls, svg_icon(NAV_ICONS.get(path, "dot")), label)
+#        if links:
+#            nav += "<div class='nav-h'>%s</div>%s" % (heading, links)
+#    sub = PAGE_SUBTITLES.get(active, "")
 #    banner = ""
 #    if msg:
 #        banner = "<div class='msg %s'>%s</div>" % (msg_kind, html.escape(msg))
@@ -27432,16 +33376,48 @@ exit 0
 #                  % (html.escape(viewing["username"]), cfg["ADMIN_PATH"])) + banner
 #    if one_server():
 #        body, banner = one_server_words(body), one_server_words(banner)
+#    # The sections down the side rather than across the top: there are up
+#    # to seventeen of them, and in a row they wrapped onto two lines on any
+#    # screen narrower than a wide monitor. On a phone the side becomes a bar
+#    # along the top again, scrolled sideways.
 #    return ("""<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
 #<meta name="viewport" content="width=device-width,initial-scale=1">
 #<link rel="icon" href="data:,">
-#<title>%s</title>%s<style>%s</style></head><body>%s<div class="wrap">%s
-#<header><h1>%s</h1><nav>%s<a class='out' href='/%s/logout'>خروج</a></nav></header>
-#%s%s%s</div></body></html>""" % (html.escape(title), THEME_HEAD,
-#                                 font_face("/" + cfg["ADMIN_PATH"]) + CSS,
-#                                 THEME_BUTTON, brand_html(),
-#                                 html.escape(title), nav, cfg["ADMIN_PATH"],
-#                                 banner, body, footer_html()))
+#<title>%s</title>%s<style>%s</style></head><body class="has-side"><div class="app">
+#<aside class="side">%s<input type='checkbox' id='navt' class='navt' aria-hidden='true'><label for='navt' class='navbtn' title='منو' aria-label='منو'>%s</label><nav>%s<a class='out' href='/%s/logout'>%s<span>خروج</span></a></nav></aside>
+#<main class="wrap"><div class="topbar"><div><h1>%s</h1>%s</div><div class="top-tools">%s</div></div>
+#%s%s%s</main></div>%s</body></html>""" % (html.escape(title), THEME_HEAD,
+#                                        font_face("/" + cfg["ADMIN_PATH"]) + CSS,
+#                                        brand_html(), svg_icon("list"), nav, cfg["ADMIN_PATH"],
+#                                        svg_icon("logout"), html.escape(title),
+#                                        "<span class='sub'>%s</span>" % sub if sub else "",
+#                                        THEME_BUTTON, banner, body, footer_html(),
+#                                        CARD_LABELS_JS))
+#
+#
+## The line under each page's title: what the page is for.
+#PAGE_SUBTITLES = {
+#    "": "خلاصهٔ امروز: مشتری‌ها، مصرف و حال سرورها",
+#    "users": "مشتری‌ها، حجم و مدتشان، و آی‌پی‌های ثبت‌شده",
+#    "receipts": "رسیدهای پرداخت که منتظر تأیید یا رد شده‌اند",
+#    "tickets": "پیام‌های مشتری‌ها و جواب‌ها",
+#    "plans": "پلن‌هایی که فروخته می‌شوند: حجم، مدت و قیمت",
+#    "pay": "کارت و روش‌هایی که مشتری با آن پرداخت می‌کند",
+#    "templates": "قالب‌ها: کدام سایت‌ها از سرور خارج بروند",
+#    "domains": "دامنه‌هایی که هر قالب از سرور خارج می‌برد",
+#    "nodes": "حال هر سرور، افزودن سرور تازه و تنظیم رله‌ها و تونل‌ها",
+#    "quick": "یک رله و سرور خارجش با یک فرم، قدم‌به‌قدم",
+#    "wireguard": "کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن",
+#    "openvpn": "پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن",
+#    "diagnose": "کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند",
+#    "bot": "ربات تلگرام، پیام همگانی و تنظیمات آن",
+#    "api": "کلیدهای API و وب‌هوک‌ها",
+#    "settings": "تنظیمات کلی پنل و DNS",
+#    "logs": "لاگ سرویس‌ها و رله‌ها",
+#    "admins": "ادمین‌ها و فروشنده‌ها و دسترسی هر کدام",
+#    "me": "حساب و رمز شما",
+#    "site": "نام، لوگو و قالب HTML صفحهٔ فروش و صفحهٔ ساب",
+#}
 #
 #
 #def login_page(cfg, error=None):
@@ -27532,8 +33508,11 @@ exit 0
 ## these matched - so a new admin password went into the journal in full, and
 ## from there onto the panel's own Logs page. The field is called
 ## password_again now; the words below are the second lock on that door.
+## The same happened again with "current" and "new", the two boxes of an
+## admin's own change-password form (me-password): both are named here.
 #SECRET_FIELDS = re.compile(
-#    r"pass|token|secret|session|salt|hash|again|confirm|code|pin", re.I)
+#    r"pass|token|secret|session|salt|hash|again|confirm|code|pin|^current$|^new$",
+#    re.I)
 #
 #
 #def describe(params):
@@ -27814,6 +33793,8 @@ exit 0
 #
 #    # -- plumbing ---------------------------------------------------------
 #    def send(self, body, code=200, headers=None):
+#        if isinstance(body, str) and "html" in (headers or {}).get("Content-Type", "text/html"):
+#            body = polish_html(body)
 #        if isinstance(body, str) and wants_english(getattr(self, "headers", None)):
 #            body = english_page(body)
 #        blob = body.encode("utf-8") if isinstance(body, str) else body
@@ -28291,6 +34272,35 @@ exit 0
 #        rest = path[len(prefix):].strip("/")
 #        return rest
 #
+#    def send_join(self, token):
+#        """A new server's join, once, from the address it was added with: the
+#        install script, or with ?env=1 only the settings - what the
+#        installer's 'join with a link' asks for. A used, expired or misplaced
+#        one is told why; a token never made gets the same 404 as any path."""
+#        env = "env=1" in (urllib.parse.urlparse(self.path).query or "")
+#        try:
+#            j, why = take_join(token, self.client_address[0])
+#        except Exception:
+#            log_exception("join failed")
+#            j, why = None, ""
+#        if not j:
+#            log(WARN, "join: unknown token asked from %s" % self.client_address[0])
+#            return self.lost()
+#        plain = {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"}
+#        if why:
+#            log(WARN, "join for %s asked from %s - refused: %s"
+#                % (j.get("ip"), self.client_address[0], why))
+#        else:
+#            log(INFO, "join: %s fetched its %s as a %s"
+#                % (j["ip"], "settings" if env else "install", j["role"]))
+#        if env:
+#            return self.send(join_env_text(j, why).encode(), 200, plain)
+#        if why:
+#            text = JOIN_WHY[why] % j.get("ip") if why == "ip" else JOIN_WHY[why]
+#            return self.send(("#!/bin/bash\necho 'doctor dns: %s' >&2\nexit 1\n"
+#                              % text).encode(), 200, plain)
+#        return self.send(join_script(j), 200, plain)
+#
 #    def lost(self):
 #        """Answer a request that did not name the secret path.
 #
@@ -28308,6 +34318,9 @@ exit 0
 #        return self.send("<h1>404</h1>", 404)
 #
 #    def do_GET(self):
+#        path = urllib.parse.urlparse(self.path).path
+#        if path.startswith("/join/"):
+#            return self.send_join(path[len("/join/"):])
 #        rest = self.route()
 #        if rest is None:
 #            return self.lost()
@@ -28323,7 +34336,7 @@ exit 0
 #        if not self.session_ok():
 #            return self.send(login_page(CFG))
 #        special = ("receipts" if rest.startswith("receipt/") else
-#                   "users" if rest.startswith("wg-conf/") else
+#                   "users" if rest.startswith(("wg-conf/", "ovpn-udp/", "ovpn-tcp/")) else
 #                   "tickets" if rest.startswith("ticket-image/") else
 #                   OWNER if rest in ("backup.db", "db.key") else
 #                   PAGE_SECTION.get(rest, OWNER))
@@ -28355,10 +34368,32 @@ exit 0
 #            return self.send(text, 200, {
 #                "Content-Type": "text/plain; charset=utf-8",
 #                "Content-Disposition": "attachment; filename=%s" % wg_file_name(dev["id"])})
+#        if rest.startswith(("ovpn-udp/", "ovpn-tcp/")):
+#            proto = rest[5:8]
+#            extra, args = mine()
+#            dev = STORE.one("SELECT d.* FROM ovpn_devices d JOIN users u ON u.id = d.user_id"
+#                            " WHERE d.id = ?" + extra, (ident,) + args)
+#            text = ovpn_config(STORE, dev, proto) if dev else ""
+#            if not text:
+#                return self.send("<h1>404</h1>", 404)
+#            return self.send(text, 200, {
+#                "Content-Type": "application/x-openvpn-profile; charset=utf-8",
+#                "Content-Disposition": "attachment; filename=%s"
+#                                       % ovpn_file_name(dev["id"], proto)})
 #        if rest.startswith("ticket-image/"):
 #            return self.send_ticket_image(rest.split("/", 1)[1])
 #        if rest == "users-rows":
 #            return self.send(self.users(rows_only=True))
+#        if rest == "site-preview":
+#            kind = (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("k")
+#                    or [""])[0]
+#            if kind not in ("landing", "sub"):
+#                return self.send("<h1>404</h1>", 404)
+#            # The admin's own HTML, run in a sandbox: an origin of its own, so
+#            # nothing in it can reach this panel or its session.
+#            return self.send(site_preview(kind).encode("utf-8"), 200, {
+#                "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+#                "Content-Security-Policy": "sandbox allow-scripts"})
 #        try:
 #            return self.view(rest)
 #        except Exception as e:
@@ -28443,6 +34478,7 @@ exit 0
 #        msg = msg[0] if msg else None
 #        kind = "err" if (msg or "").startswith("!") else "good"
 #        msg = msg.lstrip("!") if msg else None
+#        REQ_HOST.set(self.headers.get("Host", "") if getattr(self, "headers", None) else "")
 #        pages = {"": ("پنل مدیریت", self.home), "index": ("پنل مدیریت", self.home),
 #                 "users": ("کاربران", self.users),
 #                 "receipts": ("رسیدها", self.receipts),
@@ -28458,11 +34494,15 @@ exit 0
 #                 "logs": ("لاگ", self.logs),
 #                 "diagnose": ("عیب‌یابی", diagnose_page),
 #                 "nodes": ("نود", nodes_page),
+#                 "quick": ("ساخت سریع", quick_page),
+#                 "site": ("سایت و ساب", lambda: site_admin_page(CFG["ADMIN_PATH"])),
 #                 "server": ("آمار سرور", self.server_page),
 #                 "usage": ("مصرف کاربر", self.user_usage_page),
 #                 "wallet": ("کیف پول کاربر", self.wallet_page),
 #                 "wg": ("وایرگارد کاربر", lambda: wg_page(self.path)),
 #                 "wireguard": ("وایرگارد", lambda: wg_admin_page(CFG["ADMIN_PATH"])),
+#                 "ovpn": ("OpenVPN کاربر", lambda: ovpn_page(self.path)),
+#                 "openvpn": ("OpenVPN", lambda: ovpn_admin_page(CFG["ADMIN_PATH"])),
 #                 "admins": ("ادمین‌ها", self.admins_page),
 #                 "me": ("حساب من", lambda: me_card(CFG["ADMIN_PATH"]))}
 #        if rest not in pages:
@@ -28487,6 +34527,9 @@ exit 0
 #        return admins_card(p)
 #
 #    def home(self):
+#        return self.home_cards() + HOME_LIVE_JS
+#
+#    def home_cards(self):
 #        extra, args = mine()
 #        u = STORE.one("SELECT count(*) c, COALESCE(sum(used_bytes),0) b FROM users u"
 #                      " WHERE 1 = 1" + extra, args)
@@ -28494,21 +34537,25 @@ exit 0
 #        ips = STORE.one("SELECT count(*) c FROM ips i JOIN users u ON u.id = i.user_id"
 #                        " WHERE i.wg = 0" + extra, args)
 #        online = online_rows(extra, args) if may("users") else None
-#        out = ["<div class='card'><h2>خلاصه</h2><div class='grid'>"]
-#        stats = [(u["c"], "کاربر"), (act["c"], "فعال")]
-#        if online is not None:
-#            stats.append((len(online), "آنلاین"))
-#            if wg_on():
-#                stats.append((STORE.one(
-#                    "SELECT count(*) c FROM wg_devices d JOIN users u ON u.id = d.user_id"
-#                    " WHERE d.last_handshake >= ?" + extra,
-#                    ((datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(
-#                        timespec="seconds"),) + args)["c"], "🛡 وایرگارد آنلاین"))
-#        stats += [(ips["c"], "آی‌پی ثبت‌شده"), (human(u["b"]), "مجموع مصرف")]
-#        for n, l in stats:
-#            out.append("<div class='stat'><div class='n'>%s</div>"
-#                       "<div class='l'>%s</div></div>" % (html.escape(str(n)), l))
-#        out.append("</div></div>")
+#        wg = None
+#        if online is not None and wg_on():
+#            wg = STORE.one(
+#                "SELECT count(*) c FROM wg_devices d JOIN users u ON u.id = d.user_id"
+#                " WHERE d.last_handshake >= ?" + extra,
+#                ((datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(
+#                    timespec="seconds"),) + args)["c"]
+#        since = (datetime.now(TEHRAN) - timedelta(days=29)).strftime("%Y-%m-%d")
+#        moved = STORE.one("SELECT COALESCE(SUM(g.down),0) d, COALESCE(SUM(g.up),0) up"
+#                          " FROM usage g JOIN users u ON u.id = g.user_id"
+#                          " WHERE g.grain = '1d' AND g.bucket >= ?" + extra, (since,) + args)
+#        # This server's health only for whoever may see the servers.
+#        health = None
+#        if seller() is None and (me() is None or may("nodes")):
+#            health = STORE.one("SELECT * FROM metrics WHERE host = 'exit' ORDER BY at DESC LIMIT 1")
+#        out = ["<div id='live-sum'>", dashboard_cards(health, moved, u, act["c"], online, wg,
+#                                                       ips["c"]), "</div>"]
+#        if seller() is None and is_owner():
+#            out.insert(0, onboarding_card(CFG["ADMIN_PATH"]))
 #        if online is not None:
 #            out.append(online_card(CFG["ADMIN_PATH"], online,
 #                                   show_seller=seller() is None
@@ -28541,7 +34588,7 @@ exit 0
 #                                   " FROM metrics GROUP BY host) l"
 #                                   " ON l.host = m.host AND l.at = m.at ORDER BY m.host")
 #                if r["host"] in hosts]
-#        out.append("<div class='card'><h2>سرورها</h2>")
+#        out.append("<div class='card' id='live-servers'><h2>سرورها</h2>")
 #        if not rows:
 #            out.append("<p class='muted'>هنوز آماری نرسیده.</p>")
 #        else:
@@ -28560,7 +34607,8 @@ exit 0
 #                    "<td>%s</td><td>%s</td>"
 #                    "<td class='muted'>↓%s/s ↑%s/s</td>"
 #                    "<td class='muted'>%d روز</td></tr>"
-#                    % (html.escape(who or r["host"]), server_word(r["host"]), stale, r["cpu"],
+#                    % (html.escape(who or r["host"]), server_word(r["host"]), stale,
+#                       round(r["cpu"] or 0),
 #                       bar(r["mem_used"], r["mem_total"]), swap,
 #                       bar(r["disk_used"], r["disk_total"]),
 #                       human(r["rx_bps"]), human(r["tx_bps"]),
@@ -28763,18 +34811,21 @@ exit 0
 #                    % (p, html.escape(json.dumps(
 #                        "برای «%s» رمز تازه ساخته شود؟ از همهٔ دستگاه‌ها بیرون "
 #                        "می‌آید." % who, ensure_ascii=False), quote=True), r["id"]))
-#            out.append(
-#                "<tr id='r%d'><td class='who' title='%s'>%s<code>%s</code><small>%s</small>"
+#            out.append((
+#                "<tr id='r%d'><td class='who' title='%s'>%s<code>%s</code>%s<small>%s</small>"
 #                "<small class='seen'>%s</small><small class='seen'>%s</small></td>"
 #                "<td><code>%s</code>%s</td><td class='num'>%s</td><td class='num'>%s</td>"
 #                "<td><form id='u%d' method='post' action='/%s/user-save'></form>"
 #                "<input form='u%d' type='hidden' name='id' value='%d'>"
-#                "<input form='u%d' name='quota_gb' value='%s' size='3'"
-#                " title='گیگابایت، ۰=نامحدود'></td>"
-#                "<td><input form='u%d' name='speed_mb' value='%s' size='3'"
-#                " title='مگابیت بر ثانیه، ۰=بی‌حد'></td>"
-#                "<td><input form='u%d' name='days' size='5' placeholder='%s'"
-#                " title='از امروز چند روز دیگر'></td>"
+#                + stepper("<input form='u%d' name='quota_gb' value='%s' size='3'"
+#                          " inputmode='decimal' title='گیگابایت، ۰=نامحدود'>", 5)
+#                + "</td><td>"
+#                + stepper("<input form='u%d' name='speed_mb' value='%s' size='3'"
+#                          " inputmode='decimal' title='مگابیت بر ثانیه، ۰=بی‌حد'>", 1)
+#                + "</td><td>"
+#                + stepper("<input form='u%d' name='days' size='5' placeholder='%s'"
+#                          " inputmode='numeric' title='از امروز چند روز دیگر'>", 1)
+#                + "</td>"
 #                "<td><form method='post' action='/%s/user-template'>"
 #                "<input type='hidden' name='id' value='%d'>"
 #                "<select name='template_id' onchange='this.form.submit()'>%s</select>"
@@ -28795,14 +34846,14 @@ exit 0
 #                " onsubmit='return confirm(%s)'>"
 #                "<input type='hidden' name='id' value='%d'>"
 #                "<button class='del' title='حذف همیشگی این کاربر'>حذف کاربر</button></form>"
-#                "</div></details></td></tr>"
+#                "</div></details></td></tr>")
 #                # What a customer signs in with. Accounts opened before this
 #                # was a username have a phone number instead, and the ones
 #                # that came through the bot have neither - so the column shows
 #                # whichever this account actually has.
 #                % (r["id"], html.escape(who, quote=True),
 #                   "<span class='dot on' title='آنلاین'></span>" if is_online(r) else "",
-#                   html.escape(who),
+#                   html.escape(who), sub_copy_button(r),
 #                   html.escape(r["first_name"] or ""),
 #                   *[html.escape(x) for x in joined_and_seen(r).split(" · ", 1)
 #                     + ([""] if " · " not in joined_and_seen(r) else [])],
@@ -28865,6 +34916,9 @@ exit 0
 #            out.append("<p class='muted'>هنوز پلنی نساخته‌اید. تا وقتی پلنی نباشد، "
 #                       "مشتری رسید را بدون انتخاب پلن می‌فرستد و سهمیه را خودتان "
 #                       "می‌گذارید.</p>")
+#            default = next((t for t in tpls if t["is_default"]), tpls[0] if tpls else None)
+#            if default is not None:
+#                out.insert(0, plan_presets(p, default["id"]))
 #        else:
 #            out.append("<table>" + head % "مشتری")
 #            for r in rows:
@@ -29093,6 +35147,9 @@ exit 0
 #            "<div class='f'><label>زبان ربات</label><select name='lang'>"
 #            "<option value='fa'%s>فارسی</option><option value='en'%s>English</option>"
 #            "</select></div>"
+#            "<div class='f'><label>ایموجی پرمیوم</label><select name='premium'>"
+#            "<option value='1'%s>روشن — ایموجی‌های متحرک در پیام‌ها و روی دکمه‌ها</option>"
+#            "<option value='0'%s>خاموش — ایموجی معمولی</option></select></div>"
 #            "<div class='f'><label>عضویت اجباری در کانال (اختیاری)</label>"
 #            "<input name='channel' dir='ltr' value='%s' placeholder='@my_channel'"
 #            " style='width:100%%'></div>"
@@ -29115,6 +35172,8 @@ exit 0
 #               html.escape(env.get("SUPPORT_TEXT", "").replace("\\n", " "), quote=True),
 #               "" if env.get("BOT_LANG") == "en" else " selected",
 #               " selected" if env.get("BOT_LANG") == "en" else "",
+#               "" if env.get("PREMIUM_EMOJI") == "0" else " selected",
+#               " selected" if env.get("PREMIUM_EMOJI") == "0" else "",
 #               html.escape(env.get("JOIN_CHANNEL", ""), quote=True),
 #               html.escape(env.get("JOIN_LINK", "") if env.get("JOIN_CHANNEL", "")
 #                           .startswith("-") else "", quote=True),
@@ -29674,6 +35733,11 @@ exit 0
 #    def settings(self):
 #        p = CFG["ADMIN_PATH"]
 #        out = []
+#        if setting("onboarding_hidden") == "1" and is_owner():
+#            out.append("<div class='card'><h2>راهنمای شروع کار</h2><form method='post' "
+#                       "action='/%s/onboarding-hide' class='row'><input type='hidden' "
+#                       "name='show' value='1'><button class='ghost'>نشان دادن دوباره روی "
+#                       "صفحهٔ خانه</button></form></div>" % p)
 #        out.append(
 #            "<div class='card'><h2>نسخهٔ پشتیبان</h2>"
 #            "<p class='muted'>یک فایل sqlite با همهٔ کاربران، آی‌پی‌ها، قالب‌ها، "
@@ -30314,6 +36378,7 @@ exit 0
 #                "WEBHOOK_SECRET": secret, "LISTEN": listen, "ADMIN_IDS": admins,
 #                "PAY_TEXT": "", "SUPPORT_TEXT": " ".join(one("support").split())[:200],
 #                "BOT_LANG": "en" if one("lang") == "en" else "fa",
+#                "PREMIUM_EMOJI": "0" if one("premium") == "0" else "1",
 #                "JOIN_CHANNEL": channel, "JOIN_LINK": channel_link,
 #                "JOIN_TITLE": " ".join(channel_title.split())[:80]})
 #            systemctl("enable", unit)
@@ -31224,6 +37289,9 @@ exit 0
 #            back = lambda m: self.redirect("wireguard?m=" + m)
 #            if not (vals["port"].isdigit() and 1 <= int(vals["port"]) <= 65535):
 #                return back("!پورت وایرگارد عددی از ۱ تا ۶۵۵۳۵ است")
+#            why = relay_port_taken(int(vals["port"]), "wg", "udp")
+#            if why:
+#                return back("!پورت %s روی رله مال %s است" % (vals["port"], why))
 #            for key, what in (("ips", "سقف آی‌پی روزانه"), ("unused", "روزهای حذف خودکار")):
 #                if vals[key] and not vals[key].isdigit():
 #                    return back("!%s را با عدد بنویسید؛ خالی یعنی خاموش" % what)
@@ -31253,6 +37321,44 @@ exit 0
 #                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
 #            return back("تنظیمات وایرگارد ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود"
 #                        if one("on") == "1" else "وایرگارد خاموش شد")
+#
+#        if rest == "ovpn-save":
+#            back = lambda m: self.redirect("openvpn?m=" + m)
+#            ports = {}
+#            for proto in ("udp", "tcp"):
+#                raw = one(proto).strip() or "0"
+#                if not raw.isdigit() or (int(raw) and not ovpn_port_ok(int(raw))):
+#                    return back("!پورت %s عددی از ۱ تا ۶۵۵۳۵ است و پورت‌های رله را نمی‌گیرد"
+#                                % proto.upper())
+#                why = relay_port_taken(int(raw), "ovpn", proto) if int(raw) else ""
+#                if why:
+#                    return back("!پورت %s روی رله مال %s است" % (raw, why))
+#                ports[proto] = str(int(raw))
+#            if ports["udp"] == "0" and ports["tcp"] == "0":
+#                return back("!دست‌کم یکی از UDP و TCP باید پورت داشته باشد")
+#            known = relay_list()
+#            ticked = [r for r in params.get("relay", []) if r in known]
+#            settings = {"ovpn_on": "1" if one("on") == "1" else "0",
+#                        "ovpn_udp": ports["udp"], "ovpn_tcp": ports["tcp"],
+#                        "ovpn_endpoint": "domain" if one("endpoint") == "domain" else "ip",
+#                        "ovpn_relays": "" if set(ticked) == set(known) else json.dumps(ticked)}
+#            for key, value in settings.items():
+#                STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+#                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+#            return back("تنظیمات OpenVPN ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود"
+#                        if one("on") == "1" else "OpenVPN خاموش شد")
+#
+#        if rest == "user-ovpn-new":
+#            uid = int(one("id")) if one("id").isdigit() else 0
+#            return self.redirect("ovpn?u=%d&m=%s" % (uid, ovpn_create(uid, one("relay").strip()
+#                                                                      or None)))
+#
+#        if rest == "user-ovpn-del":
+#            uid = int(one("id")) if one("id").isdigit() else 0
+#            dev = int(one("dev")) if one("dev").isdigit() else 0
+#            cur = STORE.run("DELETE FROM ovpn_devices WHERE id = ? AND user_id = ?", (dev, uid))
+#            return self.redirect("ovpn?u=%d&m=%s" % (uid, "پروفایل حذف شد" if cur.rowcount
+#                                                      else "!این پروفایل پیدا نشد"))
 #
 #        if rest == "user-wg-new":
 #            uid = int(one("id")) if one("id").isdigit() else 0
@@ -31315,41 +37421,12 @@ exit 0
 #                    return self.redirect("nodes?m=!%s یکی از رله‌هاست" % ip)
 #                set_nodes(nodes + [ip])
 #                node_slot(ip)
-#                return self.redirect("nodes?m=سرور %s اضافه شد؛ حالا نصب‌کننده را روی آن اجرا "
-#                                     "کنید" % ip)
+#                new_join("node", ip)
+#                return self.redirect("nodes?m=سرور %s اضافه شد؛ دستور یک‌خطی نصبش در کارتش "
+#                                     "آماده است — روی خود آن سرور اجرا کنید" % ip)
 #            if ip not in nodes:
 #                return self.redirect("nodes?m=!این سرور در فهرست نیست")
-#            # Its relays go back to this exit first.
-#            STORE.run("DELETE FROM settings WHERE key LIKE 'relay_exit:%' AND value = ?", (ip,))
-#            STORE.run("UPDATE users SET exit = NULL WHERE exit = ?", (ip,))
-#            STORE.run("UPDATE plans SET exit = NULL WHERE exit = ?", (ip,))
-#            # A plan picked for it is on automatic again.
-#            STORE.run("UPDATE plans SET exit_pick = '' WHERE exit_pick = ?", (ip,))
-#            for pl in STORE.q("SELECT id, relay_exits FROM plans WHERE relay_exits LIKE ?",
-#                              ("%" + ip + "%",)):
-#                try:
-#                    route = json.loads(pl["relay_exits"])
-#                except ValueError:
-#                    continue
-#                route = {r: ("auto" if e == ip else e) for r, e in route.items()}
-#                STORE.run("UPDATE plans SET relay_exits = ? WHERE id = ?",
-#                          (json.dumps(route, sort_keys=True), pl["id"]))
-#            STORE.run("UPDATE settings SET value = '' WHERE key = 'standby' AND value = ?", (ip,))
-#            for u in STORE.q("SELECT id, relay_exits FROM users WHERE relay_exits LIKE ?",
-#                             ("%" + ip + "%",)):
-#                try:
-#                    own = {r: e for r, e in json.loads(u["relay_exits"]).items() if e != ip}
-#                except (ValueError, AttributeError):
-#                    own = {}
-#                STORE.run("UPDATE users SET relay_exits = ? WHERE id = ?",
-#                          (json.dumps(own, sort_keys=True) if own else None, u["id"]))
-#            STORE.run("DELETE FROM settings WHERE key IN (?, ?)",
-#                      ("node_resolvers:" + ip, "resolver_bench:" + ip))
-#            STORE.run("DELETE FROM settings WHERE key LIKE ? OR key LIKE ? OR key LIKE ?"
-#                      " OR key = ?", ("relay_tunnel:%%:" + ip, "relay_tunnel_state:%%:" + ip,
-#                                      "node_tunnel_state:%s:%%" % ip, "node_slot:" + ip))
-#            set_nodes([n for n in nodes if n != ip])
-#            forget_server(ip)
+#            remove_node(ip)
 #            return self.redirect("nodes?m=سرور %s برداشته شد" % ip)
 #
 #        if rest == "standby-save":
@@ -31553,8 +37630,12 @@ exit 0
 #                or preset_problem(direction, transport, one("preset"))
 #            if why:
 #                return self.redirect("nodes?m=!%s" % why)
+#            custom, why = custom_spec(one, ip, exit_address(), direction, port)
+#            if why:
+#                return self.redirect("nodes?m=!%s" % why)
 #            spec = {"transport": transport, "direction": direction, "port": port,
 #                    "exit": exit_address()}
+#            spec.update(custom)
 #            if one("preset"):
 #                spec["preset"] = one("preset")
 #            STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
@@ -31566,6 +37647,91 @@ exit 0
 #                return self.redirect("nodes?m=!%s" % why)
 #            return self.redirect("nodes?m=تونل رلهٔ %s ذخیره شد؛ رله تا یک دقیقه دیگر سر خودش "
 #                                 "را برپا می‌کند — وضعیتش همین‌جاست" % ip)
+#
+#        if rest == "join-new":
+#            ip = one("ip").strip()
+#            role = ("node" if ip in node_list() else "single" if is_single_server(ip)
+#                    else "relay" if ip in relay_list() else "")
+#            if not role:
+#                return self.redirect("nodes?m=!این سرور در فهرست نیست")
+#            new_join(role, ip, quick_extra(ip))
+#            if one("back") == "quick":
+#                return self.redirect("quick?m=دستور نصب تازهٔ %s آماده است؛ ۳۰ دقیقه اعتبار "
+#                                     "دارد" % ip)
+#            return self.redirect("nodes?m=دستور نصب تازهٔ %s در کارتش آماده است؛ ۳۰ دقیقه "
+#                                 "اعتبار دارد" % ip)
+#
+#        if rest == "quick-start":
+#            return self.redirect(quick_start(one))
+#
+#        if rest == "quick-del":
+#            return self.redirect(quick_remove(one("ip").strip()))
+#
+#        if rest == "onboarding-hide":
+#            if one("show") == "1":
+#                STORE.run("DELETE FROM settings WHERE key = 'onboarding_hidden'")
+#                return self.redirect("?m=راهنمای شروع کار دوباره روی صفحهٔ خانه است")
+#            put_setting("onboarding_hidden", "1")
+#            return self.redirect("?m=راهنما بسته شد؛ از تنظیمات دوباره باز می‌شود")
+#
+#        if rest == "site-brand":
+#            raw = getattr(self, "raw_body", None)
+#            ctype = self.headers.get("Content-Type") if raw is not None else None
+#
+#            def field(name):
+#                if raw is None:
+#                    return one(name)
+#                try:
+#                    return parse_upload(raw, ctype, name).decode("utf-8", "replace").strip()
+#                except ValueError:
+#                    return ""
+#
+#            name = " ".join(field("brand").split())
+#            if len(name) > 40:
+#                return self.redirect("site?m=!نام حداکثر ۴۰ نویسه")
+#            if name:
+#                put_setting("site_brand", name)
+#            else:
+#                STORE.run("DELETE FROM settings WHERE key = 'site_brand'")
+#            blobs = parse_uploads(raw, ctype, "logo") if raw is not None else []
+#            if blobs:
+#                try:
+#                    kind, blob = check_group_icon(blobs[0])
+#                except ValueError as e:
+#                    return self.redirect("site?m=!لوگو: %s" % e)
+#                put_setting("site_logo", base64.b64encode(blob).decode())
+#                put_setting("site_logo_type", kind)
+#            elif field("drop") == "1":
+#                STORE.run("DELETE FROM settings WHERE key IN ('site_logo', 'site_logo_type')")
+#            return self.redirect("site?m=ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش می‌دهند")
+#
+#        if rest == "site-save":
+#            for key, most in (("site_tpl_landing", SITE_HTML_MAX), ("site_tpl_sub", SITE_HTML_MAX),
+#                              ("site_css", SITE_CSS_MAX)):
+#                text = (one(key) or "").replace("\r\n", "\n")
+#                if len(text.encode("utf-8")) > most:
+#                    return self.redirect("site?m=!%s بیشتر از %d کیلوبایت است"
+#                                         % (key, most // 1024))
+#            for key in ("site_tpl_landing", "site_tpl_sub", "site_css"):
+#                text = (one(key) or "").replace("\r\n", "\n")
+#                if text.strip():
+#                    put_setting(key, text)
+#                else:
+#                    STORE.run("DELETE FROM settings WHERE key = ?", (key,))
+#            log(INFO, "the customer site's templates saved")
+#            return self.redirect("site?m=قالب‌ها ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش "
+#                                 "می‌دهند")
+#
+#        if rest == "server-name":
+#            ip = one("ip").strip()
+#            name = re.sub(r"\s+", " ", one("name") or "").strip()[:40]
+#            if ip not in current_hosts() and ip != exit_address():
+#                return self.redirect("nodes?m=!این سرور در فهرست نیست")
+#            if name:
+#                put_setting("server_name:" + ip, name)
+#            else:
+#                STORE.run("DELETE FROM settings WHERE key = ?", ("server_name:" + ip,))
+#            return self.redirect("nodes?m=نام %s ذخیره شد" % ip)
 #
 #        if rest in ("relay-add", "relay-del", "single-add"):
 #            ip = one("ip").strip()
@@ -31600,8 +37766,11 @@ exit 0
 #                STORE.run("INSERT INTO settings (key, value) VALUES (?, '1')"
 #                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 #                          ("single:" + ip,))
-#                return self.redirect("nodes?m=تک‌سرور %s اضافه شد؛ حالا دستور نصبش را روی آن "
-#                                     "اجرا کنید" % ip)
+#                new_join("single", ip)
+#                return self.redirect("nodes?m=تک‌سرور %s اضافه شد؛ دستور یک‌خطی نصبش در کارتش "
+#                                     "آماده است — روی خود آن سرور اجرا کنید" % ip)
+#            if rest == "relay-add":
+#                new_join("relay", ip)
 #            if rest == "relay-del":
 #                STORE.run("DELETE FROM settings WHERE key IN (?, ?, ?)",
 #                          ("relay_tunnel:" + ip, "relay_tunnel_state:" + ip, "single:" + ip))
@@ -31610,7 +37779,8 @@ exit 0
 #                apply_exit_tunnel(ip)
 #                forget_server(ip)
 #            return self.redirect("nodes?m=%s" % (
-#                "رله %s اضافه شد؛ حالا نصب‌کننده را روی آن اجرا کنید" % ip if rest == "relay-add"
+#                "رله %s اضافه شد؛ دستور یک‌خطی نصبش در کارتش آماده است — روی خود آن سرور "
+#                "اجرا کنید" % ip if rest == "relay-add"
 #                else "رله %s برداشته شد" % ip))
 #
 #        if rest == "doh-name":
@@ -34716,6 +40886,8 @@ exit 0
 #        "lang": "en" if env.get("BOT_LANG", "").strip() == "en" else "fa",
 #        "channel": env.get("JOIN_CHANNEL", "").strip(),
 #        "channel_title": env.get("JOIN_TITLE", "").strip(),
+#        # Premium emoji in messages and on buttons, unless switched off.
+#        "premium": env.get("PREMIUM_EMOJI", "1").strip() != "0",
 #    }
 #    cfg["channel_link"] = env.get("JOIN_LINK", "").strip() or (
 #        "https://t.me/" + cfg["channel"][1:] if cfg["channel"].startswith("@") else "")
@@ -34742,9 +40914,13 @@ exit 0
 #B_WALLET = "💰 کیف پول"
 #B_INVITE = "🎁 دعوت از دوستان"
 #B_CANCEL = "انصراف"
+#B_ADMIN = "🤖 پنل مدیریت"
 #MENU = {"keyboard": [[B_ACCOUNT, B_BUY], [B_WALLET, B_INVITE], [B_IP, B_DNS],
 #                     [B_SUPPORT, B_WEB], [B_HELP]],
 #        "resize_keyboard": True}
+## An admin's keyboard: the customer's, and a way to the admin panel.
+#ADMIN_MENU = {"keyboard": MENU["keyboard"][:-1] + [[B_HELP, B_ADMIN]],
+#              "resize_keyboard": True}
 #CANCEL = {"keyboard": [[B_CANCEL]], "resize_keyboard": True}
 #STATUS = {"pending": "در انتظار خرید پلن", "active": "فعال ✅",
 #          "over_quota": "حجم تمام شده ⛔", "expired": "دوره تمام شده ⛔",
@@ -34756,6 +40932,102 @@ exit 0
 #CAPTION_MAX = 1024
 ## How long "is in the channel" is believed before Telegram is asked again.
 #MEMBER_FRESH = 600
+#
+## Premium (custom) emoji: each ordinary emoji the bot writes, and the id of
+## the animated one Telegram shows in its place - in a message's text, and as
+## a button's icon. The ordinary emoji stays in the text underneath, so a
+## client or bot that cannot show the premium one shows that instead.
+#PREMIUM_EMOJI = {
+#    "🛒": "5258024802010026053", "🧪": "5350624713523608041", "📦": "5278546258829533878",
+#    "♻️": "5987636855363867398", "💰": "5348418461838098123", "🎁": "5987873465112204157",
+#    "👥": "5256143829672672750", "💬": "5938359183748370657", "📱": "5407025283456835913",
+#    "⚙️": "5348412779596365405", "🧾": "5444856076954520455", "👤": "5348136664738839786",
+#    "🌐": "5447410659077661506", "📅": "5861743654451810275", "💵": "5938026800524301051",
+#    "💳": "5445353829304387411", "❌": "5990179501772903662", "✅": "5987885383646451415",
+#    "ℹ️": "5334544901428229844", "🎉": "5436040291507247633", "⚠️": "5447644880824181073",
+#    "🔗": "5215391376081954505", "📊": "5231200819986047254", "🔋": "5391118489824015979",
+#    "⏳": "5215327832040811010", "🔌": "5816625186216090280", "🟢": "5416081784641168838",
+#    "🔴": "5411225014148014586", "🔄": "5292226786229236118", "📷": "5350579856885171291",
+#    "🔁": "5803057229909202251", "🔙": "5352759161945867747", "🆔": "6035239240625820254",
+#    "🤖": "5188678912883827293", "📚": "5373098009640836781", "💲": "5987758377168540855",
+#    "🔐": "5472308992514464048", "🎡": "5217914742382809943", "🤝": "5274135855697508674",
+#    "🏠": "5395831812704452001", "⏰": "5348090777308251395", "💾": "5373342633798167891",
+#    "🕓": "5256110612395605858", "🆕": "5987621672654476275", "📖": "5874978802332865390",
+#    "👇": "5231102735817918643", "1️⃣": "5465641506759003488", "2️⃣": "5465255496573275586",
+#    "3️⃣": "5463151508059083436", "⛔️": "5350470691701407492", "🔑": "5454386656628991407",
+#    "🏷": "5875149784980918007", "📸": "5348104929225489792", "⏸": "5359543311897998264",
+#    "🖥": "5424753383741346604", "🛍": "5348181001686235664", "⏱": "5348236797606379943",
+#    "🌟": "5350835008007324644", "🛡": "5278413711843814541", "📞": "5987570824536658276",
+#    "🌍": "5415699506782027275", "🎲": "5235588635885054955", "➕": "4956507094124594921",
+#    "📛": "5256054975389247793", "⚡️": "5219943216781995020", "📉": "5348354617149240696",
+#    "📈": "5350723128404228854", "🔔": "5334558190057060053", "👋": "5987570781586985273",
+#    "📢": "5780405967527089720", "📣": "5215668805199473901", "📲": "5406809207947142040",
+#    "🎯": "5350460637182993292", "✏️": "5361905569680605959", "🎫": "5217954011268797485",
+#    "🔤": "5368489054465725775", "🗑": "5408832111773757273", "📝": "5334882760735598374",
+#    "🇩🇪": "5409360418520967565", "🚀": "5372917041193828849", "🔎": "5258396243666681152",
+#    "🚫": "5987863552327684435", "➖": "5255775038010829248", "✉️": "5253742260054409879",
+#    "📩": "5472239203590888751", "4️⃣": "5463388014728203394", "5️⃣": "5465457536129847118",
+#    "❓": "5220053623211305785", "⏭": "5253767677670862169", "📜": "6323096332579899122",
+#    "❔": "5467461928647399673", "😅": "5393596088953349309",
+#}
+## Each written with or without the variation selector (U+FE0F) after any of
+## its characters - "⛔" and "⛔️" are the same emoji - longest first.
+#_PREMIUM_IDS = {k.replace("️", ""): v for k, v in PREMIUM_EMOJI.items()}
+#_PREMIUM_RE = re.compile("|".join(
+#    "".join(re.escape(c) + "️?" for c in bare)
+#    for bare in sorted(_PREMIUM_IDS, key=len, reverse=True)))
+#_PREMIUM_LEAD = re.compile(r"^(%s)\s*" % _PREMIUM_RE.pattern)
+#
+#
+#def card_number(text):
+#    """The first card number in the payment text - 16 digits, Persian or not,
+#    in groups or not - as plain digits, or ""."""
+#    text = (text or "").translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+#    m = re.search(r"(?<!\d)\d(?:[ \-]?\d){15}(?!\d)", text)
+#    return re.sub(r"\D", "", m.group(0)) if m else ""
+#
+#
+#def premium_html(text):
+#    """The text as Telegram HTML, each known emoji its premium one."""
+#    return _PREMIUM_RE.sub(
+#        lambda m: '<tg-emoji emoji-id="%s">%s</tg-emoji>' % (
+#            _PREMIUM_IDS[m.group(0).replace("️", "")], m.group(0)),
+#        html.escape(text, quote=False))
+#
+#
+#def premium_split(label):
+#    """A button's words without the known emoji in front, and that emoji's
+#    premium id - or the words as they are and None."""
+#    m = _PREMIUM_LEAD.match(label or "")
+#    rest = label[m.end():] if m else ""
+#    if not m or not rest.strip():
+#        return label, None
+#    return rest, _PREMIUM_IDS[m.group(1).replace("️", "")]
+#
+#
+#def premium_markup(markup):
+#    """A keyboard whose buttons carry their emoji as a premium icon."""
+#    if not markup:
+#        return markup
+#    out = dict(markup)
+#    for key in ("keyboard", "inline_keyboard"):
+#        if key not in out:
+#            continue
+#        rows = []
+#        for row in out[key]:
+#            new = []
+#            for b in row:
+#                label = b["text"] if isinstance(b, dict) else b
+#                rest, icon = premium_split(label)
+#                if icon is None:
+#                    new.append(b)
+#                    continue
+#                b = dict(b) if isinstance(b, dict) else {}
+#                b.update(text=rest, icon_custom_emoji_id=icon)
+#                new.append(b)
+#            rows.append(new)
+#        out[key] = rows
+#    return out
 #
 #
 #def size_fa(n):
@@ -35038,6 +41310,7 @@ exit 0
 #        self.files = "%s/file/bot%s/" % (cfg["telegram"], cfg["token"])
 #        self.wire = Wire(self.base)
 #        self.file_wire = Wire(self.files)
+#        self.premium = cfg.get("premium", True)
 #
 #    def call(self, method, http_timeout=30, **params):
 #        data = json.dumps({k: v for k, v in params.items() if v is not None}).encode()
@@ -35052,7 +41325,20 @@ exit 0
 #        return res.get("result")
 #
 #    def send(self, chat, text, markup=None):
-#        return self.call("sendMessage", chat_id=chat, text=text[:4000], reply_markup=markup,
+#        text = text[:4000]
+#        if self.premium:
+#            try:
+#                return self.call("sendMessage", chat_id=chat, text=premium_html(text),
+#                                 parse_mode="HTML", reply_markup=premium_markup(markup),
+#                                 link_preview_options={"is_disabled": True})
+#            except RuntimeError as e:
+#                # Refused for the emoji, the markup or a button's icon: the
+#                # plain way from now on, rather than every message failing.
+#                if not re.search(r"emoji|entit|pars|icon|button|tag", str(e), re.I):
+#                    raise
+#                log("premium emoji refused (%s) - ordinary emoji from now on" % e)
+#                self.premium = False
+#        return self.call("sendMessage", chat_id=chat, text=text, reply_markup=markup,
 #                         link_preview_options={"is_disabled": True})
 #
 #    def upload(self, method, files, **fields):
@@ -35220,6 +41506,14 @@ exit 0
 #           "است. برای هر سرور یک کانفیگ، مثل یک آدرس DNS برای هر سرور؛ اگر یکی کار نکرد، "
 #           "دیگری را روشن کنید. در اندروید اگر «Private DNS» روشن است خاموشش کنید. کانفیگ را "
 #           "به کسی ندهید.")
+#B_OVPN = "🔒 OpenVPN"
+#OVPN_HELP = ("🔒 OpenVPN\n\n"
+#             "یک راه دیگر کنار DNS و وایرگارد. برای هر سرور دو فایل: UDP و TCP.\n\n"
+#             "۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.\n"
+#             "۲. فایل UDP را با OpenVPN Connect باز کنید (Import)؛ اگر وصل نشد، فایل TCP را.\n"
+#             "۳. پروفایل را روشن کنید.\n\n"
+#             "فقط سرویس‌هایی که این سرویس باز می‌کند از OpenVPN می‌روند؛ بقیهٔ اینترنت مستقیم "
+#             "است. فایل را به کسی ندهید.")
 #
 #
 ## ------------------------------------------------------------------ the bot
@@ -35238,6 +41532,14 @@ exit 0
 #                          B_DNS,
 #                          B_CANCEL):
 #                self.back[to_english(label)] = label
+#        # With premium emoji a keyboard button's emoji is its icon, so a
+#        # press comes back as the words alone: those lead back too.
+#        for label in (B_ACCOUNT, B_BUY, B_WALLET, B_INVITE, B_IP, B_SUPPORT, B_HELP, B_WEB,
+#                      B_DNS, B_CANCEL, B_ADMIN):
+#            for shown in (label, to_english(label)):
+#                rest, icon = premium_split(shown)
+#                if icon:
+#                    self.back[rest] = label
 #        self.known = set()       # telegram ids the panel already has an account for
 #        self.seen = []           # recent webhook ids, so a repeat is dropped
 #        self.lock = threading.Lock()
@@ -35265,6 +41567,8 @@ exit 0
 #        return out
 #
 #    def say(self, chat, text, markup=None):
+#        if markup is MENU and self.is_admin(chat):
+#            markup = ADMIN_MENU     # the same, with the way to the admin panel
 #        text, markup = self.t(text), self.t_markup(markup)
 #        try:
 #            self.tg.send(chat, text, markup)
@@ -35318,6 +41622,8 @@ exit 0
 #            return self.ask_to_join(chat)
 #        if self.is_admin(sender["id"]) and text in ("/stats", "/receipts"):
 #            return self.admin_command(chat, text)
+#        if self.is_admin(sender["id"]) and text in ("/admin", "/panel", B_ADMIN):
+#            return self.admin_menu(chat)
 #
 #        waiting, extra = self.state.get(chat, (None, None))
 #        if waiting == "onb_name":
@@ -35565,6 +41871,8 @@ exit 0
 #            buttons.append({"text": B_IOS_PROFILE, "callback_data": "iosprofile"})
 #        if u.get("wg_on"):
 #            buttons.append({"text": B_WG, "callback_data": "wg"})
+#        if u.get("ovpn_on"):
+#            buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
 #        lines.append("")
 #        lines.append("همهٔ این‌ها فقط روی اینترنتی کار می‌کنند که آی‌پی‌اش را ثبت کرده‌اید.")
 #        if not u["ips"]:
@@ -35601,6 +41909,8 @@ exit 0
 #            buttons.append({"text": B_IOS_PROFILE, "callback_data": "iosprofile"})
 #        if u.get("wg_on"):
 #            buttons.append({"text": B_WG, "callback_data": "wg"})
+#        if u.get("ovpn_on"):
+#            buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
 #        self.say(chat, "\n".join(lines), {"inline_keyboard": self.dns_rows(buttons)})
 #
 #    @staticmethod
@@ -35659,6 +41969,26 @@ exit 0
 #            log("WireGuard config not sent to %s: %s" % (chat, e))
 #            self.say(chat, "⚠️ کانفیگ فرستاده نشد؛ کمی بعد دوباره بزنید، یا از پنل وب "
 #                     "بگیریدش.")
+#
+#    def send_ovpn(self, chat, sender):
+#        """Every server's OpenVPN profile - made on the panel if it has none
+#        yet - its UDP and its TCP file, under the server's name."""
+#        try:
+#            res = self.panel.call("GET", "/users/%d/ovpn" % sender["id"])
+#        except ApiError as e:
+#            return self.say(chat, "⚠️ " + str(e))
+#        self.say(chat, self.t(OVPN_HELP))
+#        for c in res.get("configs") or []:
+#            head = "🔒 %s" % (c.get("server") or "OpenVPN") + (
+#                "\n%s" % c["note"] if c.get("note") else "")
+#            for proto, f in sorted((c.get("files") or {}).items(), key=lambda kv: kv[0] != "udp"):
+#                try:
+#                    self.tg.document(chat, f["file"], f["config"].encode("utf-8"),
+#                                     head + " — " + proto.upper())
+#                except Exception as e:
+#                    log("OpenVPN profile not sent to %s: %s" % (chat, e))
+#                    return self.say(chat, "⚠️ فایل فرستاده نشد؛ کمی بعد دوباره بزنید، یا از "
+#                                    "پنل وب بگیریدش.")
 #
 #    def send_wg_all(self, chat, configs):
 #        """Every config, one after another, each under its server's name."""
@@ -35767,7 +42097,9 @@ exit 0
 #            line += " و %d بازی دیگر" % rest
 #        return "\n\n🎮 شامل: " + line
 #
-#    def chose_plan(self, chat, sender, plan_id, code=""):
+#    def plan_offer(self, chat, sender, plan_id, code=""):
+#        """The plan as sold to this customer - with the code's price if one
+#        was given - and the panel's sale; None after saying why not."""
 #        sale = self.panel.call("GET", "/plans")
 #        plans = {p["id"]: p for p in sale["plans"]}
 #        if code:
@@ -35777,41 +42109,90 @@ exit 0
 #                                        {"code": code})
 #                plans = {p["id"]: p for p in found["plans"]}
 #            except ApiError as e:
-#                return self.say(chat, "⚠️ %s" % e, MENU)
-#        # What the admin panel says, first: changing the card there changes it
-#        # here at once. PAY_TEXT is only for a panel that has none set.
-#        pay = (sale.get("pay_text") or "").strip() or self.cfg["pay"]
+#                self.say(chat, "⚠️ %s" % e, MENU)
+#                return None, sale
 #        plan = plans.get(plan_id)
 #        if not plan:
-#            return self.say(chat, "این پلن دیگر فروخته نمی‌شود.", MENU)
+#            self.say(chat, "این پلن دیگر فروخته نمی‌شود.", MENU)
+#        return plan, sale
+#
+#    def chose_plan(self, chat, sender, plan_id, code=""):
+#        """The invoice: what is bought, for how much, and how to pay - the
+#        wallet when it is enough, card to card, a discount code, or not."""
+#        plan, sale = self.plan_offer(chat, sender, plan_id, code)
+#        if not plan:
+#            return None
 #        u = self.account(sender)
-#        warn = ""
-#        if u["status"] == "active" and u.get("expires_at"):
-#            warn = ("\n\n⏳ پلن فعلی شما%s هنوز تمام نشده؛ این پلن رزرو می‌شود و بعد از تمام "
-#                    "شدن آن خودکار فعال می‌شود." % (" «%s»" % u["plan"]["name"]
-#                                                    if u["plan"] else ""))
-#        self.state[chat] = ("receipt", (plan_id, code) if code else plan_id)
-#        price = ("%s تومان (به‌جای %s، با کد %s)" % (format(plan["price"], ","),
-#                                                  format(plan["list_price"], ","), code)
-#                 if code and plan.get("list_price") else "%s تومان" % format(plan["price"], ","))
-#        self.say(chat, "پلن «%s» — %s%s%s\n\n%s\n\nبعد از واریز، عکس رسید را همین‌جا "
-#                 "بفرستید." % (plan["name"], price,
-#                               self.plan_games(plan), warn,
-#                               pay or "برای روش پرداخت با پشتیبانی تماس بگیرید."),
-#                 CANCEL)
+#        self.state.pop(chat, None)
+#        renew = u["status"] == "active" and u.get("expires_at")
+#        price = ("%s تومان (به‌جای %s، با کد %s)" % (money(plan["price"]),
+#                                                  money(plan["list_price"]), code)
+#                 if code and plan.get("list_price") else "%s تومان" % money(plan["price"]))
 #        wallet = u.get("wallet") or 0
+#        lines = ["🧾 پیش‌فاکتور — %s" % ("تمدید سرویس" if renew else "خرید سرویس"), "",
+#                 "👤 نام کاربری: %s" % (u.get("username") or u.get("first_name") or "—"),
+#                 "📦 پلن: %s" % plan["name"],
+#                 "🔋 حجم: %s" % (size_fa(plan["quota_bytes"]) if plan.get("quota_bytes")
+#                                else "نامحدود"),
+#                 "📅 مدت: %d روز" % plan["days"]]
+#        if (plan.get("devices") or 1) > 1:
+#            lines.append("📱 دستگاه: %d" % plan["devices"])
+#        lines.append("")
+#        lines.append("💲 مبلغ قابل پرداخت: %s" % price)
+#        lines.append("💵 موجودی کیف پول شما: %s تومان" % money(wallet))
+#        text = "\n".join(lines) + self.plan_games(plan)
+#        if 0 < wallet < plan["price"]:
+#            text += ("\n\n💰 برای پرداخت از کیف پول %s تومان کم دارید."
+#                     % money(plan["price"] - wallet))
+#        if renew:
+#            text += ("\n\n⏳ پلن فعلی شما%s هنوز تمام نشده؛ این پلن رزرو می‌شود و بعد از تمام "
+#                     "شدن آن خودکار فعال می‌شود." % (" «%s»" % u["plan"]["name"]
+#                                                     if u.get("plan") else ""))
+#        tail = ("%d:%s" % (plan_id, code))[:58] if code else "%d" % plan_id
 #        rows = []
 #        if wallet >= plan["price"] > 0:
-#            rows.append([{"text": "💰 پرداخت از کیف پول (موجودی %s تومان)" % money(wallet),
-#                          "callback_data": ("wbuy:%d:%s" % (plan_id, code))[:64]
-#                          if code else "wbuy:%d" % plan_id}])
-#        elif wallet > 0:
-#            self.say(chat, "💰 موجودی کیف پولتان %s تومان است؛ برای این پلن %s تومان کم "
-#                     "دارید." % (money(wallet), money(plan["price"] - wallet)))
+#            rows.append([{"text": "💰 پرداخت از کیف پول", "callback_data": "wbuy:" + tail,
+#                          "style": "success"}])
+#        rows.append([{"text": "💳 کارت به کارت", "callback_data": "card:" + tail,
+#                      "style": "primary" if rows else "success"}])
 #        if not code:
-#            rows.append([{"text": "🏷 کد تخفیف دارم", "callback_data": "code:%d" % plan_id}])
-#        if rows:
-#            self.say(chat, "یا:", {"inline_keyboard": rows})
+#            rows.append([{"text": "🏷 اعمال کد تخفیف", "callback_data": "code:%d" % plan_id,
+#                          "style": "primary"}])
+#        rows.append([{"text": "❌ انصراف", "callback_data": "cancel", "style": "danger"}])
+#        self.say(chat, text, {"inline_keyboard": rows})
+#
+#    def pay_by_card(self, chat, sender, plan_id, code=""):
+#        """Card to card: where to send the money, with buttons that copy the
+#        card number and the sum, and then the receipt is waited for."""
+#        plan, sale = self.plan_offer(chat, sender, plan_id, code)
+#        if not plan:
+#            return None
+#        self.state[chat] = ("receipt", (plan_id, code) if code else plan_id)
+#        return self.card_message(chat, plan["price"], self.pay_text(sale),
+#                                 "پلن «%s»" % plan["name"])
+#
+#    def pay_text(self, sale):
+#        # What the admin panel says, first: changing the card there changes it
+#        # here at once. PAY_TEXT is only for a panel that has none set.
+#        return (sale.get("pay_text") or "").strip() or self.cfg["pay"]
+#
+#    def card_message(self, chat, toman, pay, what):
+#        """Where to pay this much, the receipt asked for, and buttons that
+#        copy the card number and the sum in toman and in rial."""
+#        text = ("💳 لطفاً دقیقاً %s تومان (%s ریال) برای %s به کارت زیر واریز کنید:\n\n%s\n\n"
+#                "📸 بعد از واریز، عکس رسید را همین‌جا بفرستید.\n"
+#                "⚠️ مسئولیت واریز اشتباه با شماست."
+#                % (money(toman), money(toman * 10), what,
+#                   pay or "برای روش پرداخت با پشتیبانی تماس بگیرید."))
+#        rows = []
+#        card = card_number(pay)
+#        if card:
+#            rows.append([{"text": "📝 کپی شماره کارت", "copy_text": {"text": card},
+#                          "style": "primary"}])
+#        rows.append([{"text": "📝 کپی مبلغ (ریال)", "copy_text": {"text": str(toman * 10)}},
+#                     {"text": "📝 کپی مبلغ (تومان)", "copy_text": {"text": str(toman)}}])
+#        rows.append([{"text": "❌ لغو", "callback_data": "cancel", "style": "danger"}])
+#        return self.say(chat, text, {"inline_keyboard": rows})
 #
 #    def show_wallet(self, chat, sender):
 #        cal = self.account(sender).get("calendar")
@@ -35865,11 +42246,8 @@ exit 0
 #        if amount is None or not least <= amount <= most:
 #            return self.say(chat, "⚠️ مبلغ را به تومان و با عدد بنویسید، بین %s و %s."
 #                            % (money(least), money(most)), CANCEL)
-#        pay = (sale.get("pay_text") or "").strip() or self.cfg["pay"]
 #        self.state[chat] = ("topup_receipt", amount)
-#        self.say(chat, "شارژ کیف پول — %s تومان\n\n%s\n\nبعد از واریز، عکس رسید را همین‌جا "
-#                 "بفرستید." % (money(amount), pay or "برای روش پرداخت با پشتیبانی تماس "
-#                                                     "بگیرید."), CANCEL)
+#        self.card_message(chat, amount, self.pay_text(sale), "شارژ کیف پول")
 #
 #    def got_receipt(self, chat, sender, msg, plan_id, topup=None, device=False):
 #        file_id = None
@@ -35984,6 +42362,14 @@ exit 0
 #            if not self.is_admin(sender["id"]):
 #                return
 #            return self.admin_button(chat, q, kind, int(arg))
+#        if kind == "adm":
+#            if not self.is_admin(sender["id"]):
+#                return
+#            if arg == "stats":
+#                return self.admin_command(chat, "/stats")
+#            if arg == "receipts":
+#                return self.admin_command(chat, "/receipts")
+#            return self.admin_menu(chat)
 #        if kind == "joined":
 #            self.members.pop(sender["id"], None)
 #            if not self.in_channel(sender["id"]):
@@ -35994,6 +42380,12 @@ exit 0
 #            return self.ask_to_join(chat)
 #        if kind == "buy":
 #            return self.chose_plan(chat, sender, int(arg))
+#        if kind == "card":
+#            pid, _, code = arg.partition(":")
+#            return self.pay_by_card(chat, sender, int(pid), code)
+#        if kind == "cancel":
+#            self.state.pop(chat, None)
+#            return self.say(chat, "لغو شد.", MENU)
 #        if kind == "plans":
 #            return self.show_plans(chat, sender)
 #        if kind == "topup":
@@ -36008,12 +42400,9 @@ exit 0
 #            return self.say(chat, res["message"], MENU)
 #        if kind == "drc":
 #            sale = self.panel.call("GET", "/plans")
-#            pay = (sale.get("pay_text") or "").strip() or self.cfg["pay"]
 #            self.state[chat] = ("device_receipt", None)
-#            return self.say(chat, "📱 دستگاه اضافه — %s تومان\n\n%s\n\nبعد از واریز، عکس رسید "
-#                            "را همین‌جا بفرستید." % (money(sale.get("device_price")),
-#                                                   pay or "برای روش پرداخت با پشتیبانی تماس "
-#                                                          "بگیرید."), CANCEL)
+#            return self.card_message(chat, int(sale.get("device_price") or 0),
+#                                     self.pay_text(sale), "📱 دستگاه اضافه")
 #        if kind == "code":
 #            self.state[chat] = ("code", int(arg))
 #            return self.say(chat, "کد تخفیف را بنویسید:", CANCEL)
@@ -36038,6 +42427,8 @@ exit 0
 #            return self.send_profiles(chat, self.profiles_of(self.account(sender)))
 #        if kind == "wg":
 #            return self.show_wg(chat, sender)
+#        if kind == "ovpn":
+#            return self.send_ovpn(chat, sender)
 #        if kind in ("wgget", "wgnew", "wgall"):
 #            try:
 #                res = (self.panel.call("POST", "/users/%d/wg" % sender["id"],
@@ -36087,6 +42478,30 @@ exit 0
 #            return self.say(chat, "✔️ " + res["message"], MENU)
 #
 #    # -- the operator -------------------------------------------------------
+#    def admin_menu(self, chat):
+#        """The admin's panel in the bot: today's figures at a glance, and
+#        buttons for what is waiting."""
+#        try:
+#            st = self.panel.call("GET", "/admin/stats")
+#        except ApiError:
+#            st = {}
+#        by = st.get("by_status") or {}
+#        pending = st.get("receipts_pending") or 0
+#        lines = ["🤖 پنل مدیریت", "",
+#                 "👥 کاربرها: %d  (فعال: %d)" % (st.get("users") or 0, by.get("active") or 0),
+#                 "🆕 ثبت‌نام امروز: %d  |  🧪 تست امروز: %d"
+#                 % (st.get("new_today") or 0, st.get("trials_today") or 0),
+#                 "🧾 رسید در انتظار: %d  |  ✅ تأیید امروز: %d"
+#                 % (pending, st.get("approved_today") or 0),
+#                 "💰 درآمد امروز: %s تومان  |  ۷ روز: %s تومان"
+#                 % (money(st.get("income_today")), money(st.get("income_7d"))),
+#                 "💬 تیکت باز: %d" % (st.get("tickets_open") or 0),
+#                 "", "👇 یکی از گزینه‌ها را انتخاب کنید"]
+#        rows = [[{"text": "🧾 رسیدها (%d)" % pending, "callback_data": "adm:receipts"},
+#                 {"text": "📊 آمار کامل", "callback_data": "adm:stats"}],
+#                [{"text": "🔄 به‌روزرسانی", "callback_data": "adm:menu"}]]
+#        return self.say(chat, "\n".join(lines), {"inline_keyboard": rows})
+#
 #    def admin_command(self, chat, text):
 #        if text == "/stats":
 #            return self.say(chat, self.panel.call("GET", "/admin/stats")["text"])
@@ -36280,7 +42695,14 @@ exit 0
 #
 ## ---------------------------------------------------------- panel webhooks
 #def signed(secret, header, body, now=None):
-#    """The panel's signature: t=<time>,v1=HMAC-SHA256("<t>.<body>")."""
+#    """The panel's signature: t=<time>,v1=HMAC-SHA256("<t>.<body>").
+#
+#    No secret, no message. An HMAC with an empty key is one anybody can make,
+#    so with WEBHOOK_SECRET left blank every forged event - a fake receipt, a
+#    broadcast to any chat - used to pass, while the log said they were
+#    refused."""
+#    if not secret:
+#        return False
 #    try:
 #        parts = dict(p.split("=", 1) for p in (header or "").split(","))
 #        stamp = int(parts["t"])
@@ -36355,7 +42777,8 @@ exit 0
 #def main():
 #    cfg = settings()
 #    if not cfg["secret"]:
-#        log("WEBHOOK_SECRET is empty: the panel's messages will be refused")
+#        log("WEBHOOK_SECRET is empty: every message from the panel will be refused"
+#            " - set it to the API key's webhook secret")
 #    bot = Bot(cfg)
 #    me = bot.tg.call("getMe")
 #    log("bot @%s up; panel messages on %s; %d admin(s)"
@@ -37037,7 +43460,7 @@ exit 0
 #maas.io
 #madfingergames.com
 #mailgun.com
-#marketingplantform.google.com
+#marketingplatform.google.com
 #marketplace.visualstudio.com
 #marvelrivals.com
 #material.io
@@ -38921,7 +45344,7 @@ exit 0
 #            "gstatic.com",
 #            "issuetracker.google.com",
 #            "labs.google",
-#            "marketingplantform.google.com",
+#            "marketingplatform.google.com",
 #            "notebooklm.google.com",
 #            "optimize.google.com",
 #            "payments.google.com",
@@ -39360,6 +45783,16 @@ exit 0
 #          "note": "روشن کردنش کالاف و وارزون را از سرور جدا می‌کند — این‌ها روی ۴۴۳ نیستند",
 #          "domains": [
 #            "demonware.net"
+#          ]
+#        },
+#        {
+#          "key": "psn-stun",
+#          "label": "PlayStation — STUN",
+#          "opt_in": true,
+#          "locked": true,
+#          "note": "STUN کنسول روی UDP است و از رله رد نمی‌شود؛ همیشه مستقیم می‌رود تا تشخیص NAT درست بماند",
+#          "domains": [
+#            "stun.playstation.net"
 #          ]
 #        },
 #        {
@@ -41307,14 +47740,17 @@ exit 0
 
 #__BEGIN_I18N_EN__
 #{
+#"(اختیاری)": "(optional)",
 #"(با": "(with",
 #"(بعد از تمام شدن پلن فعلی خودکار فعال می‌شود)": "(starts by itself when the current plan ends)",
+#"(جعبهٔ DNS امن پنل اینجا می‌آید)": "(the panel's secure DNS box goes here)",
 #"(خالی = همین بماند)": "(empty = keep it)",
 #"(خاموش)": "(off)",
 #"(روشن)": "(on)",
 #"(صفحهٔ API)": "(the API page)",
 #"(فایل رسید عکس نبود؛ در پنل ببینید)": "(The receipt file was not a picture; see it in the panel)",
 #"(فعال": "(active",
+#"(فعال:": "(active:",
 #"(فعلی: ...": "(current: ...",
 #"(نوبت": "(turn",
 #"(پلن فعلی)": "(current plan)",
@@ -41325,6 +47761,8 @@ exit 0
 #") با رمز بکاپش باز می‌شود.": ") opens with its backup password.",
 #") روی این سرور نیست، ولی": ") is not on this server, but",
 #"). با رمز بکاپ باز می‌شود؛ برای بازگردانی در صفحهٔ «تنظیمات» بفرستیدش.": "). It opens with the backup password; to restore, upload it on the “Settings” page.",
+#"+ دلخواه:": "+ custom:",
+#"+ پروفایل تازه": "+ New profile",
 #"+ کانفیگ تازه": "+ New config",
 #". با موجودی کیف پول، پلن را از بخش «خرید یا تمدید» بدون رسید و فوری بخرید.": ". With your wallet balance, buy a plan instantly and with no receipt from “Buy or renew”.",
 #". جدول هر بار که صفحه را باز کنید تازه می‌شود؛ تا یک دقیقه طول می‌کشد اسم تازه برسد.": ". The table refreshes every time you open the page; a new name takes up to a minute to arrive.",
@@ -41336,12 +47774,17 @@ exit 0
 #"50000 یا -50000": "50000 or -50000",
 #": این نوع تونل این پروفایل را ندارد": ": this kind of tunnel does not have this preset",
 #"API ربات": "Bot API",
+#"API همگام‌سازی": "sync API",
 #"API همگام‌سازی و پنل مشتری": "Sync API and customer panel",
+#"BBR روشن (پیشنهادی)": "BBR on (recommended)",
 #"BackPack روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "BackPack is not installed on this relay; run the installer on the relay once more",
 #"BackPack یا سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر اجرا کنید": "BackPack or the tunnel service is not on this relay; run the installer once more",
 #"BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار دیگر روی همین سرور اجرا کنید": "BackPack or the tunnel service is not installed on this server; run the new version’s installer on this server once more",
+#"CSS مشترک": "Shared CSS",
 #"Cloudflare — بدون بدافزار": "Cloudflare — no malware",
 #"Cloudflare — خانواده": "Cloudflare — family",
+#"DNS آماده": "DNS ready",
+#"DNS آماده است": "DNS is ready",
 #"DNS امن (DoH و DoT)": "Secure DNS (DoH and DoT)",
 #"DNS امن (DoH و DoT) — ۷ روز اخیر": "Secure DNS (DoH and DoT) — last 7 days",
 #"DNS امن تا یک دقیقه دیگر به نام خود رله برمی‌گردد": "Secure DNS goes back to the relay’s own name within a minute",
@@ -41371,21 +47814,32 @@ exit 0
 #"GB — بی‌سقف": "GB — no cap",
 #"GOG و itch.io": "GOG / itch.io",
 #"Google Ads و AdMob": "Google Ads and AdMob",
+#"HTML شما همان‌طور که نوشته‌اید نشان داده می‌شود (اسکریپت هم اجرا می‌شود)؛ فقط کدی بگذارید که به آن اعتماد دارید. می‌توانید یک صفحهٔ کامل با": "Your HTML is shown as you wrote it (scripts run too); only put code you trust. You can write a whole page with",
 #"Idempotency-Key حداکثر ۱۰۰ نویسه": "Idempotency-Key at most 100 characters",
 #"Keepalive (ثانیه)": "Keepalive (seconds)",
 #"Keepalive عددی از ۰ تا ۱۲۰ ثانیه است": "The keepalive is from 0 to 120 seconds",
 #"MTU عددی از ۱۲۸۰ تا ۱۵۰۰ است؛ خالی یعنی پیش‌فرض": "The MTU is a number from 1280 to 1500; empty means the default",
+#"OpenVPN خاموش است یا کلید روی این سرور باز نمی‌شود.": "OpenVPN is off, or the key cannot be opened on this server.",
+#"OpenVPN خاموش است؛ اول در تب OpenVPN روشنش کنید": "OpenVPN is off; turn it on in the OpenVPN tab first",
+#"OpenVPN خاموش شد": "OpenVPN turned off",
+#"OpenVPN روی این سرویس روشن نیست": "OpenVPN is not on for this service",
+#"OpenVPN روی رله‌های انتخاب‌شده": "OpenVPN on the chosen relays",
+#"OpenVPN هنوز روی هیچ سروری آماده نیست": "OpenVPN is not ready on any server yet",
+#"OpenVPN کاربر": "User's OpenVPN",
 #"PNG بزرگ‌تر از ۵۱۲×۵۱۲ است": "the PNG is larger than 512×512",
 #"PNG بیشتر از ۶۴ کیلوبایت است": "the PNG is over 64 KB",
 #"Pangle (تبلیغات تیک‌تاک)": "Pangle (TikTok’s ads)",
 #"PlayStation — STUN و API": "PlayStation — STUN and API",
 #"PowerShell را با Run as administrator باز کنید و این را بزنید:": "Open PowerShell with Run as administrator and enter this:",
 #"RedTube، YouPorn و Tube8": "RedTube, YouPorn and Tube8",
+#"STUN کنسول روی UDP است و از رله رد نمی‌شود؛ همیشه مستقیم می‌رود تا تشخیص NAT درست بماند": "The console's STUN is UDP and does not pass the relay; it always goes direct so NAT detection stays right",
 #"SVG اسکریپت یا چیز فعال دارد؛ یک SVG ساده بدهید": "the SVG has a script or something active in it; give a plain SVG",
 #"SVG بیشتر از ۱۶ کیلوبایت است": "the SVG is over 16 KB",
 #"SYNC_SECRET در panel.env نیست": "SYNC_SECRET is missing from panel.env",
 #"Security ← DNS over HTTPS ← Max Protection ← Custom، و آدرس DoH.": "Security ← DNS over HTTPS ← Max Protection ← Custom, and the DoH address.",
+#"TCP و UDP": "TCP and UDP",
 #"Taboola و Outbrain": "Taboola and Outbrain",
+#"UDP در تونل دلخواه فقط در حالت معکوس است": "UDP in a custom tunnel is for reverse only",
 #"Vungle و Liftoff": "Vungle and Liftoff",
 #"XVideos و XNXX": "XVideos and XNXX",
 #"aggressive — بیشترین حافظه و سرعت": "aggressive - the most memory and speed",
@@ -41397,6 +47851,7 @@ exit 0
 #"nginx نپذیرفت؛ چیزی عوض نشد:": "nginx refused it; nothing changed:",
 #"nginx — سرور خارج": "nginx — exit server",
 #"nginx.conf خوانده نشد:": "nginx.conf could not be read:",
+#"openvpn روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "openvpn is not installed on this relay; run the installer on the relay once more",
 #"s Encrypt داده می‌شود و دانلود کنسول‌ها همان مدت مکث می‌کند) و از آن به بعد آدرس DoH و DoT مشتری‌ها با نام تازه نشان داده می‌شود. تا وقتی نام قبلی هنوز به رله اشاره کند، در همان گواهی می‌ماند و دستگاه‌هایی که با آن تنظیم شده‌اند از کار نمی‌افتند.": "s Encrypt, and console downloads pause for that long) and from then on customers are shown DoH and DoT addresses with the new name. While the old name still points at the relay it stays on the same certificate, so devices set up with it keep working.",
 #"status باید active یا suspended باشد": "status must be active or suspended",
 #"status یکی از open، answered، closed یا all است": "status is one of open, answered, closed or all",
@@ -41407,8 +47862,11 @@ exit 0
 #"turbo — پیشنهاد BackPack برای بیشتر مسیرها": "turbo - BackPack's choice for most routes",
 #"wg0 ساخته نشد:": "wg0 was not made:",
 #"wireguard-tools روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "wireguard-tools is not installed on this relay; run the installer on it once more",
+#"|  ✅ تأیید امروز:": "|  ✅ Approved today:",
+#"|  🧪 تست امروز:": "|  🧪 Trials today:",
 #"«ترافیک این ماه» از شمارندهٔ کارت شبکهٔ خود سرور است، همان چیزی که سرویس‌دهنده حساب می‌کند؛ رویش بزنید تا سقف ماهانه، روز شروع دوره و کاری که با رسیدن به سقف بشود را تعیین کنید. هشدار در ۸۰ و ۹۵ و ۱۰۰ درصد می‌آید.": "“This month’s traffic” comes from the server’s own network card counter, the same thing the provider bills; click it to set the monthly cap, the day the period starts and what happens when the cap is reached. Alerts come at 80, 95 and 100 percent.",
 #"· آخرین نسخه در گیت‌هاب:": "· latest on GitHub:",
+#"· آپلود": "· upload",
 #"· از کیف پول": "· from wallet",
 #"· توکن پوشانده شده است.": "· the token is hidden.",
 #"· دسترسی:": "· access:",
@@ -41420,6 +47878,9 @@ exit 0
 #"» جدا شود؟ بعد از آن بازیابی رمز با تلگرام کار نمی‌کند تا دوباره وصل کند.": "” be unlinked? After that, password recovery by Telegram will not work until they link again.",
 #"» جواب داد:": "” answered:",
 #"» حذف شود؟": "” be deleted?",
+#"» درست نیست": "” is not right",
+#"» درست نیست (حداکثر": "” is not right (at most",
+#"» درست نیست؛ مثل 2083، 2000-2010، 8080=80 یا 2096=1.2.3.4:443 بنویسید": "” is not right; write it like 2083, 2000-2010, 8080=80 or 2096=1.2.3.4:443",
 #"» رزرو شد؛ بعد از تمام شدن پلن فعلی خودکار فعال می‌شود": "” is reserved; it starts by itself when the current plan ends",
 #"» رمز تازه ساخته شود؟ از همهٔ دستگاه‌ها بیرون می‌آید.": "” get a new password? They will be signed out of every device.",
 #"» روی خود رله است، نه یک DNS": "” is on the relay itself, not a DNS server",
@@ -41440,6 +47901,7 @@ exit 0
 #"؛ www. هم:": "; www. too:",
 #"؛ این صفحه خودش تازه می‌شود": "; this page refreshes itself",
 #"؛ تا یک دقیقه دیگر روی همهٔ سرورها": "; on every server within a minute",
+#"؛ تونل روشن نشد:": "; the tunnel was not turned on:",
 #"؛ جزو": "; it was part of",
 #"؛ حساب فعال شد": "; account activated",
 #"؛ سرویس مشتری‌هایش تا ۳۰ ثانیه دیگر قطع می‌شود": "; their customers’ service is cut within 30 seconds",
@@ -41460,10 +47922,13 @@ exit 0
 #"آخرین نسخه در گیت‌هاب:": "Latest on GitHub:",
 #"آخرین پیام‌های ربات:": "The bot’s latest messages:",
 #"آخرین گزارش": "Last report",
+#"آخرین گزارش:": "Last report:",
 #"آدرس": "Address",
 #"آدرس API:": "API address:",
 #"آدرس DNS": "DNS address",
+#"آدرس DNS امن شما": "Your secure DNS address",
 #"آدرس DoH شخصی": "Personal DoH address",
+#"آدرس DoH شخصی مشتری": "The customer's personal DoH address",
 #"آدرس این پنل": "This panel’s address",
 #"آدرس باید https باشد (یا http روی همین سرور). با ذخیرهٔ آدرس تازه، یک رمز امضا یک بار نشان داده می‌شود تا ربات مطمئن شود خبر از طرف این پنل است. اگر ربات در دسترس نباشد، خبر تا حدود یک روز دوباره فرستاده می‌شود.": "The address must be https (or http on this same server). When you save a new address, a signing secret is shown once so the bot can be sure a message comes from this panel. If the bot cannot be reached, a message is resent for about a day.",
 #"آدرس باید با https:// شروع شود (یا http فقط روی همین سرور)": "The address must start with https:// (or http only on this same server)",
@@ -41476,7 +47941,9 @@ exit 0
 #"آدرس ربات برداشته شد": "Bot address removed",
 #"آدرس ربات ذخیره شد": "Bot address saved",
 #"آدرس سرور خارج معلوم نیست": "The exit server’s address is not known",
+#"آدرس سرور در پروفایل": "Server address in the profile",
 #"آدرس سرور در کانفیگ": "Server address in the config",
+#"آدرس فایل لوگو، برای src یا CSS": "The logo file's address, for src or CSS",
 #"آدرس فعلی از کار می‌افتد و باید آدرس تازه را روی دستگاه‌هایتان بگذارید. ادامه می‌دهید؟": "The current address stops working and you must put the new one on your devices. Continue?",
 #"آدرس پنل عوض شد": "Panel address changed",
 #"آدرس پنل مشتری هنوز معلوم نیست؛ چند دقیقه دیگر": "The customer panel address is not known yet; in a few minutes",
@@ -41494,6 +47961,8 @@ exit 0
 #"آستتو کورسا": "Assetto Corsa",
 #"آلبیون آنلاین": "Albion Online",
 #"آماده": "ready",
+#"آماده است": "is ready",
+#"آماده است؛ ۳۰ دقیقه اعتبار دارد": "is ready; good for 30 minutes",
 #"آماده: آخرین بکاپ و نصب‌کننده روی": "Ready: the latest backup and installer are on",
 #"آمار سرور": "Server stats",
 #"آمار و کارها": "Stats and actions",
@@ -41523,34 +47992,33 @@ exit 0
 #"آیکون:": "Icon:",
 #"آی‌پی": "IP",
 #"آی‌پی DNS را بنویسید": "Write the DNS server IP",
-#"آی‌پی آن را این بالا اضافه کنید.": "Add its IP up here.",
 #"آی‌پی ایرانی رله": "Relay’s Iranian IP",
 #"آی‌پی ایرانی مشتری": "Customer’s Iranian IP",
 #"آی‌پی اینترنت شما با آنچه ثبت شده فرق دارد. این دکمه آی‌پی فعلی را جایگزین می‌کند.": "Your internet IP is different from the registered one. This button replaces it with your current IP.",
 #"آی‌پی اینترنتی را که می‌خواهید سرویس رویش کار کند بفرستید.": "Send the IP of the internet connection you want the service to work on.",
-#"آی‌پی تک‌سرور تازه": "New single server’s IP",
 #"آی‌پی ثبت نشده": "No IP registered",
 #"آی‌پی ثبت کردن لازم نیست و روی هر اینترنتی کار می‌کند.": "No address to register; it works on any connection.",
 #"آی‌پی ثبت‌شده": "Registered IP",
 #"آی‌پی خانگی معمولاً ثابت نیست. اگر مودم را ریست کردید و سرویس قطع شد، دوباره به همین صفحه بیایید و ثبت کنید.": "A home IP is usually not fixed. If you reset your router and the service stops, come back to this page and register again.",
+#"آی‌پی خود سرور، توکن، نقش و آدرس پنل هم خودکارند. همین‌ها برای سرور خارجِ تازه هم به کار می‌رود.": "The server's own IP, the token, its role and the panel's address are automatic too. The same apply to a new server abroad.",
 #"آی‌پی درستی نیست": "is not a valid IP",
 #"آی‌پی رله": "the relay's IP",
-#"آی‌پی رلهٔ تازه": "New relay’s IP",
-#"آی‌پی رلهٔ تازه را این بالا اضافه کنید.": "Add the new relay’s IP up here.",
-#"آی‌پی سرور تازه را این بالا اضافه کنید.": "Add the new server’s IP up here.",
-#"آی‌پی سرور خارج تازه": "New exit server’s IP",
+#"آی‌پی سرور ایران را بدهید؛ پنل بقیه را می‌سازد: رله را به سرور خارج وصل می‌کند، تونل را روشن می‌کند و برای هر سرور یک دستور یک‌خطی می‌دهد.": "Give the Iran server's IP and the panel does the rest: it connects the relay to the server abroad, turns the tunnel on and gives each server a one-line command.",
+#"آی‌پی سرور تازه": "New server's IP",
+#"آی‌پی سرور خارج درست نیست؛ خالی بگذارید تا همین سرور پنل باشد": "The server abroad's IP is not right; leave it empty to use this panel's server",
 #"آی‌پی شما درست ثبت شده. اگر مودم را ریست کردید و سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.": "Your IP is registered correctly. If you reset your router and the service stops, open this page and press this button.",
 #"آی‌پی عمومی رله را بنویسید، مثل 5.6.7.8": "Write the relay’s public IP, like 5.6.7.8",
+#"آی‌پی عمومی سرور ایران را بنویسید، مثل 5.6.7.8": "Write the Iran server's public IP, like 5.6.7.8",
 #"آی‌پی عمومی سرور را بنویسید، مثل 5.6.7.8": "Write the server’s public IP, like 5.6.7.8",
 #"آی‌پی عمومی نیست": "is not a public IP",
 #"آی‌پی نامعتبر": "Invalid IP",
 #"آی‌پی نامعتبر است؛ آی‌پی عمومی اینترنت مشتری لازم است": "Invalid IP; the customer’s public internet IP is needed",
-#"آی‌پی همین سرور": "This server’s IP",
 #"آی‌پی هم‌زمان. هر دستگاه اضافه": "IPs at once. Each extra device is",
-#"آی‌پی-همین-سرور": "this-server-ip",
 #"آی‌پی:": "IP:",
+#"آی‌پی‌ها": "IPs",
 #"آی‌پی‌های ثبت‌شده": "Registered IPs",
 #"اتصال امن برقرار نشد": "A secure connection could not be made",
+#"اتصال برقرار نیست": "Not connected",
 #"اتصال به تلگرام": "Link to Telegram",
 #"اتصال به تلگرام فعلاً راه نیفتاده": "Linking to Telegram is not set up yet",
 #"اتصال حساب به تلگرام": "Link account to Telegram",
@@ -41564,6 +48032,8 @@ exit 0
 #"ادمینی با این نام کاربری هست": "An admin with this username exists",
 #"ادمین‌ها": "Admins",
 #"ادمین‌ها (": "Admins (",
+#"ادمین‌ها و فروشنده‌ها و دسترسی هر کدام": "Admins and sellers, and what each may do",
+#"ارزان‌ترین قیمت (تومان)": "The cheapest price (toman)",
 #"ارسال آزمایشی": "Send test",
 #"ارسال پیام آزمایشی": "Send a test message",
 #"ارک": "ARK: Survival",
@@ -41577,6 +48047,7 @@ exit 0
 #"از این رله جواب نداد؛ همان قبلی ماند": "did not answer from this relay; the previous one stayed",
 #"از این سرور جواب نداد": "did not answer from this server",
 #"از این سرور جواب نداد؛ چیزی عوض نشد": "did not answer from this server; nothing changed",
+#"از این فهرست برداشته شد؛": "Taken off this list;",
 #"از دکمه‌های پایین استفاده کنید.": "Use the buttons below.",
 #"از رله": "through the relay",
 #"از رلهٔ": "from relay",
@@ -41595,7 +48066,7 @@ exit 0
 #"اساسینز کرید": "Assassin's Creed",
 #"است": "is",
 #"است (بکاپ": "is (backup",
-#"است.": ".",
+#"است که خبری نیست؛ روشن است؟": "without a word; is it on?",
 #"است، نه در دیتابیس — پس نسخهٔ پشتیبان هم رمزگذاری‌شده است. برای بازگردانی روی سرور دیگری این کلید را هم لازم دارید؛ کنار نسخهٔ پشتیبان ولی جدا از آن نگهش دارید. کلید گم شود، عکس‌ها برنمی‌گردند (بقیهٔ اطلاعات چرا).": ", not in the database — so the backup is encrypted too. To restore on another server you need this key as well; keep it next to the backup but apart from it. If the key is lost, the pictures cannot be recovered (the rest of the data can).",
 #"است؛ از این به بعد با آن وارد شوید": "; sign in with it from now on",
 #"است؛ اول": "on; upgrade",
@@ -41603,6 +48074,7 @@ exit 0
 #"استار سیتیزن": "Star Citizen",
 #"استارکرفت": "StarCraft II",
 #"استامبل گایز": "Stumble Guys",
+#"استایل خود پنل، اگر می‌خواهید {{setup}} مثل پنل دیده شود": "The panel's own styles, if you want {{setup}} to look like the panel",
 #"استریت فایتر": "Street Fighter",
 #"استرینووا": "Strinova",
 #"استفاده": "Used",
@@ -41617,21 +48089,20 @@ exit 0
 #"اسم گروه حداکثر ۴۰ نویسه": "A group’s name is at most 40 characters",
 #"اسم گروه را بنویسید": "Write the group’s name",
 #"اسمتان چیست؟": "What is your name?",
+#"اسمی که مشتری بالای صفحه‌ها می‌بیند، و لوگو": "The name customers see atop the pages, and a logo",
 #"اسکواد": "Squad",
 #"اسکواد باسترز": "Squad Busters",
 #"اسکیپ فرام تارکوف": "Escape from Tarkov",
+#"اشتراک شما": "Your subscription",
 #"اصلی": "main",
 #"اضافه شد": "added",
-#"اضافه شد؛ حالا دستور نصبش را روی آن اجرا کنید": "added; now run its install command on it",
-#"اضافه شد؛ حالا نصب‌کننده را روی آن اجرا کنید": "added; now run the installer on it",
+#"اضافه شد؛ دستور یک‌خطی نصبش در کارتش آماده است — روی خود آن سرور اجرا کنید": "added; its one-line install command is on its card - run it on that server",
 #"اطلاعات پرداخت": "Payment details",
 #"اطلاعات پرداخت ذخیره شد؛ در پنل مشتری و ربات دیده می‌شود": "Payment details saved; they show in the customer panel and the bot",
 #"اطلاعات پرداخت پاک شد": "Payment details cleared",
 #"اعمال": "Apply",
 #"اعمال شد": "Applied",
 #"افزودن": "Add",
-#"افزودن تک‌سرور": "Add single server",
-#"افزودن رله": "Add relay",
 #"افزودن سرور": "Add server",
 #"افزوده": "Added",
 #"الان": "Right now",
@@ -41648,6 +48119,7 @@ exit 0
 #"انتخاب رله و سرور خارج برای حساب شما باز نیست": "Picking relays and exit servers is not open to your account",
 #"انتخاب پلن…": "Choose a plan…",
 #"انتقال پنل — سرور پشتیبان": "Move the panel — standby server",
+#"انجام بده": "Do it",
 #"اندازه‌گیری دوباره": "Measure again",
 #"اندازه‌گیری شروع شد؛ تا یک دقیقه دیگر صفحه را تازه کنید": "Measuring started; refresh this page in a minute",
 #"اندازه‌گیری نشد": "Could not be measured",
@@ -41665,6 +48137,8 @@ exit 0
 #"اول پلنی را که خریده‌اید انتخاب کنید": "First choose the plan you bought",
 #"اولین خرید": "first purchase",
 #"اولین خریدش": "their first purchase",
+#"اولین مشتری": "First customer",
+#"اولین پلن": "First plan",
 #"اوما موسومه": "Uma Musume",
 #"اِمانگ آس": "Among Us",
 #"اپیک گیمز": "Epic Games Store",
@@ -41676,12 +48150,15 @@ exit 0
 #"اگر حسابتان به تلگرام وصل باشد، یک کد شش‌رقمی به تلگرامتان می‌فرستیم.": "If your account is linked to Telegram, we send a six-digit code to your Telegram.",
 #"اگر کانال بنویسید، هر مشتری اول باید عضو آن شود تا ربات برایش کار کند. ربات را در کانال": "With a channel here, every customer has to join it before the bot works for them. Make the bot an",
 #"ایج آو امپایرز": "Age of Empires",
+#"ایران": "Iran",
+#"ایموجی پرمیوم": "Premium emoji",
 #"این Idempotency-Key قبلاً برای درخواست دیگری به کار رفته": "This Idempotency-Key was already used for another request",
 #"این PNG خراب است": "this PNG is damaged",
 #"این آدرس معتبر نیست": "This address is not valid",
 #"این آی‌پی به حساب دیگری ثبت شده است": "This IP is registered to another account",
 #"این آی‌پی خود همین سرور است": "This IP is this server itself",
 #"این آی‌پی درست نیست — چهار عدد با نقطه، مثل 5.123.45.67": "This IP is not valid — four numbers with dots, like 5.123.45.67",
+#"این آی‌پی را به مشتری‌ها بدهید، یا از ربات و پنل مشتری خودشان می‌گیرند": "Give this IP to customers, or they get it from the bot and their own panel",
 #"این آی‌پی روی این حساب نیست": "This IP is not on this account",
 #"این آی‌پی عمومی نیست. آی‌پی اینترنت خود را بنویسید، نه آی‌پی داخل شبکهٔ خانه (مثل 192.168...)": "This IP is not public. Write your internet IP, not an IP inside your home network (like 192.168...)",
 #"این آی‌پی مال سرورهای خود سرویس است": "This IP belongs to the service’s own servers",
@@ -41712,6 +48189,7 @@ exit 0
 #"این دامنه و همهٔ زیردامنه‌هایش برای مشتری‌های قالب‌های انتخاب‌شده از همین DNS پرسیده می‌شوند، نه از DNS بالادستی. اگر جزو دامنه‌هایی باشد که سرویس از رله می‌برد، دیگر از رله نمی‌رود و جواب همین DNS به مشتری داده می‌شود. چند DNS را با فاصله بنویسید؛ پورت غیر ۵۳ با #، مثل": "This domain and all its subdomains are asked of this DNS for customers of the chosen templates, not of the upstream DNS. If it is one of the domains the service routes through the relay, it no longer goes through the relay and the customer gets this DNS’s answer. Write several DNS servers separated by spaces; a port other than 53 with #, like",
 #"این را در تنظیمات شبکهٔ کنسول، گوشی یا مودم به‌عنوان": "Put this in the network settings of your console, phone or router as",
 #"این را نگه دارید؛ رمز را در پنل هر وقت خواستید عوض کنید.": "Keep this; you can change the password in the panel whenever you like.",
+#"این راه‌اندازی برداشته می‌شود و سرورهایی که هنوز نصب نشده‌اند از پنل پاک می‌شوند. ادامه؟": "This setup is taken back and servers not yet installed are removed from the panel. Continue?",
 #"این ربات برای حساب دیگری روی همین پنل کار می‌کند؛ یک ربات تازه از @BotFather بگیرید": "This bot already works for another account on this panel; get a new bot from @BotFather",
 #"این رزرو پیدا نشد": "Reservation not found",
 #"این رسید روی این سرور باز نمی‌شود": "This receipt cannot be opened on this server",
@@ -41724,6 +48202,8 @@ exit 0
 #"این رمز را در تنظیمات ربات بگذارید.": "Put this secret in the bot’s settings.",
 #"این سرور": "This server",
 #"این سرور از پنل جدا می‌شود و رله‌هایی که از آن می‌روند به این سرور برمی‌گردند. ادامه؟": "This server is detached from the panel and the relays that go through it come back to this server. Continue?",
+#"این سرور از پنل جدا می‌شود و مشتری‌هایی که DNS را رویش گذاشته‌اند قطع می‌شوند. ادامه؟": "This server leaves the panel and customers using it as their DNS are cut off. Continue?",
+#"این سرور تک‌سرور است و رله جدا ندارد.": "This is a single server and has no separate relay.",
 #"این سرور تک‌سرور است و رلهٔ جدایی ندارد.": "This is a single server and has no separate relay.",
 #"این سرور خارج در فهرست نیست": "This exit server is not in the list",
 #"این سرور در فهرست نیست": "This server is not in the list",
@@ -41734,6 +48214,7 @@ exit 0
 #"این صفحه را با همان اینترنتی باز کنید که می‌خواهید سرویس رویش کار کند.": "Open this page on the internet connection you want the service to work on.",
 #"این صفحه را رفرش نکنید: رفرش یک رمز تازهٔ دیگر می‌سازد.": "Do not refresh this page: a refresh makes another new password.",
 #"این صفحه را رفرش نکنید: رفرش یک کلید تازهٔ دیگر می‌سازد.": "Do not refresh this page: a refresh makes another new key.",
+#"این صفحه هنوز قالب ندارد؛ پنل صفحهٔ خودش را نشان می‌دهد.": "This page has no template yet; the panel shows its own.",
 #"این عکس روی این سرور باز نمی‌شود": "This picture cannot be opened on this server",
 #"این عکس پیدا نشد": "Picture not found",
 #"این فایل SVG نیست": "this file is not an SVG",
@@ -41749,11 +48230,15 @@ exit 0
 #"این لینک درست نیست یا قبلاً استفاده شده": "This link is not valid or was already used",
 #"این لینک را با همان اینترنتی باز کنید که می‌خواهید سرویس رویش کار کند (مثلاً وای‌فای خانه، نه اینترنت گوشی)؛ خودکار وارد حسابتان می‌شوید و فقط «ثبت آی‌پی» را بزنید:": "Open this link on the internet connection you want the service to work on (for example your home Wi-Fi, not your phone’s data); you will be signed in automatically, then just press “Register IP”:",
 #"این لینک منقضی شده؛ از ربات یکی تازه بگیرید": "This link has expired; get a new one from the bot",
+#"این ماه": "this month",
 #"این مشتری از سرور خارج هر رله می‌رود": "This customer goes through each relay’s exit server",
 #"این مشتری تا یک دقیقه دیگر روی همهٔ رله‌ها از": "Within a minute, on every relay, this customer goes through",
+#"این مورد در فهرست نیست": "This is not on the list",
 #"این نام کاربری قبلاً گرفته شده. یکی دیگر بنویسید یا وارد شوید": "This username is already taken. Write another one or sign in",
 #"این نام کاربری مال مالک است": "This username is the owner’s",
 #"این نام کاربری گرفته شده؛ یکی دیگر بنویسید": "This username is taken; write another one",
+#"این پروفایل حذف شود؟ گوشی‌ای که با آن وصل است قطع می‌شود.": "Delete this profile? A phone connected with it will be cut off.",
+#"این پروفایل پیدا نشد": "This profile was not found",
 #"این پلن با کیف پول خریدنی نیست": "This plan cannot be bought with the wallet",
 #"این پلن به این کاربر داده شود؟ اگر پلن فعلی‌اش هنوز تمام نشده، رزرو می‌شود و بعد از آن خودکار فعال می‌شود.": "Give this plan to this customer? If their current plan has not ended, it is reserved and starts by itself after it.",
 #"این پلن دیگر فروخته نمی‌شود.": "This plan is no longer sold.",
@@ -41766,6 +48251,7 @@ exit 0
 #"این کار با این روش نمی‌شود": "This cannot be done this way",
 #"این کار فقط با مالک پنل است": "Only the panel’s owner can do this",
 #"این کاربر برای این رله کانفیگ دارد": "This customer has a config for this relay",
+#"این کاربر برای همهٔ رله‌ها پروفایل دارد": "This user has a profile for every relay",
 #"این کاربر برای همهٔ رله‌ها کانفیگ دارد": "This customer has a config for every relay",
 #"این کاربر مال شما نیست": "This customer is not yours",
 #"این کاربر پیدا نشد": "User not found",
@@ -41785,6 +48271,7 @@ exit 0
 #"این کلید پیدا نشد یا قبلاً باطل شده": "Key not found, or already revoked",
 #"این گروه و همهٔ": "Delete this group and all",
 #"این گروه کسی با تلگرام ندارد": "Nobody in this group has Telegram",
+#"اینترنت آزاد، بدون فیلترشکن": "Open internet, no VPN",
 #"اینسرجنسی": "Insurgency",
 #"این‌ها برای مشتری‌های قالب‌های انتخاب‌شده بالا نمی‌آیند: DNS جواب «چنین اسمی نیست» می‌دهد، با همهٔ زیردامنه‌ها. دامنه‌ای که خود سرویس از رله می‌برد هم بسته می‌شود. تا یک دقیقه بعد روی رله‌ها اعمال می‌شود؛ دستگاهی که جواب قبلی را نگه داشته ممکن است چند دقیقه دیرتر ببیند. فقط جلوی DNS ما را می‌گیرد: کسی که DNS دیگری بگذارد یا مستقیم با آی‌پی وصل شود از این رد می‌شود. هر دامنهٔ تازه برای همهٔ قالب‌هاست؛ در صفحهٔ هر قالب می‌شود تیکش را برداشت.": "These do not load for customers of the templates picked above: the DNS answers “no such name”, with all subdomains. A domain the service routes through the relay is closed too. It is applied on the relays within a minute; a device holding the old answer may see it a few minutes later. It only stops our DNS: someone who sets another DNS or connects straight by IP gets past it. Every new domain is for all templates; on each template’s page you can untick it.",
 #"این‌ها را در تنظیمات شبکهٔ کنسول، گوشی یا مودم بگذارید: اولی را به‌عنوان": "Put these in the network settings of your console, phone or router: the first as",
@@ -41793,7 +48280,8 @@ exit 0
 #"ایکس‌باکس و گیم‌پس": "Xbox / Game Pass",
 #"ای‌فوتبال": "eFootball",
 #"با": "with",
-#"با «دامنهٔ رله»، اگر آی‌پی رله عوض شود کانفیگ مشتری‌ها کار می‌کند - فقط رکورد دامنه را عوض کنید؛ رله‌ای که دامنه ندارد با آی‌پی می‌ماند. پورت و آدرس در کانفیگ‌های ساخته‌شده هم هست: بعد از عوض کردنشان، مشتری‌ها باید کانفیگ را دوباره بگیرند. MTU خالی یعنی پیش‌فرض اپ (۱۴۲۰)؛ اگر روی بعضی اینترنت‌ها سایت‌ها نیمه باز می‌شوند ۱۲۸۰ را امتحان کنید. Keepalive صفر یعنی خاموش. اینترنت موبایل گاهی آی‌پی را عوض می‌کند، پس سقف آی‌پی روزانه را کم نگیرید. کانفیگی که حذف خودکار شود، مشتری می‌تواند دوباره بگیرد. با «فقط روی آی‌پی‌های ثبت‌شده»، کانفیگ مثل DNS فقط از اینترنتی کار می‌کند که مشتری آی‌پی‌اش را ثبت کرده؛ کسی که کانفیگ را از کس دیگری گرفته وصل نمی‌شود، و آی‌پی مشتری‌ای که با کانفیگ دیگری وصل شود ۱۰ دقیقه از وایرگارد بسته می‌شود. خاموشش کنید تا کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند.": "With the relay's domain, customers' configs keep working if the relay's IP changes - change only the domain's record; a relay without a domain stays on its IP. The port and address are in configs already made too: after changing them, customers must fetch their config again. An empty MTU is the app's default (1420); if sites half-load on some connections, try 1280. A keepalive of zero is off. Mobile internet sometimes changes address, so do not set the daily address limit low. A customer can get a config deleted for disuse again. With “only from registered addresses”, a config works, like the DNS, only on connections whose address the customer registered; somebody given a config by another does not connect, and a customer's address that connects with somebody else's config is kept off WireGuard for 10 minutes. Untick it for configs that work on any connection without registering.",
+#"با root اجرا کنید؛ چیزی نمی‌پرسد": "run it as root; it asks nothing",
+#"با «دامنهٔ رله»، اگر آی‌پی رله عوض شود کانفیگ مشتری‌ها کار می‌کند - فقط رکورد دامنه را عوض کنید؛ رله‌ای که دامنه ندارد با آی‌پی می‌ماند. پورت و آدرس در کانفیگ‌های ساخته‌شده هم هست: بعد از عوض کردنشان، مشتری‌ها باید کانفیگ را دوباره بگیرند. MTU خالی یعنی پیش‌فرض اپ (۱۴۲۰)؛ اگر روی بعضی اینترنت‌ها سایت‌ها نیمه باز می‌شوند ۱۲۸۰ را امتحان کنید. Keepalive صفر یعنی خاموش. اینترنت موبایل گاهی آی‌پی را عوض می‌کند، پس سقف آی‌پی روزانه را کم نگیرید. کانفیگی که حذف خودکار شود، مشتری می‌تواند دوباره بگیرد. با «فقط روی آی‌پی‌های ثبت‌شده»، کانفیگ مثل DNS فقط از اینترنتی کار می‌کند که مشتری آی‌پی‌اش را ثبت کرده؛ کسی که کانفیگ را از کس دیگری گرفته وصل نمی‌شود، و آی‌پی مشتری‌ای که با کانفیگ دیگری وصل شود ۱۰ دقیقه از وایرگارد بسته می‌شود. خاموشش کنید تا کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند. همین تنظیم پروفایل‌های OpenVPN را هم به آی‌پی‌های ثبت‌شده می‌بندد.": "With the relay's domain, customers' configs keep working if the relay's IP changes - change only the domain's record; a relay without a domain stays on its IP. The port and address are in configs already made too: after changing them, customers must fetch their config again. An empty MTU is the app's default (1420); if sites half-load on some connections, try 1280. A keepalive of zero is off. Mobile internet sometimes changes address, so do not set the daily address limit low. A customer can get a config deleted for disuse again. With “only from registered addresses”, a config works, like the DNS, only on connections whose address the customer registered; somebody given a config by another does not connect, and a customer's address that connects with somebody else's config is kept off WireGuard for 10 minutes. Untick it for configs that work on any connection without registering. The same setting binds OpenVPN profiles to the registered addresses too.",
 #"با اتصال به تلگرام، اگر رمز را فراموش کنید خودتان با یک کد بازیابی‌اش می‌کنید.": "With Telegram linked, if you forget your password you recover it yourself with a code.",
 #"با اجازهٔ خود مشتری؛ هر اسم یک ساعت بعد از آخرین بار پاک می‌شود. «مستقیم» یعنی از رله رد نشد؛ ستون «چرا» می‌گوید به خاطر قالبش است یا اسم در فهرست نیست.": "With the customer’s own permission; each name is deleted an hour after it was last seen. “Direct” means it did not go through the relay; the “Why” column says whether that is because of their template or because the name is not in the list.",
 #"با اولین ورود باید رمز خودش را انتخاب کند؛ بعد از آن این رمز دیگر کار نمی‌کند.": "On first sign-in they must choose their own password; after that this one no longer works.",
@@ -41810,6 +48298,7 @@ exit 0
 #"باز کردن خودکار پنل مشتری برای کسی که سرویس ندارد": "Open the customer panel by itself for those without service",
 #"باز کردن دوباره": "Reopen",
 #"باز کردن ربات و اتصال": "Open the bot and link",
+#"بازهٔ «": "The range “",
 #"بازگردانی": "Restore",
 #"بازگردانی شد": "Restored",
 #"بازگردانی لغو شد": "Restore cancelled",
@@ -41833,8 +48322,10 @@ exit 0
 #"بدهید.": ".",
 #"بدون آدرس": "No address",
 #"بدون آیکون": "No icon",
+#"بدون تونل": "No tunnel",
 #"بدون دامنه: فقط DNS معمولی": "No domain: plain DNS only",
 #"بدون محدودیت": "No limit",
+#"بدون هشدار": "no alerts",
 #"بدون پلن": "No plan",
 #"بدون گروه": "No group",
 #"براول استارز": "Brawl Stars",
@@ -41846,6 +48337,7 @@ exit 0
 #"برای آیفون دکمهٔ «دریافت پروفایل آیفون📱» را بزنید. آدرس‌های DoH مخصوص حساب شماست؛ آن‌ها را به کسی ندهید.": "For an iPhone, press “Get iPhone profile📱”. The DoH addresses are your account’s own; do not give them to anyone.",
 #"برای استفاده از ربات، اول عضو کانال «": "To use the bot, first join the channel “",
 #"برای استفاده از سرویس، وارد پنل مشتری شوید:": "To use the service, open your customer panel:",
+#"برای این سرور پروفایل OpenVPN دارید": "You already have an OpenVPN profile for this server",
 #"برای این سرور کانفیگ دارید": "You have a config for this server",
 #"برای بکاپ یک رمز بگذارید": "Set a password for the backup",
 #"برای تست رایگان، اول حسابتان را به تلگرام وصل کنید": "For the free trial, first link your account to Telegram",
@@ -41856,8 +48348,11 @@ exit 0
 #"برای روزی که نام فعلی در ایران فیلتر شود. اول یک رکورد A برای نام تازه بسازید که به آی‌پی رله اشاره کند؛ بعد اینجا ذخیره کنید. رله برای نام تازه گواهی می‌گیرد (حدود بیست ثانیه پورت ۸۰ به Let": "For the day the current name is filtered in Iran. First make an A record for the new name pointing at the relay’s IP; then save it here. The relay gets a certificate for the new name (for about twenty seconds port 80 is given to Let’",
 #"برای روش پرداخت با پشتیبانی تماس بگیرید.": "Contact support for how to pay.",
 #"برای شارژ کیف پول": "to top up the wallet",
+#"برای صفحهٔ ثبت آی‌پی مشتری با HTTPS و DNS امن (DoH/DoT). اول یک رکورد A به آی‌پی سرور ایران بسازید و پورت ۸۰ آن باز باشد؛ گواهی خودکار گرفته می‌شود. خالی = بدون دامنه.": "For the customers' IP page over HTTPS and secure DNS (DoH/DoT). First make an A record to the Iran server's IP, with its port 80 open; the certificate is fetched by itself. Empty = no domain.",
 #"برای فعال شدن سرویس، رسید پرداختتان را از پایین همین صفحه بفرستید — بعد از تأیید، پلن برایتان ثبت می‌شود.": "To activate the service, send your payment receipt from the bottom of this page — after it is approved, your plan is set.",
 #"برای مسیری که TCP وصل می‌شود و بعد می‌میرد": "For a path where TCP connects and then dies",
+#"برای هر دو قالب": "For both templates",
+#"برای هر سرور یک پروفایل. اول UDP را امتحان کنید؛ اگر وصل نشد TCP.": "One profile per server. Try UDP first; if it does not connect, TCP.",
 #"برای هر سرور یک کانفیگ. در برنامهٔ WireGuard هر کدام را جدا اضافه کنید: + ← Scan from QR code، یا فایلش را باز کنید. اگر یکی کار نکرد، دیگری را روشن کنید.": "One config for each server. Add each to the WireGuard app on its own: + → Scan from QR code, or open its file. If one does not work, turn the other on.",
 #"برای هر سرور یک کانفیگ؛ هر کدام را جدا در برنامهٔ WireGuard اضافه کنید. اگر یکی کار نکرد، دیگری را روشن کنید.": "One config for each server; add each to the WireGuard app on its own. If one does not work, turn the other on.",
 #"برای هر سرویسی که از سرور می‌رود، چند دامنه‌اش امتحان می‌شود: یک اتصال امن روی ۴۴۳ با گواهی خود سرویس. دو جا:": "For every service that goes through the server, a few of its domains are tested: a secure connection on 443 with the service’s own certificate. In two places:",
@@ -41869,7 +48364,11 @@ exit 0
 #"برای کدام خریدها": "For which purchases",
 #"برای گرفتن کانفیگ وایرگارد به پشتیبانی پیام بدهید.": "Message support for a WireGuard config.",
 #"برداشتن": "Remove",
+#"برداشتن از فهرست": "Remove from list",
+#"برداشتن لوگو": "Remove the logo",
 #"برداشته شد": "Removed",
+#"برداشته شد:": "Removed:",
+#"برده شوند؟": "?",
 #"بررسی دوباره": "Check again",
 #"بررسی فایل": "Check file",
 #"برش گردانید.": "brought it back.",
@@ -41885,11 +48384,14 @@ exit 0
 #"برگشت به ورود": "Back to sign in",
 #"برگشت به کاربران": "Back to users",
 #"بزنید و توکن را بگیرید.": "press it and get the token.",
+#"بساز": "Build",
 #"بستن تیکت": "Close ticket",
+#"بستن راهنما": "Close the guide",
 #"بسته": "Closed",
+#"بعد از افزودن، دستور یک‌خطی نصب در کارت همان سرور می‌آید: ۳۰ دقیقه اعتبار دارد، یک‌بار مصرف است و فقط از همان آی‌پی پذیرفته می‌شود.": "Once added, a one-line install command shows on that server's card: good for 30 minutes, once, and only from that IP.",
 #"بعد از جدا کردن، می‌توانید تلگرام تازه را وصل کنید.": "After unlinking, you can link a new Telegram.",
 #"بعد از دانلود: تنظیمات ← پروفایل دانلودشده ← نصب.": "After downloading: Settings ← Profile Downloaded ← Install.",
-#"بعد از واریز، عکس رسید را همین‌جا بفرستید.": "After paying, send a photo of the receipt here.",
+#"بعد از نصب هر دو سرور آزمایش می‌شود": "tested once both servers are installed",
 #"بعد از ۲۰ دقیقه از آپدیتش خبری نداده؛ بقیهٔ سرورها آپدیت نشدند. لاگ آن سرور را ببینید.": "has not reported on its upgrade after 20 minutes; the other servers were not upgraded. See that server’s log.",
 #"بعد از ۲۰ دقیقه جوابی نداد": "gave no answer after 20 minutes",
 #"بعد تونل‌های «مستقیم» رله‌ها به این سرور را از ستون «تونل» دوباره ذخیره کنید.": "Then save the relays’ “direct” tunnels to this server again from the “Tunnel” column.",
@@ -41898,17 +48400,22 @@ exit 0
 #"بلاد استرایک": "Blood Strike",
 #"بله، جایگزین کن": "Yes, replace it",
 #"بلک دزرت": "Black Desert",
+#"بنویسید یا فقط تکه‌ای از بدنه را؛ CSS در هر دو حالت در head گذاشته می‌شود. هر قالبی که خالی بماند، صفحهٔ خود پنل نشان داده می‌شود. ورود، ثبت‌نام و حساب مشتری همان صفحه‌های پنل‌اند.": "or just a piece of the body; either way the CSS goes in the head. A template left empty shows the panel's own page. Sign-in, sign-up and the customer's account stay the panel's pages.",
 #"به": "to",
 #"به آدرسی داخلی اشاره می‌کند (مثل 127.0.0.1) — اسم خراب است": "points at an internal address (like 127.0.0.1) — the name is broken",
+#"به اینترنت آزاد می‌رسد": "to the open internet",
 #"به تفکیک سرویس — ۳۰ روز اخیر": "By service — last 30 days",
+#"به تفکیک وضعیت": "by status",
 #"به تلگرام نرسیدیم:": "Could not reach Telegram:",
 #"به روی همه باز است": "is open to everyone",
 #"به سقف": "You have reached the limit of",
 #"به سقف ماهانه‌اش رسید": "reached its monthly cap",
 #"به نسخهٔ": "to version",
+#"به کارت زیر واریز کنید:": "to the card below:",
 #"به کیف پول شما اضافه می‌شود.": "is added to your wallet.",
 #"به گروه دیگری رفت": "moved to another group",
 #"به‌روز": "updated",
+#"به‌روزرسانی": "Upgrade",
 #"بوم بیچ": "Boom Beach",
 #"بکاپ برای ادمین‌های ربات فرستاده شد (": "Backup sent to the bot’s admins (",
 #"بکاپ خودکار خاموش شد": "Automatic backup turned off",
@@ -41928,6 +48435,7 @@ exit 0
 #"بیشترین مصرف": "Most used",
 #"بیشترین کیف پول": "Most in wallet",
 #"بی‌حد": "Unlimited",
+#"بی‌خبر": "silent for",
 #"بی‌خطا": "No errors",
 #"بی‌مهلت": "No end date",
 #"بی‌نهایت": "Unlimited",
@@ -41943,6 +48451,7 @@ exit 0
 #"تا یک دقیقه دیگر از": "Within a minute from",
 #"تا ۳ روز دیگر تمام می‌شود.": "run out within 3 days.",
 #"تاریخ": "Date",
+#"تاریخ پایان": "End date",
 #"تاریخ‌ها از این به بعد شمسی نشان داده می‌شوند": "Dates are shown in the Solar Hijri calendar from now on",
 #"تاریخ‌ها از این به بعد میلادی نشان داده می‌شوند": "Dates are shown in the Gregorian calendar from now on",
 #"تازه کردن": "Refresh",
@@ -41956,13 +48465,19 @@ exit 0
 #"تخفیف": "Discount",
 #"ترابایت": "TB",
 #"ترافیک این ماه": "This month’s traffic",
+#"ترافیک ۲۴ساعت": "Traffic 24h",
+#"ترافیک ۳۰ روز": "Traffic, 30 days",
 #"تراکنش‌ها": "Transactions",
 #"ترتیب": "Order",
 #"ترراریا": "Terraria",
+#"ترنسپورت": "Transport",
 #"ترنسپورت:": "Transport:",
+#"تست رایگان": "Free trial",
 #"تست رایگان امروز:": "Free trials today:",
 #"تست رایگان را قبلاً گرفته‌اید": "You have already had the free trial",
 #"تست رایگان فقط با مالک پنل است": "Free trials are the panel owner’s only",
+#"تست رایگان:": "Free trial:",
+#"تست رایگان: ۱ گیگابایت، ۱ روز": "Free trial: 1 GB, 1 day",
 #"تست رایگانی تعریف نشده": "No free trial is set up",
 #"تست شروع شد؛ از سرور خارج چند دقیقه، و از رله‌ها بعد از همگام‌سازی بعدی": "Test started; a few minutes from the exit server, and from the relays after their next sync",
 #"تست قبلی هنوز تمام نشده": "The previous test has not finished yet",
@@ -41978,6 +48493,7 @@ exit 0
 #"تعداد روز درست نیست": "The number of days is not valid",
 #"تعداد روز ریست را با عدد بنویسید؛ خالی یعنی خاموش": "Write the reset days as a number; empty means off",
 #"تعداد روز منفی نمی‌شود": "The number of days cannot be negative",
+#"تعداد پلن‌ها": "How many plans",
 #"تغییر به دست مدیر": "Changed by the admin",
 #"تغییر رمز": "Change password",
 #"تغییر رمز عبور": "Change password",
@@ -42005,14 +48521,18 @@ exit 0
 #"تمام می‌شود.": ".",
 #"تمام می‌شود. برای قطع نشدن، زودتر تمدید کنید.": "ends. To avoid being cut off, renew early.",
 #"تمدید": "Renewal",
+#"تمدید سرویس": "renewal",
 #"تمدید شد.": "renewed.",
 #"تمدید گواهی HTTPS": "HTTPS certificate renewal",
 #"تمدید گواهی HTTPS — سرور خارج": "HTTPS certificate renewal — exit server",
 #"تنظیم تونل از پنل خوانا نبود": "The tunnel setting from the panel could not be read",
 #"تنظیمات": "Settings",
+#"تنظیمات OpenVPN ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "OpenVPN settings saved; the relays apply them within a minute",
 #"تنظیمات ذخیره شد ولی ربات روشن نشد؛ پیام‌های پایین صفحه را ببینید": "Settings saved but the bot did not start; see the messages below",
 #"تنظیمات ربات": "Bot settings",
+#"تنظیمات سرور ایران — همین‌جا": "The Iran server's settings - here",
 #"تنظیمات وایرگارد ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "WireGuard settings saved; the relays take them within a minute",
+#"تنظیمات کلی پنل و DNS": "The panel's and DNS's general settings",
 #"توضیح": "Description",
 #"توضیح برای مشتری": "Description for customers",
 #"توضیح سرورها برای مشتری‌های شما": "Server notes for your customers",
@@ -42021,10 +48541,11 @@ exit 0
 #"توضیح کنار هر آدرس می‌گوید کدام برای شما بهتر است. همان را در تنظیمات شبکهٔ کنسول، گوشی یا مودم، هم به‌عنوان": "The note beside each address says which suits you best. Put that one in your console, phone or modem’s network settings as both",
 #"توقف": "Stop",
 #"تومان": "Toman",
+#"تومان  |  ۷ روز:": "toman  |  7 days:",
+#"تومان (": "toman (",
 #"تومان (به‌جای": "Toman (instead of",
 #"تومان از کیف پول برداشته شد؛ موجودی:": "Toman taken from the wallet; balance:",
 #"تومان است —": "Toman —",
-#"تومان است؛ برای این پلن": "Toman; for this plan",
 #"تومان باشد": "Toman",
 #"تومان به کیف پول اضافه شد": "Toman added to the wallet",
 #"تومان به کیف پولتان اضافه شد.": "Toman has been added to your wallet.",
@@ -42044,23 +48565,31 @@ exit 0
 #"تومن": "Tomans",
 #"تونل": "Tunnel",
 #"تونل BackPack": "BackPack tunnel",
+#"تونل BackPack بین دو سرور (پیشنهادی)": "BackPack tunnel between the two (recommended)",
 #"تونل این رله مال نصب‌کننده است؛ با --tunnel عوضش کنید": "This relay’s tunnel belongs to the installer; change it with --tunnel",
+#"تونل به": "the tunnel to",
+#"تونل خطا دارد": "The tunnel has an error",
+#"تونل دلخواه به": "the custom tunnel to",
+#"تونل دلخواه رلهٔ": "the custom tunnel of relay",
+#"تونل دلخواه — درگاه‌های خودتان را هم از همین تونل رد کنید": "Custom tunnel - carry your own ports through this tunnel too",
 #"تونل رلهٔ": "Tunnel of relay",
 #"تونل رله‌ها — سرور خارج": "Relays’ tunnels — exit server",
+#"تونل روشن است": "The tunnel is up",
 #"تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به این سرور می‌رود": "The tunnel is up but carries nothing; the relay goes straight to this server for now",
 #"تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به سرور خارج می‌رود": "The tunnel is up but carries nothing; the relay goes straight to the exit for now",
 #"تونل — سرور خارج": "Tunnel — exit server",
 #"تونل‌ها": "Tunnels",
+#"توکن جفت‌کردن را فقط به خودتان بدهید — با آن هر کسی می‌تواند سروری بسازد که به این پنل وصل شود.": "Keep the pairing token to yourself - with it anyone can build a server that joins this panel.",
 #"توکن درست نیست؛ از @BotFather کپی کنید": "The token is not valid; copy it from @BotFather",
-#"توکن را فقط به خودتان بدهید — با آن هر کسی می‌تواند رله‌ای بسازد که به این پنل وصل شود.": "Give the token only to yourself — with it anyone can make a relay that connects to this panel.",
-#"توکن را فقط به خودتان بدهید.": "Give the token only to yourself.",
 #"توکن ربات": "Bot token",
 #"تکرار رمز تازه": "Repeat the new password",
 #"تکرار رمز عبور": "Repeat password",
 #"تکن": "Tekken",
 #"تک‌سرور": "Single server",
+#"تک‌سرور است، نه رله": "is a single server, not a relay",
 #"تک‌سرور یک سرور در کشوری دیگر است که هم ورودی است و هم خروجی: مشتری DNS را مستقیم روی خودش می‌گذارد و رله لازم ندارد. مشتری‌ها، حجمشان و تنظیمات همین پنل را دارد؛ مصرف روی آن از همان حجم مشترک کم می‌شود.": "A single server is a server in another country that is both the way in and the way out: the customer sets their DNS straight to it, and it needs no relay. It has this panel’s customers, their quotas and settings; usage on it comes off the same shared quota.",
 #"تک‌سرورها (": "Single servers (",
+#"تگ‌ها": "Tags",
 #"تیک یعنی بسته: مشتری‌های این قالب نمی‌توانند آن دامنه‌ها را باز کنند (جواب «چنین سایتی وجود ندارد» می‌گیرند)، حتی اگر آن دامنه جزو سرویسی باشد که از رله می‌رود. کشو را باز کنید تا دامنه‌ها را ببینید و یکی‌یکی انتخاب کنید.": "A tick means blocked: this template’s customers cannot open those domains (they get “no such site”), even when the domain belongs to a service that goes through the relay. Open the drawer to see the domains and pick them one by one.",
 #"تیکت #": "Ticket #",
 #"تیکت باز": "Open tickets",
@@ -42076,6 +48605,7 @@ exit 0
 #"تیکت‌ها (": "Tickets (",
 #"تیکت‌های شما:": "Your tickets:",
 #"تیکِ مسدودها و DNS جداگانه یعنی برای مشتری‌های این قالب. برداشتن تیکِ ردیفی که «همهٔ قالب‌ها» است آن را فقط برای قالب‌های دیگر نگه می‌دارد. اگر دامنه‌ای در این قالب هم مسدود باشد هم DNS جداگانه داشته باشد، مسدود بودن برنده است.": "A tick on a block or a separate DNS means it is for this template’s customers. Unticking a row that is “All templates” keeps it for the other templates only. If a domain in this template is both blocked and has a separate DNS, the block wins.",
+#"ثانیه": "seconds",
 #"ثانیه —": "seconds —",
 #"ثبت": "Save",
 #"ثبت آی‌پی": "Register IP",
@@ -42095,6 +48625,7 @@ exit 0
 #"ثبت‌نام کنید": "sign up",
 #"ثبت‌نام:": "Joined:",
 #"ثرون اند لیبرتی": "Throne and Liberty",
+#"جای پروفایل تازه نمانده است": "There is no room for a new profile",
 #"جای کانفیگ تازه نمانده است": "There is no room for another config",
 #"جدا کردن تلگرام": "Unlink Telegram",
 #"جدول روزانه": "Daily table",
@@ -42102,6 +48633,8 @@ exit 0
 #"جستجو": "Search",
 #"جستجو: اسم، نام کاربری، شماره، آیدی تلگرام یا آی‌پی": "Search: name, username, phone, Telegram id or IP",
 #"جستجوی بازی یا دامنه…": "Search a game or domain…",
+#"جعبهٔ آمادهٔ DNS امن و پروفایل iOS، همان پنل": "The panel's ready-made secure DNS and iOS profile box",
+#"جهت": "Direction",
 #"جهت تونل را انتخاب کنید": "Choose the tunnel direction",
 #"جواب": "Reply",
 #"جواب آمده": "Answered",
@@ -42112,23 +48645,28 @@ exit 0
 #"جواب نداد": "Did not answer",
 #"جوابی از رله‌ها نیامد. رله‌ها باید روی نسخهٔ تازه باشند.": "No answer from the relays. The relays must be on the new version.",
 #"جوابی نیامد": "No answer",
+#"حال هر سرور، افزودن سرور تازه و تنظیم رله‌ها و تونل‌ها": "Each server's health, adding servers, relays and tunnels",
 #"حالا اگر رمز پنل را فراموش کنید، کد بازیابی همین‌جا می‌آید.": "Now if you forget your panel password, the recovery code will come here.",
 #"حالت مستقیم فقط xdi، pck، sni، udp و quic را دارد": "Direct has xdi, pck, sni, udp and quic only",
 #"حجم": "Traffic",
 #"حجم (گیگ)": "Quota (GB)",
+#"حجم تمام شده": "Out of data",
 #"حجم تمام شده ⛔": "Quota used up ⛔",
 #"حجم را به گیگ بنویسید، یا تیک «نامحدود» را بزنید": "Write the quota in GB, or tick “Unlimited”",
 #"حجم سرویس شما تمام شد و سرویس قطع است. برای ادامه، پلن را تمدید کنید.": "Your service quota is used up and the service is cut off. To continue, renew your plan.",
 #"حجم فایل:": "File size:",
 #"حجم مانده:": "Quota left:",
 #"حجم نامحدود": "Unlimited quota",
+#"حجم کل": "Total data",
 #"حجم یا روزهای شما تمام شده و سرویس همهٔ مشتری‌هایتان قطع است؛ برای تمدید به مالک پنل بگویید.": "Your traffic or days have run out and all your customers’ service is cut; ask the panel’s owner to renew it.",
+#"حجم، مدت و قیمتی که مشتری می‌خرد — چند نمونهٔ آماده هم هست": "The data, days and price a customer buys - there are ready-made ones too",
 #"حداکثر": "At most",
 #"حداکثر آی‌پی تازه در ۲۴ ساعت": "Most new IPs in 24 hours",
 #"حداکثر آی‌پی تازه عدد مثبت است؛ خالی یعنی بی‌نهایت": "The most new IPs is a positive number; empty means unlimited",
 #"حداکثر چهار DNS برای هر دامنه": "At most four DNS servers per domain",
 #"حدود": "About",
 #"حذف": "Delete",
+#"حذف این پروفایل": "Delete this profile",
 #"حذف این کانفیگ": "Delete this config",
 #"حذف شد": "Deleted",
 #"حذف قالب": "Delete template",
@@ -42149,18 +48687,26 @@ exit 0
 #"حساب شما سر جایش است؛ برای وصل شدن دوباره با فروشنده‌تان تماس بگیرید.": "Your account is safe; contact your seller to get connected again.",
 #"حساب شما غیرفعال است.": "Your account is inactive.",
 #"حساب فروشنده": "Seller account",
+#"حساب مشتری": "The customer's account",
 #"حساب من": "My account",
 #"حساب من —": "My account —",
 #"حساب ندارید؟": "No account?",
+#"حساب و رمز شما": "Your account and password",
 #"حساب پنل وب دارید؟ در پنل «اتصال حساب به تلگرام» را بزنید و کد را همین‌جا بفرستید.": "Have a web panel account? In the panel press “Link account to Telegram” and send the code here.",
 #"حسابی که دیگر نیست": "An account that no longer exists",
+#"خارج": "Abroad",
+#"خارج — پنل": "Abroad - panel",
 #"خالی = بی‌حد": "Empty = unlimited",
 #"خالی = بی‌سقف": "Empty = no cap",
 #"خالی = بی‌مهلت": "Empty = no end date",
 #"خالی = بی‌نهایت": "Empty = unlimited",
 #"خالی = بی‌پایان": "Empty = no end",
 #"خالی = خاموش": "Empty = off",
+#"خالی = خودکار از ۸۴۴۴": "empty = automatic, from 8444",
+#"خالی = دامنهٔ پنل مشتری": "empty = the customer panel's domain",
+#"خالی = صفحهٔ خود پنل": "empty = the panel's own page",
 #"خالی = فروخته نمی‌شود": "Empty = not sold",
+#"خالی = همین سرور پنل (": "empty = this panel's server (",
 #"خالی است": "is empty",
 #"خاموش": "Off",
 #"خاموش است. اگر مشتری مشکلی دارد، از او بخواهید در پنل خودش «گزارش DNS برای پشتیبانی» را روشن کند و همان سرویس را دوباره باز کند؛ بعد این‌جا دیده می‌شود. زنده دیدن در همان لحظه:": "is off. If a customer has a problem, ask them to turn on “DNS report for support” in their own panel and open that same service again; it then shows here. Watching live, right now:",
@@ -42170,6 +48716,7 @@ exit 0
 #"خاموش کردن": "Turn off",
 #"خاموش کردن DNS عمومی": "Turn public DNS off",
 #"خاموش کردن و پاک کردن": "Turn off and clear",
+#"خاموش — ایموجی معمولی": "Off - ordinary emoji",
 #"خاموش — رله مستقیم به سرور خارج وصل شود": "Off — the relay connects straight to the exit server",
 #"خاموش — مستقیم": "Off — direct",
 #"خانه": "Home",
@@ -42180,7 +48727,12 @@ exit 0
 #"خبرها به": "Messages to",
 #"خروج": "Sign out",
 #"خروج از حساب": "Sign out",
+#"خروج از راه سرور خارج": "Going out through the server abroad",
+#"خروج کار می‌کند": "Going out works",
+#"خروجی": "exit",
+#"خرید": "Buy",
 #"خرید با رسید": "Buy with a receipt",
+#"خرید سرویس": "new service",
 #"خرید پلن": "Buy a plan",
 #"خرید یا تمدید": "Buy or renew",
 #"خط resolver در nginx.conf پیدا نشد": "The resolver line was not found in nginx.conf",
@@ -42190,7 +48742,10 @@ exit 0
 #"خطاهای nginx — اگر مشتری به سایتی وصل نمی‌شود، دلیلش معمولاً این‌جاست": "nginx errors — if a customer cannot reach a site, the reason is usually here",
 #"خطاهای nginx — سرور خارج": "nginx errors — exit server",
 #"خلاصه": "Summary",
+#"خلاصهٔ امروز: مشتری‌ها، مصرف و حال سرورها": "Today at a glance: customers, usage and the servers",
 #"خوب": "Good",
+#"خود آن است": "",
+#"خود تونل": "the tunnel itself",
 #"خودش قالب بسازد، تا": "Makes their own templates, up to",
 #"خودکار": "Automatic",
 #"خیلی کلی است - دامنهٔ کامل بدهید": "too broad - give a full domain",
@@ -42200,10 +48755,13 @@ exit 0
 #"دارد؛ ربات با این رمز چکش می‌کند که از طرف پنل آمده باشد. راهنما: docs/bot-api.md": "; the bot checks with this secret that it came from the panel. Guide: docs/bot-api.md",
 #"دامنه": "Domain",
 #"دامنه (DoH و DoT)": "Domain (DoH and DoT)",
+#"دامنه درست نیست؛ مثل dns.example.ir بنویسید، بدون http": "The domain is not right; write it like dns.example.ir, without http",
 #"دامنه: اول یک رکورد A بسازید که به آی‌پی همان سرور اشاره کند و پورت‌های ۸۰، ۴۴۳ و ۸۵۳ آن را باز کنید؛ بعد دامنه را این‌جا بنویسید و ذخیره کنید. سرور تا یک دقیقه خودش گواهی می‌گیرد و DoH و DoT را روی آن روشن می‌کند (چند دقیقه‌ای طول می‌کشد، و دانلود کنسول‌ها روی همان سرور حدود بیست ثانیه مکث می‌کند)؛ بعد به مشتری‌ها نشان داده می‌شود. اگر رکورد هنوز درست نباشد، همین‌جا گفته می‌شود و ربع ساعت بعد دوباره امتحان می‌شود.": "Domain: first make an A record pointing at that server’s IP and open its ports 80, 443 and 853; then write the domain here and save. Within a minute the server gets a certificate by itself and turns DoH and DoT on for it (it takes a few minutes, and console downloads on that server pause for about twenty seconds); then customers are shown it. If the record is not right yet, it says so here and tries again a quarter of an hour later.",
 #"دامنهٔ داخلش پاک شوند؟": "domains in it?",
 #"دامنهٔ دلخواهی که بعداً اضافه کنید، در قالبی که دست‌کم یکی از این‌ها تیک خورده، خودکار از رله می‌رود.": "A custom domain you add later goes through the relay automatically in a template where at least one of these is ticked.",
 #"دامنهٔ رله": "the relay's domain",
+#"دامنهٔ سرور ایران": "The Iran server's domain",
+#"دامنهٔ پنل مشتری": "The customer panel's domain",
 #"دامنه‌اش پاک شد": "of its domains were deleted",
 #"دامنه‌ای ندارد.": "Has no domains.",
 #"دامنه‌ای که با نصاب می‌آید.": "domains that come with the installer.",
@@ -42218,12 +48776,15 @@ exit 0
 #"دامنه‌های مسدود": "Blocked domains",
 #"دامنه‌های مشتری": "Customer’s domains",
 #"دامنه‌هایی که مشتری باز می‌کند": "Domains the customer opens",
+#"دامنه‌هایی که هر قالب از سرور خارج می‌برد": "The domains each template sends through the server abroad",
 #"دانلود": "Download",
 #"دانلود بازی": "Game downloads",
+#"دانلود فایل": "Download file",
 #"دانلود فایل کانفیگ": "Download the config file",
 #"دانلود نسخهٔ پشتیبان": "Download backup",
 #"دانلود و آپدیت": "Downloads and updates",
 #"دانلود و آپلود": "Download and upload",
+#"دانلود پروفایل iOS/macOS": "The iOS/macOS profile download",
 #"دانلود کلید": "Download key",
 #"دانلود کنسول و HTTP": "Console downloads and HTTP",
 #"دانلودها": "Downloads",
@@ -42245,6 +48806,7 @@ exit 0
 #"در حال آپدیت…": "Upgrading…",
 #"در حال استفاده": "In use",
 #"در حال اندازه‌گیری…": "Measuring…",
+#"در حال برقراری اتصال…": "Connecting…",
 #"در حال تست…": "Testing…",
 #"در حال دریافت…": "Fetching…",
 #"در حال ضبط؛ این صفحه خودش تازه می‌شود": "Recording; this page refreshes itself",
@@ -42258,6 +48820,7 @@ exit 0
 #"در قالب شما از رله نمی‌رود": "Does not go through the relay in your template",
 #"در قالبش از رله می‌رود": "Goes through the relay in their template",
 #"در قالبش از رله نمی‌رود": "Does not go through the relay in their template",
+#"در کارتش آماده است؛ ۳۰ دقیقه اعتبار دارد": "is on its card; good for 30 minutes",
 #"در کروم: تنظیمات ← حریم خصوصی و امنیت ← استفاده از DNS امن ← سفارشی، و آدرس DoH را بگذارید. یا برای کل گوشی: تنظیمات ← Private DNS ← نام میزبان، و نام DoT بالا را بگذارید.": "In Chrome: Settings ← Privacy and security ← Use secure DNS ← Custom, and enter the DoH address. Or for the whole phone: Settings ← Private DNS ← Hostname, and enter the DoT name above.",
 #"در کنسول، مودم یا گوشی، هم DNS اول و هم دوم را روی آدرس یکی از این سرورها بگذارید. اگر یکی کند یا فیلتر شد، سراغ دیگری بروید.": "On a console, modem or phone, set both the first and the second DNS to one of these servers. If one is slow or filtered, use another.",
 #"در ۲۴ ساعت گذشته": "In the last 24 hours you have registered a new IP",
@@ -42271,10 +48834,17 @@ exit 0
 #"درصد": "percent",
 #"درصد از مبلغ خرید": "Percent of the purchase price",
 #"درصد باید عددی از ۱ تا ۱۰۰ باشد": "The percent must be a number from 1 to 100",
+#"درصد مصرف، عدد": "Percent used, a number",
 #"درگاه": "Port",
+#"درگاه آزادی برای تونل پیدا نشد": "no free port found for the tunnel",
 #"درگاه باید عددی بین ۱ و ۶۵۵۳۵ باشد": "The port must be a number between 1 and 65535",
+#"درگاه تونل جزو درگاه‌های تونل دلخواه است": "The tunnel's port is one of the custom tunnel's ports",
 #"درگاه را عددی بنویسید": "Write the port as a number",
+#"درگاه مقصد «": "The destination port “",
+#"درگاه)": "ports)",
 #"درگاه:": "Port:",
+#"درگاه‌ها": "Ports",
+#"درگاه‌های تونل دلخواه را بنویسید": "Write the custom tunnel's ports",
 #"درگاه‌های ۲۰۰۰۰ تا ۲۰۹۹۹ مال سر تونل نودها روی رله است": "Ports 20000 to 20999 are for the nodes’ tunnel ends on the relay",
 #"درگاه‌های ۵۲۹۹ تا ۵۹۹۹ مال DNS قالب‌ها روی رله است": "Ports 5299 to 5999 are for the templates’ DNS on the relay",
 #"دریافت تست رایگان": "Get the free trial",
@@ -42285,6 +48855,11 @@ exit 0
 #"دسترسی ادمین": "Admin access",
 #"دسترسی ندارید": "No access",
 #"دسترسی:": "Access:",
+#"دستور نصب": "Install command",
+#"دستور نصب تازهٔ": "A new install command for",
+#"دستور نصب دوباره": "Install command again",
+#"دستور نصب منقضی شد.": "The install command expired.",
+#"دستور نصب منقضی یا مصرف شد.": "The install command expired or was used.",
 #"دستور ویندوز": "Windows command",
 #"دستور ویندوز ۱۱": "Windows 11 command",
 #"دستگاه": "devices",
@@ -42304,11 +48879,14 @@ exit 0
 #"دستگاه‌ها": "Devices",
 #"دست‌کم یک DNS لازم است": "At least one DNS server is needed",
 #"دست‌کم یک سرور باید پنل مشتری داشته باشد؛ مشتری‌ها از آن ثبت‌نام می‌کنند و آی‌پی ثبت می‌کنند": "At least one server must keep the customer panel; customers sign up and register their address there",
+#"دست‌کم یکی از UDP و TCP باید پورت داشته باشد": "At least one of UDP and TCP needs a port",
 #"دست‌کم ۸ نویسه": "At least 8 characters",
 #"دعوت از دوستان خاموش شد": "Inviting friends turned off",
 #"دعوت از دوستان روشن شد:": "Inviting friends turned on:",
 #"دعوت‌شده": "Invited",
 #"دعوت‌شده‌ها (": "Invited (",
+#"دقیقه": "minutes",
+#"دقیقه · یک‌بار": "min · once",
 #"دقیقه است جواب پنل به آن نمی‌رسد؛ کاربرها و تنظیمات تازه روی آن اعمال نمی‌شوند. راه بین این سرور و پنل را بررسی کنید.": "minutes the panel's answers have not reached it; new customers and settings are not applied there. Check the road between this server and the panel.",
 #"دقیقه اعتبار دارد و یک بار کار می‌کند)": "minutes and works once)",
 #"دقیقه اعتبار دارد.": "minutes.",
@@ -42321,6 +48899,7 @@ exit 0
 #"دلخواه": "Custom",
 #"دلیل (به مشتری هم گفته می‌شود)": "Reason (the customer is told too)",
 #"ده دقیقه است به‌طور میانگین": "for ten minutes, on average",
+#"دو بار آمده": "given twice",
 #"دو رمز تازه یکی نیستند": "The two new passwords do not match",
 #"دو رمز یکی نیستند": "The two passwords do not match",
 #"دوباره": "Again",
@@ -42335,6 +48914,7 @@ exit 0
 #"دوباره وصل است.": "is connected again.",
 #"دور زده‌ها": "Bypassed",
 #"دوره از روز": "Period from day",
+#"دوره تمام شده": "Expired",
 #"دوره تمام شده ⛔": "Period ended ⛔",
 #"دورهٔ": "period",
 #"دورهٔ سرویس شما": "Your service period",
@@ -42362,12 +48942,14 @@ exit 0
 #"ذخیره شد؛ رله تا یک دقیقه دیگر سر خودش را برپا می‌کند — وضعیتش همین‌جاست": "Saved; the relay sets up its end within a minute — its status is right here",
 #"ذخیره شد؛ رله تا یکی دو دقیقه دیگر گواهی": "Saved; within a minute or two the relay gets the certificate",
 #"ذخیره شد؛ رله و نود تا یک دقیقه دیگر تونل را از سمت خودشان راه می‌اندازند؛ وضعیتش را همین‌جا ببینید": "Saved; the relay and the node start their ends of the tunnel within a minute; watch its state here",
+#"ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش می‌دهند": "Saved; the relays show it within a minute",
 #"ذخیره شد؛ چند دقیقه‌ای طول می‌کشد تا روی رله‌ها اعمال شود": "Saved; it takes a few minutes to be applied on the relays",
 #"ذخیره و ری‌استارت ربات": "Save and restart the bot",
 #"ذخیره و ورود": "Save and sign in",
 #"ذخیرهٔ تونل": "Save tunnel",
 #"ذخیرهٔ رمز": "Save password",
 #"ذخیرهٔ فهرست مشتری‌ها": "Save the customers list",
+#"ذخیرهٔ قالب‌ها": "Save the templates",
 #"را آپدیت کنید": "first",
 #"را از App Store یا Google Play نصب کنید.": "app from the App Store or Google Play.",
 #"را با عدد بنویسید؛ خالی یعنی خاموش": "must be a number; empty means off",
@@ -42377,15 +48959,21 @@ exit 0
 #"را تونل رلهٔ": "as the tunnel of relay",
 #"را دوباره بنویسید — آدرس دیگری آنجا باعث می‌شود سرویس گاهی کار کند و گاهی نه.": "again — another address there makes the service work sometimes and sometimes not.",
 #"را می‌گیرد — وضعیتش همین‌جاست": "— its status is right here",
+#"را نصب کنید": "- install it",
 #"راست": "Rust",
 #"راه": "Path",
 #"راه نیفتاد:": "did not come up:",
 #"راه گوگل روی IPv6": "Google’s path over IPv6",
+#"راهنما بسته شد؛ از تنظیمات دوباره باز می‌شود": "Guide closed; the settings bring it back",
+#"راهنمای شروع کار": "Getting-started guide",
+#"راهنمای شروع کار بسته شود؟ از تنظیمات دوباره باز می‌شود.": "Close the getting-started guide? The settings bring it back.",
+#"راهنمای شروع کار دوباره روی صفحهٔ خانه است": "The getting-started guide is back on the home page",
 #"راهنمای کامل دستورها:": "Full guide to the commands:",
 #"راه‌اندازی": "Set up",
 #"راه‌اندازی ربات": "Set up the bot",
 #"راکت لیگ": "Rocket League",
 #"راک‌استار": "Rockstar Games",
+#"رایگان": "Free",
 #"رایگان، با یک کلیک، هر تلگرام و هر حساب یک بار": "Free, one click, once per Telegram account and per account",
 #"ربات": "Bot",
 #"ربات @": "Bot @",
@@ -42394,6 +48982,7 @@ exit 0
 #"ربات تازه را در تلگرام باز کنید و": "Open the new bot in Telegram and",
 #"ربات تلگرام": "Telegram bot",
 #"ربات تلگرام @": "Telegram bot @",
+#"ربات تلگرام، پیام همگانی و تنظیمات آن": "The Telegram bot, broadcasts and its settings",
 #"ربات جواب می‌دهد که حساب وصل شد. بعد از آن اگر رمز را فراموش کنید، از صفحهٔ ورود کد بازیابی به همین تلگرام می‌آید.": "The bot answers that the account is linked. After that, if you forget your password, the recovery code comes to this Telegram from the sign-in page.",
 #"ربات خاموش شد": "Bot turned off",
 #"ربات در این کانال ادمین نیست؛ اول ربات را ادمین کانال کنید": "The bot is not an admin of this channel; make it an admin there first",
@@ -42437,11 +49026,18 @@ exit 0
 #"رسیدها": "Receipts",
 #"رسیدها و کیف پول": "Receipts and wallets",
 #"رسیدهای در انتظار (": "Receipts waiting (",
+#"رسیدهای پرداخت که منتظر تأیید یا رد شده‌اند": "Payment receipts waiting for approval, or refused",
 #"رسیدی برای این پلن در انتظار است؛ اول آن را بررسی کنید": "A receipt for this plan is waiting; review it first",
 #"رسیدی در انتظار نیست.": "No receipts waiting.",
 #"رسیدی نرسیده.": "No receipts have come in.",
+#"رفتن": "Go",
 #"رفتن به کاربران": "Go to users",
 #"رله": "Relay",
+#"رله از راه": "The relay goes out through",
+#"رله از سرور خارج جواب نمی‌گیرد": "The relay gets no answer through the server abroad",
+#"رله در ایران": "Relay in Iran",
+#"رله را با «ساخت سریع» وصل کنید؛ یک دستور یک‌خطی": "Connect the relay with Quick DNS; one command",
+#"رله مستقیم به سرور خارج وصل می‌شود": "the relay connects to the server abroad directly",
 #"رله هنوز نگرفته است": "the relay has not got it yet",
 #"رله و سرور خارج مشتری‌هایش را خودش انتخاب کند": "Picks the relays and exit servers of their customers",
 #"رله:": "Relay:",
@@ -42453,8 +49049,10 @@ exit 0
 #"رله‌ها از سرورهای خارج دیگر می‌روند.": "The relays go through the other exit servers.",
 #"رله‌ها و سرورهای دیگر": "Relays and other servers",
 #"رله‌ها و نودها ظرف یک دقیقه خودشان پنل تازه را پیدا می‌کنند و از آن به بعد فقط با آن حرف می‌زنند؛ این سرور اگر برگردد، دیگر کسی سراغش نمی‌آید.": "The relays and nodes find the new panel by themselves within a minute and from then on only talk to it; if this server comes back, nobody goes to it any more.",
+#"رله‌هایی که OpenVPN دارند": "Relays with OpenVPN",
 #"رله‌هایی که از آن می‌روند": "Relays that go through it",
 #"رله‌هایی که وایرگارد دارند": "Relays with WireGuard",
+#"رم": "RAM",
 #"رمز": "Password",
 #"رمز امضای webhook": "Webhook signing secret",
 #"رمز امضای webhook «": "Webhook signing secret “",
@@ -42500,20 +49098,25 @@ exit 0
 #"روز بعد پاک می‌شوند؛ متن می‌ماند.": "days later; the text stays.",
 #"روز دیگر": "days",
 #"روز دیگر منقضی می‌شود و هنوز تمدید نشده؛ لاگ «تمدید گواهی» را ببینید.": "days and has not been renewed; see the “certificate renewal” log.",
+#"روز قبل": "days before",
 #"روز قبل از پایان دوره": "days before the period ends",
 #"روز مانده": "Days left",
+#"روز و": "days,",
 #"روز و ساعت به وقت تهران. روی نام هر مشتری بزنید تا نمودار خودش را ببینید.": "Day and hour in Tehran time. Click a customer’s name to see their own chart.",
 #"روز و سقف استفاده را با عدد بنویسید": "Write the days and the use limit as numbers",
 #"روز پیش": "days ago",
 #"روز یک بار": "days",
 #"روز یک بار صفر می‌شود": "days",
 #"روز یک بار، برای ادمین‌های ربات بفرست": "days, send it to the bot’s admins",
+#"روز:": "days:",
 #"روزانه": "Daily",
 #"روزشان تمام شده (منقضی) یا حجمشان (سهمیه تمام شده)": "their days ran out (expired) or their allowance (used up)",
+#"روزهای باقی‌مانده": "Days left",
 #"روزهای حذف خودکار": "The days before deleting",
 #"روزی که این سرور از دست رفت": "The day this server is lost",
 #"روشن": "On",
 #"روشن / تیره": "Light / dark",
+#"روشن از": "Up for",
 #"روشن است": "is on",
 #"روشن تا": "On until",
 #"روشن در هر دو سر": "On at both ends",
@@ -42530,15 +49133,20 @@ exit 0
 #"روشن کردنش چت و دوستان لیگ و والورانت را قطع می‌کند — این‌ها روی ۵۲۲۲ و ۵۲۲۳ و ۲۰۹۹ هستند و رله فقط ۸۰ و ۴۴۳ را می‌برد. اگر روزی این پورت‌ها روی رله باز شوند، این گروه می‌تواند روشن شود": "turning it on cuts League and Valorant chat and friends — these are on 5222, 5223 and 2099 and the relay only carries 80 and 443. If those ports are ever opened on the relay, this group can be turned on",
 #"روشن کردنش چیزی را می‌شکند": "turning it on breaks something",
 #"روشن کردنش کالاف و وارزون را از سرور جدا می‌کند — این‌ها روی ۴۴۳ نیستند": "turning it on cuts CoD and Warzone off from their servers — these are not on 443",
+#"روشن — ایموجی‌های متحرک در پیام‌ها و روی دکمه‌ها": "On - animated emoji in messages and on buttons",
 #"روشن: کسی که پلنش تمام شده، آی‌پی‌اش ثبت نیست یا عوض شده، هر سایتی باز کند پنل مشتری برایش باز می‌شود. خاموش: اینترنتش از راه رله فقط کار نمی‌کند و صفحه‌ای خودش باز نمی‌شود؛ اگر خودش آدرس پنل مشتری را باز کند، هنوز وارد می‌شود. برای همهٔ سرورها، تا یک دقیقه دیگر.": "On: someone whose plan ended, whose IP is not registered or has changed, gets the customer panel whatever site they open. Off: their internet simply does not work through the relay and no page opens by itself; if they open the customer panel's address themselves, they still get in. For every server, within a minute.",
 #"روی": "on",
 #"روی UDP — در آزمایش ما وصل نشد": "Over UDP — did not connect in our test",
 #"روی UDP، برای مسیری که بسته گم می‌کند": "Over UDP, for a path that loses packets",
-#"روی آن سرور، با فایل نصب‌کنندهٔ همین نسخه، این را اجرا کنید:": "On that server, with this version’s installer file, run:",
+#"روی این رله OpenVPN روشن نیست": "OpenVPN is not on for this relay",
 #"روی این رله وایرگارد آماده نیست": "WireGuard is not ready on that relay",
 #"روی این سرور وایرگارد نیست؛ سرور دیگری را انتخاب کنید": "That server has no WireGuard; choose another",
-#"روی رله نصب‌کننده را اجرا کنید و «relay» را انتخاب کنید؛ آدرس این سرور": "Run the installer on the relay and choose “relay”; this server’s address",
+#"روی خود سرور اجرا کنید": "Run it on the server itself",
+#"روی رله را تونل دلخواه به": "on the relay is taken by the custom tunnel to",
+#"روی رله مال": "on the relay is taken by",
+#"روی رله گرفته است:": "is taken on the relay:",
 #"روی رله.": "on the relay.",
+#"روی سرور": "On server",
 #"روی سرور هم:": "On the server too:",
 #"روی نام هر ادمین بزنید تا آمار و کارهایش را ببینید.": "Click an admin’s name to see their stats and actions.",
 #"روی نام هر سرور بزنید تا نمودارها و مشتری‌هایش را ببینید. مصرف مشتری‌های ثبت‌شده: روی رله از شمارندهٔ خود رله (همانی که حجم مشتری از آن کم می‌شود)، و روی سرور خارج از روی اینکه رله‌ها هر اتصال را از کدام سرور فرستاده‌اند. روز به وقت تهران.": "Click a server’s name to see its charts and customers. Registered customers’ usage: on a relay from the relay’s own counter (the one the customer’s quota comes off), and on the exit server from which server the relays sent each connection through. Days in Tehran time.",
@@ -42549,6 +49157,7 @@ exit 0
 #"رک روم": "Rec Room",
 #"رکورد A دامنه به این سرور (": "The domain’s A record does not point at this server (",
 #"رکورد DNS دامنهٔ پنل ادمین": "DNS record of the admin panel’s domain",
+#"ریال) برای": "rial) for",
 #"ریست خودکار مصرف این کاربر خاموش شد": "Automatic usage reset turned off for this customer",
 #"ریست خودکار مصرف هر": "Reset usage automatically every",
 #"ریست خودکار مصرف هر چند روز": "Reset usage automatically every … days",
@@ -42567,6 +49176,9 @@ exit 0
 #"زیرشبکهٔ ایرانی رله را به سرویس‌ها می‌گوید: PUBG Mobile و بقیهٔ بازی‌های Tencent برای مشتری‌ها باز نمی‌شوند. Cloudflare یا Quad9 را بگذارید.": "tells services the relay's Iranian subnet: PUBG Mobile and the other Tencent games do not open for customers. Pick Cloudflare or Quad9.",
 #"زیرشبکهٔ پرسنده (ECS) را به سرویس‌ها می‌گوید. سرویس‌هایی که ایران را در DNS رد می‌کنند — بازی‌های Tencent مثل PUBG Mobile — آی‌پی ایرانی رله را می‌بینند و جواب نمی‌دهند.": "passes the asker’s subnet (ECS) on to services. Services that refuse Iran in DNS — Tencent games like PUBG Mobile — see the relay’s Iranian IP and do not answer.",
 #"ساخت حساب": "Create account",
+#"ساخت دستور تازه": "New command",
+#"ساخت سریع": "Quick DNS",
+#"ساخت سریع DNS": "Quick DNS",
 #"ساختن": "Create",
 #"ساختن آدرس تازه": "Make a new address",
 #"ساختن رمز موقت برای این کاربر": "Make a temporary password for this user",
@@ -42575,6 +49187,7 @@ exit 0
 #"ساختن کلید": "Create key",
 #"ساختن گروه": "Make group",
 #"ساخته شد": "created",
+#"ساخته شد: حالا دستور هر سرور را روی خودش اجرا کنید": "Made: now run each server's command on that server",
 #"ساخته شد،": "created,",
 #"ساخته شده": "Created",
 #"ساده و مشترک — رمز ندارد": "Plain and shared — no encryption",
@@ -42585,13 +49198,17 @@ exit 0
 #"ساعت یک بار گیت‌هاب doctor-dns را چک می‌کند. با زدن دکمه، نصب‌کننده از خود ریلیز دانلود می‌شود و فقط وقتی نصب می‌شود که هشش با هشی که گیت‌هاب منتشر کرده یکی باشد. اول همین سرور آپدیت می‌شود و بعد بقیهٔ سرورها یکی‌یکی. نسخهٔ قدیمی‌تر هیچ‌وقت نصب نمی‌شود.": "hours the panel checks doctor-dns on GitHub. With the button, the installer is downloaded from the release itself and installed only when its hash matches the one GitHub published. This server is upgraded first, then the others one by one. An older version is never installed.",
 #"ساعت‌های پرمصرف": "Busiest hours",
 #"ساعت‌های پرمصرف — ۷ روز اخیر": "Busiest hours — last 7 days",
+#"سال جاری، برای پانویس": "This year, for a footer",
 #"سایبرپانک ۲۰۷۷": "Cyberpunk 2077",
+#"سایت و ساب": "Site and sub",
 #"سایتی ندارد": "has no site",
 #"سایت‌های بزرگسال را هم برای همهٔ مشتری‌ها می‌بندد.": "Also closes adult sites for every customer.",
 #"سایت‌های بزرگسالان — فهرست‌های Sinfonietta و Clefspeare13 از مجموعهٔ StevenBlack": "Adult sites — the Sinfonietta and Clefspeare13 lists from the StevenBlack collection",
 #"سایت‌های دیگر ویدیو": "Other video sites",
 #"سایر": "Other",
+#"سر تونل": "tunnel end",
 #"سر تونل روی رله": "Tunnel end on the relay",
+#"سر تونل نودها": "the nodes' tunnel ends",
 #"سرعت": "Speed",
 #"سرعت Mb": "Speed Mb",
 #"سرعت Mb/s": "Speed Mb/s",
@@ -42604,12 +49221,19 @@ exit 0
 #"سرعت، ۱۰ دقیقهٔ اخیر": "Speed, last 10 minutes",
 #"سرور": "Server",
 #"سرور ایران": "Iran server",
+#"سرور ایران (رله)": "Iran server (relay)",
+#"سرور ایران و سرور خارج باید Ubuntu یا Debian تازه باشند و سرور ایران به درگاه این پنل دسترسی داشته باشد. دستورها ۳۰ دقیقه اعتبار دارند و یک‌بار مصرف‌اند؛ اگر گذشت، از همین‌جا دستور تازه بسازید.": "Both servers should be fresh Ubuntu or Debian, and the Iran server must reach this panel's port. Commands are good for 30 minutes and once; after that, make a new one here.",
+#"سرور ایران و سرور خارج باید دو سرور جدا باشند": "The Iran server and the server abroad must be two different servers",
 #"سرور خارج": "Exit server",
 #"سرور خارج (نود)": "Exit server (node)",
+#"سرور خارج آماده است": "The server abroad is ready",
 #"سرور خارج اصلی": "Main exit server",
 #"سرور خارج این مشتری برای هر رله ذخیره شد": "This customer’s exit server saved for each relay",
+#"سرور خارج دیگری که رله‌ها از آن بیرون می‌روند": "Another server abroad the relays go out through",
 #"سرور خارج — پنل": "Exit server — panel",
+#"سرور داخل ایران که مشتری DNS را رویش می‌گذارد": "The server in Iran customers set as their DNS",
 #"سرور دیگر به نسخهٔ": "other servers to",
+#"سرور مقصد مال": "on the destination server is its own",
 #"سرور پشتیبان یکی از نودهاست؛ اول یک نود اضافه کنید.": "The standby server is one of the nodes; add a node first.",
 #"سرور پشتیبان:": "Standby server:",
 #"سرور پشتیبانی تعیین نشده": "No standby server set",
@@ -42630,6 +49254,7 @@ exit 0
 #"سرویس روی سرور خارج کار نمی‌کند": "The service does not work on the exit server",
 #"سرویس روی همین آی‌پی باز می‌شود.": "The service opens on this IP.",
 #"سرویس فروشندهٔ شما موقتاً قطع است.": "Your seller’s service is paused for now.",
+#"سرویس من": "My service",
 #"سرویس‌ها": "Services",
 #"سرویس‌هایی که مشکل دارند بالاترند. «گواهی نامعتبر» یعنی جواب از جایی جز خود سرویس آمد — مثلاً صفحهٔ فیلتر. هر اسمی که خراب شد یک بار دیگر آرام‌تر آزموده می‌شود، و فقط اگر بار دوم هم خراب بود این‌جا می‌آید. گروه‌های «پیش‌فرض خاموش» فقط وقتی آزموده می‌شوند که در قالبی روشن باشند. یک دامنهٔ خراب در سرویسی بزرگ همیشه یعنی خرابی نیست؛ جزئیات هر سرویس را باز کنید.": "Services with problems are at the top. “Invalid certificate” means the answer came from somewhere other than the service itself — a filter page, for example. Every name that failed is tried once more, more slowly, and only shows here if it failed the second time too. “Off by default” groups are only tested when they are on in some template. One broken domain in a big service does not always mean an outage; open each service’s details.",
 #"سقف آی‌پی روزانه": "The daily address limit",
@@ -42649,7 +49274,9 @@ exit 0
 #"سهمیه GB": "Quota GB",
 #"سهمیه تمام شده": "Quota used up",
 #"سهمیهٔ شما تمام شد.": "Your quota is used up.",
+#"سه‌ماهه ۲۰۰ گیگ": "3 months 200 GB",
 #"سی آو ثیوز": "Sea of Thieves",
+#"سیستم": "System",
 #"سیمز": "The Sims",
 #"شارژ کیف پول": "Wallet top-up",
 #"شارژ کیف پول ·": "Wallet top-up ·",
@@ -42657,23 +49284,33 @@ exit 0
 #"شارژ کیف پول بسته شد": "Wallet top-ups closed",
 #"شارژ کیف پول فعلاً بسته است": "Wallet top-ups are closed for now",
 #"شارژ کیف پول فعلاً بسته است.": "Wallet top-ups are closed for now.",
-#"شارژ کیف پول —": "Wallet top-up —",
 #"شبکه": "Network",
 #"شبیه یک سایت HTTPS معمولی": "Looks like an ordinary HTTPS site",
 #"شدوگان": "Shadowgun",
 #"شروع": "Start",
+#"شروع با یک پلن آماده": "Start from a ready-made plan",
 #"شروع تست": "Start test",
 #"شروع شد؛ پنل چند ثانیه‌ای قطع می‌شود و بعد خودش بقیهٔ سرورها را آپدیت می‌کند": "started; the panel is down for a few seconds, then upgrades the other servers by itself",
+#"شروع کار": "Getting started",
 #"شما": "You",
 #"شما مالک این پنل هستید:": "You are this panel’s owner:",
 #"شماره کارت را در صفحهٔ «پرداخت» بنویسید؛ ربات از همان‌جا می‌خواند. پنل برای ربات یک کلید با دسترسی ادمین می‌سازد": "Write the card number on the “Payment” page; the bot reads it from there. The panel makes the bot a key with admin rights",
 #"شماره کارت، اسم صاحب کارت، و اگر لازم است یک خط توضیح (مثلاً «کد پیگیری را هم بفرستید»). تا": "Card number, card holder’s name, and if needed a line of explanation (for example “also send the tracking code”). Up to",
+#"شمارهٔ کارتی که مشتری به آن واریز می‌کند": "The card number customers pay into",
 #"شمرده می‌شود:": "is counted:",
 #"شمسی (1405/07/07)": "Solar Hijri (1405/07/07)",
 #"صدای بازی روی Vivox است و مستقیم می‌ماند": "The game’s voice is on Vivox and stays direct",
 #"صفحه پیدا نشد": "Page not found",
+#"صفحهٔ اول، برای کسی که وارد نشده": "The front page, for someone not signed in",
+#"صفحهٔ ثبت‌نام": "The sign-up page",
 #"صفحهٔ دامنه‌ها": "domains page",
+#"صفحهٔ ساب": "Sub page",
+#"صفحهٔ فروش": "Sales page",
+#"صفحهٔ ورود": "The sign-in page",
+#"صفحه‌ای که لینک ساب در مرورگر باز می‌کند": "The page the sub link opens in a browser",
 #"صفر کردن مصرف": "Reset usage",
+#"صفر یعنی بدون TCP": "zero means no TCP",
+#"صفر یعنی بدون UDP": "zero means no UDP",
 #"ضدتقلب‌ها (EAC، BattlEye)": "Anti-cheat (EAC, BattlEye)",
 #"ضعیف؛ اینترنت شما تا سرور کند است": "Weak; your internet to the server is slow",
 #"طول درخواست معلوم نیست": "The request length is unknown",
@@ -42685,6 +49322,7 @@ exit 0
 #"عدد سهمیه درست نیست": "The quota number is not valid",
 #"عدد مثبت به موجودی اضافه می‌کند و عدد منفی از آن کم می‌کند؛ موجودی کمتر از صفر نمی‌شود. به مشتری هم پیام می‌رود.": "A positive number adds to the balance and a negative one takes from it; the balance never goes below zero. The customer is told too.",
 #"عددها را درست بنویسید": "Write the numbers correctly",
+#"عددی از ۱ تا ۶۵۵۳۵ است و پورت‌های رله را نمی‌گیرد": "is a number from 1 to 65535 and cannot take the relay's ports",
 #"عضویت اجباری در کانال (اختیاری)": "Channel to join first (optional)",
 #"عوض می‌شود": "changes",
 #"عکس": "Picture",
@@ -42719,6 +49357,7 @@ exit 0
 #"فاسموفوبیا": "Phasmophobia",
 #"فال گایز": "Fall Guys",
 #"فایرفاکس": "Firefox",
+#"فایروال سرور خارج یا تونل را نگاه کنید؛ هر نیم دقیقه دوباره آزمایش می‌شود": "check the server abroad's firewall or the tunnel; tried again every half minute",
 #"فایل": "File",
 #"فایل اول فقط بررسی و توصیف می‌شود؛ جایگزینی جدا تأیید می‌خواهد. بکاپی که ربات فرستاده (": "The file is only checked and described first; replacing needs its own confirmation. A backup the bot sent (",
 #"فایل این پیام همگانی نیست": "This broadcast's file is not here",
@@ -42747,8 +49386,10 @@ exit 0
 #"فرستاده شد.": "sent.",
 #"فرستاده می‌شوند.": "are sent.",
 #"فرستاده‌شده‌ها": "Sent",
+#"فروش": "Sales",
 #"فروش این ماه (تومان)": "Sales this month (Toman)",
 #"فروش کل (تومان)": "All sales (Toman)",
+#"فروش، تمدید و پشتیبانی از داخل تلگرام": "Sales, renewals and support inside Telegram",
 #"فروشنده": "seller",
 #"فروشنده است": "Is a seller",
 #"فروشنده فقط مشتری‌هایی را می‌بیند که خودش آورده (با لینک یا ربات خودش)، همراه با رسیدها، تیکت‌ها و کیف پولشان. پلن‌ها و قیمت‌هایش را هم خودش می‌سازد. اگر مصرف مشتری‌هایش روی هم به سقف حجم برسد یا روزهایش تمام شود، سرویس همهٔ مشتری‌هایش قطع می‌شود تا تمدیدش کنید. هر تغییری در این صفحه، آن ادمین را از همهٔ دستگاه‌ها بیرون می‌برد.": "A seller sees only the customers they brought (through their own link or bot), with their receipts, tickets and wallets. They make their own plans and prices too. When their customers’ total usage reaches the traffic cap or their days run out, all their customers’ service is cut until you renew it. Any change on this page signs that admin out of every device.",
@@ -42765,9 +49406,11 @@ exit 0
 #"فعال ✅": "Active ✅",
 #"فعلاً نه، برو به حساب": "Not now, go to account",
 #"فعلاً پلنی برای فروش نیست. با پشتیبانی در تماس باشید.": "No plans are on sale right now. Please contact support.",
+#"فقط DNS گوشی یا مودم را عوض کنید. از {{min_price}} تومان.": "Just change your phone's or router's DNS. From {{min_price}} toman.",
 #"فقط SVG یا PNG": "SVG or PNG only",
 #"فقط از آدرس": "Only from address",
 #"فقط از این آدرس‌ها (اختیاری، با ویرگول جدا)": "Only from these addresses (optional, separated by commas)",
+#"فقط از این فهرست برداشته می‌شود؛ سرورها نصب شده‌اند و روی پنل می‌مانند. ادامه؟": "It only leaves this list; the servers are installed and stay on the panel. Continue?",
 #"فقط از قالب‌های تیک‌خورده": "Only the ticked templates",
 #"فقط اولین خرید": "First purchase only",
 #"فقط این‌ها:": "Only these:",
@@ -42776,6 +49419,8 @@ exit 0
 #"فقط خروجی": "Outgoing only",
 #"فقط خطاها). توکن ربات همه‌جا با": "errors only). The bot token everywhere as",
 #"فقط خودتان این را می‌بینید. چیزی که نگه داشته می‌شود فقط «کدام سرویس، کدام روز، چقدر» است — نه اینکه چه سایتی را کِی باز کرده‌اید — و بعد از ۳۰ روز پاک می‌شود. «دانلود کنسول و HTTP» بیشتر دانلود بازی‌های پلی‌استیشن و ایکس‌باکس است.": "Only you see this. All that is kept is “which service, which day, how much” — not which site you opened when — and it is deleted after 30 days. “Console downloads and HTTP” is mostly PlayStation and Xbox game downloads.",
+#"فقط سرویس‌هایی که این سرویس باز می‌کند از OpenVPN می‌روند؛ بقیهٔ اینترنت شما مثل همیشه مستقیم است. برای هر سرور یک پروفایل؛ اگر یکی کار نکرد، دیگری را روشن کنید. فایل را به کسی ندهید.": "Only the services this service opens go through OpenVPN; the rest of your internet goes direct as always. One profile per server; if one does not work, turn on another. Do not give the file to anyone.",
+#"فقط سرویس‌هایی که این سرویس باز می‌کند از OpenVPN می‌روند؛ بقیهٔ اینترنت مستقیم است. فایل را به کسی ندهید.": "Only the services this service opens go through OpenVPN; the rest of the internet goes direct. Do not give the file to anyone.",
 #"فقط سرویس‌هایی که این سرویس باز می‌کند از وایرگارد می‌روند؛ بقیهٔ اینترنت شما مثل همیشه مستقیم است. برای هر سرور یک کانفیگ، مثل یک آدرس DNS برای هر سرور؛ اگر یکی کار نکرد، دیگری را روشن کنید. در اندروید اگر «Private DNS» روشن است خاموشش کنید. کانفیگ را به کسی ندهید.": "Only the services this service opens go through WireGuard; the rest of your internet goes direct as always. One config for each server, as one DNS address for each; if one does not work, turn the other on. On Android, turn Private DNS off if it is on. Do not give your config to anybody.",
 #"فقط سرویس‌هایی که این سرویس باز می‌کند از وایرگارد می‌روند؛ بقیهٔ اینترنت مستقیم است. برای هر سرور یک کانفیگ، مثل یک آدرس DNS برای هر سرور؛ اگر یکی کار نکرد، دیگری را روشن کنید. در اندروید اگر «Private DNS» روشن است خاموشش کنید. کانفیگ را به کسی ندهید.": "Only the services this service opens go through WireGuard; the rest of your internet goes direct. One config for each server, as one DNS address for each; if one does not work, turn the other on. On Android, turn Private DNS off if it is on. Do not give your config to anybody.",
 #"فقط عکس (JPG، PNG یا WEBP) قبول می‌شود": "Only a picture (JPG, PNG or WEBP) is accepted",
@@ -42811,12 +49456,15 @@ exit 0
 #"قالب پیش‌فرض همیشه همهٔ سرویس‌ها را از رله می‌برد، از جمله سرویس‌هایی که بعداً اضافه شوند. برای همین قابل ویرایش نیست — یک قالب تازه بسازید.": "The default template always routes every service through the relay, including services added later. So it cannot be edited — make a new template.",
 #"قالبی با این نام هست": "A template with this name exists",
 #"قالب‌ها": "Templates",
+#"قالب‌ها ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش می‌دهند": "Templates saved; the relays show them within a minute",
 #"قالب‌ها و دامنه‌ها": "Templates and domains",
+#"قالب‌ها: کدام سایت‌ها از سرور خارج بروند": "Templates: which sites go through the server abroad",
 #"قبل": "Before",
 #"قدیمی‌ترین ثبت‌نام": "Oldest sign-up",
 #"قطع": "Down",
 #"قطع تا فردا": "off until tomorrow",
 #"قطع تا فردا (سقف آی‌پی)": "off until tomorrow (address limit)",
+#"قفل فوروارد OpenVPN بار نشد:": "OpenVPN's forwarding lock did not load:",
 #"قفل فوروارد وایرگارد بار نشد:": "WireGuard's forwarding lock did not load:",
 #"قیمت (تومان)": "Price (Toman)",
 #"قیمت باید عدد درست باشد، به تومان": "The price must be a whole number, in Toman",
@@ -42826,10 +49474,15 @@ exit 0
 #"لاست لایت": "Lost Light",
 #"لاگ": "Logs",
 #"لاگ ربات —": "Bot log —",
+#"لاگ سرویس‌ها و رله‌ها": "The services' and relays' logs",
 #"لاگ و عیب‌یابی": "Logs and diagnosis",
 #"لاگش در صفحهٔ «نود» است": "its log is on the Nodes page",
 #"لغو رزرو": "Cancel reservation",
 #"لغو شد.": "Cancelled.",
+#"لوگو (SVG تا ۱۶ کیلوبایت یا PNG تا ۶۴ کیلوبایت و ۵۱۲×۵۱۲)": "Logo (SVG up to 16 KB, or PNG up to 64 KB and 512x512)",
+#"لوگو:": "Logo:",
+#"لوگو، به‌صورت": "The logo, as",
+#"لوگویی نگذاشته‌اید": "No logo yet",
 #"لیست اپراتورها — سرور خارج": "Operators list — exit server",
 #"لینک ثبت‌نام در همین سایت": "Sign-up link on this site",
 #"لینک ثبت‌نام مشتری‌های شما": "Sign-up link for your customers",
@@ -42845,6 +49498,8 @@ exit 0
 #"مانده.": "left.",
 #"مانستر هانتر": "Monster Hunter",
 #"ماه": "Month",
+#"ماهانه ۳۰ گیگ": "Monthly 30 GB",
+#"ماهانه ۶۰ گیگ": "Monthly 60 GB",
 #"ماینکرفت": "Minecraft",
 #"مبلغ": "Amount",
 #"مبلغ (تومان)": "Amount (Toman)",
@@ -42857,9 +49512,11 @@ exit 0
 #"متا (فیسبوک) Audience Network": "Meta (Facebook) Audience Network",
 #"متفرقه": "Other game tools",
 #"متن": "Text",
+#"متن تست رایگان، اگر هست": "The free trial's text, if there is one",
 #"متن جواب را بنویسید یا عکس بفرستید": "Write the answer or send a picture",
 #"متن جواب را بنویسید یا عکس بفرستید (یا «انصراف»).": "Write the answer or send a picture (or \"Cancel\").",
 #"متن راهنما (اختیاری، زیر «راهنما» در ربات)": "Help text (optional, under “Help” in the bot)",
+#"متن فعلی با نمونه عوض شود؟": "Replace the current text with the sample?",
 #"متن پیام": "Message text",
 #"متن پیام را بنویسید یا عکس بفرستید": "Write the message or send a picture",
 #"متن پیام را بنویسید یا عکس بفرستید (یا «انصراف»).": "Write the message or send a picture (or \"Cancel\").",
@@ -42869,13 +49526,14 @@ exit 0
 #"مثل Google زیرشبکهٔ پرسنده (ECS) را به سرویس‌ها می‌گوید؛ بازی‌های Tencent مثل PUBG Mobile با آن باز نمی‌شوند.": "Like Google, tells services the asker's subnet (ECS); Tencent games such as PUBG Mobile do not open with it.",
 #"مثل Google زیرشبکهٔ پرسنده (ECS) را به سرویس‌ها می‌گوید؛ بازی‌های Tencent مثل PUBG Mobile با آن باز نمی‌شوند. تبلیغ و ردیاب را هم می‌بندد، و بعضی بازی‌ها و فروشگاه‌ها به همان دامنه‌ها نیاز دارند.": "Like Google, tells services the asker's subnet (ECS); Tencent games such as PUBG Mobile do not open with it. It also blocks ads and trackers, and some games and stores need those same domains.",
 #"مثل pck، که با نام یک سایت مجاز شروع می‌شود — فقط L3": "as pck, opening with the name of a site the route lets through - L3 only",
+#"مثل وایرگارد: گوشی مشتری با OpenVPN فقط به رلهٔ ایران وصل می‌شود و از راه آن فقط DNS و سرویس‌هایی که این سرویس باز می‌کند؛ بقیهٔ اینترنتش مستقیم است و رله چیزی را فوروارد نمی‌کند. هر مشتری برای هر رله یک پروفایل می‌گیرد، با دو فایل: UDP (سریع‌تر) و TCP (جایی که UDP بسته است). مصرف به حجم مشتری حساب می‌شود و با تمام شدن پلن یا حجم، مثل DNS بسته می‌شود.": "Like WireGuard: with OpenVPN the customer's phone connects only to the Iran relay, and through it only the DNS and the services this service opens; the rest of their internet goes direct and the relay forwards nothing. Each customer gets one profile per relay, with two files: UDP (faster) and TCP (where UDP is blocked). Usage counts against the customer's quota, and it stops like the DNS when the plan or quota runs out.",
 #"مثلاً 203.0.113.7": "e.g. 203.0.113.7",
 #"مثلاً مخصوص ایرانسل": "e.g. for Irancell",
 #"مثلاً گیمینگ ماهانه": "e.g. Gaming monthly",
-#"مجموع مصرف": "Total usage",
 #"محدودیت‌ها": "Limits",
 #"مدت باید عدد درستِ روز باشد، از ۱ تا ۳۶۵۰": "The length must be a whole number of days, from 1 to 3650",
 #"مرتب‌سازی:": "Sort:",
+#"مرحله انجام شده — قدم‌به‌قدم تا اولین فروش": "steps done - step by step to your first sale",
 #"مستقیم": "Direct",
 #"مستقیم تا نود از نسخهٔ": "Direct to a node is from version",
 #"مستقیم قدیمی": "old direct",
@@ -42884,6 +49542,7 @@ exit 0
 #"مستقیم قدیمی — دیگر انتخاب نمی‌شود": "Old direct - not offered any more",
 #"مستقیم همان Direct منوی خود BackPack است: رله به سرور خارج وصل می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck، sni، udp و quic را دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.": "Direct is BackPack's own menu's Direct: the relay dials the exit, the two servers get a small network of their own, and it has xdi, pck, sni, udp and quic only; xdi needs no port opened, only ping both ways. In reverse this port is opened on the relay, and in direct on the exit; if a firewall is in front of it, open it. While the tunnel carries nothing, the relay goes straight to the exit.",
 #"مستقیم کار می‌کند؛ فقط برای مشتری‌های اپراتوری روشن کنید که بازی رویش باز نمی‌شود — آپدیت‌های بازی هم از سرورها رد می‌شود": "works directly; only turn it on for customers of an operator the game does not open on — game updates go through the servers too",
+#"مستقیم — رله به سرور خارج وصل می‌شود": "Direct - the relay connects to the server abroad",
 #"مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو سرور": "Direct - the relay dials the exit, over a network of the two servers' own",
 #"مسدود": "Blocked",
 #"مسدود شد": "blocked",
@@ -42897,9 +49556,11 @@ exit 0
 #"مسیر مخفی": "Secret path",
 #"مسیری نیست": "No path",
 #"مشتری": "Customer",
+#"مشتری آنلاین": "customers online",
 #"مشتری از همهٔ دستگاه‌ها بیرون آمد. اینترنتش قطع نشده.": "The customer was signed out of every device. Their internet was not cut.",
 #"مشتری این را می‌بیند": "The customer sees this",
 #"مشتری با رسیدها و تیکت‌هایشان، و پلن‌ها، قالب‌ها و رباتش پاک می‌شوند و قابل برگشت نیست.": "customers with their receipts and tickets, and their plans, templates and bot are deleted, with no undo.",
+#"مشتری با پروفایل": "Customers with a profile",
 #"مشتری با کانفیگ": "customers with a config",
 #"مشتری بتواند کیف پولش را شارژ کند": "Customers can top up their wallet",
 #"مشتری تازه از ربات:": "New customer from the bot:",
@@ -42911,6 +49572,7 @@ exit 0
 #"مشتری و همهٔ پلن‌ها، قالب‌ها و رباتش": "customers and all their plans, templates and bot",
 #"مشتری کد را موقع خرید (در پنل خودش یا ربات) وارد می‌کند و قیمت تخفیف‌خورده را می‌بیند؛ همان مبلغ را واریز می‌کند یا از کیف پول می‌پردازد. هر استفاده فقط وقتی شمرده می‌شود که خرید تأیید شود. پورسانت دعوت هم از مبلغی حساب می‌شود که واقعاً پرداخت شده.": "The customer enters the code when buying (in their panel or the bot) and sees the discounted price; they pay that or pay from the wallet. A use is counted only when the purchase is approved. Referral commission is also worked out from what was actually paid.",
 #"مشتری‌اش قطع می‌شود، چیزی از او فروخته نمی‌شود و رباتش خاموش می‌شود. با «فعال کردن» همه‌چیز برمی‌گردد.": "of their customers is cut, nothing of theirs is sold and their bot is turned off. “Enable” brings everything back.",
+#"مشتری‌ها، حجم و مدتشان، و آی‌پی‌های ثبت‌شده": "Customers, their quota and days, and registered IPs",
 #"مشتری‌های خودم": "My own customers",
 #"مشتری‌های فعال": "Active customers",
 #"مشتری‌های پلن «": "Customers of plan “",
@@ -42918,6 +49580,7 @@ exit 0
 #"مشکلم حل شد، تیکت را ببند": "My problem is solved, close the ticket",
 #"مصرف": "Usage",
 #"مصرف امروز": "Today’s usage",
+#"مصرف این": "Used in these",
 #"مصرف این دوره": "Usage this period",
 #"مصرف این فروشنده صفر شود؟": "Reset this seller’s usage?",
 #"مصرف این کاربر صفر شود؟": "Reset this user’s usage to zero?",
@@ -42933,17 +49596,23 @@ exit 0
 #"مصرف مشتری‌های من": "My customers’ usage",
 #"مصرف و آمار هر سرور": "Usage and stats per server",
 #"مصرف کاربر": "User usage",
+#"مصرف کل": "Total used",
 #"مصرف کل — مشتری‌های شما و فروشنده‌ها": "Total usage — your customers and the sellers’",
 #"مصرف کل — همهٔ مشتری‌ها": "Total usage — all customers",
 #"مصرف —": "Usage —",
 #"مصرف:": "Used:",
+#"مصرف: {{used}} از {{quota}} — باقی‌مانده {{remaining}}": "Used: {{used}} of {{quota}} - {{remaining}} left",
 #"معکوس": "Reverse",
 #"معکوس — سرور خارج به رله وصل می‌شود": "Reverse — the exit server connects to the relay",
 #"مقدار تخفیف درست نیست؛ درصد ۱ تا ۱۰۰، یا مبلغ به تومان": "The discount is not valid; a percent from 1 to 100, or an amount in Toman",
+#"مقصد": "destination",
 #"ممکن است همین حالا در حال آپدیت باشد)": "it may be upgrading right now)",
+#"منتظر اولین آزمایش رله — حدود یک دقیقه": "waiting for the relay's first test - about a minute",
 #"منتظر جواب شما": "Waiting for your reply",
 #"منتظر جواب پشتیبانی": "Waiting for support’s reply",
+#"منتظر رله — بعد از نصب، تا یک دقیقه خودش برپا می‌شود": "Waiting for the relay - after install it sets itself up within a minute",
 #"منتظر نتیجه": "Waiting for the result",
+#"منتظر نصب": "waiting for install",
 #"منتظر همگام‌سازی بعدی": "Waiting for the next sync",
 #"منقضی": "Expired",
 #"مهلت این کد تخفیف تمام شده": "This discount code has expired",
@@ -42955,6 +49624,7 @@ exit 0
 #"موجودی کیف پول کمتر از این مبلغ است": "The wallet balance is less than this amount",
 #"موجودی:": "Balance:",
 #"مورتال کامبت": "Mortal Kombat",
+#"مورد": "items",
 #"مورد دیگر": "more",
 #"موضوع": "Subject",
 #"موضوع تیکت را بنویسید": "Write the ticket subject",
@@ -42983,8 +49653,14 @@ exit 0
 #"نام (برای خودتان، مثلاً «ربات فروش»)": "Name (for yourself, e.g. “Sales bot”)",
 #"نام DNS امن (DoH و DoT)": "Secure DNS name (DoH and DoT)",
 #"نام DoT": "DoT name",
+#"نام حداکثر ۴۰ نویسه": "The name is 40 characters at most",
+#"نام دلخواه": "A name of your own",
+#"نام سرویس": "Service name",
 #"نام قالب": "Template name",
 #"نام لازم است": "A name is required",
+#"نام و لوگو": "Name and logo",
+#"نام و لوگو بالای همهٔ صفحه‌های مشتری می‌آید: پنل مشتری، صفحهٔ ساب، و قالب‌های شما با {{brand}} و {{logo}}.": "The name and logo head every customer page: the customer panel, the sub page, and your templates with {{brand}} and {{logo}}.",
+#"نام و لوگوی سرویس": "The service's name and logo",
 #"نام کاربری": "Username",
 #"نام کاربری این پنل": "This panel’s username",
 #"نام کاربری باید ۳ تا ۳۲ نویسه باشد — حروف انگلیسی، عدد، و . _ -": "The username must be 3 to 32 characters — English letters, digits, and . _ -",
@@ -42997,6 +49673,7 @@ exit 0
 #"نام کاربری ۳ تا ۳۲ حرف انگلیسی کوچک، عدد، . - _ است": "A username is 3 to 32 lower-case English letters, digits, . - _",
 #"نام کاربری ۳ تا ۳۲ حرف انگلیسی، عدد، نقطه، خط تیره یا زیرخط باشد": "The username must be 3 to 32 English letters, digits, dots, dashes or underscores",
 #"نام کاربری:": "Username:",
+#"نام، لوگو و قالب HTML صفحهٔ فروش و صفحهٔ ساب": "Name, logo and the HTML of the sales page and the sub page",
 #"نامحدود": "Unlimited",
 #"نامعلوم": "Unknown",
 #"نامی که الان به مشتری‌ها داده می‌شود:": "The name customers are given now:",
@@ -43004,11 +49681,16 @@ exit 0
 #"ندارد": "none",
 #"نرسید": "Did not arrive",
 #"نزدیک پر شدن است:": "is nearly full:",
+#"نسازد": "None",
 #"نسخه": "Version",
+#"نسخهٔ": "version",
 #"نسخهٔ قبلی اینجا نگه داشته شد:": "The previous copy was kept here:",
 #"نسخهٔ پشتیبان": "Backup",
+#"نشان دادن دوباره روی صفحهٔ خانه": "Show it on the home page again",
 #"نشان داده می‌شود و بعداً خوانده نمی‌شود؛ اگر گمش کردید، یکی تازه بسازید و این را باطل کنید.": "is shown and cannot be read later; if you lose it, make a new one and revoke this one.",
 #"نشان داده می‌شود؛ اگر گمش کردید، آدرس را دوباره ذخیره کنید تا رمز تازه بسازد.": "is shown; if you lose it, save the address again to make a new secret.",
+#"نشانی داخلی است": "is an inside address",
+#"نشانی درستی نیست": "is not a valid address",
 #"نشد": "Failed",
 #"نشد:": "Failed:",
 #"نشد، دوباره امتحان کنید": "Failed, try again",
@@ -43018,9 +49700,13 @@ exit 0
 #"نشست معتبر نیست": "The session is not valid",
 #"نشست منقضی شده": "Session expired",
 #"نصب": "Installing",
-#"نصب یک تک‌سرور تازه": "Install a new single server",
-#"نصب یک رلهٔ تازه": "Install a new relay",
-#"نصب یک سرور خارج تازه": "Install a new exit server",
+#"نصب دستی، بدون لینک": "Manual install, without the link",
+#"نصب شده بود و ماند — از صفحهٔ نود برش دارید": "was installed and stays - remove it from the Node page",
+#"نصب شده و کار می‌کند، پس روی پنل ماند": "is installed and running, so it stays on the panel",
+#"نصب و وصل شد": "installed and connected",
+#"نصب پروفایل روی آیفون": "Install the profile on iPhone",
+#"نصب‌کننده": "Installer",
+#"نصب‌کننده این‌ها را دیگر روی سرور نمی‌پرسد؛ با دستور یک‌خطی همه‌اش با خودش می‌رود.": "The installer no longer asks these on the server; the one-line command carries them all.",
 #"نصب‌کننده گرفته نشد:": "The installer was not taken:",
 #"نصب‌کننده‌ای روی این سرور نگه داشته نشده": "No installer has been kept on this server",
 #"نفر": "people",
@@ -43033,7 +49719,10 @@ exit 0
 #"نفر)": "people)",
 #"نمایش لاگ کامل": "Show the full log",
 #"نمودار مصرف": "Usage chart",
+#"نمودارها": "Charts",
+#"نمونه": "Sample",
 #"نود": "Node",
+#"نود خارج": "node abroad",
 #"نود و سرورها": "Nodes and servers",
 #"نویسه": "characters",
 #"نویسه است": "characters",
@@ -43050,15 +49739,17 @@ exit 0
 #"هر اسمی که رله‌ها مسیریابی نمی‌کنند از این‌ها پرسیده می‌شود، و nginx همین سرور هم برای پیدا کردن آدرس سرویس‌ها از آن‌ها می‌پرسد. پیش از ذخیره از همین سرور آزموده می‌شوند، و هر رله هم پیش از اعمال، خودش از ایران امتحان می‌کند — اگر جواب ندهد همان قبلی را نگه می‌دارد.": "Any name the relays do not route is asked of these, and this server’s nginx asks them too to find services’ addresses. They are tested from this server before saving, and each relay also tries them from Iran before applying — if they do not answer, it keeps the previous ones.",
 #"هر اسمی که سرور مسیریابی نمی‌کند": "Any name the server does not route",
 #"هر تلگرام فقط به یک حساب وصل می‌شود، پس هر کس به سختی بیش از یک حساب می‌سازد. سرویس کسی قطع نمی‌شود؛ فقط خرید تازه و تمدید منتظر وصل شدن می‌ماند. تیکت آزاد است.": "Each Telegram account links to only one account, so it is hard for anyone to make more than one account. Nobody’s service is cut; only new purchases and renewals wait until they link. Tickets stay open.",
+#"هر تگ جای خودش با مقدارش پر می‌شود؛ مقدارها امن‌اند و HTML در آن‌ها اجرا نمی‌شود، جز {{logo}}، {{plans}}، {{setup}} و {{panel_css}} که خودشان HTML‌اند. تگ ناشناخته خالی می‌شود.": "Each tag is replaced by its value; values are escaped and no HTML runs in them, except {{logo}}, {{plans}}, {{setup}} and {{panel_css}}, which are HTML themselves. An unknown tag becomes empty.",
 #"هر جا با رمز قبلی وارد بودید، خارج شدید.": "You have been signed out everywhere you used the old password.",
 #"هر خبر سرآیند": "Each message has the header",
 #"هر خرید": "every purchase",
 #"هر خرید و تمدیدش": "every purchase and renewal",
 #"هر خریدش": "every purchase",
+#"هر درگاه روی رله باز می‌شود و از تونل به همان درگاه روی سرور خارج می‌رود؛ با = مقصد دیگری بدهید (8080=80 یا 2096=1.2.3.4:443). درگاه‌هایی که خود سرویس روی رله دارد (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳ و…) را نمی‌شود گرفت. UDP فقط در حالت معکوس.": "Each port opens on the relay and goes through the tunnel to the same port on the server abroad; give another destination with = (8080=80 or 2096=1.2.3.4:443). The ports the service itself uses on the relay (53, 80, 443, 853, 8443 and so on) cannot be taken. UDP in reverse only.",
 #"هر ردیف یک تیک دارد: زدنش یعنی همهٔ دامنه‌های آن از رله می‌رود، از جمله دامنه‌هایی که بعداً اضافه شوند. کشو را باز کنید تا خود دامنه‌ها را ببینید و یکی‌یکی انتخاب کنید.": "Each row has one tick: ticking it means all its domains go through the relay, including domains added later. Open the drawer to see the domains themselves and pick them one by one.",
-#"هر رله از سرور خارجی که برایش انتخاب شده می‌رود؛ اگر آن سرور در دسترس نباشد، خودکار از بقیه می‌رود. مشتری‌ها و حجمشان بین همه مشترک است.": "Each relay goes through the exit server chosen for it; if that server cannot be reached, it goes through the others automatically. Customers and their quotas are shared by all.",
+#"هر رله از سرور خارجی که برایش انتخاب شده می‌رود؛ اگر آن سرور در دسترس نباشد، خودکار از بقیه می‌رود. مشتری‌ها و حجمشان بین همه مشترک است. سرور خارج تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، از ستون «سرور خارج» جدول رله‌ها رله‌هایی را که باید از آن بروند انتخاب کنید.": "Each relay goes out through the server abroad picked for it; if that one is down, through the others. Customers and their quota are shared by all. Add a new server abroad from the Add server card at the top; once it is connected, pick in the relays table's Exit column which relays go through it.",
 #"هر رله هر نیم دقیقه از راه هر سرور خارج یک سایت را امتحان می‌کند؛ اگر دو بار پشت هم جواب نگیرد، آن سرور را برای مشتری‌هایش آخر صف می‌گذارد تا وقتی دوباره جواب بدهد. این‌ها هم این‌جا می‌آیند: سروری که ۳ دقیقه گزارش ندهد، دیسک بالای ۹۰٪، جدول اتصال‌ها بالای ۸۰٪، گواهی HTTPS که کمتر از ۱۴ روز مانده و تمدید نشده، و رم یا پردازندهٔ بالای ۹۰٪ در ۱۰ دقیقه. هر تغییر یک بار به ادمین‌های ربات هم فرستاده می‌شود.": "Every half minute each relay tries a site through each exit server; if it gets no answer twice in a row, it puts that server last for its customers until it answers again. These also show here: a server silent for 3 minutes, a disk over 90%, a connection table over 80%, an HTTPS certificate with less than 14 days left and not renewed, and RAM or CPU over 90% for 10 minutes. Each change is also sent once to the bot’s admins.",
-#"هر رله یک در ورود مشتری‌هاست؛ همهٔ رله‌ها مشتری‌ها و حجم مشترک دارند. مشتری می‌تواند یکی را DNS اول و دیگری را DNS دوم بگذارد.": "Each relay is a way in for customers; all relays share the customers and their quotas. A customer can set one as DNS 1 and another as DNS 2.",
+#"هر رله یک در ورود مشتری‌هاست؛ همهٔ رله‌ها مشتری‌ها و حجم مشترک دارند. مشتری می‌تواند یکی را DNS اول و دیگری را DNS دوم بگذارد. رلهٔ تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، اگر تونل می‌خواهد، از ستون «تونل» روشنش کنید.": "Each relay is a way in for customers; all relays share customers and quota. A customer can set one as the first DNS and another as the second. Add a new relay from the Add server card at the top; once it is connected, turn its tunnel on from the Tunnel column if it needs one.",
 #"هر سرور نصب‌کننده را از همین پنل می‌گیرد، هشش را چک می‌کند و اجرایش می‌کند. سرور بعدی فقط وقتی شروع می‌شود که قبلی موفق شده باشد. اگر یکی خطا بدهد یا ۲۰ دقیقه جواب ندهد، کار متوقف می‌شود و هشدار می‌آید. نسخهٔ قدیمی‌تر هیچ‌وقت روی نسخهٔ جدیدتر نصب نمی‌شود.": "Each server takes the installer from this panel, checks its hash and runs it. The next server starts only after the previous one succeeded. If one fails or does not answer for 20 minutes, the job stops and you are alerted. An older version is never installed over a newer one.",
 #"هر ماه شروع می‌شود": "starts every month",
 #"هر مشتری": "Per customer",
@@ -43073,6 +49764,7 @@ exit 0
 #"هر کس با لینک شما حساب بسازد و پلن بخرد،": "When someone makes an account with your link and buys a plan,",
 #"هرگز": "Never",
 #"هست": "exists",
+#"هشدار باز": "open alerts",
 #"هشدارها": "Alerts",
 #"هشدارهای هستهٔ لینوکس — سرور خارج": "Linux kernel warnings — exit server",
 #"هشدارهای هستهٔ لینوکس — کم آمدن حافظه، پر شدن جدول اتصال‌ها": "Linux kernel warnings — running out of memory, the connection table filling up",
@@ -43098,9 +49790,11 @@ exit 0
 #"همهٔ سرورها روی همین نسخه‌اند": "All servers are on this version",
 #"همهٔ سرورها سالم‌اند.": "All servers are healthy.",
 #"همهٔ سرورها همین حالا": "Every server already has",
+#"همهٔ سرورهای عقب‌مانده یکی‌یکی به نسخهٔ": "Upgrade every server that is behind, one at a time, to",
 #"همهٔ قالب‌ها": "All templates",
 #"همهٔ مشتری‌ها": "All customers",
 #"همهٔ پلن‌ها": "Every plan",
+#"همهٔ کاربرها": "All users",
 #"همگام‌سازی با پنل": "Sync with the panel",
 #"همگام‌سازی و پنل مشتری": "Sync and customer panel",
 #"همین آدرس": "This address",
@@ -43108,6 +49802,7 @@ exit 0
 #"همین الان": "Just now",
 #"همین حالا بفرست": "Send now",
 #"همین حالا:": "Right now:",
+#"همین سرور پنل —": "This panel's server -",
 #"همین سرویس، ولی رمزگذاری‌شده. مثل DNS معمولی، فقط روی اینترنتی کار می‌کند که آی‌پی‌اش را ثبت کرده‌اید. این آدرس مخصوص حساب شماست و به رله می‌گوید قالب شما کدام است.": "The same service, encrypted. Like plain DNS, it works only on the internet connection whose IP you registered. This address is your account’s own and tells the relay which template is yours.",
 #"همین سرویس، ولی رمزگذاری‌شده. مثل DNS معمولی، فقط روی اینترنتی کار می‌کند که آی‌پی‌اش را ثبت کرده‌اید. هر سرور آدرس‌های خودش را دارد؛ اگر یکی فیلتر شد، سراغ دیگری بروید. آدرس‌های DoH مخصوص حساب شماست.": "The same service, encrypted. Like plain DNS, it works only on the internet connection whose IP you registered. Each server has its own addresses; if one is filtered, use another. The DoH addresses are your account’s own.",
 #"همین مبلغ را واریز کنید و رسیدش را بفرستید؛ بعد از تأیید، به کیف پولتان اضافه می‌شود. حداقل": "Pay exactly this amount and send its receipt; after it is approved, it is added to your wallet. At least",
@@ -43128,11 +49823,13 @@ exit 0
 #"هنوز لاگی نفرستاده‌اند. هر سرور ایران لاگش را هر ۵ دقیقه یک بار می‌فرستد؛ سرورهای قدیمی‌تر بعد از ارتقا.": "They have not sent logs yet. Each Iran server sends its log every 5 minutes; older servers after they are upgraded.",
 #"هنوز مصرفی از این سرور ثبت نشده.": "No usage recorded from this server yet.",
 #"هنوز مصرفی ثبت نشده. نمودارها از اولین همگام‌سازی رله بعد از این نسخه پر می‌شوند.": "No usage recorded yet. The charts fill from the relays’ first sync after this version.",
+#"هنوز نموداری نیست — چند دقیقه بعد از اولین گزارش": "No chart yet - a few minutes after the first report",
 #"هنوز نه": "not yet",
 #"هنوز وصل نشده": "not connected yet",
 #"هنوز پلن نخریده‌اند": "Have not bought a plan yet",
 #"هنوز پلنی نساخته‌اید. تا وقتی پلنی نباشد، مشتری رسید را بدون انتخاب پلن می‌فرستد و سهمیه را خودتان می‌گذارید.": "You have not made any plans yet. Until there is a plan, the customer sends a receipt without choosing one and you set the quota yourself.",
 #"هنوز پلنی نیست": "No plans yet",
+#"هنوز چیزی از این‌جا ساخته نشده. هر سرور ساخته‌شده این‌جا قدم‌به‌قدم دنبال می‌شود.": "Nothing built from here yet. Each setup is followed here step by step.",
 #"هنوز چیزی نرسیده.": "Nothing has arrived yet.",
 #"هنوز چیزی ننوشته‌اید؛ مشتری موقع خرید نمی‌داند کجا واریز کند.": "You have not written anything yet; at purchase the customer does not know where to pay.",
 #"هنوز چیزی نیامده و نرفته.": "Nothing has come in or gone out yet.",
@@ -43160,6 +49857,7 @@ exit 0
 #"والورانت": "Valorant",
 #"وانس هیومن": "Once Human",
 #"وایرگارد": "WireGuard",
+#"وایرگارد آنلاین": "WireGuard online",
 #"وایرگارد خاموش است؛ اول در تنظیمات روشنش کنید": "WireGuard is off; turn it on in Settings first",
 #"وایرگارد خاموش شد": "WireGuard is off",
 #"وایرگارد روی این سرویس روشن نیست": "WireGuard is not on for this service",
@@ -43184,13 +49882,11 @@ exit 0
 #"وصل شوید و اجرا کنید:": "connect and run:",
 #"وصل کردن تلگرام دیگر اجباری نیست": "Linking Telegram is no longer required",
 #"وصل —": "Connected —",
+#"وصل — مستقیم، بدون تونل": "Connected - direct, no tunnel",
 #"وضعیت": "Status",
 #"وضعیت نامعتبر": "Invalid status",
 #"وضعیت:": "Status:",
 #"وقتی به سقف رسید:": "When the cap is reached:",
-#"وقتی توکن جفت‌کردن خواست، این را بدهید:": "When it asks for the pairing token, give it this:",
-#"وقتی در این جدول «وصل» شد، از ستون «سرور خارج» جدول رله‌ها رله‌هایی را که باید از آن بروند انتخاب کنید. توکن را فقط به خودتان بدهید.": "When it shows “Connected” in this table, pick in the relays table’s “Exit server” column the relays that should go through it. Give the token only to yourself.",
-#"وقتی رله در جدول «وصل» شد، اگر تونل می‌خواهد، از ستون «تونل» روشنش کنید؛ رله تا یک دقیقه بعد خودش آن را برپا می‌کند.": "When the relay shows “Connected” in the table, if it needs a tunnel, turn it on from the “Tunnel” column; the relay sets it up by itself within a minute.",
 #"وقتی روشن باشد، DNS برای همه باز است: کسی لازم نیست ثبت‌نام کند یا آی‌پی ثبت کند، و سهمیه، تاریخ پایان و مسدود بودن مشتری‌ها هم جلوی کسی را نمی‌گیرد. مصرف کسانی که آی‌پی ثبت نکرده‌اند جایی شمرده نمی‌شود. تا یک دقیقه روی همهٔ رله‌ها و تک‌سرورها اعمال می‌شود؛ با خاموش کردنش همه‌چیز مثل قبل می‌شود. DoH و DoT همچنان فقط برای مشتری‌ها کار می‌کنند.": "When it is on, the DNS is open to everyone: nobody needs to sign up or register an IP, and quotas, end dates and blocked customers stop no one. The usage of those without a registered IP is not counted anywhere. It reaches every relay and single server within a minute; turning it off puts everything back as it was. DoH and DoT still work only for customers.",
 #"وقتی سرویسی باز نمی‌شود، این را روشن کنید و همان سرویس را دوباره باز کنید: این‌جا می‌بینید دستگاه‌هایتان چه اسم‌هایی پرسیدند، هر کدام از رله رفت یا مستقیم، و چرا. پشتیبانی هم همین را می‌بیند. فقط تا یک ساعت نگه داشته می‌شود و خاموشش که کنید همان لحظه پاک می‌شود.": "When a service does not open, turn this on and open that service again: here you see which names your devices asked, whether each went through the relay or directly, and why. Support sees the same. It is kept for up to an hour, and when you turn it off it is deleted at once.",
 #"وقتی مشتری پلن را انتخاب می‌کند، در پنل خودش و در ربات همین را می‌بیند: کجا و به نام چه کسی واریز کند. عوض کردنش فوراً همه‌جا عوض می‌شود.": "When a customer picks a plan, they see exactly this in their own panel and in the bot: where and in whose name to pay. Changing it changes it everywhere at once.",
@@ -43218,6 +49914,7 @@ exit 0
 #"پابجی موبایل": "PUBG Mobile",
 #"پال‌ورلد": "Palworld",
 #"پاپ‌آپ‌ها (سایت‌های دانلود)": "Pop-ups (download sites)",
+#"پاک کردن": "Delete",
 #"پاک کردن در انتظار پلن‌ها": "Delete those waiting for a plan",
 #"پاک کردن دسته‌جمعی:": "Delete many at once:",
 #"پاک کردن مسدودها": "Delete the blocked",
@@ -43228,14 +49925,23 @@ exit 0
 #"پر شده است:": "is full:",
 #"پراکسی": "Proxy",
 #"پرداخت": "Payment",
+#"پردازنده": "CPU",
+#"پردازنده · رم": "CPU · RAM",
 #"پرسیده می‌شود": "is asked",
 #"پرش به:": "Jump to:",
 #"پرفکت ورلد": "Perfect World",
 #"پرمصرف‌ترین‌ها — ۷ روز اخیر": "Top users — last 7 days",
+#"پروتکل": "Protocol",
+#"پروفایل": "Profile",
+#"پروفایل OpenVPN ساخته شد؛ تا یک دقیقه دیگر روی رله فعال می‌شود": "OpenVPN profile made; it works on the relay within a minute",
 #"پروفایل آیفون این سرور": "iPhone profile for this server",
+#"پروفایل حذف شد": "Profile deleted",
 #"پروفایل را از فهرست انتخاب کنید": "Pick a preset from the list",
+#"پروفایل سرعت": "Speed profile",
 #"پروفایل سرعت:": "Performance preset:",
+#"پروفایل‌ها (": "Profiles (",
 #"پروفایل‌ها همان‌های خود BackPack‌اند و روی هر دو سر تونل نوشته می‌شوند؛ «پیش‌فرض» یعنی تونل همان‌طور که تا حالا بود. مستقیم throughput ندارد و در حالت معکوس throughput فقط روی kcp است. با عوض کردن پروفایل، تونل یک بار ری‌استارت می‌شود.": "The presets are BackPack's own and are written at both ends of the tunnel; \"default\" is the tunnel as it has always been. Direct has no throughput, and in reverse throughput is on kcp only. Changing the preset restarts the tunnel once.",
+#"پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن": "Customers' OpenVPN profiles (UDP and TCP) and its settings",
 #"پشتیبان": "Standby",
 #"پشتیبان باید یکی از نودها باشد": "The standby must be one of the nodes",
 #"پشتیبان هر ۶ ساعت آخرین بکاپ پنل (رمزگذاری‌شده با رمز بکاپ) و نصب‌کننده را از همین سرور می‌گیرد و نگه می‌دارد. همهٔ رله‌ها و نودها هم آدرسش را می‌دانند.": "Every 6 hours the standby gets the panel’s latest backup (encrypted with the backup password) and the installer from this server and keeps them. All relays and nodes know its address too.",
@@ -43266,14 +49972,19 @@ exit 0
 #"پلن فعلی‌اش هنوز تمام نشده: با تأیید رزرو می‌شود و بعد از آن خودکار فعال می‌شود": "their current plan has not ended: approved, it is reserved and starts by itself after it",
 #"پلن فعلی‌تان هنوز تمام نشده: هر پلنی بخرید": "Your current plan has not ended: whichever plan you buy is",
 #"پلن قبلی‌تان تمام شده بود و این یکی خودکار جایش را گرفت.": "Your previous plan had ended and this one took its place by itself.",
+#"پلن نمونه": "Sample plan",
 #"پلن:": "Plan:",
 #"پلنی که انتخاب کرده بود حذف شده؛ بعد از تأیید، سهمیه و زمان را خودتان بگذارید": "The plan they chose was deleted; after approving, set the quota and time yourself",
 #"پلن‌ها": "Plans",
 #"پلن‌ها (": "Plans (",
 #"پلن‌ها و پرداخت": "Plans and payment",
+#"پلن‌های در فروش، با کلاس‌های dd-plans، dd-plan، dd-plan-name، dd-plan-size، dd-plan-days، dd-plan-price، dd-plan-buy": "The plans on sale, with the classes dd-plans, dd-plan, dd-plan-name, dd-plan-size, dd-plan-days, dd-plan-price, dd-plan-buy",
 #"پلن‌هایی این قالب را می‌فروشند؛ اول آن‌ها را حذف کنید یا قالبشان را عوض کنید": "Plans sell this template; delete them or change their template first",
+#"پلن‌هایی که فروخته می‌شوند: حجم، مدت و قیمت": "The plans on sale: quota, days and price",
 #"پلن‌هایی که وایرگارد دارند": "Plans with WireGuard",
 #"پلی‌استیشن": "PlayStation Network",
+#"پنل": "panel",
+#"پنل ادمین": "admin panel",
 #"پنل ادمین — سرور خارج": "Admin panel — exit server",
 #"پنل به این آدرس ربات خبر می‌دهد: تأیید یا رد رسید، جواب تیکت، ۸۰٪ و ۹۵٪ حجم، تمام شدن حجم، نزدیک شدن و تمام شدن دوره. هر خبر یک متن فارسی آماده دارد که ربات می‌تواند عیناً برای مشتری بفرستد.": "The panel tells the bot at this address about: a receipt approved or rejected, a ticket reply, 80% and 95% of the quota, the quota running out, the period ending soon and ending. Each message has a ready text the bot can send to the customer as it is.",
 #"پنل تا چند ثانیهٔ دیگر روی آدرس تازه بالا می‌آید. اگر باز نشد، به احتمال زیاد فایروال یا security group سرور پورت را نمی‌گذارد رد شود؛ از روی خود سرور با": "The panel comes up on the new address within a few seconds. If it does not open, most likely the server’s firewall or security group is not letting the port through; from the server itself with",
@@ -43291,11 +50002,13 @@ exit 0
 #"پنل‌ها": "Panels",
 #"پنهان": "Hidden",
 #"پورت": "Port",
+#"پورت TCP": "TCP port",
 #"پورت UDP": "UDP port",
 #"پورت باید عددی بین ۱ تا ۶۵۵۳۵ باشد": "The port must be a number from 1 to 65535",
 #"پورت را که عوض کنید، پنل روی پورت تازه بالا می‌آید — ولی اگر سرور فایروال یا security group دارد (روی AWS، Hetzner و مانندش) باید پورت تازه را": "When you change the port, the panel comes up on the new port — but if the server has a firewall or security group (on AWS, Hetzner and the like) you must open the new port",
 #"پورت وایرگارد عددی از ۱ تا ۶۵۵۳۵ است": "The WireGuard port is a number from 1 to 65535",
 #"پورت ۸۵۳. برای Private DNS اندروید، و برنامه‌ها و مودم‌هایی که DoT دارند؛ بعضی‌ها آن را به شکل": "Port 853. For Android’s Private DNS, and apps and routers that have DoT; some want it in the form",
+#"پورت‌های رله (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳، ۴۰۷۰، ۱۱۱۹، ۵۲۹۹ تا ۵۹۹۹، ۲۰۰۰۰ تا ۲۰۹۹۹ و پورت‌های تونل) را نمی‌شود گرفت. UDP و TCP می‌توانند یک عدد باشند. پورت و آدرس در پروفایل‌های ساخته‌شده هم هست: بعد از عوض کردنشان، مشتری‌ها باید فایل را دوباره بگیرند. پروفایل‌ها را مشتری خودش از پنل یا ربات می‌گیرد، یا شما از «کاربران ← 📱 دستگاه‌ها».": "The relay's own ports (53, 80, 443, 853, 8443, 4070, 1119, 5299 to 5999, 20000 to 20999 and the tunnel ports) cannot be used. UDP and TCP may share a number. The port and address are written into profiles already made: after changing them, customers must fetch their files again. Customers get their profiles themselves from the panel or the bot, or you make them under Users → 📱 Devices.",
 #"پورسانت دعوت": "Invitation commission",
 #"پورسانت گرفته (تومان)": "Commission earned (Toman)",
 #"پورن": "Porn",
@@ -43310,6 +50023,7 @@ exit 0
 #"پیام فرستاده شد": "Message sent",
 #"پیام فقط به مشتری‌هایی می‌رسد که تلگرامشان به ربات وصل است. ربات پیام‌ها را یکی‌یکی و با فاصله می‌فرستد تا تلگرام محدودش نکند؛ برای همین اگر مشتری زیاد باشد، چند دقیقه طول می‌کشد. عدد کنار هر گزینه، تعداد همین لحظه است.": "The message reaches only customers whose Telegram is linked to the bot. The bot sends them one by one, spaced out, so Telegram does not limit it; with many customers it takes a few minutes. The number beside each choice is the count right now.",
 #"پیامتان را بنویسید یا عکس بفرستید:": "Write your message or send a picture:",
+#"پیام‌های مشتری‌ها و جواب‌ها": "Customers' messages and the replies",
 #"پیام‌هایتان زیاد شده؛ کمی بعد دوباره بنویسید": "You have sent many messages; write again a little later",
 #"پیش از ذخیره از همین سرور آزموده می‌شوند — اگر جواب ندهند، همان قبلی می‌ماند.": "They are tested from this server before saving — if they do not answer, the previous ones stay.",
 #"پیش از ذخیره از همین سرور آزموده می‌شوند، و هر رله هم پیش از اعمال، خودش از ایران امتحان می‌کند — اگر جواب ندهد همان قبلی را نگه می‌دارد.": "They are tested from this server before saving, and each relay also tries them from Iran before applying — if they do not answer, it keeps the previous ones.",
@@ -43319,6 +50033,7 @@ exit 0
 #"پیش‌فرض خاموش: روی ۵۲۲۳ است، که رله نمی‌برد": "off by default: it is on 5223, which the relay does not carry",
 #"پیش‌فرض رله": "Relay default",
 #"پیش‌فرض — مثل همیشه": "default - as it has always been",
+#"پیش‌نمایش": "Preview",
 #"پینگ شما تا سرور:": "Your ping to the server:",
 #"پی‌دی": "PAYDAY",
 #"چت رایوت": "Riot chat (PVP.net)",
@@ -43349,7 +50064,9 @@ exit 0
 #"کاربران": "Users",
 #"کاربران (": "Users (",
 #"کاربران:": "Users:",
+#"کاربرها": "Users",
 #"کاربری با این آیدی تلگرام نیست": "No user with this Telegram ID",
+#"کارت و روش‌هایی که مشتری با آن پرداخت می‌کند": "The card and the ways customers pay",
 #"کارمند است و مشتری مال خودش ندارد؛ همهٔ مشتری‌ها را در بخش‌هایی که برایش تیک خورده می‌بیند. هر کاری که کرده با نام کاربری‌اش در صفحهٔ": "Staff, with no customers of their own; they see every customer in the parts ticked for them. Everything they did is recorded with their username on the",
 #"کارهای دیگر": "More actions",
 #"کال آو دیوتی": "Call of Duty",
@@ -43369,6 +50086,7 @@ exit 0
 #"کانفیگ،": "configs,",
 #"کانفیگ‌ها (": "Configs (",
 #"کانفیگ‌های وایرگارد": "WireGuard configs",
+#"کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن": "Customers' WireGuard configs and its settings",
 #"کجا رفت": "Where it went",
 #"کد": "Code",
 #"کد اتصال درست نیست": "The link code is not correct",
@@ -43387,6 +50105,7 @@ exit 0
 #"کد ۳ تا ۳۲ حرف انگلیسی یا عدد است (و - _)": "A code is 3 to 32 English letters or digits (and - _)",
 #"کدام رله‌ها به هر مشتری به‌عنوان DNS اول و دوم نشان داده شوند، از ستون «DNS» صفحهٔ کاربران.": "Which relays each customer is shown as DNS 1 and DNS 2 is set in the “DNS” column of the users page.",
 #"کدام سر وصل شود:": "Which end connects:",
+#"کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند": "Which services open from the server abroad and through each relay",
 #"کدام کاربرها؟": "Which customers?",
 #"کدی با این نام هست": "A code with this name exists",
 #"کسی با «": "Nobody found for “",
@@ -43405,6 +50124,7 @@ exit 0
 #"کلید رمزگذاری عکس‌ها": "Picture encryption key",
 #"کلید رمزگذاری عکس‌ها (": "Picture encryption key (",
 #"کلیدها": "Keys",
+#"کلیدهای API و وب‌هوک‌ها": "API keys and webhooks",
 #"کلیدی روی این سرور نیست": "There is no key on this server",
 #"کم آمدن حافظه، پر شدن جدول اتصال‌ها": "Running out of memory, the connection table filling up",
 #"کم شد": "taken away",
@@ -43425,6 +50145,7 @@ exit 0
 #"کیف پول کاربر": "User wallet",
 #"کیفیت اتصال": "Connection quality",
 #"کیلوبایت": "KB",
+#"کیلوبایت است": "KB",
 #"گارنا": "Garena",
 #"گردش کیف پول": "Wallet history",
 #"گرفت).": "got it).",
@@ -43445,11 +50166,14 @@ exit 0
 #"گزارش DNS —": "DNS report —",
 #"گزارش روزانه": "Daily report",
 #"گزارش می‌دهد ولی": "reports, but for",
+#"گزارش نمی‌دهد": "is not reporting",
 #"گنشین ایمپکت": "Genshin Impact",
 #"گواهی": "Certificate",
+#"گواهی OpenVPN ساخته نشد:": "The OpenVPN certificate was not made:",
 #"گواهی خود سایت منقضی یا ناقص است": "The site’s own certificate is expired or incomplete",
 #"گواهی خود سایت منقضی یا ناقص است — مشکل از خود سرویس است، نه از ما": "The site’s own certificate is expired or incomplete — the problem is with the service itself, not with us",
 #"گواهی نامعتبر — جواب از جای دیگری آمد": "Invalid certificate — the answer came from somewhere else",
+#"گواهی‌ها هنوز نرسیده‌اند": "The certificates have not arrived yet",
 #"گوشی مشتری با وایرگارد فقط به رلهٔ ایران وصل می‌شود و از راه آن فقط DNS و سرویس‌هایی که این سرویس باز می‌کند؛ بقیهٔ اینترنتش مستقیم است و رله چیزی را فوروارد نمی‌کند، پس VPN نیست. هر مشتری برای هر رله یک کانفیگ می‌گیرد، مثل یک آدرس DNS برای هر رله. کانفیگ‌ها را از «کاربران ← 📱 دستگاه‌ها» بسازید.": "With WireGuard a customer's phone reaches only the relay in Iran, and through it only DNS and the services this service opens; the rest of their internet goes direct, and the relay forwards nothing, so it is not a VPN. Each customer gets one config for each relay, as one DNS address for each relay. Make configs from Users → 📱 Devices.",
 #"گیت‌هاب جواب درستی نداد:": "GitHub did not answer properly:",
 #"گیرنده‌ها را انتخاب کنید": "Choose the recipients",
@@ -43463,7 +50187,7 @@ exit 0
 #"یا آی‌پی دلخواه": "or a custom IP",
 #"یا آی‌پی را همین‌جا بفرستید.": "Or send the IP here.",
 #"یا تازه‌تر را دارند": "or newer",
-#"یا:": "Or:",
+#"یا لینک اتصال — گزینهٔ ۵ نصب‌کننده": "Or the join link - installer option 5",
 #"یادداشت": "Note",
 #"یادداشت (اختیاری)": "Note (optional)",
 #"یادداشت نسخه": "release notes",
@@ -43472,44 +50196,69 @@ exit 0
 #"یک ادمین این نام کاربری را دارد": "An admin has this username",
 #"یک استثنا: گروه‌هایی که «پیش‌فرض خاموش» علامت خورده‌اند، حتی در این قالب هم مسیریابی نمی‌شوند. برای روشن کردنشان یک قالب تازه بسازید و آنجا تیکشان بزنید.": "One exception: groups marked “off by default” are not routed even in this template. To turn them on, make a new template and tick them there.",
 #"یک بار": "Once",
+#"یک بازه را نمی‌شود به درگاه دیگری برد: «": "A range cannot go to another port: “",
+#"یک دستور روی هر سرور": "One command on each server",
 #"یک راه دیگر برای استفاده از سرویس، کنار DNS: برنامهٔ وایرگارد را روی گوشی نصب می‌کنید و کانفیگ را به آن می‌دهید. جایی که DNS کار نمی‌کند، این کار می‌کند.": "Another way to use the service, beside DNS: you install the WireGuard app on your phone and give it the config. Where DNS does not work, this does.",
 #"یک راه دیگر برای استفاده از سرویس، کنار DNS؛ جایی که DNS کار نمی‌کند، این کار می‌کند.": "Another way to use the service, beside DNS; where DNS does not work, this does.",
+#"یک راه دیگر کنار DNS و وایرگارد. برای هر سرور دو فایل: UDP و TCP.": "Another way besides DNS and WireGuard. Two files for each server: UDP and TCP.",
+#"یک راه دیگر کنار DNS و وایرگارد: برنامهٔ OpenVPN Connect را نصب می‌کنید و فایل را به آن می‌دهید؛ برای هر سرور یک فایل UDP و یک فایل TCP.": "Another way besides DNS and WireGuard: install OpenVPN Connect and give it the file; for each server a UDP file and a TCP file.",
 #"یک ربات تلگرام برای مشتری‌ها و خودتان: خرید پلن و فرستادن رسید، ثبت آی‌پی، تیکت، و برای شما رسید تازه با دکمهٔ تأیید. همه‌چیز روی همین سرور است.": "A Telegram bot for your customers and yourself: buying a plan and sending a receipt, registering an IP, tickets, and for you new receipts with an approve button. Everything is on this server.",
+#"یک رله و سرور خارجش با یک فرم، قدم‌به‌قدم": "A relay and its exit from one form, step by step",
+#"یک سرور خارج که هم ورودی است هم خروجی": "One server abroad, entry and exit both",
 #"یک فایل sqlite با همهٔ کاربران، آی‌پی‌ها، قالب‌ها، تراکنش‌ها و تنظیمات. آمار سلامت سرورها داخلش نیست — حجم زیادی است و ارزشی در بازگردانی ندارد.": "An sqlite file with all users, IPs, templates, transactions and settings. The servers’ health stats are not in it — they are large and not worth restoring.",
 #"یک فایل، رمزگذاری‌شده با همین رمز: دیتابیس، کلید عکس‌ها، و آنچه برای بالا آوردن همین پنل روی سرور دیگری لازم است. رمز را جایی جدا نگه دارید؛ بدون آن فایل باز نمی‌شود و این‌جا هم نشان داده نمی‌شود. برای بازگردانی، فایل را با همین رمز در کارت «نسخهٔ پشتیبان» بفرستید؛ یا روی هر سیستمی با openssl:": "One file, encrypted with this password: the database, the picture key, and what is needed to bring this panel up on another server. Keep the password somewhere separate; without it the file does not open, and it is not shown here either. To restore, upload the file with this password in the “Backup” card; or on any system with openssl:",
 #"یک نام برای کلید بنویسید": "Write a name for the key",
 #"یک نام بنویسید، نه آی‌پی": "Write a name, not an IP",
 #"یک نام کاربری انگلیسی برای ورود به پنل وب انتخاب کنید (حروف انگلیسی و عدد، مثلاً ali_gamer):": "Choose an English username for signing in to the web panel (English letters and numbers, e.g. ali_gamer):",
 #"یک نسخهٔ پشتیبان بفرستید.": "Upload a backup.",
+#"یک نفر ثبت‌نام کند یا خودتان یک حساب بسازید": "Someone signs up, or you make an account yourself",
 #"یک پلن تست رایگانِ روشن دیگر هست؛ اول آن را خاموش کنید": "Another free trial plan is on; turn it off first",
+#"یک پلن کوچک رایگان تا مشتری قبل از خرید امتحان کند": "A small free plan to try before buying",
 #"یکی از رله‌هاست": "is one of the relays",
+#"یکی از رله‌هاست، نه سرور خارج": "is one of the relays, not a server abroad",
 #"یکی از سرورهای خارج است": "is one of the exit servers",
+#"یکی را بزنید تا ساخته شود؛ بعد اسم، حجم و قیمتش را همین‌جا عوض کنید. قیمت‌ها فقط نمونه‌اند.": "Tap one to make it, then change its name, data and price right here. The prices are only examples.",
 #"۱ دقیقه": "1 minute",
+#"۱ گیگ": "1 GB",
 #"۱. برنامهٔ": "1. Install the",
+#"۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.": "1. Install OpenVPN Connect from the App Store or Google Play.",
 #"۱. برنامهٔ WireGuard را از App Store یا Google Play نصب کنید.": "1. Install the WireGuard app from the App Store or Google Play.",
+#"۱۲٫۴ گیگابایت": "12.4 GB",
+#"۱۴ روز": "14 days",
 #"۲ دقیقه": "2 minutes",
+#"۲ گیگ": "2 GB",
 #"۲. در برنامه + را بزنید و QR کد را اسکن کنید، یا فایل کانفیگ را باز کنید.": "2. In the app tap + and scan the QR code, or open the config file.",
 #"۲. در برنامه + را بزنید و QR کد را اسکن کنید؛ یا فایل کانفیگ را دانلود کنید و در برنامه «Import from file» / «Create from file» را بزنید.": "2. In the app tap + and scan the QR code; or download the config file and choose “Import from file” / “Create from file” in the app.",
+#"۲. فایل UDP را با OpenVPN Connect باز کنید (Import)؛ اگر وصل نشد، فایل TCP را.": "2. Open the UDP file with OpenVPN Connect (Import); if it does not connect, the TCP file.",
+#"۲. فایل UDP را دانلود کنید و با OpenVPN Connect باز کنید (Import). اگر وصل نشد، فایل TCP را امتحان کنید.": "2. Download the UDP file and open it with OpenVPN Connect (Import). If it does not connect, try the TCP file.",
 #"۲۰۰ خط آخر": "Last 200 lines",
 #"۳ تا ۳۲ حرف انگلیسی کوچک، عدد، . - _": "3 to 32 lower-case English letters, digits, . - _",
 #"۳ تا ۳۲ حرف انگلیسی کوچک، عدد، نقطه، خط تیره یا زیرخط. از روی سرور هم:": "3 to 32 lower-case English letters, digits, dots, dashes or underscores. From the server too:",
 #"۳. تونل را روشن کنید.": "3. Turn the tunnel on.",
+#"۳. پروفایل را روشن کنید.": "3. Turn the profile on.",
 #"۳۰ روز": "30 days",
 #"۳۰ روز اخیر": "Last 30 days",
 #"۳۰ روز اخیر — دانلود / آپلود": "Last 30 days — download / upload",
 #"۳۰ روز — آپلود": "30 days — upload",
 #"۳۰ روز — دانلود": "30 days — download",
+#"۳۷٫۶ گیگابایت": "37.6 GB",
+#"۴ گیگ": "4 GB",
 #"۵ دقیقه": "5 minutes",
+#"۵۰ گیگابایت": "50 GB",
 #"۷ روز": "7 days",
 #"۷ روز اخیر": "Last 7 days",
 #"۷ روز اخیر — دانلود / آپلود": "Last 7 days — download / upload",
+#"— {{days_left}} روز باقی مانده (تا {{expires}})": "- {{days_left}} days left (until {{expires}})",
 #"— آخرین اتصال:": "— last connected:",
+#"— آخرین گزارش همین الان": "- last report just now",
 #"— آیفون، ویندوز، کروم و فایرفاکس": "— iPhone, Windows, Chrome and Firefox",
+#"— از صفحهٔ نود تنظیمش کنید": "- set it up from the Node page",
 #"— از نصب‌کننده؛ با": "— from the installer; with",
 #"— اندروید ← DNS خصوصی": "— Android → Private DNS",
 #"— این سرور": "— this server",
 #"— این پلن رزرو می‌شود": "— this plan will be reserved",
 #"— با تأیید، یک دستگاه به حسابش اضافه می‌شود": "— on approval, one device is added to their account",
+#"— برای هر رله یک پروفایل، با یک فایل UDP و یک فایل TCP.": "- one profile per relay, with a UDP file and a TCP file.",
 #"— برای هر رله یک کانفیگ، مثل یک آدرس DNS برای هر رله؛ روی": "— one config for each relay, as one DNS address for each; it works on",
 #"— بررسی:": "— checked:",
 #"— بعد از تمام شدن پلن فعلی خودکار فعال می‌شود": "— starts by itself when the current plan ends",
@@ -43549,9 +50298,11 @@ exit 0
 #"⚠️ رم": "⚠️ RAM",
 #"⚠️ روزهای فروشنده": "⚠️ The days of seller",
 #"⚠️ سرور خارج": "⚠️ Exit server",
+#"⚠️ فایل فرستاده نشد؛ کمی بعد دوباره بزنید، یا از پنل وب بگیریدش.": "⚠️ The file was not sent; try again shortly, or get it from the web panel.",
 #"⚠️ فروشنده": "⚠️ Seller",
 #"⚠️ فقط عکس (JPG، PNG، WEBP) یا PDF تا ۴ مگابایت.": "⚠️ Only a picture (JPG, PNG, WEBP) or PDF up to 4 MB.",
 #"⚠️ مبلغ را به تومان و با عدد بنویسید، بین": "⚠️ Write the amount in Toman, as a number, between",
+#"⚠️ مسئولیت واریز اشتباه با شماست.": "⚠️ A payment to the wrong card is your responsibility.",
 #"⚠️ هر قالبی که مشتری دارد، روی هر رله و تک‌سرور یک DNS جدا اجرا می‌کند که حدود": "⚠️ Every template that has customers runs its own DNS on each relay and single server, taking about",
 #"⚠️ هنوز آی‌پی ثبت نکرده‌اید؛ اول «ثبت آی‌پی» را بزنید.": "⚠️ You have not registered an IP yet; tap “Register IP” first.",
 #"⚠️ پردازندهٔ": "⚠️ Processor of",
@@ -43587,10 +50338,13 @@ exit 0
 #"✓ همه (": "✓ All (",
 #"✔️ بستن": "✔️ Close",
 #"✗ هیچ‌کدام (": "✗ None (",
+#"❌ انصراف": "❌ Cancel",
 #"❌ رد": "❌ Reject",
+#"❌ لغو": "❌ Cancel",
 #"❓ راهنما": "❓ Help",
 #"➕ تیکت تازه": "➕ New ticket",
 #"➕ شارژ کیف پول": "➕ Top up wallet",
+#"🆕 ثبت‌نام امروز:": "🆕 Signed up today:",
 #"🆕 نسخهٔ تازه از گیت‌هاب": "🆕 New version from GitHub",
 #"🌍 DNS عمومی روشن است: هر کسی آدرس رله را بگذارد، بدون ثبت‌نام و ثبت آی‌پی سرویس می‌گیرد.": "🌍 Public DNS is on: anyone who sets the relay’s address gets the service, with no sign-up and no registered IP.",
 #"🌐 DNS معمولی — در کنسول، مودم یا گوشی، هم DNS اول و هم دوم را روی یکی از این‌ها بگذارید:": "🌐 Plain DNS — on a console, modem or phone, set both the first and the second DNS to one of these:",
@@ -43612,30 +50366,44 @@ exit 0
 #"🎫 پشتیبانی": "🎫 Support",
 #"🎫 پشتیبانی: تیکت و گفتگو با پشتیبانی": "🎫 Support: tickets and chat with support",
 #"🎮 شامل:": "🎮 Includes:",
+#"🏷 اعمال کد تخفیف": "🏷 Apply a discount code",
 #"🏷 با کد تخفیف": "🏷 With discount code",
 #"🏷 قیمت پلن:": "🏷 Plan price:",
-#"🏷 کد تخفیف دارم": "🏷 I have a discount code",
 #"🏷 کدهای تخفیف (": "🏷 Discount codes (",
 #"👁 پنل را همان‌طور می‌بینید که": "👁 You are seeing the panel as",
+#"👇 یکی از گزینه‌ها را انتخاب کنید": "👇 Pick one",
 #"👛 کیف پول الان:": "👛 Wallet now:",
 #"👤 مشتری:": "👤 Customer:",
+#"👤 نام کاربری:": "👤 Username:",
+#"👥 کاربرها:": "👥 Users:",
+#"💬 تیکت باز:": "💬 Open tickets:",
+#"💰 برای پرداخت از کیف پول": "💰 To pay from the wallet you are short",
 #"💰 خرید از کیف پول (موجودی": "💰 Buy from wallet (balance",
 #"💰 خرید از کیف پول:": "💰 Bought from the wallet:",
+#"💰 درآمد امروز:": "💰 Income today:",
 #"💰 دستگاه اضافه از کیف پول:": "💰 Extra device from the wallet:",
 #"💰 شارژ کیف پول · مبلغی که مشتری نوشته:": "💰 Wallet top-up · amount the customer wrote:",
-#"💰 موجودی کیف پولتان": "💰 Your wallet balance is",
 #"💰 پرداخت از کیف پول": "💰 Pay from wallet",
 #"💰 پرداخت از کیف پول (موجودی": "💰 Pay from wallet (balance",
 #"💰 کیف پول": "💰 Wallet",
 #"💰 کیف پول: موجودی و شارژ": "💰 Wallet: balance and top-up",
+#"💲 مبلغ قابل پرداخت:": "💲 To pay:",
+#"💳 لطفاً دقیقاً": "💳 Please send exactly",
 #"💳 مبلغ واریزی:": "💳 Amount paid:",
+#"💳 کارت به کارت": "💳 Card to card",
+#"💵 موجودی کیف پول شما:": "💵 Your wallet:",
 #"💻 آیفون، ویندوز، کروم و فایرفاکس — آدرس شخصی شما (DoH):": "💻 iPhone, Windows, Chrome and Firefox — your personal address (DoH):",
 #"💾 حجم:": "💾 Allowance:",
+#"📅 مدت:": "📅 Length:",
+#"📊 آمار کامل": "📊 Full stats",
 #"📊 حساب من": "📊 My account",
 #"📊 حساب من: وضعیت، حجم مانده و روزهای باقی‌مانده": "📊 My account: status, what is left and the days left",
 #"📊 نمودار مصرف و سرعت": "📊 Usage and speed charts",
 #"📌 پلن فعلی:": "📌 Current plan:",
 #"📌 پلن فعلی: ندارد": "📌 Current plan: none",
+#"📝 کپی شماره کارت": "📝 Copy card number",
+#"📝 کپی مبلغ (تومان)": "📝 Copy sum (toman)",
+#"📝 کپی مبلغ (ریال)": "📝 Copy sum (rial)",
 #"📝 یادداشت مشتری:": "📝 Customer's note:",
 #"📡 DNSها": "📡 DNS",
 #"📡 DNSها: آدرس DNS معمولی، DoH و DoT": "📡 DNS: the plain DNS address, DoH and DoT",
@@ -43643,6 +50411,7 @@ exit 0
 #"📢 تبلیغات": "📢 Ads",
 #"📢 عضویت در کانال": "📢 Join the channel",
 #"📣 پیام همگانی": "📣 Broadcast message",
+#"📥 دریافت فایل‌های OpenVPN": "📥 Get the OpenVPN files",
 #"📥 دریافت کانفیگ وایرگارد": "📥 Get a WireGuard config",
 #"📥 کانفیگ سرورهای تازه": "📥 Configs for the new servers",
 #"📥 کانفیگ‌ها و QR کدها": "📥 Configs and QR codes",
@@ -43656,16 +50425,22 @@ exit 0
 #"📱 دستگاه‌های الان:": "📱 Devices now:",
 #"📲 همهٔ کانفیگ‌ها و QR کدها": "📲 All configs and QR codes",
 #"📲 پروفایل آیفون": "📲 iPhone profile",
+#"📸 بعد از واریز، عکس رسید را همین‌جا بفرستید.": "📸 Once paid, send a photo of the receipt here.",
 #"🔄 آدرس DoH تازه": "🔄 New DoH address",
 #"🔄 آدرس تازه ساخته شد. آدرس قبلی تا یک دقیقه دیگر کار نمی‌کند؛ این را روی دستگاه‌هایتان بگذارید:": "🔄 A new address has been made. The old one stops working within a minute; put this one on your devices:",
+#"🔄 به‌روزرسانی": "🔄 Refresh",
 #"🔄 رمز تازه": "🔄 New password",
 #"🔄 رمز تازهٔ پنل:": "🔄 New panel password:",
+#"🔋 حجم:": "🔋 Data:",
 #"🔎 گزارش DNS برای پشتیبانی": "🔎 DNS report for support",
 #"🔑 پنل وب": "🔑 Web panel",
 #"🔑 پنل وب: نام کاربری، ورود با یک کلیک و رمز تازه": "🔑 Web panel: username, one-click sign-in and new password",
 #"🔒 DNS امن": "🔒 Secure DNS",
 #"🔒 DNS امن (رمزگذاری‌شده)": "🔒 Secure DNS (encrypted)",
 #"🔒 DNS رمزگذاری‌شده": "🔒 Encrypted DNS",
+#"🔒 تنظیمات OpenVPN": "🔒 OpenVPN settings",
+#"🔒 پروفایل OpenVPN:": "🔒 OpenVPN profiles:",
+#"🔒 پروفایل‌های OpenVPN": "🔒 OpenVPN profiles of",
 #"🔖 پلن رزرو در صف:": "🔖 Reserved plans waiting:",
 #"🔗 ورود با یک کلیک": "🔗 One-click sign-in",
 #"🔗 ورود به پنل وب": "🔗 Sign in to the web panel",
@@ -43684,15 +50459,18 @@ exit 0
 #"🛒 خرید پلن": "🛒 Buy a plan",
 #"🛡 تنظیمات وایرگارد": "🛡 WireGuard settings",
 #"🛡 وایرگارد": "🛡 WireGuard",
-#"🛡 وایرگارد آنلاین": "🛡 WireGuard online",
 #"🛡 کانفیگ وایرگارد": "🛡 WireGuard config",
 #"🛡 کانفیگ وایرگارد:": "🛡 WireGuard configs:",
 #"🛡 کانفیگ‌های وایرگارد": "🛡 WireGuard configs of",
 #"🟢 آنلاین": "🟢 online",
 #"🟢 آنلاین الان (": "🟢 Online now (",
 #"🤖 لینک ربات:": "🤖 Bot link:",
+#"🤖 پنل مدیریت": "🤖 Admin panel",
 #"🧾 رسید #": "🧾 Receipt #",
-#"🧾 پرداخت با رسید": "🧾 Pay with a receipt"
+#"🧾 رسید در انتظار:": "🧾 Receipts waiting:",
+#"🧾 رسیدها (": "🧾 Receipts (",
+#"🧾 پرداخت با رسید": "🧾 Pay with a receipt",
+#"🧾 پیش‌فاکتور —": "🧾 Invoice -"
 #}
 #__END_I18N_EN__
 

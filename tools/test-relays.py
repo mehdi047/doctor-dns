@@ -196,9 +196,10 @@ admin.STORE.run("INSERT INTO metrics (host, at) VALUES ('198.51.100.1', ?)", (ad
 card = admin.relays_card("p")
 check("lists each relay with when it last reported", "198.51.100.1" in card and "وصل" in card
       and "هنوز گزارشی نداده" in card)
+add = admin.add_tile("p")
 check("with a way to add one, take one off, and install one",
-      "action='/p/relay-add'" in card and "action='/p/relay-del'" in card
-      and ("s3cret." in card or not made) and "203.0.113.9" in card)
+      "action='/p/relay-add'" in add and "action='/p/relay-del'" in card
+      and ("s3cret." in add or not made) and "203.0.113.9" in add)
 asrc = read("templates/smartdns-admin")
 check("on a page of its own, 'نود', not in the settings",
       '"nodes": ("نود", nodes_page),' in asrc and '("nodes", "نود")' in asrc

@@ -83,7 +83,8 @@ m = re.search(r"case \"\$side:\$t\" in server:kcp\|server:xdi\|server:pck\|clien
 lines = "".join(re.findall(r"printf '([^']*)'", m.group(1))).replace("\\n", "\n") if m else ""
 check("its own tunnel gets the very same lines", lines == sync.KCP_TUNING, lines)
 check("the full-chain check no longer prints 000000",
-      "https://github.com/ 2>/dev/null || true)\" \"200\"" in logic
+      "https://github.com/ 2>/dev/null || true)\"" in logic
+      and 'check "a site loads through the full chain" "$chain" "200"' in logic
       and "|| echo 000)" not in logic)
 check("the sync API counts as answering through the tunnel, and says the direct path is closed",
       'api_code 127.0.0.1 "$TUNNEL_LOCAL_API"' in logic

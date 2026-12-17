@@ -24,11 +24,10 @@
 # CF_API_TOKEN proves the domain over DNS without touching port 80. Neither is
 # ever prompted for.
 #
-# Per-client access control ships with this but starts switched off. The relay
-# counts each registered address's traffic from the moment it is installed and
-# blocks nobody; `smartdns-acl enforce on` is what closes the door, and it is
-# meant to be run once there is a way for users to register an address. Turning
-# it on before then locks out everyone, including you.
+# Per-client access control is switched on at install: a relay answers only
+# the addresses registered in the panel, from the start (ENFORCE=no opts out).
+# SSH and the customer panel's port are never gated. `smartdns-acl enforce off`
+# opens it, and a re-run of this installer leaves a relay opened that way open.
 
 set -euo pipefail
 
@@ -38,7 +37,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # What this file is. Written to the machine once an install finishes, so the
 # next run can tell whether it is an upgrade, a re-run, or somebody about to
 # put an older version over a newer one by accident.
-VERSION="0.10.7"
+VERSION="0.11.0"
 
 # What this install did, so uninstall can undo exactly that and nothing more.
 # Without it, removal would be guesswork: whether dnsmasq was ours or already
@@ -59,10 +58,89 @@ if [ -t 1 ]; then
 else
     B=""; G=""; Y=""; RD=""; N=""
 fi
-step() { printf '\n%s==>%s %s%s%s\n' "$G" "$N" "$B" "$*" "$N"; }
+# The screen and the log. In a terminal, once the questions are answered
+# (fancy_on), each step is one line - a spinner, its name and how long it has
+# been going - that turns into a tick when the next one starts; everything a
+# step prints goes to LOG_FILE instead, to read when something goes wrong.
+# Warnings, questions, errors and the closing summary still reach the screen.
+# Not in a terminal - the panel's upgrades, a git deploy, a pipe - nothing
+# changes: every line goes where it always went. DD_PLAIN=1 asks for that too.
+exec 3>&1 4>&2
+LOG_FILE=/var/log/doctor-dns-install.log
+FANCY=""; SPIN_PID=""; CUR_STEP=""; STEP_T0=0
+if [ -t 1 ]; then C=$'\033[38;5;49m'; DIM=$'\033[2m'; else C=""; DIM=""; fi
+spin_stop() {
+    if [ -n "$SPIN_PID" ]; then
+        kill "$SPIN_PID" 2>/dev/null || true
+        wait "$SPIN_PID" 2>/dev/null || true
+        SPIN_PID=""
+        printf '\r\033[K' >&3
+    fi
+    return 0
+}
+# However the script ends - done, died, Ctrl+C - the spinner goes with it.
+trap 'spin_stop' EXIT
+step_done() {
+    [ -n "$CUR_STEP" ] || return 0
+    spin_stop
+    printf '  %s✔%s %s %s%ss%s\n' "$G" "$N" "$CUR_STEP" "$DIM" "$(( SECONDS - STEP_T0 ))" "$N" >&3
+    CUR_STEP=""
+}
+fancy_on() {
+    [ -t 1 ] && [ -z "${DD_PLAIN:-}" ] || return 0
+    mkdir -p "$(dirname "$LOG_FILE")" && : > "$LOG_FILE" || return 0
+    exec >>"$LOG_FILE" 2>&1
+    FANCY=1; SINK=log
+    printf '\n  %sInstalling%s %s- full log: %s%s\n\n' "$B" "$N" "$DIM" "$LOG_FILE" "$N" >&3
+}
+fancy_off() {
+    [ -n "$FANCY" ] || return 0
+    step_done
+    exec 1>&3 2>&4
+    FANCY=""; SINK=screen
+}
+# Before a question in the middle of a step: the spinner would write over it.
+prompt_ready() { [ -n "$FANCY" ] && spin_stop; return 0; }
+# Around a question with an explanation printed before it: the screen gets
+# everything again (loud) until the answer is in (quiet).
+SINK=screen
+loud()  { [ -n "$FANCY" ] || return 0; spin_stop; exec 1>&3 2>&4; SINK=screen; }
+quiet() { [ -n "$FANCY" ] || return 0; exec >>"$LOG_FILE" 2>&1; SINK=log; }
+step() {
+    if [ -z "$FANCY" ]; then
+        printf '\n%s==>%s %s%s%s\n' "$G" "$N" "$B" "$*" "$N"; return
+    fi
+    step_done
+    printf '\n==> %s\n' "$*"
+    CUR_STEP="$*"; STEP_T0=$SECONDS
+    (
+        f=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏); i=0; t0=$SECONDS
+        trap 'exit 0' TERM
+        while :; do
+            printf '\r  %s%s%s %s %s%ss%s\033[K' "$C" "${f[i % 10]}" "$N" "$CUR_STEP" \
+                   "$DIM" "$(( SECONDS - t0 ))" "$N" >&3
+            i=$(( i + 1 )); sleep 0.1
+        done
+    ) &
+    SPIN_PID=$!
+}
 info() { printf '    %s\n' "$*"; }
-warn() { printf '    %s%s%s\n' "$Y" "$*" "$N"; }
-die()  { printf '\n%sERROR:%s %s\n\n' "$RD" "$N" "$*" >&2; exit 1; }
+warn() {
+    printf '    %s%s%s\n' "$Y" "$*" "$N"
+    [ "$SINK" = log ] && printf '\r\033[K    %s!%s %s\n' "$Y" "$N" "$*" >&3
+    return 0
+}
+die()  {
+    if [ -n "$FANCY" ]; then
+        spin_stop
+        printf '  %s✘%s %s\n\n%sERROR:%s %s\n\n' "$RD" "$N" "${CUR_STEP:-}" "$RD" "$N" "$*" >&3
+        printf '  %sthe last lines of %s:%s\n' "$DIM" "$LOG_FILE" "$N" >&3
+        tail -n 15 "$LOG_FILE" | sed 's/^/    /' >&3
+        printf '\n' >&3
+        exit 1
+    fi
+    printf '\n%sERROR:%s %s\n\n' "$RD" "$N" "$*" >&2; exit 1
+}
 
 # ---------------------------------------------------------------- payloads
 # Configs live at the bottom of this file, after exit 0, between markers, with
@@ -918,6 +996,8 @@ case "${1:-}" in
         printf '                 that panel - the token is on its admin panel'"'"'s Node page\n'
         printf '  ROLE=single PANEL_IP=<main exit> SYNC_TOKEN=<token>   a single server in\n'
         printf '                 another country, its customers and quota those of that panel\n'
+        printf '  JOIN_LINK=<link>  join the panel with the link on its Node page: the role,\n'
+        printf '                 the panel and the token come from it\n'
         printf '  BACKPACK_TARBALL=/path/backpack_linux_amd64.tar.gz   BackPack without GitHub\n'
         exit 0 ;;
 esac
@@ -1025,7 +1105,7 @@ uninstall() {
     # machine's own python3, curl, openssl or nftables.
     local purge="" purge_list="" pkg
     for pkg in nginx nginx-common nginx-core libnginx-mod-stream dnsmasq coturn certbot \
-               python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
+               openvpn python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
         case " python3 curl openssl nftables $purge_list " in *" $pkg "*) continue ;; esac
         dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
             && purge_list="$purge_list $pkg"
@@ -1115,6 +1195,17 @@ uninstall() {
     fi
     nft delete table inet smartdns_wg >/dev/null 2>&1 || true
     rm -f /etc/nftables.d/42-smartdns-wg.conf
+    # OpenVPN's two listeners, their certificates and their lock.
+    for side in udp tcp; do
+        if [ -f "/etc/openvpn/server/smartdns-$side.conf" ]; then
+            systemctl disable --now "openvpn-server@smartdns-$side" >/dev/null 2>&1 || true
+            info "removed OpenVPN ($side)"
+        fi
+        rm -rf "/etc/openvpn/server/smartdns-$side.conf" "/etc/openvpn/server/smartdns-ccd-$side"
+    done
+    rm -rf /etc/openvpn/server/smartdns
+    nft delete table inet smartdns_ovpn >/dev/null 2>&1 || true
+    rm -f /etc/nftables.d/43-smartdns-ovpn.conf
     rm -rf /etc/smart-dns/wg
     # The tunnels the admin panel set: one per relay on an exit, or a relay's
     # own when this installer did not make it. Not on the list of services.
@@ -1443,20 +1534,69 @@ valid_ip() {
 
 ROLE="${ROLE:-}"; PEER_IP="${PEER_IP:-}"; SELF_IP="${SELF_IP:-}"
 
+# Joining with the link from the admin panel's Node page: the panel answers
+# it once, from the address the server was added with, with this server's
+# role, the panel's address and the pairing token - so nothing else is asked
+# here. curl pins the key after the # (the panel's certificate may be
+# self-signed); the answer is read line by line, never run.
+join_with_link() {
+    local link="$1" url pin answer line key value
+    command -v curl >/dev/null 2>&1 || die "joining with a link needs curl: apt-get install -y curl"
+    url="${link%%#*}"
+    pin=""
+    case "$link" in *'#'*) pin="${link#*#}" ;; esac
+    printf '%s' "$url" | grep -Eq '^https://[][A-Za-z0-9.:-]+/join/[A-Za-z0-9_-]{20,64}$' \
+        || die "that is not a join link - copy it from the panel's Node page, on the server's card"
+    if [ -n "$pin" ]; then
+        printf '%s' "$pin" | grep -Eq '^sha256//[A-Za-z0-9+/=]{40,64}$' || die "the link's key part is damaged - copy it again"
+        answer="$(curl -fsS -m 30 -k --pinnedpubkey "$pin" "$url?env=1")" \
+            || die "the panel did not answer the link (or its key did not match) - is its port open to this server?"
+    else
+        answer="$(curl -fsS -m 30 "$url?env=1")" || die "the panel did not answer the link"
+    fi
+    while IFS= read -r line; do
+        key="${line%%=*}"; value="${line#*=}"
+        case "$key" in
+            ERROR) die "the panel says: $value" ;;
+            # The rest is what the panel's quick setup answered ahead -
+            # this server's own address, its domain, swap and BBR - so
+            # nothing is asked here.
+            ROLE|PEER_IP|PANEL_IP|SYNC_TOKEN|SELF_IP|PANEL_DOMAIN|SWAP_GB|ENABLE_BBR|ASSUME_YES)
+                printf '%s' "$value" | grep -Eq '^[A-Za-z0-9.:_-]+$' || die "the panel's answer is damaged"
+                printf -v "$key" '%s' "$value" ;;
+        esac
+    done <<EOF
+$answer
+EOF
+    case "${ROLE:-}" in relay|single|node) ;; *) die "the panel's answer had no role" ;; esac
+    [ -n "${SYNC_TOKEN:-}" ] || die "the panel's answer had no pairing token"
+    export ROLE PEER_IP PANEL_IP SYNC_TOKEN SELF_IP PANEL_DOMAIN SWAP_GB ENABLE_BBR ASSUME_YES
+    step "Joining the panel as a $ROLE"
+}
+
+if [ -n "${JOIN_LINK:-}" ] && [ -z "$ROLE" ]; then
+    join_with_link "$JOIN_LINK"
+fi
+
 if [ -z "$ROLE" ]; then
     printf '\n%sWhich side is this machine?%s\n\n' "$B" "$N"
     printf '  1) relay  - the server inside Iran, the one clients point their DNS at\n'
     printf '  2) exit   - the server abroad, which reaches the blocked sites\n'
     printf '  3) single - both on one server abroad, with no relay in Iran\n'
-    printf '  4) node   - another exit abroad, joined to the panel on an exit\n\n'
+    printf '  4) node   - another exit abroad, joined to the panel on an exit\n'
+    printf '  5) join   - with the link from the admin panel'"'"'s Node page\n\n'
     while :; do
-        read -r -p "  choice [1/2/3/4]: " answer
+        read -r -p "  choice [1/2/3/4/5]: " answer
         case "$answer" in
             1|relay)  ROLE=relay;  break ;;
             2|exit)   ROLE=exit;   break ;;
             3|single) ROLE=single; break ;;
             4|node)   ROLE=node;   break ;;
-            *) warn "answer 1, 2, 3 or 4" ;;
+            5|join|link)
+                read -r -p "  link from the panel: " JOIN_LINK
+                join_with_link "$(printf '%s' "$JOIN_LINK" | tr -d '[:space:]')"
+                break ;;
+            *) warn "answer 1, 2, 3, 4 or 5" ;;
         esac
     done
 fi
@@ -1682,6 +1822,7 @@ if [ -z "${ASSUME_YES:-}" ] && [ -z "$UPGRADE" ]; then
     read -r -p "  proceed? [y/N]: " ok
     case "$ok" in y|Y|yes) ;; *) die "cancelled" ;; esac
 fi
+fancy_on
 
 export DEBIAN_FRONTEND=noninteractive
 NGINX_CHANGED=0
@@ -1726,6 +1867,8 @@ elif [ "$ROLE" = relay ]; then
     # wireguard-tools for WireGuard beside the DNS, when the admin panel turns
     # it on: the kernel has WireGuard, this is the wg command that drives it.
     WANT="nginx libnginx-mod-stream dnsmasq coturn nftables dnsutils python3 curl wireguard-tools"
+    # openvpn for OpenVPN beside it, the same way; smartdns-sync starts it.
+    WANT="$WANT openvpn"
 else
     # nftables for the rule that keeps strangers off the sync API.
     # qrencode for the WireGuard config's QR code the panel hands customers.
@@ -1770,8 +1913,10 @@ fi
 HAVE_SWAP="$(free -m | awk '/Swap/{print $2}')"
 if [ -z "${SWAP_GB:-}" ] && [ -z "${ASSUME_YES:-}" ] && [ -z "$UPGRADE" ]; then
     if [ "${HAVE_SWAP:-0}" = 0 ]; then
+        loud
         printf '\n%sThis machine has no swap.%s\n\n' "$B" "$N"
-        read -r -p "  create a swap file? size in GB, or enter to skip: " SWAP_GB
+        prompt_ready; read -r -p "  create a swap file? size in GB, or enter to skip: " SWAP_GB 2>&3
+        quiet
     else
         # Say so rather than skipping in silence. An operator who expected a
         # question and got nothing cannot tell "already handled" from "the
@@ -1829,12 +1974,14 @@ if [ -z "${ENABLE_BBR:-}" ]; then
             ENABLE_BBR=no
         fi
     else
+        loud
         printf '\n    %sBBR congestion control%s\n' "$B" "$N"
         printf '    Paces by measured bandwidth instead of backing off on loss.\n'
         printf '    On a %s ms link it is worth a great deal, but it affects every\n' "90"
         printf '    connection on this machine, not only this service.\n\n'
-        read -r -p "    enable BBR? [Y/n]: " answer
+        prompt_ready; read -r -p "    enable BBR? [Y/n]: " answer 2>&3
         case "$answer" in n|N|no) ENABLE_BBR=no ;; *) ENABLE_BBR=yes ;; esac
+        quiet
     fi
 fi
 case "$ENABLE_BBR" in
@@ -2006,7 +2153,10 @@ if is_relay; then
     # every rule; rebuilding the table on every run would throw away the
     # allowlist and everybody's usage along with it.
     if [ "$NFT_CHANGED" = 1 ] || ! nft list table inet smartdns >/dev/null 2>&1; then
-        [ -x /usr/local/bin/smartdns-acl ] && /usr/local/bin/smartdns-acl save 2>/dev/null
+        # Saving fails when the table is missing - which is half of why this
+        # branch runs. Under set -e that failure, its message thrown away,
+        # used to end the whole install right here without a word.
+        { [ -x /usr/local/bin/smartdns-acl ] && /usr/local/bin/smartdns-acl save 2>/dev/null; } || true
         nft delete table inet smartdns 2>/dev/null || true
         nft -f /etc/nftables.d/10-smartdns.conf || die "nft rejected the ruleset"
         # Structure first, then whoever was registered before it, then the
@@ -2363,6 +2513,7 @@ EOF
             # have tomorrow - a generated one gets pasted somewhere careless
             # or lost. Both have answers, so pressing enter is fine.
             if [ -z "${ASSUME_YES:-}" ]; then
+                loud
                 printf '\n%sAdmin panel%s\n\n' "$B" "$N"
                 if [ -z "${ADMIN_PORT:-}" ]; then
                     # Said before the question rather than after a rejected
@@ -2382,10 +2533,10 @@ EOF
                     warn "on a relay, 3478 is taken as well."
                     warn "pick anything else, and open it in your firewall."
                     printf '\n'
-                    read -r -p "  port to serve it on [9443]: " ADMIN_PORT
+                    prompt_ready; read -r -p "  port to serve it on [9443]: " ADMIN_PORT 2>&3
                 fi
                 if [ -z "${ADMIN_USER:-}" ]; then
-                    read -r -p "  username [admin]: " ADMIN_USER
+                    prompt_ready; read -r -p "  username [admin]: " ADMIN_USER 2>&3
                 fi
                 if [ -z "${ADMIN_PASS:-}" ]; then
                     printf '  password [enter for a generated one]: '
@@ -2399,6 +2550,7 @@ EOF
                             || die "use a password of 8 characters or more"
                     fi
                 fi
+                quiet
             fi
             ADMIN_PORT="${ADMIN_PORT:-9443}"
             ADMIN_USER="$(printf '%s' "${ADMIN_USER:-admin}" | tr 'A-Z' 'a-z')"
@@ -2467,8 +2619,10 @@ try:
 except Exception:
     pass' "$STATE_DIR/panel.db" 2>/dev/null || true)"
                 if [ -z "${ADMIN_USER:-}" ] && [ -z "${ASSUME_YES:-}" ]; then
+                    loud
                     printf '\n  The admin panel now asks for a username as well as the password.\n'
-                    read -r -p "  username [admin]: " ADMIN_USER
+                    prompt_ready; read -r -p "  username [admin]: " ADMIN_USER 2>&3
+                    quiet
                 fi
                 ADMIN_USER="$(printf '%s' "${ADMIN_USER:-admin}" | tr 'A-Z' 'a-z')"
                 printf '%s' "$ADMIN_USER" | grep -Eq '^[a-z0-9._-]{3,32}$' || ADMIN_USER=admin
@@ -2668,6 +2822,12 @@ EOF
     if [ "${ENFORCE:-yes}" = no ]; then
         info "ENFORCE=no - this relay is open to everyone until you close it:"
         info "    smartdns-acl enforce on"
+    elif [ -f /etc/smart-dns/enforce-off ] && [ "${ENFORCE:-}" != yes ]; then
+        # Somebody ran `smartdns-acl enforce off` here (or the panel's public
+        # DNS did). A re-run - an upgrade, or one the panel starts - used to
+        # close it again regardless, cutting off everyone not registered yet.
+        info "left open, as it was opened by hand - to close it:"
+        info "    smartdns-acl enforce on"
     elif smartdns-acl enforce on --yes --allow-empty >/dev/null 2>&1; then
         ENFORCE_OUT=1
         info "access control is on - only registered addresses get through"
@@ -2706,6 +2866,11 @@ fail=0
 check() {
     if [ "$2" = "$3" ]; then printf '    %s.%s %s\n' "$G" "$N" "$1"
     else printf '    %sx%s %s  (got: %s)\n' "$RD" "$N" "$1" "$2"; fail=1; fi
+    # On the screen too: what was checked is worth seeing, not only the log.
+    if [ "$SINK" = log ]; then
+        if [ "$2" = "$3" ]; then printf '\r\033[K      %s·%s %s\n' "$G" "$N" "$1" >&3
+        else printf '\r\033[K      %s✘%s %s %s(got: %s)%s\n' "$RD" "$N" "$1" "$DIM" "$2" "$N" >&3; fi
+    fi
 }
 check "nginx running" "$(systemctl is-active nginx)" active
 if is_relay; then
@@ -2733,8 +2898,18 @@ if is_relay; then
     fi
     check "an unrouted domain is not pointed at this relay" \
           "$(printf '%s\n' "$unrouted" | grep -c "^${RELAY_IP}$" || true)" "0"
-    check "a site loads through the full chain" \
-          "$(curl -sS -o /dev/null -m 25 --resolve "github.com:443:${LISTEN_IP}" -w '%{http_code}' https://github.com/ 2>/dev/null || true)" "200"
+    # With a tunnel, asked more than once: its far end needs a little while
+    # to come up, and where the direct path is filtered the first try fails
+    # for that alone. One early failure used to fail the whole run, which
+    # also kept the version file from being written.
+    chain=""
+    for i in $(seq 1 20); do
+        chain="$(curl -sS -o /dev/null -m 25 --resolve "github.com:443:${LISTEN_IP}" -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
+        [ "$chain" = 200 ] && break
+        [ "${TUNNEL:-off}" = backpack ] || break
+        sleep 3
+    done
+    check "a site loads through the full chain" "$chain" "200"
     # The API the relay syncs with, reached the way smartdns-sync reaches it -
     # by address, with a name in the handshake - but with a GET, which the API
     # refuses as 501 without looking at any secret, so this proves the path
@@ -2790,6 +2965,7 @@ if [ "$TUNNEL" = backpack ]; then
     fi
 fi
 
+fancy_off
 printf '\n'
 if [ "$fail" = 0 ]; then
     # Written here and nowhere earlier: a run that died half way through has

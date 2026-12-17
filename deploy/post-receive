@@ -1,0 +1,42 @@
+#!/bin/bash
+# Runs on the server after every `git push` to it: checks out what arrived
+# and installs it with the same unattended upgrade the panel's own updater
+# uses. Only the main branch deploys. A machine that has never been set up
+# is left alone - the first install asks questions (which role, which
+# domain) that nobody is there to answer during a push.
+set -u
+GIT_DIR="$HOME/doctor-dns.git"
+TARGET="$HOME/doctor-dns"
+LOG="$HOME/doctor-dns-deploy.log"
+
+say() { printf '%s\n' "$*" | tee -a "$LOG"; }
+
+while read -r _old new ref; do
+    if [ "$ref" != "refs/heads/main" ]; then
+        say "skip $ref - only main is deployed"
+        continue
+    fi
+    mkdir -p "$TARGET"
+    git --work-tree="$TARGET" --git-dir="$GIT_DIR" checkout -f main
+    cd "$TARGET" || exit 1
+    say ""
+    say "== $(date -Is) deploying $(git --git-dir="$GIT_DIR" rev-parse --short "$new")"
+    if ! bash -n doctor-dns.sh; then
+        say "doctor-dns.sh does not parse - nothing installed"
+        exit 1
+    fi
+    if ! sudo test -f /var/lib/smart-dns/install-state; then
+        say "this server has no install yet - files are in $TARGET"
+        say "install it once by hand:  cd $TARGET && sudo bash doctor-dns.sh"
+        exit 0
+    fi
+    # The answers from the last install are kept on the machine; ASSUME_YES
+    # takes them, and stdin from /dev/null makes sure nothing waits.
+    if sudo ASSUME_YES=1 bash doctor-dns.sh < /dev/null >> "$LOG" 2>&1; then
+        say "installed: $(sudo bash doctor-dns.sh --version 2>/dev/null | tail -1)"
+    else
+        say "install FAILED - the last lines of $LOG:"
+        tail -n 25 "$LOG"
+        exit 1
+    fi
+done

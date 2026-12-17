@@ -76,7 +76,7 @@ ADMIN_TG = 900
 cfg = botmod.settings({"BOT_TOKEN": "t", "API_URL": "http://127.0.0.1:%d/api/v1"
                        % api.server_address[1], "API_KEY": "dd_botkey",
                        "WEBHOOK_SECRET": "whsec_test", "LISTEN": "127.0.0.1:0",
-                       "ADMIN_IDS": str(ADMIN_TG), "PAY_TEXT": "کارت ۶۰۳۷-۱۲۳۴ به نام مهدی"})
+                       "ADMIN_IDS": str(ADMIN_TG), "PAY_TEXT": "کارت ۶۰۳۷-۱۲۳۴ به نام نمونه"})
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmM"
@@ -238,10 +238,25 @@ plans = tg.buttons(CUSTOMER)
 check("the plans, as buttons with the price", len(plans) == 1
       and "200,000" in plans[0]["text"] and plans[0]["callback_data"] == "buy:1", str(plans))
 tap(CUSTOMER, "buy:1")
+inv = tg.last(CUSTOMER)
+check("an invoice first: the plan, its price, and how to pay - card, code, or not",
+      "پیش‌فاکتور" in inv["text"] and "200,000" in inv["text"]
+      and [b["callback_data"] for b in tg.buttons(CUSTOMER)] == ["card:1", "code:1", "cancel"]
+      and tg.buttons(CUSTOMER)[-1].get("style") == "danger")
+tap(CUSTOMER, "card:1")
 check("how to pay, from its own settings while the panel has none",
       "کارت ۶۰۳۷-۱۲۳۴" in tg.recent(CUSTOMER)[-1500:])
-store.set_setting("pay_text", "کارت پنل 6219-5555 به نام مهدی")
+copies = [b["copy_text"]["text"] for b in tg.buttons(CUSTOMER) if b.get("copy_text")]
+check("  with buttons that copy the sum, in toman and in rial",
+      "200000" in copies and "2000000" in copies and "2,000,000 ریال" in tg.last(CUSTOMER)["text"])
+store.set_setting("pay_text", "کارت پنل 1234-5678-9012-3456 به نام نمونه")
 tap(CUSTOMER, "buy:1")
+tap(CUSTOMER, "card:1")
+check("  and the card number, from the panel's text", "1234567890123456" in
+      [b["copy_text"]["text"] for b in tg.buttons(CUSTOMER) if b.get("copy_text")])
+store.set_setting("pay_text", "کارت پنل 6219-5555 به نام نمونه")
+tap(CUSTOMER, "buy:1")
+tap(CUSTOMER, "card:1")
 plan_msg = next(p["text"] for m, p in reversed(tg.out)
                 if p.get("chat_id") == CUSTOMER and "عکس رسید" in (p.get("text") or ""))
 check("the admin panel's payment details win, with no restart",

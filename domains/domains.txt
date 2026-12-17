@@ -425,7 +425,7 @@ lostlight.game
 maas.io
 madfingergames.com
 mailgun.com
-marketingplantform.google.com
+marketingplatform.google.com
 marketplace.visualstudio.com
 marvelrivals.com
 material.io
