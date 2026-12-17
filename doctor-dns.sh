@@ -8264,7 +8264,8 @@ exit 0
 #OVPN_PREFIX = "10.67."
 #OVPN_SERVER_CN = "doctor-dns-server"
 ## Ports a listener may not take: the relay's own, and the WireGuard default.
-#OVPN_RESERVED = {22, 53, 80, 443, 853, 8443, 4070, 1119, 51820}
+#OVPN_RESERVED = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 3478, 4070, 1119, 11119,
+#                 18119, 51820}
 #
 #
 #def ovpn_port_ok(port):
@@ -8552,11 +8553,23 @@ exit 0
 #    if not pki:
 #        return {"on": False}
 #    digest = ovpn_pki_hash(pki)
+#    # Bound - the same setting as WireGuard's - each profile carries its
+#    # customer's registered addresses: the relay lets only those reach the
+#    # listeners and cuts off a profile used from anywhere else. Unbound, a
+#    # profile worked from any address in the world.
+#    bind = wg_bind(store)
+#    rows = store.q("SELECT cn, address, address_tcp, user_id FROM ovpn_devices"
+#                   " WHERE relay = ? ORDER BY id", (relay,))
+#    typed = {}
+#    if bind:
+#        for r in store.q("SELECT i.user_id, i.ip FROM ips i JOIN ovpn_devices d"
+#                         " ON d.user_id = i.user_id WHERE d.relay = ? AND i.wg = 0", (relay,)):
+#            typed.setdefault(r["user_id"], set()).add(r["ip"])
 #    out = {"on": True, "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
-#           "relay": relay, "pki_hash": digest,
-#           "clients": [{"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"]}
-#                       for r in store.q("SELECT cn, address, address_tcp FROM ovpn_devices"
-#                                        " WHERE relay = ? ORDER BY id", (relay,))]}
+#           "relay": relay, "pki_hash": digest, "bind": bind,
+#           "clients": [dict({"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"]},
+#                            **({"ips": sorted(typed.get(r["user_id"], ()))} if bind else {}))
+#                       for r in rows]}
 #    if store.setting("ovpn_pki:" + relay) != digest:
 #        out["pki"] = {k: pki[k] for k in ("ca", "cert", "key", "tc")}
 #    return out
@@ -10928,10 +10941,15 @@ exit 0
 #
 #def sub_info(store, token):
 #    """What the subscription page may show of its customer: found by the
-#    token the link itself carries, which is all that opened the page."""
+#    token the link itself carries, which is all that opened the page.
+#
+#    The allowance and its end, and nothing that says who they are. A DoH
+#    address is set in a phone's settings, handed to a family member, pasted
+#    into chats - whoever holds it used to be shown the account's username and
+#    name as well."""
 #    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", token):
 #        return {"ok": False}
-#    u = store.one("SELECT username, first_name, status, used_bytes, quota_bytes, expires_at"
+#    u = store.one("SELECT status, used_bytes, quota_bytes, expires_at"
 #                  " FROM users WHERE doh_token = ?", (token,))
 #    if not u:
 #        return {"ok": False}
@@ -15905,6 +15923,11 @@ exit 0
 ## The ports this relay serves on, or its tunnels' ends take.
 #CUSTOM_NEVER = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 1119, 4070, 3478, 18119,
 #                18443, 18080, 18843, 14070, 11119}
+## The far end's own services, never a custom port's destination there (the
+## admin panel checks the same): a custom port is open on this relay.
+#CUSTOM_DEST_NEVER = {22, 8443, 8445, 8446, 8449, 18119, 18843, 9443}
+#CUSTOM_NFT = "/etc/nftables.d/44-smartdns-custom.conf"
+#CUSTOM_TABLE = "smartdns_custom"
 #
 #
 #def custom_ok(entry, tunnel_port):
@@ -15916,8 +15939,93 @@ exit 0
 #        return False
 #    if m.group(4) and not 1 <= int(m.group(4)) <= 65535:
 #        return False
+#    if m.group(3):
+#        try:
+#            if not ipaddress.IPv4Address(m.group(3)).is_global:
+#                return False
+#        except ValueError:
+#            return False
+#    else:
+#        dests = [int(m.group(4))] if m.group(4) else range(a, b + 1)
+#        if any(d in CUSTOM_DEST_NEVER for d in dests):
+#            return False
 #    return not any(p in CUSTOM_NEVER or p == tunnel_port or 5299 <= p <= 5999
 #                   or NODE_TUNNEL_BASE <= p < NODE_TUNNEL_BASE + 1000 for p in range(a, b + 1))
+#
+#
+#def custom_listening():
+#    """The custom ports this relay's tunnels listen on now, from the configs
+#    they run with: ({"tcp": [(a, b)], "udp": [...]}). Read from the files,
+#    not the panel's answer, so a sync that said nothing of tunnels does not
+#    leave them ungated."""
+#    tcp, udp = set(), set()
+#    try:
+#        peers = os.listdir(RELAY_TUNNEL_DIR)
+#    except OSError:
+#        peers = []
+#    files = [TUNNEL_TOML] + [os.path.join(RELAY_TUNNEL_DIR, p, "tunnel.toml") for p in peers]
+#    for path in files:
+#        text = read_text(path) or ""
+#        m = re.search(r"^ports = \[(.*)\]$", text, re.M)
+#        if not m:
+#            continue
+#        with_udp = bool(re.search(r"^accept_udp = true$", text, re.M)) \
+#            or re.search(r'^transport = "udp"$', text, re.M)
+#        for entry in re.findall(r'"([^"]*)"', m.group(1)):
+#            if entry.startswith("127.0.0.1:"):
+#                continue
+#            mm = CUSTOM_PORT_RE.match(entry)
+#            if not mm:
+#                continue
+#            span = (int(mm.group(1)), int(mm.group(2) or mm.group(1)))
+#            tcp.add(span)
+#            if with_udp:
+#                udp.add(span)
+#    return {"tcp": sorted(tcp), "udp": sorted(udp)}
+#
+#
+#def custom_gate_text(ports, ok):
+#    """The custom ports answer the registered addresses only, as the
+#    service's own ports do. They used to answer anybody at all - a port of
+#    the far end's on a machine in Iran, free to whoever found it."""
+#    def spans(xs):
+#        return ", ".join("%d-%d" % s if s[0] != s[1] else str(s[0]) for s in xs)
+#    rules = ""
+#    for proto in ("tcp", "udp"):
+#        if ports.get(proto):
+#            rules += ("        %s dport { %s } ip saddr != @ok drop\n"
+#                      "        meta nfproto ipv6 %s dport { %s } drop\n"
+#                      % (proto, spans(ports[proto]), proto, spans(ports[proto])))
+#    return ("# written by smartdns-sync: the custom tunnel ports answer registered addresses\n"
+#            "table inet %s\n"
+#            "delete table inet %s\n"
+#            "table inet %s {\n"
+#            "    set ok {\n        type ipv4_addr\n%s    }\n"
+#            "    chain input {\n"
+#            "        type filter hook input priority -5 ; policy accept ;\n"
+#            "        iif \"lo\" accept\n"
+#            "%s"
+#            "    }\n"
+#            "}\n" % (CUSTOM_TABLE, CUSTOM_TABLE, CUSTOM_TABLE,
+#                     ("        elements = { %s }\n" % ", ".join(sorted(ok))) if ok else "",
+#                     rules))
+#
+#
+#def apply_custom_gate(allowed):
+#    """Gate the custom ports like the relay's own: while access control is on,
+#    only registered addresses; while it is off, nothing to gate."""
+#    ports = custom_listening()
+#    if not (ports["tcp"] or ports["udp"]) or not os.path.exists(ENFORCE_FILE):
+#        if os.path.exists(CUSTOM_NFT):
+#            os.unlink(CUSTOM_NFT)
+#            nft("delete", "table", "inet", CUSTOM_TABLE)
+#        return
+#    os.makedirs(os.path.dirname(CUSTOM_NFT), exist_ok=True)
+#    if write_if_changed(CUSTOM_NFT, custom_gate_text(ports, set(allowed))) \
+#            or nft("list", "table", "inet", CUSTOM_TABLE).returncode:
+#        done = nft("-f", CUSTOM_NFT)
+#        if done.returncode:
+#            log(ERROR, "custom tunnel ports not gated: %s" % done.stderr.strip()[:200])
 #
 #
 #def write_if_changed(path, text, mode=0o644):
@@ -16953,20 +17061,80 @@ exit 0
 #OVPN_MASK = "255.255.128.0"
 #OVPN_CN_RE = re.compile(r"^dd-\d{1,12}-[0-9a-f]{12}$")
 #OVPN_REPORT = {"state": None}
+## Addresses kept off OpenVPN for a while, as WG_DENY is for WireGuard.
+#OVPN_DENY = {}
 #
 #
-#def ovpn_nft_text():
-#    """The lock that keeps it from being a VPN, whatever ip_forward says."""
+#def ovpn_nft_text(ports=None, bind=False, ok=()):
+#    """The lock that keeps it from being a VPN, whatever ip_forward says -
+#    and, bound to registered addresses, the door, as WireGuard has: only the
+#    addresses the profiles' customers registered reach the two listeners,
+#    and none that used somebody else's profile lately. Without it a profile
+#    worked from anywhere in the world, so it could be handed on or sold."""
+#    door = ""
+#    ports = {p: n for p, n in (ports or {}).items() if p in OVPN_SIDES and 1 <= n <= 65535}
+#    if bind and ports:
+#        rules = "".join("        %s dport %d ip saddr @deny drop\n"
+#                        "        %s dport %d ip saddr != @ok drop\n"
+#                        % (p, n, p, n) for p, n in sorted(ports.items()))
+#        door = ("    set ok {\n        type ipv4_addr\n%s    }\n"
+#                "    set deny {\n        type ipv4_addr\n        flags timeout\n    }\n"
+#                "    chain input {\n"
+#                "        type filter hook input priority -5 ; policy accept ;\n"
+#                "%s"
+#                "    }\n" % (("        elements = { %s }\n" % ", ".join(sorted(ok))) if ok
+#                             else "", rules))
 #    return ("# written by smartdns-sync: OpenVPN reaches this relay and nothing else\n"
 #            "table inet %s\n"
 #            "delete table inet %s\n"
-#            "table inet %s {\n"
+#            "table inet %s {\n%s"
 #            "    chain forward {\n"
 #            "        type filter hook forward priority -10 ; policy accept ;\n"
 #            "        iifname \"ovpn-*\" drop\n"
 #            "        oifname \"ovpn-*\" drop\n"
 #            "    }\n"
-#            "}\n" % (OVPN_TABLE, OVPN_TABLE, OVPN_TABLE))
+#            "}\n" % (OVPN_TABLE, OVPN_TABLE, OVPN_TABLE, door))
+#
+#
+#def ovpn_peer_ips(raw):
+#    """{profile's common name: its customer's registered addresses}."""
+#    out = {}
+#    for c in raw if isinstance(raw, list) else []:
+#        if not isinstance(c, dict) or not OVPN_CN_RE.fullmatch(str(c.get("cn") or "")):
+#            continue
+#        ips = set()
+#        for ip in c.get("ips") or []:
+#            try:
+#                ips.add(str(ipaddress.IPv4Address(str(ip))))
+#            except ValueError:
+#                pass
+#        out[str(c["cn"])] = ips
+#    return out
+#
+#
+#def ovpn_police(peer_ips, seen, stamp=None):
+#    """A bound profile connected from an address that is not its customer's:
+#    the session cut off and that address kept off OpenVPN for a while.
+#    Returns the addresses newly kept off."""
+#    stamp = stamp or time.time()
+#    for ip in [ip for ip, until in OVPN_DENY.items() if until <= stamp]:
+#        del OVPN_DENY[ip]
+#    caught = []
+#    for cn, st in seen.items():
+#        ep = st.get("ep") or ""
+#        if cn in peer_ips and ep and ep not in peer_ips[cn]:
+#            for proto in OVPN_SIDES:
+#                ovpn_kill(proto, [cn])
+#            if ep in OVPN_DENY:
+#                continue
+#            OVPN_DENY[ep] = stamp + WG_DENY_SECONDS
+#            caught.append(ep)
+#            nft("add", "element", "inet", OVPN_TABLE, "deny",
+#                "{ %s timeout %ds }" % (ep, WG_DENY_SECONDS))
+#            log(WARN, "an OpenVPN profile was used from %s, not its customer's address -"
+#                      " cut off, and that address is off OpenVPN for %d minutes"
+#                % (ep, WG_DENY_SECONDS // 60))
+#    return caught
 #
 #
 #def ovpn_server_addr(proto):
@@ -17151,9 +17319,18 @@ exit 0
 #        return
 #    relay = CFG["SELF_IP"]
 #    clients = clean_ovpn_clients(raw.get("clients"))
+#    bind = bool(raw.get("bind"))
+#    peer_ips = ovpn_peer_ips(raw.get("clients")) if bind else {}
+#    ok = set().union(*peer_ips.values()) if peer_ips else set()
+#    wanted = {}
+#    for proto in OVPN_SIDES:
+#        try:
+#            wanted[proto] = int(raw.get(proto) or 0)
+#        except (TypeError, ValueError):
+#            wanted[proto] = 0
 #    # The lock first: without it, better no OpenVPN than a VPN.
 #    os.makedirs(os.path.dirname(OVPN_NFT), exist_ok=True)
-#    if write_if_changed(OVPN_NFT, ovpn_nft_text()) \
+#    if write_if_changed(OVPN_NFT, ovpn_nft_text(wanted, bind, ok)) \
 #            or nft("list", "table", "inet", OVPN_TABLE).returncode:
 #        locked = nft("-f", OVPN_NFT)
 #        if locked.returncode:
@@ -17164,10 +17341,7 @@ exit 0
 #            return
 #    errors, ports = [], {}
 #    for proto in OVPN_SIDES:
-#        try:
-#            port = int(raw.get(proto) or 0)
-#        except (TypeError, ValueError):
-#            port = 0
+#        port = wanted[proto]
 #        if not 1 <= port <= 65535:
 #            ovpn_down(proto)
 #            continue
@@ -17185,8 +17359,14 @@ exit 0
 #            log(INFO, "OpenVPN (%s) on port %d, %d profile(s)" % (proto, port, len(clients)))
 #        else:
 #            ovpn_kill(proto, gone)
+#    seen = ovpn_seen()
+#    if bind:
+#        try:
+#            ovpn_police(peer_ips, seen)
+#        except Exception as e:
+#            log(WARN, "OpenVPN profiles not checked against their addresses: %s" % e)
 #    OVPN_REPORT["state"] = {"on": not errors, "pki": have, "ports": ports,
-#                            "error": "؛ ".join(errors), "clients": ovpn_seen()}
+#                            "error": "؛ ".join(errors), "clients": seen}
 #
 #
 #def sync_once():
@@ -17479,6 +17659,10 @@ exit 0
 #            apply_gate_dns()
 #        except Exception as e:
 #            log_exception("the way back for unregistered addresses not set: %s" % e)
+#    try:
+#        apply_custom_gate(want)
+#    except Exception as e:
+#        log_exception("custom tunnel ports not gated: %s" % e)
 #    return len(want), len(want - have), len(have - want)
 #
 #
@@ -18557,8 +18741,9 @@ exit 0
 #               "site_css": 64 * 1024, "site_tpl_landing": 128 * 1024,
 #               "site_tpl_sub": 128 * 1024}
 #SITE_TAG = re.compile(r"\{\{\s*([a-z_]+)\s*\}\}")
-#SUB_USER_TAGS = ("username", "name", "status", "used", "quota", "remaining", "expires",
-#                 "days_left", "percent")
+## The account's own tags on the subscription page: its allowance and its end.
+## Never who it is - the page opens for whoever holds the DoH address.
+#SUB_USER_TAGS = ("status", "used", "quota", "remaining", "expires", "days_left", "percent")
 #
 #
 #def site():
@@ -18686,8 +18871,6 @@ exit 0
 #        except (TypeError, ValueError):
 #            pass
 #        values.update(
-#            username=html.escape(user.get("username") or ""),
-#            name=html.escape(user.get("first_name") or ""),
 #            status=html.escape(STATUS_WORDS.get(user.get("status"), user.get("status") or "")),
 #            used=html.escape(human_fa(used)),
 #            quota=html.escape(human_fa(quota) if quota else "نامحدود"),
@@ -24876,6 +25059,16 @@ exit 0
 #        return "درگاه %d مال همین پنل است" % port
 #    to = to or exit_address()
 #    listens = ip if direction == "reverse" else to
+#    if direction == "reverse":
+#        # The relay listens: not on a port its WireGuard or OpenVPN has, nor
+#        # on one of its other tunnels' custom ports.
+#        what = vpn_ports().get(port)
+#        if what:
+#            return "درگاه %d روی رله مال %s است" % (port, what)
+#        for relay, exit_, spec in all_tunnels():
+#            if relay == ip and (relay, exit_) != (ip, to) and any(
+#                    port in custom_span(c) for c in spec.get("custom") or []):
+#                return "درگاه %d روی رله را تونل دلخواه به %s گرفته است" % (port, exit_)
 #    for relay, exit_, spec in all_tunnels():
 #        if (relay, exit_) == (ip, to) or spec.get("port") != port:
 #            continue
@@ -24892,6 +25085,87 @@ exit 0
 #    r"^(\d{1,5})(?:-(\d{1,5}))?(?:=(?:((?:\d{1,3}\.){3}\d{1,3}):)?(\d{1,5}))?$")
 #CUSTOM_PORTS_MAX = 20
 #CUSTOM_RANGE_MAX = 1000
+## The far end's own services, never a custom port's destination there: a
+## custom port is open on the relay, so "2083=8443" put the exit's sync API -
+## or its ssh, or the bot API - on a port of a machine in Iran for anybody.
+#CUSTOM_DEST_NEVER = {22: "ssh", 8443: "API همگام‌سازی", 8445: "API ربات",
+#                     8446: "راه گوگل روی IPv6", 8449: "API همگام‌سازی", 18119: "Battle.net",
+#                     18843: "سر تونل", 9443: "پنل ادمین"}
+#
+#
+## The relay's own UDP listeners; TUNNEL_RESERVED is its TCP ones.
+#RELAY_UDP_RESERVED = {53: "DNS", 3478: "STUN"}
+#
+#
+#def vpn_ports(proto=None):
+#    """{port: what} the relays' own WireGuard (UDP) and OpenVPN listeners
+#    take - on that protocol only, when one is given."""
+#    out = {}
+#    if proto in (None, "udp"):
+#        try:
+#            out[wg_port()] = "وایرگارد"
+#        except Exception:
+#            pass
+#    for side in ("udp", "tcp"):
+#        if proto not in (None, side):
+#            continue
+#        try:
+#            p = ovpn_port(STORE, side)
+#        except Exception:
+#            p = 0
+#        if p:
+#            out.setdefault(p, "OpenVPN %s" % side.upper())
+#    return out
+#
+#
+#def relay_port_taken(port, skip="", proto="tcp"):
+#    """What already listens on this port on the relays, on this protocol, or
+#    "": their own services, a tunnel that listens there, a custom tunnel port,
+#    WireGuard ("wg" skips it) or OpenVPN ("ovpn" skips it). WireGuard, OpenVPN
+#    and the tunnels were each checked only against their own kind, so two of
+#    them could be given one port and one of the two failed to start."""
+#    own = TUNNEL_RESERVED if proto == "tcp" else RELAY_UDP_RESERVED
+#    if port in own:
+#        return own[port]
+#    if skip != "wg" and proto == "udp":
+#        try:
+#            if port == wg_port():
+#                return "وایرگارد"
+#        except Exception:
+#            pass
+#    if skip != "ovpn":
+#        try:
+#            if port == ovpn_port(STORE, proto):
+#                return "OpenVPN %s" % proto.upper()
+#        except Exception:
+#            pass
+#    for relay, exit_, spec in all_tunnels():
+#        if spec.get("direction") == "reverse" and spec.get("port") == port:
+#            return "تونل رلهٔ %s به %s" % (relay, exit_)
+#        if (proto == "tcp" or spec.get("custom_udp")) and any(
+#                port in custom_span(c) for c in spec.get("custom") or []):
+#            return "تونل دلخواه رلهٔ %s" % relay
+#    return ""
+#
+#
+#def custom_dest_problem(m):
+#    """Why a custom entry's destination at the far end is refused, or ""."""
+#    host = m.group(3)
+#    if host:
+#        try:
+#            if not ipaddress.ip_address(host).is_global:
+#                return "مقصد %s نشانی داخلی است" % host
+#        except ValueError:
+#            return "مقصد %s نشانی درستی نیست" % host
+#        return ""
+#    a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+#    dests = [int(m.group(4))] if m.group(4) else range(a, b + 1)
+#    admin = str((CFG or {}).get("ADMIN_PORT") or "")
+#    for d in dests:
+#        why = CUSTOM_DEST_NEVER.get(d) or ("پنل ادمین" if str(d) == admin else "")
+#        if why:
+#            return "درگاه %d سرور مقصد مال %s خود آن است" % (d, why)
+#    return ""
 #
 #
 #def custom_ports(text, ip, to=None, tunnel_port=None):
@@ -24901,12 +25175,15 @@ exit 0
 #    if len(items) > CUSTOM_PORTS_MAX:
 #        return None, "حداکثر %d مورد" % CUSTOM_PORTS_MAX
 #    to = to or exit_address()
-#    taken = {}
+#    taken = dict(vpn_ports())
 #    for relay, exit_, spec in all_tunnels():
 #        if relay == ip and exit_ != to:
 #            for c in spec.get("custom") or []:
 #                for p in custom_span(c):
 #                    taken[p] = "تونل دلخواه به %s" % exit_
+#            # Another tunnel of this relay that listens here: its own port.
+#            if spec.get("direction") == "reverse" and spec.get("port"):
+#                taken.setdefault(int(spec["port"]), "تونل به %s" % exit_)
 #    out, mine = [], set()
 #    for it in items:
 #        m = CUSTOM_PORT_RE.match(it)
@@ -24920,6 +25197,9 @@ exit 0
 #            return None, "یک بازه را نمی‌شود به درگاه دیگری برد: «%s»" % it
 #        if m.group(4) and not 1 <= int(m.group(4)) <= 65535:
 #            return None, "درگاه مقصد «%s» درست نیست" % it
+#        why = custom_dest_problem(m)
+#        if why:
+#            return None, "«%s»: %s" % (it, why)
 #        for p in range(a, b + 1):
 #            why = (TUNNEL_RESERVED.get(p) or ("DNS قالب‌ها" if 5299 <= p <= 5999 else "")
 #                   or ("سر تونل نودها" if NODE_TUNNEL_BASE <= p < NODE_TUNNEL_BASE + 1000
@@ -27038,7 +27318,7 @@ exit 0
 #    ("صفحهٔ ساب", (("setup", "جعبهٔ آمادهٔ DNS امن و پروفایل iOS، همان پنل"),
 #                   ("doh_url", "آدرس DoH شخصی مشتری"), ("dot_host", "نام DoT"),
 #                   ("profile_url", "دانلود پروفایل iOS/macOS"),
-#                   ("username", "نام کاربری"), ("name", "اسم مشتری"), ("status", "وضعیت"),
+#                   ("status", "وضعیت"),
 #                   ("used", "مصرف"), ("quota", "حجم کل"), ("remaining", "حجم باقی‌مانده"),
 #                   ("expires", "تاریخ پایان"), ("days_left", "روزهای باقی‌مانده"),
 #                   ("percent", "درصد مصرف، عدد"))),
@@ -27080,7 +27360,7 @@ exit 0
 #  <header><div class="logo">{{logo}}<span>{{brand}}</span></div>
 #    <a class="btn ghost" href="{{account_url}}">حساب من</a></header>
 #  <div class="card">
-#    <h2>سلام {{name}}</h2>
+#    <h2>اشتراک شما</h2>
 #    <p>وضعیت: <b>{{status}}</b> — {{days_left}} روز باقی مانده (تا {{expires}})</p>
 #    <p>مصرف: {{used}} از {{quota}} — باقی‌مانده {{remaining}}</p>
 #    <div class="bar"><i style="width:{{percent}}%"></i></div>
@@ -27096,7 +27376,7 @@ exit 0
 #    "account_url": "#", "year": "2026", "plans_count": "3", "min_price": "120,000",
 #    "trial": "تست رایگان: ۱ گیگابایت، ۱ روز",
 #    "doh_url": "https://dns.example.com/dns-query/AbCdEf123456", "dot_host": "dns.example.com",
-#    "profile_url": "#", "username": "ali_reza", "name": "علی", "status": "فعال",
+#    "profile_url": "#", "status": "فعال",
 #    "used": "۱۲٫۴ گیگابایت", "quota": "۵۰ گیگابایت", "remaining": "۳۷٫۶ گیگابایت",
 #    "expires": "1405/10/20", "days_left": "21", "percent": "25",
 #    "setup": "<p>(جعبهٔ DNS امن پنل اینجا می‌آید)</p>", "panel_css": "",
@@ -30320,7 +30600,8 @@ exit 0
 #        "آی‌پی‌های ثبت‌شده»، کانفیگ مثل DNS فقط از اینترنتی کار می‌کند که مشتری آی‌پی‌اش "
 #        "را ثبت کرده؛ کسی که کانفیگ را از کس دیگری گرفته وصل نمی‌شود، و آی‌پی مشتری‌ای "
 #        "که با کانفیگ دیگری وصل شود ۱۰ دقیقه از وایرگارد بسته می‌شود. خاموشش کنید تا "
-#        "کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند.</p></details></div>"
+#        "کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند. "
+#        "همین تنظیم پروفایل‌های OpenVPN را هم به آی‌پی‌های ثبت‌شده می‌بندد.</p></details></div>"
 #        % (p, " checked" if on else "", " checked" if wg_setting("wg_self") != "0" else "",
 #           " checked" if wg_setting("wg_bind_ip") != "0" else "",
 #           "".join(relay_rows) or
@@ -30424,7 +30705,8 @@ exit 0
 #OVPN_PREFIX = "10.67."
 #OVPN_SERVER_CN = "doctor-dns-server"
 ## Ports a listener may not take: the relay's own, and the WireGuard default.
-#OVPN_RESERVED = {22, 53, 80, 443, 853, 8443, 4070, 1119, 51820}
+#OVPN_RESERVED = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 3478, 4070, 1119, 11119,
+#                 18119, 51820}
 #
 #
 #def ovpn_port_ok(port):
@@ -37007,6 +37289,9 @@ exit 0
 #            back = lambda m: self.redirect("wireguard?m=" + m)
 #            if not (vals["port"].isdigit() and 1 <= int(vals["port"]) <= 65535):
 #                return back("!پورت وایرگارد عددی از ۱ تا ۶۵۵۳۵ است")
+#            why = relay_port_taken(int(vals["port"]), "wg", "udp")
+#            if why:
+#                return back("!پورت %s روی رله مال %s است" % (vals["port"], why))
 #            for key, what in (("ips", "سقف آی‌پی روزانه"), ("unused", "روزهای حذف خودکار")):
 #                if vals[key] and not vals[key].isdigit():
 #                    return back("!%s را با عدد بنویسید؛ خالی یعنی خاموش" % what)
@@ -37045,6 +37330,9 @@ exit 0
 #                if not raw.isdigit() or (int(raw) and not ovpn_port_ok(int(raw))):
 #                    return back("!پورت %s عددی از ۱ تا ۶۵۵۳۵ است و پورت‌های رله را نمی‌گیرد"
 #                                % proto.upper())
+#                why = relay_port_taken(int(raw), "ovpn", proto) if int(raw) else ""
+#                if why:
+#                    return back("!پورت %s روی رله مال %s است" % (raw, why))
 #                ports[proto] = str(int(raw))
 #            if ports["udp"] == "0" and ports["tcp"] == "0":
 #                return back("!دست‌کم یکی از UDP و TCP باید پورت داشته باشد")
@@ -47486,6 +47774,7 @@ exit 0
 #"50000 یا -50000": "50000 or -50000",
 #": این نوع تونل این پروفایل را ندارد": ": this kind of tunnel does not have this preset",
 #"API ربات": "Bot API",
+#"API همگام‌سازی": "sync API",
 #"API همگام‌سازی و پنل مشتری": "Sync API and customer panel",
 #"BBR روشن (پیشنهادی)": "BBR on (recommended)",
 #"BackPack روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "BackPack is not installed on this relay; run the installer on the relay once more",
@@ -47794,7 +48083,6 @@ exit 0
 #"اسم": "Name",
 #"اسم تونل حداکثر ۱۵ حرف انگلیسی، عدد یا - _ . است": "The tunnel name is at most 15 English letters, digits or - _ .",
 #"اسم تونل در اپ وایرگارد": "Tunnel name in the WireGuard app",
-#"اسم مشتری": "The customer's name",
 #"اسم و آیکون تازه": "New name and icon",
 #"اسم پلن لازم است": "A plan name is required",
 #"اسم گروه": "Group name",
@@ -47805,6 +48093,7 @@ exit 0
 #"اسکواد": "Squad",
 #"اسکواد باسترز": "Squad Busters",
 #"اسکیپ فرام تارکوف": "Escape from Tarkov",
+#"اشتراک شما": "Your subscription",
 #"اصلی": "main",
 #"اضافه شد": "added",
 #"اضافه شد؛ دستور یک‌خطی نصبش در کارتش آماده است — روی خود آن سرور اجرا کنید": "added; its one-line install command is on its card - run it on that server",
@@ -47992,7 +48281,7 @@ exit 0
 #"ای‌فوتبال": "eFootball",
 #"با": "with",
 #"با root اجرا کنید؛ چیزی نمی‌پرسد": "run it as root; it asks nothing",
-#"با «دامنهٔ رله»، اگر آی‌پی رله عوض شود کانفیگ مشتری‌ها کار می‌کند - فقط رکورد دامنه را عوض کنید؛ رله‌ای که دامنه ندارد با آی‌پی می‌ماند. پورت و آدرس در کانفیگ‌های ساخته‌شده هم هست: بعد از عوض کردنشان، مشتری‌ها باید کانفیگ را دوباره بگیرند. MTU خالی یعنی پیش‌فرض اپ (۱۴۲۰)؛ اگر روی بعضی اینترنت‌ها سایت‌ها نیمه باز می‌شوند ۱۲۸۰ را امتحان کنید. Keepalive صفر یعنی خاموش. اینترنت موبایل گاهی آی‌پی را عوض می‌کند، پس سقف آی‌پی روزانه را کم نگیرید. کانفیگی که حذف خودکار شود، مشتری می‌تواند دوباره بگیرد. با «فقط روی آی‌پی‌های ثبت‌شده»، کانفیگ مثل DNS فقط از اینترنتی کار می‌کند که مشتری آی‌پی‌اش را ثبت کرده؛ کسی که کانفیگ را از کس دیگری گرفته وصل نمی‌شود، و آی‌پی مشتری‌ای که با کانفیگ دیگری وصل شود ۱۰ دقیقه از وایرگارد بسته می‌شود. خاموشش کنید تا کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند.": "With the relay's domain, customers' configs keep working if the relay's IP changes - change only the domain's record; a relay without a domain stays on its IP. The port and address are in configs already made too: after changing them, customers must fetch their config again. An empty MTU is the app's default (1420); if sites half-load on some connections, try 1280. A keepalive of zero is off. Mobile internet sometimes changes address, so do not set the daily address limit low. A customer can get a config deleted for disuse again. With “only from registered addresses”, a config works, like the DNS, only on connections whose address the customer registered; somebody given a config by another does not connect, and a customer's address that connects with somebody else's config is kept off WireGuard for 10 minutes. Untick it for configs that work on any connection without registering.",
+#"با «دامنهٔ رله»، اگر آی‌پی رله عوض شود کانفیگ مشتری‌ها کار می‌کند - فقط رکورد دامنه را عوض کنید؛ رله‌ای که دامنه ندارد با آی‌پی می‌ماند. پورت و آدرس در کانفیگ‌های ساخته‌شده هم هست: بعد از عوض کردنشان، مشتری‌ها باید کانفیگ را دوباره بگیرند. MTU خالی یعنی پیش‌فرض اپ (۱۴۲۰)؛ اگر روی بعضی اینترنت‌ها سایت‌ها نیمه باز می‌شوند ۱۲۸۰ را امتحان کنید. Keepalive صفر یعنی خاموش. اینترنت موبایل گاهی آی‌پی را عوض می‌کند، پس سقف آی‌پی روزانه را کم نگیرید. کانفیگی که حذف خودکار شود، مشتری می‌تواند دوباره بگیرد. با «فقط روی آی‌پی‌های ثبت‌شده»، کانفیگ مثل DNS فقط از اینترنتی کار می‌کند که مشتری آی‌پی‌اش را ثبت کرده؛ کسی که کانفیگ را از کس دیگری گرفته وصل نمی‌شود، و آی‌پی مشتری‌ای که با کانفیگ دیگری وصل شود ۱۰ دقیقه از وایرگارد بسته می‌شود. خاموشش کنید تا کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند. همین تنظیم پروفایل‌های OpenVPN را هم به آی‌پی‌های ثبت‌شده می‌بندد.": "With the relay's domain, customers' configs keep working if the relay's IP changes - change only the domain's record; a relay without a domain stays on its IP. The port and address are in configs already made too: after changing them, customers must fetch their config again. An empty MTU is the app's default (1420); if sites half-load on some connections, try 1280. A keepalive of zero is off. Mobile internet sometimes changes address, so do not set the daily address limit low. A customer can get a config deleted for disuse again. With “only from registered addresses”, a config works, like the DNS, only on connections whose address the customer registered; somebody given a config by another does not connect, and a customer's address that connects with somebody else's config is kept off WireGuard for 10 minutes. Untick it for configs that work on any connection without registering. The same setting binds OpenVPN profiles to the registered addresses too.",
 #"با اتصال به تلگرام، اگر رمز را فراموش کنید خودتان با یک کد بازیابی‌اش می‌کنید.": "With Telegram linked, if you forget your password you recover it yourself with a code.",
 #"با اجازهٔ خود مشتری؛ هر اسم یک ساعت بعد از آخرین بار پاک می‌شود. «مستقیم» یعنی از رله رد نشد؛ ستون «چرا» می‌گوید به خاطر قالبش است یا اسم در فهرست نیست.": "With the customer’s own permission; each name is deleted an hour after it was last seen. “Direct” means it did not go through the relay; the “Why” column says whether that is because of their template or because the name is not in the list.",
 #"با اولین ورود باید رمز خودش را انتخاب کند؛ بعد از آن این رمز دیگر کار نمی‌کند.": "On first sign-in they must choose their own password; after that this one no longer works.",
@@ -48278,8 +48567,10 @@ exit 0
 #"تونل BackPack": "BackPack tunnel",
 #"تونل BackPack بین دو سرور (پیشنهادی)": "BackPack tunnel between the two (recommended)",
 #"تونل این رله مال نصب‌کننده است؛ با --tunnel عوضش کنید": "This relay’s tunnel belongs to the installer; change it with --tunnel",
+#"تونل به": "the tunnel to",
 #"تونل خطا دارد": "The tunnel has an error",
 #"تونل دلخواه به": "the custom tunnel to",
+#"تونل دلخواه رلهٔ": "the custom tunnel of relay",
 #"تونل دلخواه — درگاه‌های خودتان را هم از همین تونل رد کنید": "Custom tunnel - carry your own ports through this tunnel too",
 #"تونل رلهٔ": "Tunnel of relay",
 #"تونل رله‌ها — سرور خارج": "Relays’ tunnels — exit server",
@@ -48453,6 +48744,7 @@ exit 0
 #"خلاصه": "Summary",
 #"خلاصهٔ امروز: مشتری‌ها، مصرف و حال سرورها": "Today at a glance: customers, usage and the servers",
 #"خوب": "Good",
+#"خود آن است": "",
 #"خود تونل": "the tunnel itself",
 #"خودش قالب بسازد، تا": "Makes their own templates, up to",
 #"خودکار": "Automatic",
@@ -48850,6 +49142,8 @@ exit 0
 #"روی این رله وایرگارد آماده نیست": "WireGuard is not ready on that relay",
 #"روی این سرور وایرگارد نیست؛ سرور دیگری را انتخاب کنید": "That server has no WireGuard; choose another",
 #"روی خود سرور اجرا کنید": "Run it on the server itself",
+#"روی رله را تونل دلخواه به": "on the relay is taken by the custom tunnel to",
+#"روی رله مال": "on the relay is taken by",
 #"روی رله گرفته است:": "is taken on the relay:",
 #"روی رله.": "on the relay.",
 #"روی سرور": "On server",
@@ -48912,6 +49206,7 @@ exit 0
 #"سایت‌های بزرگسالان — فهرست‌های Sinfonietta و Clefspeare13 از مجموعهٔ StevenBlack": "Adult sites — the Sinfonietta and Clefspeare13 lists from the StevenBlack collection",
 #"سایت‌های دیگر ویدیو": "Other video sites",
 #"سایر": "Other",
+#"سر تونل": "tunnel end",
 #"سر تونل روی رله": "Tunnel end on the relay",
 #"سر تونل نودها": "the nodes' tunnel ends",
 #"سرعت": "Speed",
@@ -48938,6 +49233,7 @@ exit 0
 #"سرور خارج — پنل": "Exit server — panel",
 #"سرور داخل ایران که مشتری DNS را رویش می‌گذارد": "The server in Iran customers set as their DNS",
 #"سرور دیگر به نسخهٔ": "other servers to",
+#"سرور مقصد مال": "on the destination server is its own",
 #"سرور پشتیبان یکی از نودهاست؛ اول یک نود اضافه کنید.": "The standby server is one of the nodes; add a node first.",
 #"سرور پشتیبان:": "Standby server:",
 #"سرور پشتیبانی تعیین نشده": "No standby server set",
@@ -48970,7 +49266,6 @@ exit 0
 #"سقف حجم کل مشتری‌ها (گیگ)": "Total traffic cap for their customers (GB)",
 #"سقف ماهانه (گیگ):": "Monthly cap (GB):",
 #"سقف و روز را عددی بنویسید": "Write the cap and the day as numbers",
-#"سلام {{name}}": "Hello {{name}}",
 #"سلام! 👋 به ربات خوش آمدید.": "Hello! 👋 Welcome to the bot.",
 #"سهم": "Share",
 #"سهم هر کدام": "Each one’s share",
@@ -49029,7 +49324,6 @@ exit 0
 #"عددها را درست بنویسید": "Write the numbers correctly",
 #"عددی از ۱ تا ۶۵۵۳۵ است و پورت‌های رله را نمی‌گیرد": "is a number from 1 to 65535 and cannot take the relay's ports",
 #"عضویت اجباری در کانال (اختیاری)": "Channel to join first (optional)",
-#"علی": "Ali",
 #"عوض می‌شود": "changes",
 #"عکس": "Picture",
 #"عکس (اختیاری؛ با عکس، نوشتن لازم نیست)": "Picture (optional; with a picture, no words are needed)",
@@ -49311,6 +49605,7 @@ exit 0
 #"معکوس": "Reverse",
 #"معکوس — سرور خارج به رله وصل می‌شود": "Reverse — the exit server connects to the relay",
 #"مقدار تخفیف درست نیست؛ درصد ۱ تا ۱۰۰، یا مبلغ به تومان": "The discount is not valid; a percent from 1 to 100, or an amount in Toman",
+#"مقصد": "destination",
 #"ممکن است همین حالا در حال آپدیت باشد)": "it may be upgrading right now)",
 #"منتظر اولین آزمایش رله — حدود یک دقیقه": "waiting for the relay's first test - about a minute",
 #"منتظر جواب شما": "Waiting for your reply",
@@ -49394,6 +49689,8 @@ exit 0
 #"نشان دادن دوباره روی صفحهٔ خانه": "Show it on the home page again",
 #"نشان داده می‌شود و بعداً خوانده نمی‌شود؛ اگر گمش کردید، یکی تازه بسازید و این را باطل کنید.": "is shown and cannot be read later; if you lose it, make a new one and revoke this one.",
 #"نشان داده می‌شود؛ اگر گمش کردید، آدرس را دوباره ذخیره کنید تا رمز تازه بسازد.": "is shown; if you lose it, save the address again to make a new secret.",
+#"نشانی داخلی است": "is an inside address",
+#"نشانی درستی نیست": "is not a valid address",
 #"نشد": "Failed",
 #"نشد:": "Failed:",
 #"نشد، دوباره امتحان کنید": "Failed, try again",
@@ -49687,6 +49984,7 @@ exit 0
 #"پلن‌هایی که وایرگارد دارند": "Plans with WireGuard",
 #"پلی‌استیشن": "PlayStation Network",
 #"پنل": "panel",
+#"پنل ادمین": "admin panel",
 #"پنل ادمین — سرور خارج": "Admin panel — exit server",
 #"پنل به این آدرس ربات خبر می‌دهد: تأیید یا رد رسید، جواب تیکت، ۸۰٪ و ۹۵٪ حجم، تمام شدن حجم، نزدیک شدن و تمام شدن دوره. هر خبر یک متن فارسی آماده دارد که ربات می‌تواند عیناً برای مشتری بفرستد.": "The panel tells the bot at this address about: a receipt approved or rejected, a ticket reply, 80% and 95% of the quota, the quota running out, the period ending soon and ending. Each message has a ready text the bot can send to the customer as it is.",
 #"پنل تا چند ثانیهٔ دیگر روی آدرس تازه بالا می‌آید. اگر باز نشد، به احتمال زیاد فایروال یا security group سرور پورت را نمی‌گذارد رد شود؛ از روی خود سرور با": "The panel comes up on the new address within a few seconds. If it does not open, most likely the server’s firewall or security group is not letting the port through; from the server itself with",

@@ -76,7 +76,7 @@ ADMIN_TG = 900
 cfg = botmod.settings({"BOT_TOKEN": "t", "API_URL": "http://127.0.0.1:%d/api/v1"
                        % api.server_address[1], "API_KEY": "dd_botkey",
                        "WEBHOOK_SECRET": "whsec_test", "LISTEN": "127.0.0.1:0",
-                       "ADMIN_IDS": str(ADMIN_TG), "PAY_TEXT": "کارت ۶۰۳۷-۱۲۳۴ به نام مهدی"})
+                       "ADMIN_IDS": str(ADMIN_TG), "PAY_TEXT": "کارت ۶۰۳۷-۱۲۳۴ به نام نمونه"})
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmM"
@@ -249,12 +249,12 @@ check("how to pay, from its own settings while the panel has none",
 copies = [b["copy_text"]["text"] for b in tg.buttons(CUSTOMER) if b.get("copy_text")]
 check("  with buttons that copy the sum, in toman and in rial",
       "200000" in copies and "2000000" in copies and "2,000,000 ریال" in tg.last(CUSTOMER)["text"])
-store.set_setting("pay_text", "کارت پنل 6219-8618-4742-0634 به نام مهدی")
+store.set_setting("pay_text", "کارت پنل 1234-5678-9012-3456 به نام نمونه")
 tap(CUSTOMER, "buy:1")
 tap(CUSTOMER, "card:1")
-check("  and the card number, from the panel's text", "6219861847420634" in
+check("  and the card number, from the panel's text", "1234567890123456" in
       [b["copy_text"]["text"] for b in tg.buttons(CUSTOMER) if b.get("copy_text")])
-store.set_setting("pay_text", "کارت پنل 6219-5555 به نام مهدی")
+store.set_setting("pay_text", "کارت پنل 6219-5555 به نام نمونه")
 tap(CUSTOMER, "buy:1")
 tap(CUSTOMER, "card:1")
 plan_msg = next(p["text"] for m, p in reversed(tg.out)

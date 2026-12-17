@@ -2312,6 +2312,11 @@ CUSTOM_PORTS_MAX = 20
 # The ports this relay serves on, or its tunnels' ends take.
 CUSTOM_NEVER = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 1119, 4070, 3478, 18119,
                 18443, 18080, 18843, 14070, 11119}
+# The far end's own services, never a custom port's destination there (the
+# admin panel checks the same): a custom port is open on this relay.
+CUSTOM_DEST_NEVER = {22, 8443, 8445, 8446, 8449, 18119, 18843, 9443}
+CUSTOM_NFT = "/etc/nftables.d/44-smartdns-custom.conf"
+CUSTOM_TABLE = "smartdns_custom"
 
 
 def custom_ok(entry, tunnel_port):
@@ -2323,8 +2328,93 @@ def custom_ok(entry, tunnel_port):
         return False
     if m.group(4) and not 1 <= int(m.group(4)) <= 65535:
         return False
+    if m.group(3):
+        try:
+            if not ipaddress.IPv4Address(m.group(3)).is_global:
+                return False
+        except ValueError:
+            return False
+    else:
+        dests = [int(m.group(4))] if m.group(4) else range(a, b + 1)
+        if any(d in CUSTOM_DEST_NEVER for d in dests):
+            return False
     return not any(p in CUSTOM_NEVER or p == tunnel_port or 5299 <= p <= 5999
                    or NODE_TUNNEL_BASE <= p < NODE_TUNNEL_BASE + 1000 for p in range(a, b + 1))
+
+
+def custom_listening():
+    """The custom ports this relay's tunnels listen on now, from the configs
+    they run with: ({"tcp": [(a, b)], "udp": [...]}). Read from the files,
+    not the panel's answer, so a sync that said nothing of tunnels does not
+    leave them ungated."""
+    tcp, udp = set(), set()
+    try:
+        peers = os.listdir(RELAY_TUNNEL_DIR)
+    except OSError:
+        peers = []
+    files = [TUNNEL_TOML] + [os.path.join(RELAY_TUNNEL_DIR, p, "tunnel.toml") for p in peers]
+    for path in files:
+        text = read_text(path) or ""
+        m = re.search(r"^ports = \[(.*)\]$", text, re.M)
+        if not m:
+            continue
+        with_udp = bool(re.search(r"^accept_udp = true$", text, re.M)) \
+            or re.search(r'^transport = "udp"$', text, re.M)
+        for entry in re.findall(r'"([^"]*)"', m.group(1)):
+            if entry.startswith("127.0.0.1:"):
+                continue
+            mm = CUSTOM_PORT_RE.match(entry)
+            if not mm:
+                continue
+            span = (int(mm.group(1)), int(mm.group(2) or mm.group(1)))
+            tcp.add(span)
+            if with_udp:
+                udp.add(span)
+    return {"tcp": sorted(tcp), "udp": sorted(udp)}
+
+
+def custom_gate_text(ports, ok):
+    """The custom ports answer the registered addresses only, as the
+    service's own ports do. They used to answer anybody at all - a port of
+    the far end's on a machine in Iran, free to whoever found it."""
+    def spans(xs):
+        return ", ".join("%d-%d" % s if s[0] != s[1] else str(s[0]) for s in xs)
+    rules = ""
+    for proto in ("tcp", "udp"):
+        if ports.get(proto):
+            rules += ("        %s dport { %s } ip saddr != @ok drop\n"
+                      "        meta nfproto ipv6 %s dport { %s } drop\n"
+                      % (proto, spans(ports[proto]), proto, spans(ports[proto])))
+    return ("# written by smartdns-sync: the custom tunnel ports answer registered addresses\n"
+            "table inet %s\n"
+            "delete table inet %s\n"
+            "table inet %s {\n"
+            "    set ok {\n        type ipv4_addr\n%s    }\n"
+            "    chain input {\n"
+            "        type filter hook input priority -5 ; policy accept ;\n"
+            "        iif \"lo\" accept\n"
+            "%s"
+            "    }\n"
+            "}\n" % (CUSTOM_TABLE, CUSTOM_TABLE, CUSTOM_TABLE,
+                     ("        elements = { %s }\n" % ", ".join(sorted(ok))) if ok else "",
+                     rules))
+
+
+def apply_custom_gate(allowed):
+    """Gate the custom ports like the relay's own: while access control is on,
+    only registered addresses; while it is off, nothing to gate."""
+    ports = custom_listening()
+    if not (ports["tcp"] or ports["udp"]) or not os.path.exists(ENFORCE_FILE):
+        if os.path.exists(CUSTOM_NFT):
+            os.unlink(CUSTOM_NFT)
+            nft("delete", "table", "inet", CUSTOM_TABLE)
+        return
+    os.makedirs(os.path.dirname(CUSTOM_NFT), exist_ok=True)
+    if write_if_changed(CUSTOM_NFT, custom_gate_text(ports, set(allowed))) \
+            or nft("list", "table", "inet", CUSTOM_TABLE).returncode:
+        done = nft("-f", CUSTOM_NFT)
+        if done.returncode:
+            log(ERROR, "custom tunnel ports not gated: %s" % done.stderr.strip()[:200])
 
 
 def write_if_changed(path, text, mode=0o644):
@@ -3360,20 +3450,80 @@ OVPN_SIDES = {"udp": ("smartdns-udp", "ovpn-udp", "10.67.0.0"),
 OVPN_MASK = "255.255.128.0"
 OVPN_CN_RE = re.compile(r"^dd-\d{1,12}-[0-9a-f]{12}$")
 OVPN_REPORT = {"state": None}
+# Addresses kept off OpenVPN for a while, as WG_DENY is for WireGuard.
+OVPN_DENY = {}
 
 
-def ovpn_nft_text():
-    """The lock that keeps it from being a VPN, whatever ip_forward says."""
+def ovpn_nft_text(ports=None, bind=False, ok=()):
+    """The lock that keeps it from being a VPN, whatever ip_forward says -
+    and, bound to registered addresses, the door, as WireGuard has: only the
+    addresses the profiles' customers registered reach the two listeners,
+    and none that used somebody else's profile lately. Without it a profile
+    worked from anywhere in the world, so it could be handed on or sold."""
+    door = ""
+    ports = {p: n for p, n in (ports or {}).items() if p in OVPN_SIDES and 1 <= n <= 65535}
+    if bind and ports:
+        rules = "".join("        %s dport %d ip saddr @deny drop\n"
+                        "        %s dport %d ip saddr != @ok drop\n"
+                        % (p, n, p, n) for p, n in sorted(ports.items()))
+        door = ("    set ok {\n        type ipv4_addr\n%s    }\n"
+                "    set deny {\n        type ipv4_addr\n        flags timeout\n    }\n"
+                "    chain input {\n"
+                "        type filter hook input priority -5 ; policy accept ;\n"
+                "%s"
+                "    }\n" % (("        elements = { %s }\n" % ", ".join(sorted(ok))) if ok
+                             else "", rules))
     return ("# written by smartdns-sync: OpenVPN reaches this relay and nothing else\n"
             "table inet %s\n"
             "delete table inet %s\n"
-            "table inet %s {\n"
+            "table inet %s {\n%s"
             "    chain forward {\n"
             "        type filter hook forward priority -10 ; policy accept ;\n"
             "        iifname \"ovpn-*\" drop\n"
             "        oifname \"ovpn-*\" drop\n"
             "    }\n"
-            "}\n" % (OVPN_TABLE, OVPN_TABLE, OVPN_TABLE))
+            "}\n" % (OVPN_TABLE, OVPN_TABLE, OVPN_TABLE, door))
+
+
+def ovpn_peer_ips(raw):
+    """{profile's common name: its customer's registered addresses}."""
+    out = {}
+    for c in raw if isinstance(raw, list) else []:
+        if not isinstance(c, dict) or not OVPN_CN_RE.fullmatch(str(c.get("cn") or "")):
+            continue
+        ips = set()
+        for ip in c.get("ips") or []:
+            try:
+                ips.add(str(ipaddress.IPv4Address(str(ip))))
+            except ValueError:
+                pass
+        out[str(c["cn"])] = ips
+    return out
+
+
+def ovpn_police(peer_ips, seen, stamp=None):
+    """A bound profile connected from an address that is not its customer's:
+    the session cut off and that address kept off OpenVPN for a while.
+    Returns the addresses newly kept off."""
+    stamp = stamp or time.time()
+    for ip in [ip for ip, until in OVPN_DENY.items() if until <= stamp]:
+        del OVPN_DENY[ip]
+    caught = []
+    for cn, st in seen.items():
+        ep = st.get("ep") or ""
+        if cn in peer_ips and ep and ep not in peer_ips[cn]:
+            for proto in OVPN_SIDES:
+                ovpn_kill(proto, [cn])
+            if ep in OVPN_DENY:
+                continue
+            OVPN_DENY[ep] = stamp + WG_DENY_SECONDS
+            caught.append(ep)
+            nft("add", "element", "inet", OVPN_TABLE, "deny",
+                "{ %s timeout %ds }" % (ep, WG_DENY_SECONDS))
+            log(WARN, "an OpenVPN profile was used from %s, not its customer's address -"
+                      " cut off, and that address is off OpenVPN for %d minutes"
+                % (ep, WG_DENY_SECONDS // 60))
+    return caught
 
 
 def ovpn_server_addr(proto):
@@ -3558,9 +3708,18 @@ def apply_ovpn(raw):
         return
     relay = CFG["SELF_IP"]
     clients = clean_ovpn_clients(raw.get("clients"))
+    bind = bool(raw.get("bind"))
+    peer_ips = ovpn_peer_ips(raw.get("clients")) if bind else {}
+    ok = set().union(*peer_ips.values()) if peer_ips else set()
+    wanted = {}
+    for proto in OVPN_SIDES:
+        try:
+            wanted[proto] = int(raw.get(proto) or 0)
+        except (TypeError, ValueError):
+            wanted[proto] = 0
     # The lock first: without it, better no OpenVPN than a VPN.
     os.makedirs(os.path.dirname(OVPN_NFT), exist_ok=True)
-    if write_if_changed(OVPN_NFT, ovpn_nft_text()) \
+    if write_if_changed(OVPN_NFT, ovpn_nft_text(wanted, bind, ok)) \
             or nft("list", "table", "inet", OVPN_TABLE).returncode:
         locked = nft("-f", OVPN_NFT)
         if locked.returncode:
@@ -3571,10 +3730,7 @@ def apply_ovpn(raw):
             return
     errors, ports = [], {}
     for proto in OVPN_SIDES:
-        try:
-            port = int(raw.get(proto) or 0)
-        except (TypeError, ValueError):
-            port = 0
+        port = wanted[proto]
         if not 1 <= port <= 65535:
             ovpn_down(proto)
             continue
@@ -3592,8 +3748,14 @@ def apply_ovpn(raw):
             log(INFO, "OpenVPN (%s) on port %d, %d profile(s)" % (proto, port, len(clients)))
         else:
             ovpn_kill(proto, gone)
+    seen = ovpn_seen()
+    if bind:
+        try:
+            ovpn_police(peer_ips, seen)
+        except Exception as e:
+            log(WARN, "OpenVPN profiles not checked against their addresses: %s" % e)
     OVPN_REPORT["state"] = {"on": not errors, "pki": have, "ports": ports,
-                            "error": "؛ ".join(errors), "clients": ovpn_seen()}
+                            "error": "؛ ".join(errors), "clients": seen}
 
 
 def sync_once():
@@ -3886,6 +4048,10 @@ def sync_once():
             apply_gate_dns()
         except Exception as e:
             log_exception("the way back for unregistered addresses not set: %s" % e)
+    try:
+        apply_custom_gate(want)
+    except Exception as e:
+        log_exception("custom tunnel ports not gated: %s" % e)
     return len(want), len(want - have), len(have - want)
 
 
@@ -4964,8 +5130,9 @@ SITE_LIMITS = {"site_brand": 60, "site_logo": 120 * 1024, "site_logo_type": 20,
                "site_css": 64 * 1024, "site_tpl_landing": 128 * 1024,
                "site_tpl_sub": 128 * 1024}
 SITE_TAG = re.compile(r"\{\{\s*([a-z_]+)\s*\}\}")
-SUB_USER_TAGS = ("username", "name", "status", "used", "quota", "remaining", "expires",
-                 "days_left", "percent")
+# The account's own tags on the subscription page: its allowance and its end.
+# Never who it is - the page opens for whoever holds the DoH address.
+SUB_USER_TAGS = ("status", "used", "quota", "remaining", "expires", "days_left", "percent")
 
 
 def site():
@@ -5093,8 +5260,6 @@ def site_sub_values(info, token, user=None):
         except (TypeError, ValueError):
             pass
         values.update(
-            username=html.escape(user.get("username") or ""),
-            name=html.escape(user.get("first_name") or ""),
             status=html.escape(STATUS_WORDS.get(user.get("status"), user.get("status") or "")),
             used=html.escape(human_fa(used)),
             quota=html.escape(human_fa(quota) if quota else "نامحدود"),

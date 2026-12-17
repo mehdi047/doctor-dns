@@ -163,7 +163,9 @@ print("what a relay is told")
 spec = panel.ovpn_spec(store, RELAY)
 check("on, its ports, its profiles by name and addresses",
       spec["on"] and spec["udp"] == 1194 and spec["tcp"] == 2083 and spec["relay"] == RELAY
-      and spec["clients"] == [{"cn": devs[0]["cn"], "udp": "10.67.0.2", "tcp": "10.67.128.2"}])
+      and [{k: c[k] for k in ("cn", "udp", "tcp")} for c in spec["clients"]]
+      == [{"cn": devs[0]["cn"], "udp": "10.67.0.2", "tcp": "10.67.128.2"}]
+      and "bind" in spec)
 check("  and the certificates, while it does not have them",
       set(spec["pki"]) == {"ca", "cert", "key", "tc"} and "ca_key" not in spec["pki"])
 panel.record_ovpn_state(store, RELAY, {"on": True, "pki": spec["pki_hash"], "error": "",

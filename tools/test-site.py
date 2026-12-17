@@ -85,7 +85,8 @@ store.run("UPDATE users SET doh_token = 'TokTokTok123', used_bytes = 5000000000,
           " quota_bytes = 50000000000, status = 'active' WHERE id = ?", (uid,))
 got = panel.sub_info(store, "TokTokTok123")
 check("the sub page's customer, by the link's own token",
-      got["ok"] and got["first_name"] == "علی" and got["quota_bytes"] == 50000000000
+      got["ok"] and "first_name" not in got and "username" not in got
+      and got["quota_bytes"] == 50000000000
       and not panel.sub_info(store, "nope")["ok"] and not panel.sub_info(store, None)["ok"])
 psrc = open(os.path.join(ROOT, "templates", "smartdns-panel"), encoding="utf-8").read()
 check("  both asked of the relay's own API, and the version in every sync",
@@ -125,7 +126,8 @@ vals = sync.site_sub_values({"doh_token": "TokTokTok123"}, "TokTokTok123",
                             dict(panel.sub_info(store, "TokTokTok123")))
 check("the sub page: its address, its profile, and its customer's figures",
       vals["doh_url"] == "https://dns.example.com/dns-query/TokTokTok123"
-      and vals["profile_url"].endswith(".mobileconfig") and vals["name"] == "علی"
+      and vals["profile_url"].endswith(".mobileconfig") and "name" not in vals
+      and "username" not in vals
       and vals["percent"] == "10" and vals["status"] == "فعال")
 ssrc = open(os.path.join(ROOT, "templates", "smartdns-sync"), encoding="utf-8").read()
 check("  drawn instead of the panel's when there is a template; the logo served safely",

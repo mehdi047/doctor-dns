@@ -130,7 +130,7 @@ ssrc = open(os.path.join(ROOT, "templates", "smartdns-sync"), encoding="utf-8").
 check("every sync polices, and puts the kept-off back when the table is made anew",
       "wg_police(peer_ips, seen)" in ssrc
       and 'nft("add", "element", "inet", WG_TABLE, "deny",' in ssrc
-      and ssrc.count('"{ %s timeout %ds }"') == 2)
+      and ssrc.count('"{ %s timeout %ds }"') >= 2)
 
 print("the admin panel and the customer")
 asrc = open(os.path.join(ROOT, "templates", "smartdns-admin"), encoding="utf-8").read()

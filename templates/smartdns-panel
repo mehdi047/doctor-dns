@@ -3375,7 +3375,8 @@ OVPN_TCP_PORT = 1194
 OVPN_PREFIX = "10.67."
 OVPN_SERVER_CN = "doctor-dns-server"
 # Ports a listener may not take: the relay's own, and the WireGuard default.
-OVPN_RESERVED = {22, 53, 80, 443, 853, 8443, 4070, 1119, 51820}
+OVPN_RESERVED = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 3478, 4070, 1119, 11119,
+                 18119, 51820}
 
 
 def ovpn_port_ok(port):
@@ -3663,11 +3664,23 @@ def ovpn_spec(store, relay):
     if not pki:
         return {"on": False}
     digest = ovpn_pki_hash(pki)
+    # Bound - the same setting as WireGuard's - each profile carries its
+    # customer's registered addresses: the relay lets only those reach the
+    # listeners and cuts off a profile used from anywhere else. Unbound, a
+    # profile worked from any address in the world.
+    bind = wg_bind(store)
+    rows = store.q("SELECT cn, address, address_tcp, user_id FROM ovpn_devices"
+                   " WHERE relay = ? ORDER BY id", (relay,))
+    typed = {}
+    if bind:
+        for r in store.q("SELECT i.user_id, i.ip FROM ips i JOIN ovpn_devices d"
+                         " ON d.user_id = i.user_id WHERE d.relay = ? AND i.wg = 0", (relay,)):
+            typed.setdefault(r["user_id"], set()).add(r["ip"])
     out = {"on": True, "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
-           "relay": relay, "pki_hash": digest,
-           "clients": [{"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"]}
-                       for r in store.q("SELECT cn, address, address_tcp FROM ovpn_devices"
-                                        " WHERE relay = ? ORDER BY id", (relay,))]}
+           "relay": relay, "pki_hash": digest, "bind": bind,
+           "clients": [dict({"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"]},
+                            **({"ips": sorted(typed.get(r["user_id"], ()))} if bind else {}))
+                       for r in rows]}
     if store.setting("ovpn_pki:" + relay) != digest:
         out["pki"] = {k: pki[k] for k in ("ca", "cert", "key", "tc")}
     return out
@@ -6039,10 +6052,15 @@ def site_version(store):
 
 def sub_info(store, token):
     """What the subscription page may show of its customer: found by the
-    token the link itself carries, which is all that opened the page."""
+    token the link itself carries, which is all that opened the page.
+
+    The allowance and its end, and nothing that says who they are. A DoH
+    address is set in a phone's settings, handed to a family member, pasted
+    into chats - whoever holds it used to be shown the account's username and
+    name as well."""
     if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", token):
         return {"ok": False}
-    u = store.one("SELECT username, first_name, status, used_bytes, quota_bytes, expires_at"
+    u = store.one("SELECT status, used_bytes, quota_bytes, expires_at"
                   " FROM users WHERE doh_token = ?", (token,))
     if not u:
         return {"ok": False}

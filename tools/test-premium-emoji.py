@@ -70,8 +70,8 @@ check("  its colour and what it copies kept",
       m["inline_keyboard"][0][0]["style"] == "danger"
       and m["inline_keyboard"][0][1]["copy_text"] == {"text": "1"})
 check("the card number read out of the payment text, Persian digits and groups too",
-      bot.card_number("کارت ۶۲۱۹-۸۶۱۸-۴۷۴۲-۰۶۳۴ به نام") == "6219861847420634"
-      and bot.card_number("6219 8618 4742 0634") == "6219861847420634"
+      bot.card_number("کارت ۱۲۳۴-۵۶۷۸-۹۰۱۲-۳۴۵۶ به نام") == "1234567890123456"
+      and bot.card_number("1234 5678 9012 3456") == "1234567890123456"
       and bot.card_number("شبا IR12 0000") == "")
 check("  a button that is only an emoji keeps it as its words",
       bot.premium_split("✅") == ("✅", None))
