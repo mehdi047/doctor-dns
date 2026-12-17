@@ -2832,38 +2832,69 @@ def create_receipt(store, user, body):
 def register_ip(store, user_id, ip, limited=False):
     """Put an address on an account - the web panel's button and the API's
     call both land here. `limited`: the customer themselves, held to the
-    admin's number of new addresses a day; the admin is not."""
-    owner = store.one("SELECT user_id FROM ips WHERE ip = ?", (ip,))
-    if owner and owner["user_id"] != user_id:
-        return refused("ip_taken", "این آی‌پی به حساب دیگری ثبت شده است")
-    user = store.one("SELECT * FROM users WHERE id = ?", (user_id,))
-    existing = store.user_ips(user_id)
-    new = not any(r["ip"] == ip for r in existing)
-    limit = ip_change_limit(store) if limited and new else None
-    if limit:
-        since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
-        rows = store.q("SELECT at FROM ip_log WHERE user_id = ? AND at > ? ORDER BY at",
-                       (user_id, since))
-        if len(rows) >= limit:
-            free = parse_ts(rows[len(rows) - limit]["at"]) + timedelta(days=1)
-            hours = max(1, int((free - datetime.now(timezone.utc)).total_seconds() // 3600) + 1)
-            return refused("ip_changes", "در ۲۴ ساعت گذشته %d بار آی‌پی تازه ثبت کرده‌اید و "
-                           "به سقف رسیده‌اید؛ حدود %d ساعت دیگر دوباره امتحان کنید"
-                           % (limit, hours))
-    if new:
-        store.run("INSERT INTO ip_log (user_id, ip, at) VALUES (?, ?, ?)", (user_id, ip, now()))
-        store.run("DELETE FROM ip_log WHERE at < ?", ((datetime.now(timezone.utc)
-                  - timedelta(days=7)).isoformat(timespec="seconds"),))
-    # One active address per account, with as many changes as they like.
-    # Replacing rather than adding is what makes that true. A device has its
-    # WireGuard config besides its address, so configs are neither counted
-    # here nor what gets replaced.
-    if existing and len(existing) >= user["max_ips"]:
-        for old in existing[: len(existing) - user["max_ips"] + 1]:
-            if old["ip"] != ip:
-                store.run("DELETE FROM ips WHERE id = ?", (old["id"],))
-    store.run("INSERT OR REPLACE INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
-              (user_id, ip, now()))
+    admin's number of new addresses a day; the admin is not.
+
+    All of it is one transaction under the lock, taken with BEGIN IMMEDIATE so
+    the admin panel's process waits too. It used to be several: two customers
+    registering one address at once both passed the "is it someone else's"
+    check, and the second one's INSERT OR REPLACE then deleted the first one's
+    row and took the address. A WireGuard or OpenVPN config's own address is
+    never registered as a typed one either - replacing that row turned the
+    config's address into a device and could push the customer's real one out."""
+    limit = ip_change_limit(store) if limited else None
+    stamp = now()
+    with store.lock:
+        db = store.db
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            owner = db.execute("SELECT user_id, wg FROM ips WHERE ip = ?", (ip,)).fetchone()
+            if owner and owner["user_id"] != user_id:
+                db.rollback()
+                return refused("ip_taken", "این آی‌پی به حساب دیگری ثبت شده است")
+            if owner and owner["wg"]:
+                db.rollback()
+                return refused("ip_config", "این آدرسِ یکی از کانفیگ‌های شماست، نه آی‌پی اینترنت شما")
+            user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                db.rollback()
+                return refused("not_found", "حساب پیدا نشد")
+            existing = db.execute("SELECT * FROM ips WHERE user_id = ? AND wg = 0"
+                                  " ORDER BY added_at", (user_id,)).fetchall()
+            new = not any(r["ip"] == ip for r in existing)
+            if limit and new:
+                since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+                rows = db.execute("SELECT at FROM ip_log WHERE user_id = ? AND at > ? ORDER BY at",
+                                  (user_id, since)).fetchall()
+                if len(rows) >= limit:
+                    db.rollback()
+                    free = parse_ts(rows[len(rows) - limit]["at"]) + timedelta(days=1)
+                    hours = max(1, int((free - datetime.now(timezone.utc)).total_seconds() // 3600) + 1)
+                    return refused("ip_changes", "در ۲۴ ساعت گذشته %d بار آی‌پی تازه ثبت کرده‌اید و "
+                                   "به سقف رسیده‌اید؛ حدود %d ساعت دیگر دوباره امتحان کنید"
+                                   % (limit, hours))
+            if new:
+                db.execute("INSERT INTO ip_log (user_id, ip, at) VALUES (?, ?, ?)",
+                           (user_id, ip, stamp))
+                db.execute("DELETE FROM ip_log WHERE at < ?", ((datetime.now(timezone.utc)
+                           - timedelta(days=7)).isoformat(timespec="seconds"),))
+            # One active address per account, with as many changes as they
+            # like. Replacing rather than adding is what makes that true. A
+            # device has its WireGuard config besides its address, so configs
+            # are neither counted here nor what gets replaced.
+            if existing and len(existing) >= user["max_ips"]:
+                for old in existing[: len(existing) - user["max_ips"] + 1]:
+                    if old["ip"] != ip:
+                        db.execute("DELETE FROM ips WHERE id = ?", (old["id"],))
+            if new:
+                db.execute("INSERT INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
+                           (user_id, ip, stamp))
+            else:
+                db.execute("UPDATE ips SET added_at = ? WHERE ip = ? AND user_id = ?",
+                           (stamp, ip, user_id))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
     return {"ok": True, "message": "آی‌پی %s ثبت شد" % ip}
 
 
@@ -3831,9 +3862,11 @@ def sealed_count():
 
 
 def count_sealed(db):
-    """How many pictures in this database are sealed."""
+    """How many things in this database are sealed - pictures and keys both,
+    because db_key() makes a new key only when this is 0, and a new key would
+    leave every sealed WireGuard and OpenVPN key unreadable for good."""
     n = 0
-    for table, col in SEALED_COLUMNS:
+    for table, col in SEALED_COLUMNS + SEALED_KEYS:
         try:
             n += db.execute("SELECT count(*) FROM %s WHERE substr(%s, 1, 4) = ?"
                             % (table, col), (SEALED,)).fetchone()[0]
@@ -3844,6 +3877,10 @@ def count_sealed(db):
 
 # Where the pictures are kept.
 SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_blob"))
+# Where the sealed keys are kept. Counted with the pictures, never resealed by
+# seal_existing - each is sealed as it is written.
+SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
+               ("ovpn_pki", "value"))
 
 
 def seal_existing(store):
@@ -4590,12 +4627,15 @@ def password_again(user, password):
     whenever they liked. None when it matches, else the refusal."""
     if not user["password_hash"]:
         return refused("no_password", "این حساب رمز ندارد؛ با پشتیبانی تماس بگیرید")
-    if check_password(user, password or ""):
-        THROTTLE.clear("pw:%d" % user["id"])
-        return None
+    # The limit is asked first. Asked only after a wrong guess, it never
+    # stopped the right one - whoever held a borrowed session could guess on
+    # for as long as they liked and be let in the moment they got it.
     ok, wait = THROTTLE.check("pw:%d" % user["id"], limit=8, window=900)
     if not ok:
         return refused("slow_down", "تلاش زیاد بوده. %d دقیقه دیگر." % max(1, wait // 60))
+    if check_password(user, password or ""):
+        THROTTLE.clear("pw:%d" % user["id"])
+        return None
     THROTTLE.hit("pw:%d" % user["id"])
     return refused("wrong_password", "رمز فعلی درست نیست")
 
@@ -6988,13 +7028,14 @@ class API(http.server.BaseHTTPRequestHandler):
         if not user["password_hash"]:
             return {"ok": False,
                     "message": "این حساب رمز ندارد؛ با پشتیبانی تماس بگیرید"}
+        # Same throttle as signing in: this is a password guess like any
+        # other, and a stolen session should not buy unlimited attempts. Asked
+        # before the password, so that the right guess is held up too.
+        ok, wait = THROTTLE.check("pw:%d" % user["id"], limit=8, window=900)
+        if not ok:
+            return {"ok": False, "message":
+                    "تلاش زیاد بوده. %d دقیقه دیگر." % max(1, wait // 60)}
         if not check_password(user, body.get("current") or ""):
-            # Same throttle as signing in: this is a password guess like any
-            # other, and a stolen session should not buy unlimited attempts.
-            ok, wait = THROTTLE.check("pw:%d" % user["id"], limit=8, window=900)
-            if not ok:
-                return {"ok": False, "message":
-                        "تلاش زیاد بوده. %d دقیقه دیگر." % max(1, wait // 60)}
             THROTTLE.hit("pw:%d" % user["id"])
             return {"ok": False, "message": "رمز فعلی درست نیست"}
 

@@ -24,11 +24,10 @@
 # CF_API_TOKEN proves the domain over DNS without touching port 80. Neither is
 # ever prompted for.
 #
-# Per-client access control ships with this but starts switched off. The relay
-# counts each registered address's traffic from the moment it is installed and
-# blocks nobody; `smartdns-acl enforce on` is what closes the door, and it is
-# meant to be run once there is a way for users to register an address. Turning
-# it on before then locks out everyone, including you.
+# Per-client access control is switched on at install: a relay answers only
+# the addresses registered in the panel, from the start (ENFORCE=no opts out).
+# SSH and the customer panel's port are never gated. `smartdns-acl enforce off`
+# opens it, and a re-run of this installer leaves a relay opened that way open.
 
 set -euo pipefail
 
@@ -2154,7 +2153,10 @@ if is_relay; then
     # every rule; rebuilding the table on every run would throw away the
     # allowlist and everybody's usage along with it.
     if [ "$NFT_CHANGED" = 1 ] || ! nft list table inet smartdns >/dev/null 2>&1; then
-        [ -x /usr/local/bin/smartdns-acl ] && /usr/local/bin/smartdns-acl save 2>/dev/null
+        # Saving fails when the table is missing - which is half of why this
+        # branch runs. Under set -e that failure, its message thrown away,
+        # used to end the whole install right here without a word.
+        { [ -x /usr/local/bin/smartdns-acl ] && /usr/local/bin/smartdns-acl save 2>/dev/null; } || true
         nft delete table inet smartdns 2>/dev/null || true
         nft -f /etc/nftables.d/10-smartdns.conf || die "nft rejected the ruleset"
         # Structure first, then whoever was registered before it, then the
@@ -2820,6 +2822,12 @@ EOF
     if [ "${ENFORCE:-yes}" = no ]; then
         info "ENFORCE=no - this relay is open to everyone until you close it:"
         info "    smartdns-acl enforce on"
+    elif [ -f /etc/smart-dns/enforce-off ] && [ "${ENFORCE:-}" != yes ]; then
+        # Somebody ran `smartdns-acl enforce off` here (or the panel's public
+        # DNS did). A re-run - an upgrade, or one the panel starts - used to
+        # close it again regardless, cutting off everyone not registered yet.
+        info "left open, as it was opened by hand - to close it:"
+        info "    smartdns-acl enforce on"
     elif smartdns-acl enforce on --yes --allow-empty >/dev/null 2>&1; then
         ENFORCE_OUT=1
         info "access control is on - only registered addresses get through"
@@ -2890,8 +2898,18 @@ if is_relay; then
     fi
     check "an unrouted domain is not pointed at this relay" \
           "$(printf '%s\n' "$unrouted" | grep -c "^${RELAY_IP}$" || true)" "0"
-    check "a site loads through the full chain" \
-          "$(curl -sS -o /dev/null -m 25 --resolve "github.com:443:${LISTEN_IP}" -w '%{http_code}' https://github.com/ 2>/dev/null || true)" "200"
+    # With a tunnel, asked more than once: its far end needs a little while
+    # to come up, and where the direct path is filtered the first try fails
+    # for that alone. One early failure used to fail the whole run, which
+    # also kept the version file from being written.
+    chain=""
+    for i in $(seq 1 20); do
+        chain="$(curl -sS -o /dev/null -m 25 --resolve "github.com:443:${LISTEN_IP}" -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
+        [ "$chain" = 200 ] && break
+        [ "${TUNNEL:-off}" = backpack ] || break
+        sleep 3
+    done
+    check "a site loads through the full chain" "$chain" "200"
     # The API the relay syncs with, reached the way smartdns-sync reaches it -
     # by address, with a name in the handshake - but with a GET, which the API
     # refuses as 501 without looking at any secret, so this proves the path
@@ -3335,6 +3353,11 @@ exit 0
 #        "GET:"  1;
 #        default 0;
 #    }
+#    # Only the token, never the decoded $uri: see relay-nginx.conf.
+#    map $uri $doh_setup_tail {
+#        "~^/dns-query/(?<doh_t>[A-Za-z0-9_-]{1,64})$"  "/$doh_t";
+#        default "/";
+#    }
 #    # The DoH server, on loopback: the stream on 443 hands it this machine's
 #    # own name, and nothing reaches 443 that the gate has not let through.
 #    server {
@@ -3346,7 +3369,7 @@ exit 0
 #
 #        location /dns-query {
 #            if ($doh_browser) {
-#                return 302 https://__DOH_HOST__:8443/doh-setup$uri;
+#                return 302 https://__DOH_HOST__:8443/doh-setup$doh_setup_tail;
 #            }
 #            proxy_pass http://127.0.0.1:8055;
 #            proxy_http_version 1.1;
@@ -3799,6 +3822,14 @@ exit 0
 #        "GET:"  1;
 #        default 0;
 #    }
+#    # The token on the end of a DoH address, and nothing else, for the setup
+#    # page's redirect. $uri itself is decoded, so a %0d%0a in the address
+#    # became a real line break in the Location header and wrote headers of the
+#    # sender's choosing - a cookie on this domain, for one.
+#    map $uri $doh_setup_tail {
+#        "~^/dns-query/(?<doh_t>[A-Za-z0-9_-]{1,64})$"  "/$doh_t";
+#        default "/";
+#    }
 #
 #    # The DoH server, on loopback: the stream on 443 is the only way in, so
 #    # nothing reaches it that the gate has not already let through.
@@ -3814,7 +3845,7 @@ exit 0
 #            # pasting it in the wrong box - wants the setup page, not an error about a
 #            # missing query. A DoH client always sends dns= or POSTs.
 #            if ($doh_browser) {
-#                return 302 https://__DOH_HOST__:8443/doh-setup$uri;
+#                return 302 https://__DOH_HOST__:8443/doh-setup$doh_setup_tail;
 #            }
 #            proxy_pass http://127.0.0.1:8055;
 #            proxy_http_version 1.1;
@@ -4158,6 +4189,9 @@ exit 0
 #SEP=$'\x1f'
 #STATE=/etc/nftables.d/20-smartdns-state.conf
 #ENFORCE=/etc/nftables.d/30-smartdns-enforce.conf
+## "Somebody opened this relay on purpose" - written by `enforce off`, cleared
+## by `enforce on`, read by the installer so a re-run keeps it open.
+#LEFT_OPEN=/etc/smart-dns/enforce-off
 ## "Close this relay as soon as there is somebody to allow." The installer no
 ## longer writes it - it closes the relay itself - but relays installed before
 ## that still carry one, and the sync agent still acts on it, so `enforce off`
@@ -4408,7 +4442,8 @@ exit 0
 #            case "$ans" in y|Y|yes) ;; *) echo "cancelled"; exit 1 ;; esac
 #        fi
 #        mkdir -p /etc/nftables.d
-#        cat > "$ENFORCE" <<'RULES'
+#        new="$ENFORCE.new"
+#        cat > "$new" <<'RULES'
 ## Access control, switched on by `smartdns-acl enforce on`.
 ## Delete this file, or run `smartdns-acl enforce off`, to open the relay again.
 ## There is deliberately no rule for SSH: getting the allowlist wrong must never
@@ -4423,8 +4458,19 @@ exit 0
 #add rule inet smartdns gate ip saddr != @allowed udp dport 53 drop
 #add rule inet smartdns gate ip saddr != @allowed tcp dport { 53, 80, 443, 853, 1119, 4070 } drop
 #RULES
-#        nft flush chain $TABLE gate
-#        nft -f "$ENFORCE" || { rm -f "$ENFORCE"; die "nft refused the rules; nothing changed"; }
+#        # Emptying the chain and filling it again go to nft as one file, which
+#        # it applies as one transaction: both or neither. Flushed first by a
+#        # separate command, a refused file left the chain empty - the relay
+#        # open to everyone - while this said that nothing had changed.
+#        live="$(mktemp)"
+#        { printf 'flush chain %s gate\n' "$TABLE"; cat "$new"; } > "$live"
+#        if ! nft -f "$live"; then
+#            rm -f "$live" "$new"
+#            die "nft refused the rules; nothing changed"
+#        fi
+#        rm -f "$live"
+#        mv -f "$new" "$ENFORCE"
+#        rm -f "$LEFT_OPEN"
 #        if [ "$count" -eq 0 ]; then
 #            printf '%senforcing%s - nobody may use this relay yet.\n' "$G" "$N"
 #            printf 'Addresses are let in as customers register them.\n'
@@ -4437,6 +4483,10 @@ exit 0
 #        root
 #        nft flush chain $TABLE gate
 #        rm -f "$ENFORCE"
+#        # Remembered, so that running the installer again - an upgrade, or
+#        # one the panel starts - leaves the relay open as it was left, rather
+#        # than closing it on every customer not registered yet.
+#        mkdir -p "$(dirname "$LEFT_OPEN")" && : > "$LEFT_OPEN"
 #        # Also cancel the installer's standing instruction to close the relay
 #        # once somebody registers. Opening it by hand and having a background
 #        # agent shut it again half a minute later would be its own bug.
@@ -7671,38 +7721,69 @@ exit 0
 #def register_ip(store, user_id, ip, limited=False):
 #    """Put an address on an account - the web panel's button and the API's
 #    call both land here. `limited`: the customer themselves, held to the
-#    admin's number of new addresses a day; the admin is not."""
-#    owner = store.one("SELECT user_id FROM ips WHERE ip = ?", (ip,))
-#    if owner and owner["user_id"] != user_id:
-#        return refused("ip_taken", "این آی‌پی به حساب دیگری ثبت شده است")
-#    user = store.one("SELECT * FROM users WHERE id = ?", (user_id,))
-#    existing = store.user_ips(user_id)
-#    new = not any(r["ip"] == ip for r in existing)
-#    limit = ip_change_limit(store) if limited and new else None
-#    if limit:
-#        since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
-#        rows = store.q("SELECT at FROM ip_log WHERE user_id = ? AND at > ? ORDER BY at",
-#                       (user_id, since))
-#        if len(rows) >= limit:
-#            free = parse_ts(rows[len(rows) - limit]["at"]) + timedelta(days=1)
-#            hours = max(1, int((free - datetime.now(timezone.utc)).total_seconds() // 3600) + 1)
-#            return refused("ip_changes", "در ۲۴ ساعت گذشته %d بار آی‌پی تازه ثبت کرده‌اید و "
-#                           "به سقف رسیده‌اید؛ حدود %d ساعت دیگر دوباره امتحان کنید"
-#                           % (limit, hours))
-#    if new:
-#        store.run("INSERT INTO ip_log (user_id, ip, at) VALUES (?, ?, ?)", (user_id, ip, now()))
-#        store.run("DELETE FROM ip_log WHERE at < ?", ((datetime.now(timezone.utc)
-#                  - timedelta(days=7)).isoformat(timespec="seconds"),))
-#    # One active address per account, with as many changes as they like.
-#    # Replacing rather than adding is what makes that true. A device has its
-#    # WireGuard config besides its address, so configs are neither counted
-#    # here nor what gets replaced.
-#    if existing and len(existing) >= user["max_ips"]:
-#        for old in existing[: len(existing) - user["max_ips"] + 1]:
-#            if old["ip"] != ip:
-#                store.run("DELETE FROM ips WHERE id = ?", (old["id"],))
-#    store.run("INSERT OR REPLACE INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
-#              (user_id, ip, now()))
+#    admin's number of new addresses a day; the admin is not.
+#
+#    All of it is one transaction under the lock, taken with BEGIN IMMEDIATE so
+#    the admin panel's process waits too. It used to be several: two customers
+#    registering one address at once both passed the "is it someone else's"
+#    check, and the second one's INSERT OR REPLACE then deleted the first one's
+#    row and took the address. A WireGuard or OpenVPN config's own address is
+#    never registered as a typed one either - replacing that row turned the
+#    config's address into a device and could push the customer's real one out."""
+#    limit = ip_change_limit(store) if limited else None
+#    stamp = now()
+#    with store.lock:
+#        db = store.db
+#        try:
+#            db.execute("BEGIN IMMEDIATE")
+#            owner = db.execute("SELECT user_id, wg FROM ips WHERE ip = ?", (ip,)).fetchone()
+#            if owner and owner["user_id"] != user_id:
+#                db.rollback()
+#                return refused("ip_taken", "این آی‌پی به حساب دیگری ثبت شده است")
+#            if owner and owner["wg"]:
+#                db.rollback()
+#                return refused("ip_config", "این آدرسِ یکی از کانفیگ‌های شماست، نه آی‌پی اینترنت شما")
+#            user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+#            if user is None:
+#                db.rollback()
+#                return refused("not_found", "حساب پیدا نشد")
+#            existing = db.execute("SELECT * FROM ips WHERE user_id = ? AND wg = 0"
+#                                  " ORDER BY added_at", (user_id,)).fetchall()
+#            new = not any(r["ip"] == ip for r in existing)
+#            if limit and new:
+#                since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+#                rows = db.execute("SELECT at FROM ip_log WHERE user_id = ? AND at > ? ORDER BY at",
+#                                  (user_id, since)).fetchall()
+#                if len(rows) >= limit:
+#                    db.rollback()
+#                    free = parse_ts(rows[len(rows) - limit]["at"]) + timedelta(days=1)
+#                    hours = max(1, int((free - datetime.now(timezone.utc)).total_seconds() // 3600) + 1)
+#                    return refused("ip_changes", "در ۲۴ ساعت گذشته %d بار آی‌پی تازه ثبت کرده‌اید و "
+#                                   "به سقف رسیده‌اید؛ حدود %d ساعت دیگر دوباره امتحان کنید"
+#                                   % (limit, hours))
+#            if new:
+#                db.execute("INSERT INTO ip_log (user_id, ip, at) VALUES (?, ?, ?)",
+#                           (user_id, ip, stamp))
+#                db.execute("DELETE FROM ip_log WHERE at < ?", ((datetime.now(timezone.utc)
+#                           - timedelta(days=7)).isoformat(timespec="seconds"),))
+#            # One active address per account, with as many changes as they
+#            # like. Replacing rather than adding is what makes that true. A
+#            # device has its WireGuard config besides its address, so configs
+#            # are neither counted here nor what gets replaced.
+#            if existing and len(existing) >= user["max_ips"]:
+#                for old in existing[: len(existing) - user["max_ips"] + 1]:
+#                    if old["ip"] != ip:
+#                        db.execute("DELETE FROM ips WHERE id = ?", (old["id"],))
+#            if new:
+#                db.execute("INSERT INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
+#                           (user_id, ip, stamp))
+#            else:
+#                db.execute("UPDATE ips SET added_at = ? WHERE ip = ? AND user_id = ?",
+#                           (stamp, ip, user_id))
+#            db.commit()
+#        except Exception:
+#            db.rollback()
+#            raise
 #    return {"ok": True, "message": "آی‌پی %s ثبت شد" % ip}
 #
 #
@@ -8670,9 +8751,11 @@ exit 0
 #
 #
 #def count_sealed(db):
-#    """How many pictures in this database are sealed."""
+#    """How many things in this database are sealed - pictures and keys both,
+#    because db_key() makes a new key only when this is 0, and a new key would
+#    leave every sealed WireGuard and OpenVPN key unreadable for good."""
 #    n = 0
-#    for table, col in SEALED_COLUMNS:
+#    for table, col in SEALED_COLUMNS + SEALED_KEYS:
 #        try:
 #            n += db.execute("SELECT count(*) FROM %s WHERE substr(%s, 1, 4) = ?"
 #                            % (table, col), (SEALED,)).fetchone()[0]
@@ -8683,6 +8766,10 @@ exit 0
 #
 ## Where the pictures are kept.
 #SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_blob"))
+## Where the sealed keys are kept. Counted with the pictures, never resealed by
+## seal_existing - each is sealed as it is written.
+#SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
+#               ("ovpn_pki", "value"))
 #
 #
 #def seal_existing(store):
@@ -9429,12 +9516,15 @@ exit 0
 #    whenever they liked. None when it matches, else the refusal."""
 #    if not user["password_hash"]:
 #        return refused("no_password", "این حساب رمز ندارد؛ با پشتیبانی تماس بگیرید")
-#    if check_password(user, password or ""):
-#        THROTTLE.clear("pw:%d" % user["id"])
-#        return None
+#    # The limit is asked first. Asked only after a wrong guess, it never
+#    # stopped the right one - whoever held a borrowed session could guess on
+#    # for as long as they liked and be let in the moment they got it.
 #    ok, wait = THROTTLE.check("pw:%d" % user["id"], limit=8, window=900)
 #    if not ok:
 #        return refused("slow_down", "تلاش زیاد بوده. %d دقیقه دیگر." % max(1, wait // 60))
+#    if check_password(user, password or ""):
+#        THROTTLE.clear("pw:%d" % user["id"])
+#        return None
 #    THROTTLE.hit("pw:%d" % user["id"])
 #    return refused("wrong_password", "رمز فعلی درست نیست")
 #
@@ -11827,13 +11917,14 @@ exit 0
 #        if not user["password_hash"]:
 #            return {"ok": False,
 #                    "message": "این حساب رمز ندارد؛ با پشتیبانی تماس بگیرید"}
+#        # Same throttle as signing in: this is a password guess like any
+#        # other, and a stolen session should not buy unlimited attempts. Asked
+#        # before the password, so that the right guess is held up too.
+#        ok, wait = THROTTLE.check("pw:%d" % user["id"], limit=8, window=900)
+#        if not ok:
+#            return {"ok": False, "message":
+#                    "تلاش زیاد بوده. %d دقیقه دیگر." % max(1, wait // 60)}
 #        if not check_password(user, body.get("current") or ""):
-#            # Same throttle as signing in: this is a password guess like any
-#            # other, and a stolen session should not buy unlimited attempts.
-#            ok, wait = THROTTLE.check("pw:%d" % user["id"], limit=8, window=900)
-#            if not ok:
-#                return {"ok": False, "message":
-#                        "تلاش زیاد بوده. %d دقیقه دیگر." % max(1, wait // 60)}
 #            THROTTLE.hit("pw:%d" % user["id"])
 #            return {"ok": False, "message": "رمز فعلی درست نیست"}
 #
@@ -17265,7 +17356,17 @@ exit 0
 #    except Exception as e:
 #        log(WARN, "user names not saved: %s" % e)
 #
-#    names = {a["ip"]: a.get("name", "") for a in answer.get("allowed", [])}
+#    # An answer with no list of addresses is a broken answer, not an empty
+#    # list: read as one, it took every customer off the relay at once - the
+#    # one thing a sync that goes wrong must never do. Stop here instead, with
+#    # the allowlist as it is, and try again next cycle. An empty list ([])
+#    # still means nobody, as it always did.
+#    allowed = answer.get("allowed")
+#    if not isinstance(allowed, list):
+#        raise RuntimeError("the panel's answer has no list of allowed addresses"
+#                           " - the allowlist is left as it is")
+#    allowed = [a for a in allowed if isinstance(a, dict) and a.get("ip")]
+#    names = {a["ip"]: a.get("name") or "" for a in allowed}
 #    want = set(names)
 #    have = {r["ip"] for r in rows}
 #
@@ -17330,7 +17431,7 @@ exit 0
 #        custom = answer.get("extra_domains") or []
 #        changed = apply_custom_domains(custom)
 #        assignment = {a["ip"]: a.get("profile", "")
-#                      for a in answer.get("allowed", []) if a.get("profile")}
+#                      for a in allowed if a.get("profile")}
 #        profiles = dict(answer.get("profiles") or {})
 #        stand_in = default_profile(answer.get("default_rules"), custom)
 #        if stand_in:
@@ -17358,7 +17459,7 @@ exit 0
 #        log_exception("the way back for unregistered addresses not set: %s" % e)
 #
 #    try:
-#        apply_speeds(answer.get("allowed") or [])
+#        apply_speeds(allowed)
 #    except Exception as e:
 #        log_exception("speeds failed: %s" % e)
 #
@@ -23303,7 +23404,7 @@ exit 0
 #        # another machine needs that machine's key file as well.
 #        out["sealed"] = count_sealed(db)
 #        out["sealed_opens"] = True
-#        for table, col in SEALED_COLUMNS:
+#        for table, col in SEALED_COLUMNS + SEALED_KEYS:
 #            try:
 #                row = db.execute("SELECT %s FROM %s WHERE substr(%s, 1, 4) = ? LIMIT 1"
 #                                 % (col, table, col), (SEALED,)).fetchone()
@@ -24396,9 +24497,11 @@ exit 0
 #
 #
 #def count_sealed(db):
-#    """How many pictures in this database are sealed."""
+#    """How many things in this database are sealed - pictures and keys both,
+#    because db_key() makes a new key only when this is 0, and a new key would
+#    leave every sealed WireGuard and OpenVPN key unreadable for good."""
 #    n = 0
-#    for table, col in SEALED_COLUMNS:
+#    for table, col in SEALED_COLUMNS + SEALED_KEYS:
 #        try:
 #            n += db.execute("SELECT count(*) FROM %s WHERE substr(%s, 1, 4) = ?"
 #                            % (table, col), (SEALED,)).fetchone()[0]
@@ -24409,6 +24512,9 @@ exit 0
 #
 ## Where the pictures are kept.
 #SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_blob"))
+## Where the sealed keys are kept - counted with the pictures.
+#SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
+#               ("ovpn_pki", "value"))
 #
 #
 ## ---------------------------------------------------------------- resolvers
@@ -33120,8 +33226,11 @@ exit 0
 ## these matched - so a new admin password went into the journal in full, and
 ## from there onto the panel's own Logs page. The field is called
 ## password_again now; the words below are the second lock on that door.
+## The same happened again with "current" and "new", the two boxes of an
+## admin's own change-password form (me-password): both are named here.
 #SECRET_FIELDS = re.compile(
-#    r"pass|token|secret|session|salt|hash|again|confirm|code|pin", re.I)
+#    r"pass|token|secret|session|salt|hash|again|confirm|code|pin|^current$|^new$",
+#    re.I)
 #
 #
 #def describe(params):
@@ -42298,7 +42407,14 @@ exit 0
 #
 ## ---------------------------------------------------------- panel webhooks
 #def signed(secret, header, body, now=None):
-#    """The panel's signature: t=<time>,v1=HMAC-SHA256("<t>.<body>")."""
+#    """The panel's signature: t=<time>,v1=HMAC-SHA256("<t>.<body>").
+#
+#    No secret, no message. An HMAC with an empty key is one anybody can make,
+#    so with WEBHOOK_SECRET left blank every forged event - a fake receipt, a
+#    broadcast to any chat - used to pass, while the log said they were
+#    refused."""
+#    if not secret:
+#        return False
 #    try:
 #        parts = dict(p.split("=", 1) for p in (header or "").split(","))
 #        stamp = int(parts["t"])
@@ -42373,7 +42489,8 @@ exit 0
 #def main():
 #    cfg = settings()
 #    if not cfg["secret"]:
-#        log("WEBHOOK_SECRET is empty: the panel's messages will be refused")
+#        log("WEBHOOK_SECRET is empty: every message from the panel will be refused"
+#            " - set it to the API key's webhook secret")
 #    bot = Bot(cfg)
 #    me = bot.tg.call("getMe")
 #    log("bot @%s up; panel messages on %s; %d admin(s)"
@@ -43055,7 +43172,7 @@ exit 0
 #maas.io
 #madfingergames.com
 #mailgun.com
-#marketingplantform.google.com
+#marketingplatform.google.com
 #marketplace.visualstudio.com
 #marvelrivals.com
 #material.io
@@ -44939,7 +45056,7 @@ exit 0
 #            "gstatic.com",
 #            "issuetracker.google.com",
 #            "labs.google",
-#            "marketingplantform.google.com",
+#            "marketingplatform.google.com",
 #            "notebooklm.google.com",
 #            "optimize.google.com",
 #            "payments.google.com",

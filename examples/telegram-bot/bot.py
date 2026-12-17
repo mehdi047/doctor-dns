@@ -1881,7 +1881,14 @@ def telegram_file_id(message, kind):
 
 # ---------------------------------------------------------- panel webhooks
 def signed(secret, header, body, now=None):
-    """The panel's signature: t=<time>,v1=HMAC-SHA256("<t>.<body>")."""
+    """The panel's signature: t=<time>,v1=HMAC-SHA256("<t>.<body>").
+
+    No secret, no message. An HMAC with an empty key is one anybody can make,
+    so with WEBHOOK_SECRET left blank every forged event - a fake receipt, a
+    broadcast to any chat - used to pass, while the log said they were
+    refused."""
+    if not secret:
+        return False
     try:
         parts = dict(p.split("=", 1) for p in (header or "").split(","))
         stamp = int(parts["t"])
@@ -1956,7 +1963,8 @@ def start_lanes(handle, lanes=LANES):
 def main():
     cfg = settings()
     if not cfg["secret"]:
-        log("WEBHOOK_SECRET is empty: the panel's messages will be refused")
+        log("WEBHOOK_SECRET is empty: every message from the panel will be refused"
+            " - set it to the API key's webhook secret")
     bot = Bot(cfg)
     me = bot.tg.call("getMe")
     log("bot @%s up; panel messages on %s; %d admin(s)"

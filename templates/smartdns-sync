@@ -3763,7 +3763,17 @@ def sync_once():
     except Exception as e:
         log(WARN, "user names not saved: %s" % e)
 
-    names = {a["ip"]: a.get("name", "") for a in answer.get("allowed", [])}
+    # An answer with no list of addresses is a broken answer, not an empty
+    # list: read as one, it took every customer off the relay at once - the
+    # one thing a sync that goes wrong must never do. Stop here instead, with
+    # the allowlist as it is, and try again next cycle. An empty list ([])
+    # still means nobody, as it always did.
+    allowed = answer.get("allowed")
+    if not isinstance(allowed, list):
+        raise RuntimeError("the panel's answer has no list of allowed addresses"
+                           " - the allowlist is left as it is")
+    allowed = [a for a in allowed if isinstance(a, dict) and a.get("ip")]
+    names = {a["ip"]: a.get("name") or "" for a in allowed}
     want = set(names)
     have = {r["ip"] for r in rows}
 
@@ -3828,7 +3838,7 @@ def sync_once():
         custom = answer.get("extra_domains") or []
         changed = apply_custom_domains(custom)
         assignment = {a["ip"]: a.get("profile", "")
-                      for a in answer.get("allowed", []) if a.get("profile")}
+                      for a in allowed if a.get("profile")}
         profiles = dict(answer.get("profiles") or {})
         stand_in = default_profile(answer.get("default_rules"), custom)
         if stand_in:
@@ -3856,7 +3866,7 @@ def sync_once():
         log_exception("the way back for unregistered addresses not set: %s" % e)
 
     try:
-        apply_speeds(answer.get("allowed") or [])
+        apply_speeds(allowed)
     except Exception as e:
         log_exception("speeds failed: %s" % e)
 

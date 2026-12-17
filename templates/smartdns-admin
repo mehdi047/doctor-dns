@@ -612,7 +612,7 @@ def inspect_backup(path):
         # another machine needs that machine's key file as well.
         out["sealed"] = count_sealed(db)
         out["sealed_opens"] = True
-        for table, col in SEALED_COLUMNS:
+        for table, col in SEALED_COLUMNS + SEALED_KEYS:
             try:
                 row = db.execute("SELECT %s FROM %s WHERE substr(%s, 1, 4) = ? LIMIT 1"
                                  % (col, table, col), (SEALED,)).fetchone()
@@ -1705,9 +1705,11 @@ def sealed_count():
 
 
 def count_sealed(db):
-    """How many pictures in this database are sealed."""
+    """How many things in this database are sealed - pictures and keys both,
+    because db_key() makes a new key only when this is 0, and a new key would
+    leave every sealed WireGuard and OpenVPN key unreadable for good."""
     n = 0
-    for table, col in SEALED_COLUMNS:
+    for table, col in SEALED_COLUMNS + SEALED_KEYS:
         try:
             n += db.execute("SELECT count(*) FROM %s WHERE substr(%s, 1, 4) = ?"
                             % (table, col), (SEALED,)).fetchone()[0]
@@ -1718,6 +1720,9 @@ def count_sealed(db):
 
 # Where the pictures are kept.
 SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_blob"))
+# Where the sealed keys are kept - counted with the pictures.
+SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
+               ("ovpn_pki", "value"))
 
 
 # ---------------------------------------------------------------- resolvers
@@ -10429,8 +10434,11 @@ def log_access(h, prefix, code, path, who=""):
 # these matched - so a new admin password went into the journal in full, and
 # from there onto the panel's own Logs page. The field is called
 # password_again now; the words below are the second lock on that door.
+# The same happened again with "current" and "new", the two boxes of an
+# admin's own change-password form (me-password): both are named here.
 SECRET_FIELDS = re.compile(
-    r"pass|token|secret|session|salt|hash|again|confirm|code|pin", re.I)
+    r"pass|token|secret|session|salt|hash|again|confirm|code|pin|^current$|^new$",
+    re.I)
 
 
 def describe(params):

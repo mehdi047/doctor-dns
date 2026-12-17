@@ -24,11 +24,10 @@
 # CF_API_TOKEN proves the domain over DNS without touching port 80. Neither is
 # ever prompted for.
 #
-# Per-client access control ships with this but starts switched off. The relay
-# counts each registered address's traffic from the moment it is installed and
-# blocks nobody; `smartdns-acl enforce on` is what closes the door, and it is
-# meant to be run once there is a way for users to register an address. Turning
-# it on before then locks out everyone, including you.
+# Per-client access control is switched on at install: a relay answers only
+# the addresses registered in the panel, from the start (ENFORCE=no opts out).
+# SSH and the customer panel's port are never gated. `smartdns-acl enforce off`
+# opens it, and a re-run of this installer leaves a relay opened that way open.
 
 set -euo pipefail
 
@@ -2154,7 +2153,10 @@ if is_relay; then
     # every rule; rebuilding the table on every run would throw away the
     # allowlist and everybody's usage along with it.
     if [ "$NFT_CHANGED" = 1 ] || ! nft list table inet smartdns >/dev/null 2>&1; then
-        [ -x /usr/local/bin/smartdns-acl ] && /usr/local/bin/smartdns-acl save 2>/dev/null
+        # Saving fails when the table is missing - which is half of why this
+        # branch runs. Under set -e that failure, its message thrown away,
+        # used to end the whole install right here without a word.
+        { [ -x /usr/local/bin/smartdns-acl ] && /usr/local/bin/smartdns-acl save 2>/dev/null; } || true
         nft delete table inet smartdns 2>/dev/null || true
         nft -f /etc/nftables.d/10-smartdns.conf || die "nft rejected the ruleset"
         # Structure first, then whoever was registered before it, then the
@@ -2820,6 +2822,12 @@ EOF
     if [ "${ENFORCE:-yes}" = no ]; then
         info "ENFORCE=no - this relay is open to everyone until you close it:"
         info "    smartdns-acl enforce on"
+    elif [ -f /etc/smart-dns/enforce-off ] && [ "${ENFORCE:-}" != yes ]; then
+        # Somebody ran `smartdns-acl enforce off` here (or the panel's public
+        # DNS did). A re-run - an upgrade, or one the panel starts - used to
+        # close it again regardless, cutting off everyone not registered yet.
+        info "left open, as it was opened by hand - to close it:"
+        info "    smartdns-acl enforce on"
     elif smartdns-acl enforce on --yes --allow-empty >/dev/null 2>&1; then
         ENFORCE_OUT=1
         info "access control is on - only registered addresses get through"
@@ -2890,8 +2898,18 @@ if is_relay; then
     fi
     check "an unrouted domain is not pointed at this relay" \
           "$(printf '%s\n' "$unrouted" | grep -c "^${RELAY_IP}$" || true)" "0"
-    check "a site loads through the full chain" \
-          "$(curl -sS -o /dev/null -m 25 --resolve "github.com:443:${LISTEN_IP}" -w '%{http_code}' https://github.com/ 2>/dev/null || true)" "200"
+    # With a tunnel, asked more than once: its far end needs a little while
+    # to come up, and where the direct path is filtered the first try fails
+    # for that alone. One early failure used to fail the whole run, which
+    # also kept the version file from being written.
+    chain=""
+    for i in $(seq 1 20); do
+        chain="$(curl -sS -o /dev/null -m 25 --resolve "github.com:443:${LISTEN_IP}" -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
+        [ "$chain" = 200 ] && break
+        [ "${TUNNEL:-off}" = backpack ] || break
+        sleep 3
+    done
+    check "a site loads through the full chain" "$chain" "200"
     # The API the relay syncs with, reached the way smartdns-sync reaches it -
     # by address, with a name in the handshake - but with a GET, which the API
     # refuses as 501 without looking at any secret, so this proves the path
