@@ -139,8 +139,8 @@ check("the installer seeds the list before nginx reads it",
       < inst.index("install_payload RELAY_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1"))
 
 print("#35 / #38 the exit's port 80")
-pat = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|"
-                 r"delivery\.mp\.microsoft\.com|blizzard\.com)$")
+pat = re.compile(r"^(.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|"
+                 r"delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
 for host in ("cod-assets.cdn.callofduty.com", "dl.delivery.mp.microsoft.com", "level3.blizzard.com"):
     check("%s is forwarded, not redirected" % host, pat.match(host) and sync.CONSOLE_HTTP.match(host))
 check("an unrelated host still is not", not sync.CONSOLE_HTTP.match("www.example.com"))

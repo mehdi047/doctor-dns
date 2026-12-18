@@ -63,7 +63,7 @@ check("Epic itself is the store and its downloads, not the game backend",
 byp = next(s for s in cat if s["key"] == "bypass")
 groups = {g["key"]: g for g in byp["groups"]}
 check("the bypass category has a group per thing kept out of the hijack",
-      set(groups) == {"ea", "demonware", "psn-stun", "playstation", "epic", "azure", "voice",
+      set(groups) == {"ea", "demonware", "wtm", "psn-stun", "playstation", "epic", "azure", "voice",
                       "steam", "rockstar", "enlisted"},
       str(set(groups)))
 check("every one of them is opt-in",
@@ -293,9 +293,9 @@ print("EA's game servers are locked: bypassed for every template, never a choice
 # could be ticked, a tick that arrives anyway is not kept, and a tick already
 # in the database from before is ignored.
 check("the group is marked locked in the catalogue", groups["ea"].get("locked") is True)
-check("and the other locked ones are Call of Duty's, PlayStation's STUN and two logins",
+check("and the other locked ones are Call of Duty's, War Thunder Mobile's, PlayStation's STUN and two logins",
       [g["key"] for g in byp["groups"] if g.get("locked")]
-      == ["ea", "demonware", "psn-stun", "rockstar", "enlisted"])
+      == ["ea", "demonware", "wtm", "psn-stun", "rockstar", "enlisted"])
 store.run("INSERT INTO template_services (template_id, service_key, group_key)"
           " VALUES (?, 'bypass', 'ea')", (tid,))
 check("a tick already in the database does not route them",

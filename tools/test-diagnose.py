@@ -166,7 +166,8 @@ exit_conf = read("templates/exit-nginx.conf")
 check("  the same names as the exit's server on 80",
       ("server_name ~%s;" % sync.CONSOLE_HTTP.pattern) in exit_conf
       and sync.CONSOLE_HTTP.pattern == admin.CONSOLE_HTTP.pattern
-      and sync.CONSOLE_HTTP.match("cod-assets.cdn.callofduty.com"))
+      and sync.CONSOLE_HTTP.match("cod-assets.cdn.callofduty.com")
+      and sync.CONSOLE_HTTP.match("cdn.callofduty.com"))
 answers[("tls", "filtered.example")] = ["fail", "certificate", 50]
 sync.tls_probe, sync.http_probe = real_tls, real_http
 

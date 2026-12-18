@@ -486,6 +486,7 @@ oaistatic.com
 oaiusercontent.com
 objectstore-cloud-prod-rex.egcp.demonware.net
 objectstore-publishers-cod.prod.demonware.net
+objectstore-publishers-rex.prod.demonware.net
 offworldindustries.com
 ollama.com
 oncehuman.game

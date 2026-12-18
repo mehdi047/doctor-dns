@@ -172,6 +172,32 @@ check("a domain blocked for every template cannot be forwarded",
       act("forward-add", domain="x.ads.example", servers="1.1.1.1").startswith("domains?m=!"))
 check("one blocked for some can - it works for the rest",
       not act("forward-add", domain="x.some.example", servers="1.1.1.1").startswith("domains?m=!"))
+print("choosing the templates")
+t1 = admin.STORE.run("INSERT INTO templates (name, is_default, created_at) VALUES ('one', 0, 'x')").lastrowid
+t2 = admin.STORE.run("INSERT INTO templates (name, is_default, created_at) VALUES ('two', 0, 'x')").lastrowid
+card = admin.forwards_card("p")
+check("the form offers every template, all ticked",
+      "name='scoped'" in card and card.count("name='t' value=") >= 2
+      and "value='%d' checked" % t1 in card and "value='%d' checked" % t2 in card)
+act("forward-add", domain="only-one.example", servers="1.1.1.1", scoped="1", t=str(t1))
+check("one template ticked: the forward is for that template alone",
+      admin.rule_templates("dns_forwards", "only-one.example") == (False, {t1}))
+ids = [r["id"] for r in admin.STORE.q("SELECT id FROM templates ORDER BY id")]
+Rec2 = Rec()
+admin.Admin.action(Rec2, "forward-add", {"domain": ["all.example"], "servers": ["1.1.1.1"],
+                                         "scoped": ["1"], "t": [str(i) for i in ids]})
+check("every template ticked: it stays for every template, later ones included",
+      admin.rule_templates("dns_forwards", "all.example") == (True, set()))
+check("nothing ticked is refused, and nothing is added",
+      act("forward-add", domain="none.example", servers="1.1.1.1", scoped="1").startswith("domains?m=!")
+      and not admin.STORE.one("SELECT 1 FROM dns_forwards WHERE domain = 'none.example'"))
+act("forward-add", domain="old-form.example", servers="1.1.1.1")
+check("a form without the choice - an older page, a script - keeps meaning every template",
+      admin.rule_templates("dns_forwards", "old-form.example") == (True, set()))
+check("a template that does not exist is not kept",
+      (act("forward-add", domain="ghost.example", servers="1.1.1.1", scoped="1", t="9999")
+       .startswith("domains?m=!")))
+
 admin.STORE.run("INSERT INTO settings (key, value) VALUES ('forward_check:198.51.100.7', ?)",
                 (json.dumps({"at": 1, "ms": {"spotify.com": {"1.1.1.1": 23, "10.0.0.2#5353": None}}}),))
 card = admin.forwards_card("p")
