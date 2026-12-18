@@ -2043,6 +2043,11 @@ TUNNEL_DIR = "/etc/smart-dns/tunnel"
 # takes the drop-in away.
 TUNNEL_DROPIN = "/etc/systemd/system/smartdns-tunnel.service.d/engine.conf"
 TUNNEL_ENV = TUNNEL_DIR + "/tunnel.env"
+# C-Tunnel's network methods: their settings, the script that brings their
+# interface up and down, and the nginx bridge that carries the local ports.
+CTUNNEL_ENV = "/etc/smart-dns/ctunnel/tunnels/ddns.env"
+CTUNNEL_KERNEL = "/usr/local/lib/smart-dns/ctunnel-kernel"
+CTUNNEL_BRIDGE = "/etc/nginx/smartdns-ctunnel-bridge.conf"
 
 
 def tunnel_engine_on():
@@ -2055,9 +2060,17 @@ def drop_ctunnel():
     drop-in was there to take away."""
     if not os.path.exists(TUNNEL_DROPIN):
         return False
+    if os.path.exists(CTUNNEL_ENV):
+        sh("systemctl", "stop", "smartdns-tunnel")
+        sh("env", "CT_DIR=/etc/smart-dns/ctunnel", CTUNNEL_KERNEL, "down", "ddns")
+        os.unlink(CTUNNEL_ENV)
     os.unlink(TUNNEL_DROPIN)
     if os.path.exists(TUNNEL_ENV):
         os.unlink(TUNNEL_ENV)
+    # The bridge held the local ports BackPack is about to listen on.
+    if "server {" in (read_text(CTUNNEL_BRIDGE) or ""):
+        write_if_changed(CTUNNEL_BRIDGE, "# written by doctor dns: no C-Tunnel network method now\n")
+        sh("systemctl", "reload", "nginx")
     sh("systemctl", "daemon-reload")
     return True
 TUNNEL_TOML = TUNNEL_DIR + "/tunnel.toml"

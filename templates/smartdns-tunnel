@@ -41,9 +41,9 @@ set_key() {
 }
 # Set up by the installer, whether on or off at the moment - on BackPack
 # (tunnel.toml) or on C-Tunnel (tunnel.env, the service's engine.conf drop-in).
-configured() { { [ -f "$ETC/tunnel/tunnel.toml" ] || [ -f "$ETC/tunnel/tunnel.env" ]; } \
-               && [ -n "$(get TUNNEL_TRANSPORT)" ]; }
-engine() { if [ -f "$ETC/tunnel/tunnel.env" ]; then echo ctunnel; else echo backpack; fi; }
+configured() { { [ -f "$ETC/tunnel/tunnel.toml" ] || [ -f "$ETC/tunnel/tunnel.env" ] \
+                 || [ -f "$ETC/ctunnel/tunnels/ddns.env" ]; } && [ -n "$(get TUNNEL_TRANSPORT)" ]; }
+engine() { if [ -f "$ETC/tunnel/tunnel.env" ] || [ -f "$ETC/ctunnel/tunnels/ddns.env" ]; then echo ctunnel; else echo backpack; fi; }
 engine_name() { if [ "$(engine)" = ctunnel ]; then echo C-Tunnel; else echo BackPack; fi; }
 
 show() {

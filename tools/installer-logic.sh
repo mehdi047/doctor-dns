@@ -453,11 +453,42 @@ CTUNNEL_VERSION="v2.2.0"
 CTUNNEL_SHA_amd64="afcaec3753571b225a6ce7b0f539b3f11156480a3d5e3b0e1efc25edc33f9d0f"
 CTUNNEL_SHA_arm64="03d17ef3ee8337c9cebc3111c6af50257f3b7045af4b9b2711e2bac33cd4dcf0"
 CTUNNEL_BIN=/usr/local/lib/smart-dns/ctunnel-engine
-CTUNNEL_TRANSPORTS="wssmux wss tcpmux tcp wsmux ws pck udpmux udp"
+# Its methods, two kinds. Layer 4: the relay listens on the tunnel's port and
+# on the five local ports, each reaching the exit's own port - no interface.
+# The rest make a small network of the two machines' own, on the same pair of
+# addresses BackPack's direct tunnel uses (l3_block), and the relay's nginx
+# carries the five local ports across it to the exit (smartdns-ctunnel-bridge).
+# Left out: sit and ip6ip6 carry only IPv6 inside; ip6gre, ipip6 and
+# ip6gretap need IPv6 on both machines; quic-datagram needs the listener's
+# key fingerprint, which only exists after the relay is installed.
+CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws pck udpmux udp game-kcp"
+CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls gre ipip 6to4 6to4-gre xgre xgre-ip ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp eoip gretap vxlan geneve l2tpv3 etherip"
+CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE"
+# Run by C-Tunnel's engine whichever way they go; the rest are the kernel's
+# own tunnels, which need the engine only in reverse.
+CTUNNEL_USERSPACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
+# Kernel tunnels that need a port of their own even direct.
+CTUNNEL_KERNEL_PORT="wireguard fou-gre gue-ipip bareudp vxlan geneve"
+# C-Tunnel's script that builds and removes the interfaces, checked the same way.
+CTUNNEL_KERNEL=/usr/local/lib/smart-dns/ctunnel-kernel
+CTUNNEL_KERNEL_SHA="69e7121d4a12809f74d88cb5a31e075fc6b6495947e3ca2dd08537ff7b1edfa9"
+CTUNNEL_DIR=/etc/smart-dns/ctunnel
+CTUNNEL_NAME=ddns
+CTUNNEL_BRIDGE=/etc/nginx/smartdns-ctunnel-bridge.conf
 # The tunnel service runs one engine or the other: a drop-in picks C-Tunnel's.
 TUNNEL_DROPIN=/etc/systemd/system/smartdns-tunnel.service.d/engine.conf
 tunnel_on() { [ "${TUNNEL:-off}" = backpack ] || [ "${TUNNEL:-off}" = ctunnel ]; }
 ctunnel_transport_ok() { case " $CTUNNEL_TRANSPORTS " in *" $1 "*) return 0 ;; esac; return 1; }
+ctunnel_l4() { case " $CTUNNEL_L4 " in *" $1 "*) return 0 ;; esac; return 1; }
+ctunnel_userspace() { case " $CTUNNEL_USERSPACE " in *" $1 "*) return 0 ;; esac; return 1; }
+ctunnel_kernel_port() { case " $CTUNNEL_KERNEL_PORT " in *" $1 "*) return 0 ;; esac; return 1; }
+# Whether this method, this way, takes a port: every one in reverse but icmp,
+# which rides ping; direct, the engine's and the few kernel ones above.
+ctunnel_needs_port() {
+    [ "$1" = icmp ] && return 1
+    [ "$2" = reverse ] && return 0
+    ctunnel_userspace "$1" || ctunnel_kernel_port "$1"
+}
 BACKPACK_BIN=/usr/local/lib/smart-dns/backpack
 TUNNEL_DIR=/etc/smart-dns/tunnel
 TUNNEL_NFT=/etc/nftables.d/40-smartdns-tunnel.conf
@@ -615,11 +646,15 @@ tunnel_port_problem() {
 parse_tunnel_spec() {
     local s="$1" d
     # ct-tcpmux-8444-r: C-Tunnel, reverse, on that method and port.
-    case "$s" in ct-*-*-r)
-        s="${s#ct-}"; s="${s%-r}"
-        TUNNEL_PORT="${s##*-}"; TUNNEL_TRANSPORT="${s%-*}"; TUNNEL_DIRECTION=reverse; TUNNEL_PRESET=""
+    case "$s" in ct-*-*-r|ct-*-*-d)
+        d="${s##*-}"; s="${s#ct-}"; s="${s%-*}"
+        TUNNEL_PORT="${s##*-}"; TUNNEL_TRANSPORT="${s%-*}"; TUNNEL_PRESET=""
+        if [ "$d" = r ]; then TUNNEL_DIRECTION=reverse; else TUNNEL_DIRECTION=direct; fi
         ctunnel_transport_ok "$TUNNEL_TRANSPORT" || return 1
-        [ -z "$(tunnel_port_problem "$TUNNEL_PORT")" ] || return 1
+        if ctunnel_l4 "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; then return 1; fi
+        if ctunnel_needs_port "$TUNNEL_TRANSPORT" "$TUNNEL_DIRECTION"; then
+            [ -z "$(tunnel_port_problem "$TUNNEL_PORT")" ] || return 1
+        fi
         TUNNEL=ctunnel
         return 0 ;;
     esac
@@ -651,23 +686,60 @@ tunnel_pair_token() {
 
 # C-Tunnel's questions: its method and its port. Reverse only - the exit dials.
 ask_ctunnel() {
-    local a list="" i=0 t note d3=1
-    TUNNEL_DIRECTION=reverse; TUNNEL_PRESET=""
+    local a list="" i=0 t note d3=1 d2=1
+    TUNNEL_PRESET=""
     printf '\n  C-Tunnel method:\n\n'
     while IFS='|' read -r t note; do
         i=$((i + 1)); list="$list $t"
         [ "$t" = "${CUR_TRANSPORT:-}" ] && d3=$i
-        printf '  %2d) %-8s %s\n' "$i" "$t" "$note"
+        printf '  %2d) %-12s %s\n' "$i" "$t" "$note"
     done <<'NOTES'
-wssmux|looks like an ordinary HTTPS website, pooled - recommended
-wss|looks like an ordinary HTTPS website
-tcpmux|plain and pooled - not encrypted: site names show
-tcp|plain - not encrypted: site names show
-wsmux|websocket, pooled - not encrypted: site names show
-ws|websocket - not encrypted: site names show
-pck|hand-made TCP segments, encrypted - for where TCP connects, then dies
-udpmux|over UDP, encrypted and pooled - for a route that loses packets
-udp|over UDP, encrypted
+wssmux|ports over pooled websockets in TLS - looks like HTTPS - recommended
+wss|ports over websockets in TLS - looks like HTTPS
+tcpmux|ports over a few plain TCP connections - not encrypted
+tcp|ports over plain TCP - not encrypted
+wsmux|ports over pooled websockets - not encrypted
+ws|ports over websockets - not encrypted
+pck|ports over hand-made TCP segments, encrypted - where TCP connects, then dies
+udpmux|ports over UDP, encrypted and pooled - for a route that loses packets
+udp|ports over UDP, encrypted
+game-kcp|ports over fast KCP on UDP - low latency
+faketcp|a network over hand-made TCP that looks like TLS - where UDP is blocked
+icmp|a network inside ping - for where only ping gets through
+stealth-tcp|a network over encrypted TCP streams that look like TLS
+stealth-ws|a network over encrypted websockets
+wg-stealth|a network over encrypted UDP with a random look
+rudp-fec|a network over encrypted UDP with error correction - lossy routes
+quic-v1|a network over encrypted UDP that looks like QUIC
+stun-turn|a network over encrypted UDP that looks like a video call relay
+gtp-u|a network over encrypted UDP that looks like mobile-core traffic
+esp-udp|a network over encrypted UDP that looks like an IPsec VPN
+srtp-direct|a network over encrypted UDP that looks like RTP media
+dnscrypt-udp|a network over encrypted UDP that looks like DNS answers
+ntp-direct|a network over encrypted UDP that looks like NTP
+openvpn-dco|a network over encrypted UDP that looks like OpenVPN
+game-udp|a network over light UDP - lowest ping
+game-fec|a network over UDP with error correction - lossy routes
+game-dup|a network over UDP sent twice - bursty loss
+game-dtls|a network over encrypted DTLS
+gre|a kernel GRE network - fast, not encrypted
+ipip|a kernel IP-in-IP network - fast, not encrypted
+6to4|a kernel 6to4 network - not encrypted
+6to4-gre|a kernel 6to4 network with GRE inside - not encrypted
+xgre|kernel GRE over several keyed lanes - not encrypted
+xgre-ip|IP-in-IP over several keyed GRE lanes - not encrypted
+ecmp-lanes|kernel GRE over parallel lanes - not encrypted
+wireguard|a kernel WireGuard network - encrypted
+xfrm-ipsec|kernel GRE inside IPsec ESP - encrypted
+fou-gre|kernel GRE inside UDP - not encrypted
+gue-ipip|kernel IP-in-IP inside GUE/UDP - not encrypted
+bareudp|kernel IP straight inside UDP - not encrypted
+eoip|MikroTik's Ethernet over GRE - not encrypted
+gretap|Ethernet over GRE - not encrypted
+vxlan|Ethernet over UDP (VXLAN) - not encrypted
+geneve|Ethernet over UDP (GENEVE) - not encrypted
+l2tpv3|an L2TPv3 pseudowire - not encrypted
+etherip|Ethernet over IP (EtherIP) - not encrypted
 NOTES
     printf '\n'
     read -r -p "  choice [$d3]: " a
@@ -676,15 +748,35 @@ NOTES
     # shellcheck disable=SC2086
     TUNNEL_TRANSPORT="$(echo $list | cut -d' ' -f"$a")"
     [ -n "$TUNNEL_TRANSPORT" ] || die "there is no method number $a"
-    while :; do
-        read -r -p "  tunnel port [${CUR_PORT:-8444}]: " a
-        a="${a:-${CUR_PORT:-8444}}"
-        t="$(tunnel_port_problem "$a")"
-        [ -z "$t" ] && { TUNNEL_PORT="$a"; break; }
-        warn "port $a cannot carry the tunnel: $t - pick another"
-    done
-    case "$TUNNEL_TRANSPORT" in udp|udpmux) info "open UDP port $TUNNEL_PORT to this exit in the relay's firewall, if it has one" ;;
-        *) info "open port $TUNNEL_PORT to this exit in the relay's firewall, if it has one" ;; esac
+    TUNNEL_DIRECTION=reverse
+    if ! ctunnel_l4 "$TUNNEL_TRANSPORT"; then
+        [ "${CUR_DIRECTION:-}" = direct ] && d2=2
+        printf '\n  Which end starts it?\n\n'
+        printf '  1) reverse   this exit dials the relay - for where connections into Iran get through\n'
+        printf '  2) direct    the relay dials this exit, or the kernel tunnel just runs both ways\n\n'
+        read -r -p "  choice [$d2]: " a
+        case "${a:-$d2}" in 1) TUNNEL_DIRECTION=reverse ;; 2) TUNNEL_DIRECTION=direct ;;
+            *) die "answer 1 or 2" ;; esac
+    fi
+    TUNNEL_PORT=0
+    if ctunnel_needs_port "$TUNNEL_TRANSPORT" "$TUNNEL_DIRECTION"; then
+        while :; do
+            read -r -p "  tunnel port [${CUR_PORT:-8444}]: " a
+            a="${a:-${CUR_PORT:-8444}}"
+            t="$(tunnel_port_problem "$a")"
+            [ -z "$t" ] && { TUNNEL_PORT="$a"; break; }
+            warn "port $a cannot carry the tunnel: $t - pick another"
+        done
+        if [ "$TUNNEL_DIRECTION" = reverse ]; then
+            info "open port $TUNNEL_PORT (TCP and UDP) to this exit in the relay's firewall, if it has one"
+        else
+            info "open port $TUNNEL_PORT (TCP and UDP) to the relay in this exit's firewall, if it has one"
+        fi
+    elif [ "$TUNNEL_TRANSPORT" = icmp ]; then
+        info "icmp needs no port - only ping, both ways"
+    else
+        info "$TUNNEL_TRANSPORT is the kernel's own tunnel - its IP protocol has to pass both ways"
+    fi
 }
 
 ask_tunnel() {
@@ -895,6 +987,7 @@ install_ctunnel() {
     eval "sha=\$CTUNNEL_SHA_$arch"
     if [ -x "$CTUNNEL_BIN" ] && [ "$(cat "$CTUNNEL_BIN.version" 2>/dev/null)" = "$CTUNNEL_VERSION $sha" ]; then
         info "C-Tunnel $CTUNNEL_VERSION already here"
+        ctunnel_l4 "${TUNNEL_TRANSPORT:-}" || install_ctunnel_kernel || return 1
         return 0
     fi
     tmp="$(mktemp -d)"
@@ -918,10 +1011,134 @@ install_ctunnel() {
     printf '%s %s\n' "$CTUNNEL_VERSION" "$sha" > "$CTUNNEL_BIN.version"
     rm -rf "$tmp"
     info "C-Tunnel $CTUNNEL_VERSION installed, its hash checked"
+    ctunnel_l4 "${TUNNEL_TRANSPORT:-}" || install_ctunnel_kernel || return 1
     if systemctl is-active --quiet smartdns-tunnel.service 2>/dev/null && [ -f "$TUNNEL_DROPIN" ]; then
         systemctl restart smartdns-tunnel.service && info "the tunnel restarted on the new C-Tunnel"
     fi
     info "Based on C-Tunnel by CIAUB - github.com/CIAUB/C-Tunnel (AGPL-3.0)"
+}
+
+# C-Tunnel's script that brings the network methods' interfaces up and down,
+# fetched from the same release and checked against its pinned hash, with the
+# tools it calls: iptables, and wireguard-tools for WireGuard.
+install_ctunnel_kernel() {
+    local tmp
+    if ! [ -x "$CTUNNEL_KERNEL" ] || [ "$(sha256sum "$CTUNNEL_KERNEL" | cut -d' ' -f1)" != "$CTUNNEL_KERNEL_SHA" ]; then
+        tmp="$(mktemp -d)"
+        if ! curl -fsSL -m 120 -o "$tmp/k" \
+                "https://github.com/CIAUB/C-Tunnel/releases/download/$CTUNNEL_VERSION/ctunnel-kernel.sh"; then
+            warn "could not download C-Tunnel's interface script from GitHub"
+            rm -rf "$tmp"; return 1
+        fi
+        if [ "$(sha256sum "$tmp/k" | cut -d' ' -f1)" != "$CTUNNEL_KERNEL_SHA" ]; then
+            warn "C-Tunnel's interface script does not match the hash pinned for $CTUNNEL_VERSION"
+            rm -rf "$tmp"; return 1
+        fi
+        note_file "$CTUNNEL_KERNEL"
+        install -m 755 "$tmp/k" "$CTUNNEL_KERNEL"; rm -rf "$tmp"
+    fi
+    command -v iptables >/dev/null 2>&1 || apt-get install -y -qq iptables >/dev/null 2>&1 \
+        || { warn "iptables could not be installed - C-Tunnel's network methods need it"; return 1; }
+    if [ "${TUNNEL_TRANSPORT:-}" = wireguard ] && ! command -v wg >/dev/null 2>&1; then
+        apt-get install -y -qq wireguard-tools >/dev/null 2>&1 \
+            || { warn "wireguard-tools could not be installed"; return 1; }
+    fi
+    return 0
+}
+
+# WireGuard's key pair for one end, from the tunnel's token: both ends make
+# both, so neither has to be told the other's. "private public", base64.
+ctunnel_wg_keys() {
+    python3 - "$1" <<'PY'
+import base64, hashlib, sys
+P = 2**255 - 19
+def x25519(k, u):
+    k = bytearray(k); k[0] &= 248; k[31] &= 127; k[31] |= 64
+    k = int.from_bytes(k, "little"); x1, x2, z2, x3, z3, swap = u, 1, 0, u, 1, 0
+    for t in reversed(range(255)):
+        b = (k >> t) & 1; swap ^= b
+        if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = b
+        a, aa = x2 + z2, (x2 + z2) ** 2; c, bb = x2 - z2, (x2 - z2) ** 2; e = aa - bb
+        d, cc = x3 + z3, x3 - z3; da, cb = d * c, cc * a
+        x3, z3 = (da + cb) ** 2 % P, x1 * (da - cb) ** 2 % P
+        x2, z2 = aa * bb % P, e * (aa + 121665 * e) % P
+    if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+    return (x2 * pow(z2, P - 2, P) % P).to_bytes(32, "little")
+k = hashlib.sha256(("doctor-dns-ctunnel-wg|" + sys.argv[1]).encode()).digest()
+print(base64.b64encode(k).decode(), base64.b64encode(x25519(k, 9)).decode())
+PY
+}
+
+# C-Tunnel's settings for one end of a network method, in its own format: the
+# pair of addresses BackPack's direct tunnel has (so the exit, the sync API and
+# the panel know them already), a conservative MTU, and what the method needs.
+ctunnel_iface_env() {
+    local secret="$1" role me peer tl tr peerrole wg kin kout
+    l3_block "$RELAY_IP"
+    if [ "$ROLE" = relay ]; then role=iran; peerrole=kharej; me="${LISTEN_IP:-$RELAY_IP}"; peer="$EXIT_IP"; tl="$L3_RELAY"; tr="$L3_EXIT"
+    else role=kharej; peerrole=iran; me="${LISTEN_IP:-$EXIT_IP}"; peer="$RELAY_IP"; tl="$L3_EXIT"; tr="$L3_RELAY"; fi
+    secret="$(printf 'doctor-dns-ctunnel:%s' "$secret" | sha256sum | cut -c1-64)"
+    printf '# written by doctor dns: the installer\n'
+    printf 'NAME="%s"\nINDEX="1"\nDEV="ct-%s"\nROLE="%s"\nKIND="%s"\n' "$CTUNNEL_NAME" "$CTUNNEL_NAME" "$role" "$TUNNEL_TRANSPORT"
+    printf 'LOCAL_IP="%s"\nREMOTE_IP="%s"\nTUN_LOCAL4="%s"\nTUN_REMOTE4="%s"\n' "$me" "$peer" "$tl" "$tr"
+    case "$TUNNEL_TRANSPORT" in 6to4|6to4-gre)
+        if [ "$role" = iran ]; then printf 'CARRIER_LOCAL6="fd77:1::1"\nCARRIER_REMOTE6="fd77:1::2"\n'
+        else printf 'CARRIER_LOCAL6="fd77:1::2"\nCARRIER_REMOTE6="fd77:1::1"\n'; fi ;;
+    esac
+    printf 'PORT="%s"\nMTU="1280"\nSECRET="%s"\n' "${TUNNEL_PORT:-0}" "$secret"
+    case "$TUNNEL_TRANSPORT" in
+        xgre|xgre-ip|ecmp-lanes) printf 'LANES="4"\nGRE_KEY="16"\n' ;;
+        *) printf 'LANES="1"\nGRE_KEY="0"\n' ;;
+    esac
+    case "$TUNNEL_TRANSPORT" in vxlan|geneve) printf 'VNI="%s"\n' "$((1000 + 16#${secret:0:6} % 16000000))" ;; esac
+    case "$TUNNEL_TRANSPORT" in eoip|l2tpv3) printf 'TUNNEL_ID="101"\n' ;; esac
+    case "$TUNNEL_TRANSPORT" in
+        faketcp|icmp|stealth-tcp|stealth-ws|wg-stealth|rudp-fec|quic-v1|stun-turn|gtp-u|esp-udp|srtp-direct|dnscrypt-udp|ntp-direct|openvpn-dco|game-udp|game-fec|game-dup|game-dtls)
+            printf 'PADDING="16"\n' ;;
+    esac
+    if [ "$TUNNEL_DIRECTION" = reverse ]; then printf 'REVERSE="1"\n'; else printf 'REVERSE="0"\n'; fi
+    printf 'PROFILE="eco"\n'
+    if [ "$TUNNEL_TRANSPORT" = wireguard ]; then
+        read -r wg _ <<<"$(ctunnel_wg_keys "$secret|$role")"
+        printf 'WG_PRIVATE="%s"\nWG_PEER_PUBLIC="%s"\n' "$wg" "$(ctunnel_wg_keys "$secret|$peerrole" | cut -d' ' -f2)"
+    fi
+    if [ "$TUNNEL_TRANSPORT" = xfrm-ipsec ]; then
+        kout="$(printf 'ipsec|%s|%s' "$secret" "$role" | sha256sum | cut -c1-64)"
+        kin="$(printf 'ipsec|%s|%s' "$secret" "$peerrole" | sha256sum | cut -c1-64)"
+        printf 'IPSEC_SPI_OUT="0x%08x"\nIPSEC_KEY_OUT="0x%s%s"\n' "$(( (16#${kout:0:8} | 0x1000) & 0xffffffff ))" "$kout" "${kout:0:8}"
+        printf 'IPSEC_SPI_IN="0x%08x"\nIPSEC_KEY_IN="0x%s%s"\n' "$(( (16#${kin:0:8} | 0x1000) & 0xffffffff ))" "$kin" "${kin:0:8}"
+    fi
+}
+
+# The relay's nginx carries the five local ports across a network method's
+# tunnel to the exit's own ports - where the layer-4 methods and BackPack
+# listen on them themselves. Empty for those.
+ctunnel_bridge() {
+    note_file "$CTUNNEL_BRIDGE"
+    {
+        printf '# written by doctor dns: C-Tunnel network methods carry the local ports here\n'
+        if [ "${TUNNEL:-}" = ctunnel ] && ! ctunnel_l4 "${TUNNEL_TRANSPORT:-}"; then
+            l3_block "$RELAY_IP"
+            for line in "$TUNNEL_LOCAL_HTTPS 443" "$TUNNEL_LOCAL_HTTP 80" "$TUNNEL_LOCAL_API 8443" \
+                        "$TUNNEL_LOCAL_SPOTIFY 4070" "$TUNNEL_LOCAL_BLIZZARD 1119"; do
+                set -- $line
+                printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 10s;\n    proxy_timeout 10m;\n    proxy_pass %s:%s;\n}\n' \
+                       "$1" "$L3_EXIT" "$2"
+            done
+        fi
+    } > "$CTUNNEL_BRIDGE"
+    chmod 644 "$CTUNNEL_BRIDGE"
+}
+
+# A network method's interface and firewall rules away, when moving off it.
+ctunnel_iface_down() {
+    if [ -x "$CTUNNEL_KERNEL" ] && [ -f "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env" ]; then
+        systemctl stop smartdns-tunnel.service >/dev/null 2>&1 || true
+        CT_DIR="$CTUNNEL_DIR" "$CTUNNEL_KERNEL" down "$CTUNNEL_NAME" >/dev/null 2>&1 || true
+        rm -f "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
+    fi
+    return 0
 }
 
 # C-Tunnel's settings for this end, on stdout: the relay listens (iran), the
@@ -1049,6 +1266,7 @@ apply_tunnel() {
         systemctl daemon-reload
     fi
     if ! tunnel_on; then
+        ctunnel_iface_down
         if [ -f "$TUNNEL_DROPIN" ]; then rm -f "$TUNNEL_DROPIN"; systemctl daemon-reload; fi
         if systemctl is-enabled --quiet smartdns-tunnel.service 2>/dev/null \
            || systemctl is-active --quiet smartdns-tunnel.service 2>/dev/null; then
@@ -1072,12 +1290,34 @@ apply_tunnel() {
     fi
     mkdir -p "$TUNNEL_DIR"; chmod 700 "$TUNNEL_DIR"
     tmp="$(mktemp)"
-    if [ "$TUNNEL" = ctunnel ]; then
+    if [ "$TUNNEL" = ctunnel ] && ! ctunnel_l4 "$TUNNEL_TRANSPORT"; then
+        # A network method: its settings where C-Tunnel's interface script
+        # reads them, the interface brought up before the engine and down after,
+        # and for a kernel tunnel run direct, no engine at all.
+        mkdir -p "$CTUNNEL_DIR/tunnels"; chmod 700 "$CTUNNEL_DIR"
+        note_file "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
+        ctunnel_iface_env "$secret" > "$tmp"
+        cmp -s "$tmp" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env" || changed=1
+        install -m 600 "$tmp" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.toml" "$TUNNEL_DIR/tunnel.env"
+        local run
+        if ctunnel_userspace "$TUNNEL_TRANSPORT" || [ "$TUNNEL_DIRECTION" = reverse ]; then
+            run="$CTUNNEL_BIN -config $CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
+        else
+            run="/bin/sleep infinity"
+        fi
+        mkdir -p "$(dirname "$TUNNEL_DROPIN")"
+        note_file "$TUNNEL_DROPIN"
+        tmp="$(mktemp)"
+        printf '# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\nDescription=doctor dns tunnel between the relay and the exit (C-Tunnel)\n[Service]\nEnvironment=CT_DIR=%s\nExecStartPre=\nExecStartPre=-/usr/sbin/nft -f %s\nExecStartPre=%s up %s\nExecStart=\nExecStart=%s\nExecStopPost=%s down %s\nLimitNOFILE=1048576\n' \
+               "$CTUNNEL_DIR" "$TUNNEL_NFT" "$CTUNNEL_KERNEL" "$CTUNNEL_NAME" "$run" "$CTUNNEL_KERNEL" "$CTUNNEL_NAME" > "$tmp"
+        cmp -s "$tmp" "$TUNNEL_DROPIN" || changed=1
+        install -m 644 "$tmp" "$TUNNEL_DROPIN"; rm -f "$tmp"
+    elif [ "$TUNNEL" = ctunnel ]; then
         # The same service, running C-Tunnel's engine from its own file.
         note_file "$TUNNEL_DIR/tunnel.env"
         ctunnel_env "$secret" > "$tmp"
         cmp -s "$tmp" "$TUNNEL_DIR/tunnel.env" || changed=1
-        install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.env"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.toml"
+        install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.env"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.toml" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
         mkdir -p "$(dirname "$TUNNEL_DROPIN")"
         note_file "$TUNNEL_DROPIN"
         tmp="$(mktemp)"
@@ -1089,14 +1329,15 @@ apply_tunnel() {
         note_file "$TUNNEL_DIR/tunnel.toml"
         tunnel_toml "$secret" > "$tmp"
         cmp -s "$tmp" "$TUNNEL_DIR/tunnel.toml" || changed=1
-        install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.toml"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.env"
+        install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.toml"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.env" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
+        ctunnel_iface_down
         if [ -f "$TUNNEL_DROPIN" ]; then rm -f "$TUNNEL_DROPIN"; changed=1; fi
     fi
     # The end that listens lets the other machine in and nobody else. Loaded
     # by the service itself as well, so it holds on a machine whose nftables
     # service does not read /etc/nftables.d.
-    if { [ "$ROLE" = relay ] && [ "$TUNNEL_DIRECTION" = reverse ]; } \
-       || { [ "$ROLE" = exit ] && [ "$TUNNEL_DIRECTION" != reverse ]; }; then
+    if [ "${TUNNEL_PORT:-0}" != 0 ] && { { [ "$ROLE" = relay ] && [ "$TUNNEL_DIRECTION" = reverse ]; } \
+       || { [ "$ROLE" = exit ] && [ "$TUNNEL_DIRECTION" != reverse ]; }; }; then
         if [ "$ROLE" = relay ]; then peer="$EXIT_IP"; else peer="$RELAY_IP"; fi
         mkdir -p /etc/nftables.d
         note_file "$TUNNEL_NFT"
@@ -1111,7 +1352,7 @@ table inet smartdns_tunnel {
         udp dport $TUNNEL_PORT ip saddr != $peer drop
         meta nfproto ipv6 tcp dport $TUNNEL_PORT drop
         meta nfproto ipv6 udp dport $TUNNEL_PORT drop
-$(if [ "$TUNNEL" = ctunnel ] && [ "$ROLE" = relay ]; then
+$(if [ "$TUNNEL" = ctunnel ] && [ "$ROLE" = relay ] && ctunnel_l4 "$TUNNEL_TRANSPORT"; then
     # C-Tunnel opens the forwarded ports on every address, not on loopback as
     # BackPack does: only this machine's own nginx and sync may reach them.
     lp="$TUNNEL_LOCAL_HTTPS, $TUNNEL_LOCAL_HTTP, $TUNNEL_LOCAL_API, $TUNNEL_LOCAL_SPOTIFY, $TUNNEL_LOCAL_BLIZZARD"
@@ -1981,13 +2222,23 @@ case "${TUNNEL:-off}" in
     *) die "TUNNEL must be backpack, ctunnel or off" ;;
 esac
 if [ "$TUNNEL" = ctunnel ]; then
-    TUNNEL_DIRECTION=reverse; TUNNEL_PRESET=""
+    TUNNEL_PRESET=""
     TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-wssmux}"
-    TUNNEL_PORT="${TUNNEL_PORT:-8444}"
+    TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-reverse}"
     ctunnel_transport_ok "$TUNNEL_TRANSPORT" \
         || die "C-Tunnel has no method called '$TUNNEL_TRANSPORT' here - one of: $CTUNNEL_TRANSPORTS"
-    why="$(tunnel_port_problem "$TUNNEL_PORT")"
-    [ -z "$why" ] || die "port $TUNNEL_PORT cannot carry the tunnel: $why"
+    case "$TUNNEL_DIRECTION" in reverse|direct) ;; *) die "C-Tunnel's TUNNEL_DIRECTION is reverse or direct" ;; esac
+    if ctunnel_l4 "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; then
+        die "C-Tunnel's $TUNNEL_TRANSPORT forwards ports, which here is reverse only"
+    fi
+    if ctunnel_needs_port "$TUNNEL_TRANSPORT" "$TUNNEL_DIRECTION"; then
+        TUNNEL_PORT="${TUNNEL_PORT:-8444}"
+        [ "$TUNNEL_PORT" != 0 ] || TUNNEL_PORT=8444
+        why="$(tunnel_port_problem "$TUNNEL_PORT")"
+        [ -z "$why" ] || die "port $TUNNEL_PORT cannot carry the tunnel: $why"
+    else
+        TUNNEL_PORT=0
+    fi
     if [ "$ROLE" = relay ] && [ -n "${PANEL_IP:-}" ] && [ "$PANEL_IP" != "$EXIT_IP" ]; then
         warn "the panel is on $PANEL_IP, not on this relay's exit - no tunnel"
         TUNNEL=off
@@ -2012,10 +2263,11 @@ if [ "$TUNNEL" = backpack ]; then
     fi
 fi
 [ "$TUNNEL" = backpack ] && TUNNEL_SPEC="bp-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")${TUNNEL_PRESET:+-$TUNNEL_PRESET}"
-[ "$TUNNEL" = ctunnel ] && TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-r"
+[ "$TUNNEL" = ctunnel ] && TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")"
 [ "$TUNNEL" = backpack ] || TUNNEL_PRESET=""
 if [ "$TUNNEL" = ctunnel ]; then
-    TUNNEL_OUT="C-Tunnel, $TUNNEL_TRANSPORT, reverse, port $TUNNEL_PORT"
+    if [ "$TUNNEL_PORT" = 0 ]; then TUNNEL_OUT="C-Tunnel, $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, no port"
+    else TUNNEL_OUT="C-Tunnel, $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, port $TUNNEL_PORT"; fi
 elif [ "$TUNNEL" = backpack ]; then
     case "$TUNNEL_DIRECTION" in l3) d=direct ;; direct) d="the old direct" ;; *) d="$TUNNEL_DIRECTION" ;; esac
     TUNNEL_OUT="BackPack, $TUNNEL_TRANSPORT, $d, port $TUNNEL_PORT${TUNNEL_PRESET:+, $TUNNEL_PRESET}"
@@ -2265,7 +2517,7 @@ elif [ "$TUNNEL" != backpack ] && [ "$ROLE" != single ]; then
     # able to fetch it is no failure of this run.
     BACKPACK_QUIET=1 install_backpack || true
 fi
-if [ "$ROLE" = relay ]; then exit_upstreams; fi
+if [ "$ROLE" = relay ]; then exit_upstreams; ctunnel_bridge; fi
 # The names 443 lets on to the exit, which nginx.conf includes on a relay and
 # a single machine. smartdns-sync keeps it to the names the resolvers in use
 # route; until its first sync, or while it has no names, the whole routed

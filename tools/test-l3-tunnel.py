@@ -180,7 +180,7 @@ check("the sync API", 'not in getattr(self, "l3_relays", ())' in panel_src
       and "API.l3_relays = frozenset(l3_relay(r) for r in API.relays)" in panel_src)
 check("the exit's port answers the relay alone, as for direct",
       'if spec["direction"] != "reverse":' in admin_src
-      and '[ "$TUNNEL_DIRECTION" != reverse ]; }; then' in LOGIC)
+      and '[ "$TUNNEL_DIRECTION" != reverse ]; }; }; then' in LOGIC)
 
 print("a relay's tunnel to a node")
 NODE = "192.0.2.80"

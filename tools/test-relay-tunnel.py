@@ -71,7 +71,7 @@ check("  on every port it passes on",
       and "1       ${to_exit}_https;" in conf and "default       $sni_dest;" in conf
       and "proxy_pass $sni_dest;" in conf)
 check("the installer writes that file on a relay, before its nginx",
-      logic.index('if [ "$ROLE" = relay ]; then exit_upstreams; fi')
+      logic.index('if [ "$ROLE" = relay ]; then exit_upstreams; ctunnel_bridge; fi')
       < logic.index("install_payload RELAY_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1"))
 
 bash = shutil.which("bash")

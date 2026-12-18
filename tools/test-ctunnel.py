@@ -81,13 +81,18 @@ variables = "\n".join(re.findall(
     r"^(?:CTUNNEL_\w+|TUNNEL_(?:DIR|NFT|LOCAL_HTTPS|LOCAL_HTTP|LOCAL_API|LOCAL_SPOTIFY|"
     r"LOCAL_BLIZZARD|REVERSE_TRANSPORTS|DIRECT_TRANSPORTS|L3_TRANSPORTS|L3_REMOVED|DROPIN))=.*$",
     LOGIC, re.M))
-names = ["tunnel_on", "ctunnel_transport_ok", "tunnel_transport_ok", "tunnel_preset_ok",
-         "tunnel_port_problem", "parse_tunnel_spec", "tunnel_token", "ctunnel_env", "ask_ctunnel"]
+names = ["tunnel_on", "ctunnel_transport_ok", "ctunnel_l4", "ctunnel_userspace", "ctunnel_kernel_port",
+         "ctunnel_needs_port", "tunnel_transport_ok", "tunnel_preset_ok", "tunnel_port_problem",
+         "parse_tunnel_spec", "tunnel_token", "ctunnel_env", "ask_ctunnel", "l3_block",
+         "ctunnel_wg_keys", "ctunnel_iface_env", "ctunnel_bridge"]
 bodies = [function(n) for n in names]
 check("the functions are in the installer", all(bodies), [n for n, b in zip(names, bodies) if not b])
 HARNESS = os.path.join(tmp, "harness.sh")
 with open(HARNESS, "w", newline="\n", encoding="utf-8") as fh:
-    fh.write('set -u\nB=""; N=""\ninfo() { :; }\nwarn() { :; }\ndie() { echo "DIE $*"; exit 1; }\n')
+    fh.write('set -u\nB=""; N=""\ninfo() { :; }\nwarn() { :; }\nnote_file() { :; }\n'
+             'die() { echo "DIE $*"; exit 1; }\n'
+             # Windows calls it python; a server has python3.
+             'python3 -c "" >/dev/null 2>&1 || python3() { python "$@"; }\n')
     fh.write(variables + "\n" + "\n".join(bodies) + "\n")
     fh.write('eval "$1"\n')
 
@@ -105,8 +110,8 @@ check("ct-METHOD-PORT-r is C-Tunnel, reverse, that method and port",
 check("a method it does not have is refused", sh("parse_tunnel_spec ct-stealth-8444-r || echo no") == "no")
 check("a BackPack spec still reads as BackPack",
       sh('parse_tunnel_spec bp-stealth-8444-r && echo "$TUNNEL"') == "backpack")
-check("the exit writes the spec that way",
-      'TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-r"' in LOGIC)
+check("the exit writes the spec that way, its direction's first letter last",
+      'TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf \'%.1s\' "$TUNNEL_DIRECTION")"' in LOGIC)
 
 print("the questions on the exit")
 got = sh('ask_ctunnel >/dev/null; echo "$TUNNEL_DIRECTION $TUNNEL_TRANSPORT $TUNNEL_PORT"', "\n\n")
@@ -130,6 +135,86 @@ check("both on the same method, port and token - the one BackPack derives",
       and len(token) == 48)
 check("the five local ports, each to the exit's own port",
       'FORWARDS="18443=443 18080=80 18843=8443 14070=4070 11119=1119"' in relay)
+
+print("every method")
+l4 = sh('echo $CTUNNEL_L4').split()
+iface = sh('echo $CTUNNEL_IFACE').split()
+check("46 methods: 10 forward ports, 36 make a network", len(l4) == 10 and len(iface) == 36
+      and not set(l4) & set(iface), (len(l4), len(iface)))
+check("  none of the six that cannot work here",
+      not {"sit", "ip6ip6", "ip6gre", "ipip6", "ip6gretap", "quic-datagram"} & set(l4 + iface))
+menu = sh("ask_ctunnel", "\n\n")
+check("  every one is in the menu", all(re.search(r"\) %s " % re.escape(t), menu) for t in l4 + iface),
+      [t for t in l4 + iface if not re.search(r"\) %s " % re.escape(t), menu)])
+check("a method with a dash in its name reads from the token",
+      sh('parse_tunnel_spec ct-stealth-tcp-8444-r && echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION $TUNNEL_PORT"')
+      == "stealth-tcp reverse 8444")
+check("a kernel tunnel run direct needs no port",
+      sh('parse_tunnel_spec ct-gre-0-d && echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION $TUNNEL_PORT"')
+      == "gre direct 0")
+check("a port-forwarding method is refused direct", sh("parse_tunnel_spec ct-pck-8444-d || echo no") == "no")
+got = sh('ask_ctunnel >/dev/null; echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION $TUNNEL_PORT"', "12\n\n")
+check("icmp: reverse, and no port asked", got == "icmp reverse 0", got)
+got = sh('ask_ctunnel >/dev/null; echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION $TUNNEL_PORT"', "29\n2\n")
+check("gre direct: no port asked either", got == "gre direct 0", got)
+
+print("a network method's settings")
+base = 'RELAY_IP=198.51.100.1; EXIT_IP=203.0.113.2; TUNNEL_PORT=8444; TUNNEL_DIRECTION=reverse; '
+def env(method, role, extra=""):
+    out = sh(base + extra + "TUNNEL_TRANSPORT=%s; ROLE=%s; ctunnel_iface_env s3cret" % (method, role))
+    return dict(re.findall(r'^([A-Z0-9_]+)="(.*)"$', out, re.M))
+r, e = env("stealth-tcp", "relay"), env("stealth-tcp", "exit")
+l3 = sh('l3_block 198.51.100.1; echo "$L3_RELAY $L3_EXIT"').split()
+check("the relay is iran, the exit kharej, each naming the other",
+      r["ROLE"] == "iran" and e["ROLE"] == "kharej" and r["REMOTE_IP"] == "203.0.113.2"
+      and e["REMOTE_IP"] == "198.51.100.1", (r, e))
+check("on the pair of addresses BackPack's direct tunnel has - the exit and the panel know them",
+      r["TUN_LOCAL4"] == l3[0] and r["TUN_REMOTE4"] == l3[1]
+      and e["TUN_LOCAL4"] == l3[1] and e["TUN_REMOTE4"] == l3[0], (r, l3))
+check("the same 64-character token, method, port and MTU at both ends",
+      r["SECRET"] == e["SECRET"] and len(r["SECRET"]) == 64 and re.fullmatch(r"[0-9a-f]{64}", r["SECRET"])
+      and r["KIND"] == e["KIND"] == "stealth-tcp" and r["PORT"] == e["PORT"] == "8444"
+      and r["MTU"] == "1280" and r["REVERSE"] == "1" and r["NAME"] == "ddns" and r["DEV"] == "ct-ddns")
+check("the encrypted ones pad, as C-Tunnel's own do", r.get("PADDING") == "16")
+g = env("gre", "relay", "TUNNEL_PORT=0; TUNNEL_DIRECTION=direct; ")
+check("gre direct: no port, not reverse, one lane", g["PORT"] == "0" and g["REVERSE"] == "0" and g["LANES"] == "1")
+x = env("xgre", "relay")
+check("xgre: four keyed lanes", x["LANES"] == "4" and x["GRE_KEY"] == "16")
+v1, v2 = env("vxlan", "relay"), env("vxlan", "exit")
+check("vxlan: the same VNI at both ends", v1["VNI"] == v2["VNI"] and 1000 <= int(v1["VNI"]) < 16001000)
+s1, s2 = env("6to4", "relay"), env("6to4", "exit")
+check("6to4: its IPv6 carrier addresses, mirrored",
+      s1["CARRIER_LOCAL6"] == s2["CARRIER_REMOTE6"] and s1["CARRIER_REMOTE6"] == s2["CARRIER_LOCAL6"])
+w1, w2 = env("wireguard", "relay"), env("wireguard", "exit")
+check("wireguard: each end's private key, and the other's public one that matches it",
+      w1["WG_PRIVATE"] != w2["WG_PRIVATE"]
+      and sh('ctunnel_wg_keys "%s|iran" | cut -d" " -f2' % r["SECRET"]) == w2["WG_PEER_PUBLIC"]
+      and sh('ctunnel_wg_keys "%s|kharej" | cut -d" " -f2' % r["SECRET"]) == w1["WG_PEER_PUBLIC"])
+i1, i2 = env("xfrm-ipsec", "relay"), env("xfrm-ipsec", "exit")
+check("xfrm-ipsec: what one sends the other receives, keys of 36 bytes",
+      i1["IPSEC_SPI_OUT"] == i2["IPSEC_SPI_IN"] and i1["IPSEC_KEY_OUT"] == i2["IPSEC_KEY_IN"]
+      and len(i1["IPSEC_KEY_OUT"]) == 2 + 72 and int(i1["IPSEC_SPI_OUT"], 16) > 255)
+
+print("the relay's bridge")
+bridge_file = os.path.join(tmp, "bridge.conf").replace("\\", "/")
+if len(bridge_file) > 1 and bridge_file[1] == ":":
+    bridge_file = "/" + bridge_file[0].lower() + bridge_file[2:]
+b = sh(base + "CTUNNEL_BRIDGE=%s; TUNNEL=ctunnel; TUNNEL_TRANSPORT=icmp; ctunnel_bridge; cat %s"
+       % (bridge_file, bridge_file))
+check("a network method: nginx carries each local port to the exit's own, inside the tunnel",
+      all(("listen 127.0.0.1:%s;" % lp) in b and ("proxy_pass %s:%s;" % (l3[1], rp)) in b
+          for lp, rp in (("18443", 443), ("18080", 80), ("18843", 8443), ("14070", 4070), ("11119", 1119))), b)
+b = sh(base + "CTUNNEL_BRIDGE=%s; TUNNEL=ctunnel; TUNNEL_TRANSPORT=pck; ctunnel_bridge; cat %s"
+       % (bridge_file, bridge_file))
+check("  a port-forwarding method or BackPack: empty, they listen there themselves", "server {" not in b)
+check("relay-nginx.conf includes it", "include /etc/nginx/smartdns-ctunnel-bridge.conf;" in read("templates", "relay-nginx.conf"))
+apply = function("apply_tunnel")
+check("the service brings the interface up first and down after, with no engine for a direct kernel tunnel",
+      "ExecStartPre=%s up %s" in apply and "ExecStopPost=%s down %s" in apply
+      and 'run="/bin/sleep infinity"' in apply and "Environment=CT_DIR=%s" in apply)
+check("C-Tunnel's interface script is fetched from the same release and checked",
+      "CTUNNEL_KERNEL_SHA=\"69e7121d4a12809f74d88cb5a31e075fc6b6495947e3ca2dd08537ff7b1edfa9\"" in LOGIC
+      and "ctunnel-kernel.sh" in function("install_ctunnel_kernel"))
 
 print("the firewall and the service")
 apply = function("apply_tunnel")
