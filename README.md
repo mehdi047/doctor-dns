@@ -820,6 +820,9 @@ reach the service from.
 - [NPNTEI](https://github.com/NPNTEI) — `@NPNTEI`: version 0.11.0 - the new admin and
   customer panels, Quick DNS, joining with a link, OpenVPN, custom tunnel ports,
   the site and subscription pages, and the bot's admin panel and invoices
+- [Aryan](https://github.com/AlsoAryan) — `@AlsoAryan`: version 0.11.1 - Call of Duty's
+  texture streaming, War Thunder Mobile, DNS forwards for chosen templates, and
+  sturdier template resolvers
 
 ## Credits
 

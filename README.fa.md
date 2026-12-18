@@ -509,6 +509,7 @@ payloadها زیر `exit 0` می‌نشینند و هر خطشان با `#` شر
 
 - [آرمین ترنج](https://github.com/arminandtoo) — `@arminandtoo`
 - [NPNTEI](https://github.com/NPNTEI) — `@NPNTEI`: نسخهٔ 0.11.0 - پنل‌های تازهٔ ادمین و مشتری، Quick DNS، پیوستن با لینک، OpenVPN، پورت‌های دلخواه تونل، صفحه‌های سایت و اشتراک، و پنل ادمین و فاکتور در ربات
+- [Aryan](https://github.com/AlsoAryan) — `@AlsoAryan`: نسخهٔ 0.11.1 - استریم تکسچرهای کالاف، War Thunder Mobile، فوروارد DNS برای قالب‌های انتخابی، و DNSهای پایدارتر برای قالب‌ها
 
 ## سپاس
 
