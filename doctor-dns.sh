@@ -2655,6 +2655,12 @@ if [ "$ROLE" = relay ] && [ ! -f /etc/nginx/smartdns-local-names.map ]; then
     printf '# The names that leave from this relay itself - kept by smartdns-sync.\n' \
         > /etc/nginx/smartdns-local-names.map
 fi
+# EA's QoS coordinator forward (#10) - smartdns-sync's, empty until the admin
+# panel gives it an address.
+if [ "$ROLE" = relay ] && [ ! -f /etc/nginx/smartdns-ea-qos.conf ]; then
+    note_file /etc/nginx/smartdns-ea-qos.conf
+    printf '# EA QoS coordinator forward - kept by smartdns-sync.\n' > /etc/nginx/smartdns-ea-qos.conf
+fi
 if is_relay && ! grep -q ' 1;$' "$SNI_MAP" 2>/dev/null; then
     note_file "$SNI_MAP"
     {
@@ -3162,6 +3168,7 @@ EOF
                     warn " 18119    the exit's own route to Battle.net"
                     warn "  1119    Battle.net's launcher"
                     warn "  4070    Spotify's access point"
+                    warn " 10010    EA's QoS coordinator (and 11000)"
                     warn "on a relay, 3478 is taken as well."
                     warn "pick anything else, and open it in your firewall."
                     printf '\n'
@@ -3199,6 +3206,7 @@ EOF
                 853|3478) if [ "$ROLE" = single ]; then die "port $ADMIN_PORT is taken on a single machine - DoT and STUN"; fi ;;
                 1119) die "port 1119 carries Battle.net's launcher" ;;
                 4070) die "port 4070 carries Spotify's access point" ;;
+                10010|11000) die "port $ADMIN_PORT carries EA's QoS coordinator" ;;
                 53|80|443) die "port $ADMIN_PORT is the service's own - pick
     another. 22, 53, 80, 443, 1119, 4070, 8443, 8445, 8446 and 18119 are all taken." ;;
                 "${TUNNEL_PORT:-none}") die "port $ADMIN_PORT carries the tunnel - pick another" ;;
@@ -4293,6 +4301,28 @@ exit 0
 #        proxy_pass ap.spotify.com:4070;
 #    }
 #
+#    # EA's QoS coordinator (#10). FC's Ultimate Team measures the line to its
+#    # game servers through qoscoordinator.gameservices.ea.com on TCP 10010 and
+#    # 11000, and turns a session down when that comes from Iran. A relay the
+#    # admin panel gave an address for it answers that one name with it and
+#    # forwards both ports here; nothing on them names a host, so the port is
+#    # the answer, as with Spotify. Resolved when asked, through a variable, so
+#    # a resolver that fails at start cannot keep nginx from starting.
+#    map $server_port $ea_qos {
+#        default qoscoordinator.gameservices.ea.com:$server_port;
+#    }
+#    server {
+#        listen 10010;
+#        listen 11000;
+#        resolver __RESOLVERS__ ipv6=off;
+#        include /etc/nginx/smartdns-relays.conf;
+#        allow 127.0.0.1;
+#        deny all;
+#        proxy_connect_timeout 10s;
+#        proxy_timeout 10m;
+#        proxy_pass $ea_qos;
+#    }
+#
 #    # Battle.net. The desktop launcher signs in to {region}.actual.battle.net
 #    # and asks {region}.patch.battle.net for versions, both on 1119 and on
 #    # nothing else, so with battle.net routed and 1119 not carried the
@@ -4519,6 +4549,11 @@ exit 0
 #        proxy_timeout 10m;
 #        proxy_pass ${to_exit}_spotify;
 #    }
+#
+#    # EA's QoS coordinator on 10010 and 11000, on the address the admin panel
+#    # gave it for this relay, carried to the exit (#10) - see the exit's config.
+#    # Empty until it is set; kept by smartdns-sync.
+#    include /etc/nginx/smartdns-ea-qos.conf;
 #
 #    # Battle.net on 1119 - see the exit's config for why.
 #    server {
@@ -4852,7 +4887,7 @@ exit 0
 #    chain count_in {
 #        type filter hook input priority 10 ; policy accept ;
 #        ip saddr @allowed udp dport 53 update @up { ip saddr counter }
-#        ip saddr @allowed tcp dport { 53, 80, 443, 853, 1119, 4070 } update @up { ip saddr counter }
+#        ip saddr @allowed tcp dport { 53, 80, 443, 853, 1119, 4070, 10010, 11000 } update @up { ip saddr counter }
 #        ip saddr @allowed udp dport 53 update @dns { ip saddr counter }
 #        ip saddr @allowed tcp dport 53 update @dns { ip saddr counter }
 #    }
@@ -4863,7 +4898,7 @@ exit 0
 #    chain count_out {
 #        type filter hook output priority 10 ; policy accept ;
 #        ip daddr @allowed udp sport 53 update @down { ip daddr counter }
-#        ip daddr @allowed tcp sport { 53, 80, 443, 853, 1119, 4070 } update @down { ip daddr counter }
+#        ip daddr @allowed tcp sport { 53, 80, 443, 853, 1119, 4070, 10010, 11000 } update @down { ip daddr counter }
 #    }
 #
 #    # Amplification defence. An open resolver is worth roughly its bandwidth
@@ -5174,7 +5209,7 @@ exit 0
 #add rule inet smartdns gate iif "lo" accept
 #
 #add rule inet smartdns gate ip saddr != @allowed udp dport 53 drop
-#add rule inet smartdns gate ip saddr != @allowed tcp dport { 53, 80, 443, 853, 1119, 4070 } drop
+#add rule inet smartdns gate ip saddr != @allowed tcp dport { 53, 80, 443, 853, 1119, 4070, 10010, 11000 } drop
 #
 ## The templates' own resolvers, one per template on 5300-5999. Customers reach
 ## them only through the redirect from 53, so they arrive here already let in;
@@ -12694,6 +12729,9 @@ exit 0
 #                                    # the relay's own is filtered (#16); ""
 #                                    # for its own.
 #                                    "answer_ip": self.store.setting("relay_answer_ip:" + who) or "",
+#                                    # The address that forwards EA's QoS
+#                                    # coordinator to the exit (#10); "" for off.
+#                                    "qos_ip": self.store.setting("relay_qos_ip:" + who) or "",
 #                                    # Which exit this relay uses, and the
 #                                    # others after it for when it is down.
 #                                    "exits": relay_exits(self.store, who, self.relays,
@@ -17419,7 +17457,7 @@ exit 0
 #    r"^(\d{1,5})(?:-(\d{1,5}))?(?:=(?:((?:\d{1,3}\.){3}\d{1,3}):)?(\d{1,5}))?$")
 #CUSTOM_PORTS_MAX = 20
 ## The ports this relay serves on, or its tunnels' ends take.
-#CUSTOM_NEVER = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 1119, 4070, 3478, 18119,
+#CUSTOM_NEVER = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 1119, 4070, 10010, 11000, 3478, 18119,
 #                18443, 18080, 18843, 14070, 11119}
 ## The far end's own services, never a custom port's destination there (the
 ## admin panel checks the same): a custom port is open on this relay.
@@ -17576,7 +17614,7 @@ exit 0
 #        except OSError:
 #            continue
 #        for f in names:
-#            if not f.endswith(".conf"):
+#            if not f.endswith(".conf") or f == os.path.basename(QOS_DNS):
 #                continue
 #            path = os.path.join(d, f)
 #            text = read_text(path) or ""
@@ -17597,6 +17635,63 @@ exit 0
 #        if unit.strip():
 #            sh("systemctl", "restart", unit.split()[0])
 #    log(INFO, "answers now %s (%s)" % (new, "a spare address" if want else "the relay's own"))
+#    return True
+#
+#
+#QOS_NGINX = "/etc/nginx/smartdns-ea-qos.conf"
+#QOS_DNS = "/etc/dnsmasq.d/smartdns-ea-qos.conf"
+#QOS_NAME = "qoscoordinator.gameservices.ea.com"
+#QOS_PORTS = (10010, 11000)
+#
+#
+#def qos_texts(ip, exit_ip):
+#    """The relay's nginx forward and dnsmasq answer for EA's QoS coordinator."""
+#    if not ip:
+#        return ("# EA QoS coordinator forward - kept by smartdns-sync.\n",
+#                "# EA QoS coordinator - kept by smartdns-sync; off.\n")
+#    nginx = ["# EA QoS coordinator forward - kept by smartdns-sync (#10).", "server {"]
+#    nginx += ["    listen %s:%d;" % (ip, p) for p in QOS_PORTS]
+#    nginx += ["    proxy_connect_timeout 10s;", "    proxy_timeout 10m;",
+#              "    proxy_pass %s:$server_port;" % exit_ip, "}", ""]
+#    dns = ("# EA QoS coordinator - kept by smartdns-sync (#10): answered with the\n"
+#           "# address that forwards its ports to the exit.\naddress=/%s/%s\n" % (QOS_NAME, ip))
+#    return "\n".join(nginx), dns
+#
+#
+#def apply_qos_ip(raw):
+#    """Forward EA's QoS coordinator through the exit from the address the admin
+#    panel gave it (#10), or stop. An address not on this machine is refused
+#    and nothing changes; so is a relay whose nginx has no place for it."""
+#    if raw is None or not os.path.exists(QOS_NGINX):
+#        return False
+#    want = str(raw or "").strip()
+#    exit_ip = current_exit_ip()
+#    if want and (not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", want) or want not in local_ipv4s()):
+#        log(WARN, "EA QoS address %s is not on this machine - left as it was" % want)
+#        return False
+#    if want and not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", exit_ip or ""):
+#        log(WARN, "EA QoS forward not set: the exit's address is not known")
+#        return False
+#    nginx, dns = qos_texts(want, exit_ip)
+#    old_nginx = read_text(QOS_NGINX)
+#    old_dns = read_text(QOS_DNS) or ""
+#    if old_nginx == nginx and (old_dns == dns or (not want and not old_dns)):
+#        return False
+#    write_if_changed(QOS_NGINX, nginx)
+#    if sh("nginx", "-t").returncode != 0:
+#        write_if_changed(QOS_NGINX, old_nginx or "")
+#        log(ERROR, "nginx refused the EA QoS forward - left as it was")
+#        return False
+#    sh("systemctl", "reload", "nginx")
+#    if want or old_dns:
+#        write_if_changed(QOS_DNS, dns)
+#        sync_base_dir()
+#        sh("systemctl", "restart", "dnsmasq")
+#        for unit in (sh("systemctl", "list-units", "--plain", "--no-legend", "smartdns-dns@*")
+#                     .stdout or "").split("\n"):
+#            if unit.strip():
+#                sh("systemctl", "restart", unit.split()[0])
+#    log(INFO, "EA QoS coordinator %s" % ("forwarded from %s to %s" % (want, exit_ip) if want else "off"))
 #    return True
 #
 #
@@ -19301,6 +19396,10 @@ exit 0
 #        apply_answer_ip(answer.get("answer_ip"))
 #    except Exception as e:
 #        log_exception("spare address not applied: %s" % e)
+#    try:
+#        apply_qos_ip(answer.get("qos_ip"))
+#    except Exception as e:
+#        log_exception("EA QoS forward not applied: %s" % e)
 #    try:
 #        apply_tunnel(answer.get("tunnel"))
 #    except Exception as e:
@@ -30027,6 +30126,24 @@ exit 0
 #            % (state, p, ip, html.escape(want)))
 #
 #
+#def qos_cell(p, ip):
+#    """The relays card's EA FC address for one relay (#10)."""
+#    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_qos_ip:" + ip,))
+#    want = (row["value"] if row else "") or ""
+#    state = ("<span class='ok'>روی %s</span>" % html.escape(want) if want
+#             else "<span class='muted'>خاموش</span>")
+#    return ("<details><summary>%s</summary><form method='post' action='/%s/relay-qos' "
+#            "style='margin-top:8px'><input type='hidden' name='ip' value='%s'>"
+#            "<input name='qos' value='%s' dir='ltr' style='width:130px' placeholder='%s'>"
+#            "<button class='ghost'>ذخیره</button></form><p class='muted'>برای Ultimate Team "
+#            "در EA FC: رله نام qoscoordinator.gameservices.ea.com را با این آی‌پی جواب می‌دهد و "
+#            "پورت‌های TCP 10010 و 11000 آن را از سرور خارج می‌فرستد. آی‌پی خود رله یا یک آی‌پی "
+#            "دیگرِ همان سرور. پورت‌های 10010 و 11000 را در فایروال سرور خارج (مثلاً Security "
+#            "Group) برای رله باز کنید؛ این دو پورت از تونل نمی‌روند و مسیر مستقیم رله به خارج "
+#            "باید باز باشد. خالی بگذارید تا خاموش شود.</p></details>"
+#            % (state, p, ip, html.escape(want), ip))
+#
+#
 #def relays_card(p):
 #    """The node page's card for the relays this exit serves - the single
 #    servers have their own."""
@@ -30035,7 +30152,7 @@ exit 0
 #    out = ["<div class='card'><h2>رله‌ها (%d)</h2>" % len(ips)]
 #    if ips:
 #        out.append("<table><tr><th>رله</th><th>آخرین گزارش</th>%s<th>تونل</th><th>آی‌پی یدکی</th>"
-#                   "<th></th></tr>" % ("<th>سرور خارج</th>" if exits else ""))
+#                   "<th>EA FC</th><th></th></tr>" % ("<th>سرور خارج</th>" if exits else ""))
 #        for ip in ips:
 #            state = seen_cell(ip)
 #            remove = ("" if len(relay_list()) < 2 else
@@ -30044,9 +30161,9 @@ exit 0
 #                      "قطع می‌شوند. ادامه؟')\"><input type='hidden' name='ip' value='%s'>"
 #                      "<button class='danger'>برداشتن</button></form>" % (p, ip))
 #            out.append("<tr><td dir='ltr'><code>%s</code></td><td>%s</td>%s<td>%s</td>"
-#                       "<td>%s</td><td>%s</td></tr>" % (
+#                       "<td>%s</td><td>%s</td><td>%s</td></tr>" % (
 #                           ip, state, "<td>%s</td>" % exit_cell(p, ip) if exits else "",
-#                           tunnel_cell(p, ip), spare_cell(p, ip), remove))
+#                           tunnel_cell(p, ip), spare_cell(p, ip), qos_cell(p, ip), remove))
 #        out.append("</table>")
 #        if len(ips) > 1:
 #            out.append("<p class='muted'>کدام رله‌ها به هر مشتری به‌عنوان DNS اول و دوم نشان "
@@ -34484,7 +34601,7 @@ exit 0
 #    "broadcast-send": "bot", "api-key-new": "bot", "api-key-revoke": "bot",
 #    "api-webhook-save": "bot", "api-webhook-test": "bot",
 #    "node-add": "nodes", "node-del": "nodes", "relay-add": "nodes", "relay-del": "nodes",
-#    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "relay-spare": "nodes", "cap-save": "nodes",
+#    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "relay-spare": "nodes", "relay-qos": "nodes", "cap-save": "nodes",
 #    "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
 #    "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
@@ -39609,6 +39726,20 @@ exit 0
 #                          ("relay_exit:" + ip, to))
 #            return self.redirect("nodes?m=رلهٔ %s تا یک دقیقه دیگر از %s می‌رود" % (ip, to))
 #
+#        if rest == "relay-qos":
+#            ip = one("ip").strip()
+#            if ip not in relay_list():
+#                return self.redirect("nodes?m=!این رله در فهرست نیست")
+#            qos = one("qos").strip()
+#            if qos and not valid_ipv4(qos):
+#                return self.redirect("nodes?m=!آی‌پی EA FC باید یک IPv4 همان سرور رله باشد")
+#            STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+#                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+#                      ("relay_qos_ip:" + ip, qos))
+#            return self.redirect("nodes?m=%s" % (
+#                "EA FC روی رلهٔ %s با %s؛ تا یک دقیقه دیگر" % (ip, qos) if qos
+#                else "EA FC روی رلهٔ %s خاموش شد" % ip))
+#
 #        if rest == "relay-spare":
 #            ip = one("ip").strip()
 #            if ip not in relay_list():
@@ -40674,6 +40805,7 @@ exit 0
 #        18119) die "port 18119 is the exit's own route to Battle.net" ;;
 #        1119) die "port 1119 carries Battle.net's launcher" ;;
 #        4070) die "port 4070 carries Spotify's access point" ;;
+#        10010|11000) die "port $new carries EA's QoS coordinator" ;;
 #        22) die "port 22 is ssh" ;;
 #    esac
 #    old="$(get ADMIN_PORT)"
@@ -42645,7 +42777,7 @@ exit 0
 ## nginx's workers: nobody, as this installer's nginx.conf leaves them, or
 ## www-data, as Debian's own would.
 #NGINX_UIDS="33, 65534"
-#PROXIED="80, 443, 1119, 4070"
+#PROXIED="80, 443, 1119, 4070, 10010, 11000"
 #PRIVATE="0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16"
 #
 ## Variables only so a test can point them somewhere else; nothing else sets them.
@@ -50125,6 +50257,7 @@ exit 0
 #"DoT (اندروید ← DNS خصوصی)": "DoT (Android → Private DNS)",
 #"DoT (اندروید ← DNS خصوصی):": "DoT (Android → Private DNS):",
 #"EA FC (فیفا)": "EA Sports FC",
+#"EA FC روی رلهٔ": "EA FC on relay",
 #"EA — سرورهای بازی": "EA — game servers",
 #"English / فارسی": "English / فارسی",
 #"Enlisted — سرورهای ورود": "Enlisted — login servers",
@@ -50225,6 +50358,7 @@ exit 0
 #"، درگاه": ", port",
 #"؛ www. هم:": "; www. too:",
 #"؛ این صفحه خودش تازه می‌شود": "; this page refreshes itself",
+#"؛ تا یک دقیقه دیگر": "; within a minute",
 #"؛ تا یک دقیقه دیگر روی همهٔ سرورها": "; on every server within a minute",
 #"؛ تونل روشن نشد:": "; the tunnel was not turned on:",
 #"؛ جزو": "; it was part of",
@@ -50317,6 +50451,7 @@ exit 0
 #"آیکون:": "Icon:",
 #"آی‌پی": "IP",
 #"آی‌پی DNS را بنویسید": "Write the DNS server IP",
+#"آی‌پی EA FC باید یک IPv4 همان سرور رله باشد": "the EA FC address must be an IPv4 address of the same relay server",
 #"آی‌پی ایرانی رله": "Relay’s Iranian IP",
 #"آی‌پی ایرانی مشتری": "Customer’s Iranian IP",
 #"آی‌پی اینترنت شما با آنچه ثبت شده فرق دارد. این دکمه آی‌پی فعلی را جایگزین می‌کند.": "Your internet IP is different from the registered one. This button replaces it with your current IP.",
@@ -50662,6 +50797,7 @@ exit 0
 #"براول استارز": "Brawl Stars",
 #"براول‌هالا": "Brawlhalla",
 #"برای": "for",
+#"برای Ultimate Team در EA FC: رله نام qoscoordinator.gameservices.ea.com را با این آی‌پی جواب می‌دهد و پورت‌های TCP 10010 و 11000 آن را از سرور خارج می‌فرستد. آی‌پی خود رله یا یک آی‌پی دیگرِ همان سرور. پورت‌های 10010 و 11000 را در فایروال سرور خارج (مثلاً Security Group) برای رله باز کنید؛ این دو پورت از تونل نمی‌روند و مسیر مستقیم رله به خارج باید باز باشد. خالی بگذارید تا خاموش شود.": "For Ultimate Team in EA FC: the relay answers qoscoordinator.gameservices.ea.com with this address and sends its TCP ports 10010 and 11000 out through the exit. The relay's own address or another address of the same server. Open 10010 and 11000 for the relay in the exit's firewall (a Security Group, say); these two ports do not go through the tunnel, so the relay's direct path to the exit must be open. Leave it empty to turn it off.",
 #"برای «": "for “",
 #"برای آماده کردن پشتیبان، اول در «تنظیمات» رمز بکاپ بگذارید؛ بکاپی که پشتیبان نگه می‌دارد با همان رمز باز می‌شود.": "To get a standby ready, first set a backup password in “Settings”; the backup the standby keeps opens with that password.",
 #"برای آیفون دکمهٔ «دریافت پروفایل آیفون📱» را بزنید. آدرس DoH مخصوص حساب شماست؛ آن را به کسی ندهید.": "For an iPhone, press “Get iPhone profile📱”. The DoH address is your account’s own; do not give it to anyone.",
@@ -51050,6 +51186,7 @@ exit 0
 #"خاموش": "Off",
 #"خاموش است. اگر مشتری مشکلی دارد، از او بخواهید در پنل خودش «گزارش DNS برای پشتیبانی» را روشن کند و همان سرویس را دوباره باز کند؛ بعد این‌جا دیده می‌شود. زنده دیدن در همان لحظه:": "is off. If a customer has a problem, ask them to turn on “DNS report for support” in their own panel and open that same service again; it then shows here. Watching live, right now:",
 #"خاموش است: فقط آی‌پی‌هایی که مشتری‌ها ثبت کرده‌اند سرویس می‌گیرند.": "Off: only the IPs customers registered get the service.",
+#"خاموش شد": "turned off",
 #"خاموش شد؛ تا یک دقیقه دیگر مستقیم وصل می‌شود": "turned off; it connects directly within a minute",
 #"خاموش شد؛ رله تا یک دقیقه دیگر مستقیم وصل می‌شود": "turned off; the relay connects directly within a minute",
 #"خاموش کردن": "Turn off",

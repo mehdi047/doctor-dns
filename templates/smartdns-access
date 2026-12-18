@@ -104,6 +104,7 @@ port)
         18119) die "port 18119 is the exit's own route to Battle.net" ;;
         1119) die "port 1119 carries Battle.net's launcher" ;;
         4070) die "port 4070 carries Spotify's access point" ;;
+        10010|11000) die "port $new carries EA's QoS coordinator" ;;
         22) die "port 22 is ssh" ;;
     esac
     old="$(get ADMIN_PORT)"

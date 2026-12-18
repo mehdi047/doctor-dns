@@ -292,7 +292,7 @@ enforce)
 add rule inet smartdns gate iif "lo" accept
 
 add rule inet smartdns gate ip saddr != @allowed udp dport 53 drop
-add rule inet smartdns gate ip saddr != @allowed tcp dport { 53, 80, 443, 853, 1119, 4070 } drop
+add rule inet smartdns gate ip saddr != @allowed tcp dport { 53, 80, 443, 853, 1119, 4070, 10010, 11000 } drop
 
 # The templates' own resolvers, one per template on 5300-5999. Customers reach
 # them only through the redirect from 53, so they arrive here already let in;

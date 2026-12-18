@@ -5312,6 +5312,24 @@ def spare_cell(p, ip):
             % (state, p, ip, html.escape(want)))
 
 
+def qos_cell(p, ip):
+    """The relays card's EA FC address for one relay (#10)."""
+    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_qos_ip:" + ip,))
+    want = (row["value"] if row else "") or ""
+    state = ("<span class='ok'>روی %s</span>" % html.escape(want) if want
+             else "<span class='muted'>خاموش</span>")
+    return ("<details><summary>%s</summary><form method='post' action='/%s/relay-qos' "
+            "style='margin-top:8px'><input type='hidden' name='ip' value='%s'>"
+            "<input name='qos' value='%s' dir='ltr' style='width:130px' placeholder='%s'>"
+            "<button class='ghost'>ذخیره</button></form><p class='muted'>برای Ultimate Team "
+            "در EA FC: رله نام qoscoordinator.gameservices.ea.com را با این آی‌پی جواب می‌دهد و "
+            "پورت‌های TCP 10010 و 11000 آن را از سرور خارج می‌فرستد. آی‌پی خود رله یا یک آی‌پی "
+            "دیگرِ همان سرور. پورت‌های 10010 و 11000 را در فایروال سرور خارج (مثلاً Security "
+            "Group) برای رله باز کنید؛ این دو پورت از تونل نمی‌روند و مسیر مستقیم رله به خارج "
+            "باید باز باشد. خالی بگذارید تا خاموش شود.</p></details>"
+            % (state, p, ip, html.escape(want), ip))
+
+
 def relays_card(p):
     """The node page's card for the relays this exit serves - the single
     servers have their own."""
@@ -5320,7 +5338,7 @@ def relays_card(p):
     out = ["<div class='card'><h2>رله‌ها (%d)</h2>" % len(ips)]
     if ips:
         out.append("<table><tr><th>رله</th><th>آخرین گزارش</th>%s<th>تونل</th><th>آی‌پی یدکی</th>"
-                   "<th></th></tr>" % ("<th>سرور خارج</th>" if exits else ""))
+                   "<th>EA FC</th><th></th></tr>" % ("<th>سرور خارج</th>" if exits else ""))
         for ip in ips:
             state = seen_cell(ip)
             remove = ("" if len(relay_list()) < 2 else
@@ -5329,9 +5347,9 @@ def relays_card(p):
                       "قطع می‌شوند. ادامه؟')\"><input type='hidden' name='ip' value='%s'>"
                       "<button class='danger'>برداشتن</button></form>" % (p, ip))
             out.append("<tr><td dir='ltr'><code>%s</code></td><td>%s</td>%s<td>%s</td>"
-                       "<td>%s</td><td>%s</td></tr>" % (
+                       "<td>%s</td><td>%s</td><td>%s</td></tr>" % (
                            ip, state, "<td>%s</td>" % exit_cell(p, ip) if exits else "",
-                           tunnel_cell(p, ip), spare_cell(p, ip), remove))
+                           tunnel_cell(p, ip), spare_cell(p, ip), qos_cell(p, ip), remove))
         out.append("</table>")
         if len(ips) > 1:
             out.append("<p class='muted'>کدام رله‌ها به هر مشتری به‌عنوان DNS اول و دوم نشان "
@@ -9769,7 +9787,7 @@ ACTION_SECTION = {
     "broadcast-send": "bot", "api-key-new": "bot", "api-key-revoke": "bot",
     "api-webhook-save": "bot", "api-webhook-test": "bot",
     "node-add": "nodes", "node-del": "nodes", "relay-add": "nodes", "relay-del": "nodes",
-    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "relay-spare": "nodes", "cap-save": "nodes",
+    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "relay-spare": "nodes", "relay-qos": "nodes", "cap-save": "nodes",
     "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
     "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
     "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
@@ -14893,6 +14911,20 @@ class Admin(http.server.BaseHTTPRequestHandler):
                           " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                           ("relay_exit:" + ip, to))
             return self.redirect("nodes?m=رلهٔ %s تا یک دقیقه دیگر از %s می‌رود" % (ip, to))
+
+        if rest == "relay-qos":
+            ip = one("ip").strip()
+            if ip not in relay_list():
+                return self.redirect("nodes?m=!این رله در فهرست نیست")
+            qos = one("qos").strip()
+            if qos and not valid_ipv4(qos):
+                return self.redirect("nodes?m=!آی‌پی EA FC باید یک IPv4 همان سرور رله باشد")
+            STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                      ("relay_qos_ip:" + ip, qos))
+            return self.redirect("nodes?m=%s" % (
+                "EA FC روی رلهٔ %s با %s؛ تا یک دقیقه دیگر" % (ip, qos) if qos
+                else "EA FC روی رلهٔ %s خاموش شد" % ip))
 
         if rest == "relay-spare":
             ip = one("ip").strip()

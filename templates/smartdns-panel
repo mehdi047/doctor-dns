@@ -7080,6 +7080,9 @@ class API(http.server.BaseHTTPRequestHandler):
                                     # the relay's own is filtered (#16); ""
                                     # for its own.
                                     "answer_ip": self.store.setting("relay_answer_ip:" + who) or "",
+                                    # The address that forwards EA's QoS
+                                    # coordinator to the exit (#10); "" for off.
+                                    "qos_ip": self.store.setting("relay_qos_ip:" + who) or "",
                                     # Which exit this relay uses, and the
                                     # others after it for when it is down.
                                     "exits": relay_exits(self.store, who, self.relays,
