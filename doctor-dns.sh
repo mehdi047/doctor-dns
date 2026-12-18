@@ -4356,7 +4356,9 @@ exit 0
 #    # daily logrotate would have kept a copy for two weeks.
 #    # Last, where it went: which exit carried it, for the usage per server -
 #    # "a:443, b:443" when the first refused and nginx went on to the next.
-#    log_format usage '$remote_addr $server_port $ssl_preread_server_name $bytes_sent $bytes_received $upstream_addr';
+#    # And how it ended, last of all ($status: 200 carried, 502 or 503 no exit
+#    # reached), for the per-service connection results (#33).
+#    log_format usage '$remote_addr $server_port $ssl_preread_server_name $bytes_sent $bytes_received $upstream_addr $status';
 #    access_log /run/smartdns-usage usage buffer=32k flush=10s;
 #
 #    # The way to the exit: the upstreams to_exit_https, _http, _spotify and
@@ -6013,6 +6015,46 @@ exit 0
 #    PRIMARY KEY (user_id, day, service)
 #);
 #
+#-- Online stats (lab branch, karimialireza36-cmd/doctor-dns), for the
+#-- operator's key only. How each customer's connections to a service ended,
+#-- per day: ok carried, sni_denied a name port 443 does not carry,
+#-- exit_failed no exit reached. By service, as usage_service: the names a
+#-- relay saw go no further. Kept thirty days (VERDICT_KEEP_DAYS).
+#CREATE TABLE IF NOT EXISTS usage_verdict (
+#    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+#    day     TEXT NOT NULL,
+#    service TEXT NOT NULL,
+#    verdict TEXT NOT NULL,
+#    conns   INTEGER NOT NULL DEFAULT 0,
+#    bytes   INTEGER NOT NULL DEFAULT 0,
+#    last_at TEXT,
+#    PRIMARY KEY (user_id, day, service, verdict)
+#);
+#-- Each five minutes in which a customer was online, by the same test as
+#-- users.last_seen. Kept as long as the five-minute usage (USAGE_KEEP).
+#CREATE TABLE IF NOT EXISTS online_5m (
+#    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+#    bucket  TEXT NOT NULL,
+#    PRIMARY KEY (user_id, bucket)
+#);
+#CREATE INDEX IF NOT EXISTS online_5m_bucket ON online_5m(bucket);
+#-- Built from online_5m before it goes: each customer's Tehran day online,
+#-- and each day's most customers online at once. Kept ninety days.
+#CREATE TABLE IF NOT EXISTS online_daily (
+#    user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+#    day      TEXT NOT NULL,
+#    minutes  INTEGER NOT NULL DEFAULT 0,
+#    sessions INTEGER NOT NULL DEFAULT 0,
+#    first_at TEXT,
+#    last_at  TEXT,
+#    PRIMARY KEY (user_id, day)
+#);
+#CREATE TABLE IF NOT EXISTS online_peak (
+#    day   TEXT PRIMARY KEY,
+#    peak  INTEGER NOT NULL DEFAULT 0,
+#    at    TEXT
+#);
+#
 #-- Domains the operator added themselves, on top of the list that ships with
 #-- the installer. Kept here rather than edited on each relay so that one entry
 #-- reaches every relay, and survives a relay being rebuilt from scratch.
@@ -7533,6 +7575,8 @@ exit 0
 #                if delta >= ONLINE_MIN_BYTES:
 #                    self.db.execute("UPDATE users SET last_seen = ?, last_server = ?"
 #                                    " WHERE id = ?", (now(), relay, row["user_id"]))
+#                    self.db.execute("INSERT OR IGNORE INTO online_5m (user_id, bucket)"
+#                                    " VALUES (?, ?)", (row["user_id"], usage_buckets()["5m"]))
 #                # Upload and download apart, for the charts. The relay sends
 #                # both beside the total; one that does not is an older relay,
 #                # and its growth goes down as download rather than nowhere.
@@ -9519,6 +9563,13 @@ exit 0
 ## How long each grain is kept, in days.
 #USAGE_KEEP = {"5m": 2, "1h": 7, "1d": 90}
 #SERVICE_KEEP_DAYS = 30
+## Online stats (lab branch): verdicts by service, and the days built from
+## online_5m. A gap of this long or more between two online stretches makes
+## the second a new session.
+#VERDICT_KEEP_DAYS = 30
+#ONLINE_DAILY_KEEP_DAYS = 90
+#SESSION_GAP_MIN = 10
+#VERDICTS = ("ok", "sni_denied", "exit_failed")
 #
 #
 #def usage_buckets(when=None):
@@ -9838,6 +9889,16 @@ exit 0
 #        store.run("DELETE FROM server_usage WHERE grain = ? AND bucket < ?", (grain, cutoff))
 #    cutoff = usage_buckets(now_t - timedelta(days=SERVICE_KEEP_DAYS))["1d"]
 #    store.run("DELETE FROM usage_service WHERE day < ?", (cutoff,))
+#    # Today and yesterday from the five minutes first, while all of both
+#    # are still there; then what is past keeping.
+#    build_online(store, now_t)
+#    store.run("DELETE FROM online_5m WHERE bucket < ?",
+#              (usage_buckets(now_t - timedelta(days=USAGE_KEEP["5m"]))["5m"],))
+#    cutoff = usage_buckets(now_t - timedelta(days=VERDICT_KEEP_DAYS))["1d"]
+#    store.run("DELETE FROM usage_verdict WHERE day < ?", (cutoff,))
+#    cutoff = usage_buckets(now_t - timedelta(days=ONLINE_DAILY_KEEP_DAYS))["1d"]
+#    store.run("DELETE FROM online_daily WHERE day < ?", (cutoff,))
+#    store.run("DELETE FROM online_peak WHERE day < ?", (cutoff,))
 #    cutoff = usage_buckets(now_t - timedelta(days=90))["1d"]
 #    store.run("DELETE FROM doh_daily WHERE day < ?", (cutoff,))
 #    store.run("DELETE FROM user_server_usage WHERE day < ?", (cutoff,))
@@ -9916,6 +9977,359 @@ exit 0
 #                             " WHERE user_id = ? AND day >= ? GROUP BY service"
 #                             " ORDER BY b DESC", (uid, cutoff))]
 #    return out
+#
+#
+## ------------------------------------------------------------ online stats
+## Lab branch, karimialireza36-cmd/doctor-dns. What the operator's bot shows
+## of each customer: online now, their days, and how their games went. Only
+## through a key with admin rights; the names a relay saw never get here,
+## only the catalogue group they belong to - most groups are one game.
+#def group_index(catalogue):
+#    """Every catalogue name, mapped to "service/group": finer than the
+#    service, which lumps twenty shooters, or a console's store and its
+#    downloads, under one name."""
+#    out = {}
+#    for svc in catalogue:
+#        for grp in svc.get("groups") or ():
+#            for d in grp.get("domains") or ():
+#                out[d] = "%s/%s" % (svc["key"], grp.get("key") or "main")
+#    return out
+#
+#
+#def domain_index(catalogue):
+#    """Every catalogue name, mapped to "service/group|name": the name is the
+#    catalogue's own entry, never the host a customer asked for. Kept this
+#    fine because one group can hold several games - Blizzard's has Call of
+#    Duty, Diablo and Overwatch - and only the name tells them apart."""
+#    out = {}
+#    for svc in catalogue:
+#        for grp in svc.get("groups") or ():
+#            for d in grp.get("domains") or ():
+#                out[d] = "%s/%s|%s" % (svc["key"], grp.get("key") or "main", d)
+#    return out
+#
+#
+#def live_catalogue(store, catalogue):
+#    """The catalogue with the operator's own domains filled in, as the admin
+#    panel's catalogue_now does: the ones in no group under "custom", each
+#    named group a service "cg<id>" of its own. They live in the database, so
+#    a domain or a group added or removed there counts from the next sync."""
+#    try:
+#        rows = store.q("SELECT domain, group_id FROM custom_domains ORDER BY domain")
+#        groups = store.q("SELECT id, name FROM custom_groups ORDER BY id")
+#    except sqlite3.OperationalError:
+#        return catalogue
+#    loose = [r["domain"] for r in rows if r["group_id"] is None]
+#    out = [dict(svc, groups=[dict(g, domains=loose) for g in svc["groups"]])
+#           if svc["key"] == "custom" else svc for svc in catalogue]
+#    for grp in groups:
+#        out.append({"key": "cg%d" % grp["id"], "label": grp["name"], "section": "mine",
+#                    "groups": [{"key": "main", "label": grp["name"],
+#                                "domains": [r["domain"] for r in rows
+#                                            if r["group_id"] == grp["id"]]}]})
+#    return out
+#
+#
+#def record_verdicts(store, rows, catalogue):
+#    """How a relay's customers' connections ended, since the last sync:
+#    {ip: {name: {verdict: [connections, bytes]}}}. Kept by the catalogue's
+#    own name, "service/group|name" (game_names reads it); rows from before
+#    carry "service/group" or the bare service key and still read."""
+#    if not isinstance(rows, dict) or not rows:
+#        return
+#    index = domain_index(live_catalogue(store, catalogue))
+#    day, at = usage_buckets()["1d"], now()
+#    for ip, names in list(rows.items())[:5000]:
+#        if not isinstance(names, dict):
+#            continue
+#        owner = store.one("SELECT user_id FROM ips WHERE ip = ?", (ip,))
+#        if not owner:
+#            continue
+#        per = {}
+#        for name, verdicts in list(names.items())[:1000]:
+#            if not isinstance(verdicts, dict):
+#                continue
+#            key = service_of(str(name), index)
+#            for v, pair in verdicts.items():
+#                if v not in VERDICTS:
+#                    continue
+#                try:
+#                    n, b = int(pair[0]), int(pair[1])
+#                except (TypeError, ValueError, IndexError):
+#                    continue
+#                if n > 0 and b >= 0:
+#                    got = per.setdefault((key, v), [0, 0])
+#                    got[0] += n
+#                    got[1] += b
+#        for (key, v), (n, b) in per.items():
+#            store.run("INSERT INTO usage_verdict (user_id, day, service, verdict, conns,"
+#                      " bytes, last_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+#                      " ON CONFLICT(user_id, day, service, verdict) DO UPDATE SET"
+#                      " conns = conns + excluded.conns, bytes = bytes + excluded.bytes,"
+#                      " last_at = excluded.last_at",
+#                      (owner["user_id"], day, key, v, n, b, at))
+#
+#
+#def online_stretches(buckets):
+#    """A day's online five-minute buckets ("YYYY-MM-DDTHH:MM", sorted) as
+#    (minutes, sessions, first, last): a session ends where SESSION_GAP_MIN
+#    or more pass with nothing."""
+#    if not buckets:
+#        return 0, 0, None, None
+#    times = [datetime.strptime(b, "%Y-%m-%dT%H:%M") for b in buckets]
+#    sessions = 1
+#    for a, b in zip(times, times[1:]):
+#        if (b - a).total_seconds() / 60 - 5 >= SESSION_GAP_MIN:
+#            sessions += 1
+#    return (5 * len(times), sessions, times[0].strftime("%H:%M"),
+#            (times[-1] + timedelta(minutes=5)).strftime("%H:%M"))
+#
+#
+#def build_online(store, now_t=None):
+#    """online_daily and online_peak for today and yesterday, Tehran time,
+#    from online_5m - written over each time, so running it again changes
+#    nothing. Earlier days are left as they were: their five minutes are
+#    already partly gone."""
+#    now_t = now_t or datetime.now(timezone.utc)
+#    for day in (usage_buckets(now_t - timedelta(days=1))["1d"], usage_buckets(now_t)["1d"]):
+#        lo, hi = day + "T00:00", day + "T23:59"
+#        rows = store.q("SELECT user_id, bucket FROM online_5m WHERE bucket BETWEEN ? AND ?"
+#                       " ORDER BY user_id, bucket", (lo, hi))
+#        per, count = {}, {}
+#        for r in rows:
+#            per.setdefault(r["user_id"], []).append(r["bucket"])
+#            count[r["bucket"]] = count.get(r["bucket"], 0) + 1
+#        for uid, buckets in per.items():
+#            minutes, sessions, first, last = online_stretches(buckets)
+#            store.run("INSERT INTO online_daily (user_id, day, minutes, sessions, first_at,"
+#                      " last_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, day)"
+#                      " DO UPDATE SET minutes = excluded.minutes, sessions ="
+#                      " excluded.sessions, first_at = excluded.first_at,"
+#                      " last_at = excluded.last_at",
+#                      (uid, day, minutes, sessions, first, last))
+#        if count:
+#            at, peak = max(sorted(count.items()), key=lambda kv: kv[1])
+#            store.run("INSERT INTO online_peak (day, peak, at) VALUES (?, ?, ?)"
+#                      " ON CONFLICT(day) DO UPDATE SET peak = excluded.peak, at = excluded.at",
+#                      (day, peak, at[11:]))
+#
+#
+#def service_labels(catalogue):
+#    """Names for both service keys and "service/group" keys. A group named
+#    for a game (Latin letters: "ARC Raiders", "Call of Duty — Demonware")
+#    stands alone; a service's only group, or its "all", is the service; any
+#    other group says whose it is: "PlayStation، دانلود بازی"."""
+#    label = {}
+#    for svc in catalogue:
+#        name = svc.get("label") or svc["key"]
+#        label[svc["key"]] = name
+#        groups = svc.get("groups") or ()
+#        for grp in groups:
+#            g = grp.get("label") or grp.get("key") or ""
+#            if len(groups) == 1 or not g or g == "همه":
+#                text = name
+#            elif re.search(r"[A-Za-z]", g):
+#                text = g
+#            else:
+#                text = "%s، %s" % (name, g)
+#            label["%s/%s" % (svc["key"], grp.get("key") or "main")] = text
+#    label.update({"_http": "دانلود کنسول و HTTP", "_dns": "DNS رمزگذاری‌شده",
+#                  "_other": "سایر"})
+#    return label
+#
+#
+#GAME_WORD_MIN = 5
+#
+#
+#def _plain(text):
+#    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+#
+#
+#def _game_words(game, service_key):
+#    """What a catalogue name may carry to say it is this game: its key, its
+#    name run together, the service's key before its key ("ea" + "fc"), and
+#    the first long word of its name ("rainbow" for Rainbow Six Siege)."""
+#    words = {_plain(game.get("key")), _plain(game.get("en") or game.get("name")),
+#             _plain(service_key) + _plain(game.get("key"))}
+#    first = [w for w in re.split(r"[^a-z0-9]+", (game.get("en") or "").lower())
+#             if len(w) >= GAME_WORD_MIN]
+#    if first:
+#        words.add(first[0])
+#    return {w for w in words if len(w) >= 2}
+#
+#
+#def _names_game(label, word):
+#    return label == word or (len(word) >= 3 and label.startswith(word)) \
+#        or (len(word) >= 4 and word in label)
+#
+#
+#def game_names(catalogue, games=None):
+#    """Who each kept key is, built from the live catalogue and the game
+#    index on every call - nothing to edit by hand, and a game, a name or a
+#    group added or taken away (by an upgrade, or the operator's own groups)
+#    is named from then on. {key: (id, label, kind)}, kind "game",
+#    "platform" or "group"; the id is what rows of one game add up under.
+#
+#    A group only one game needs, and that no launcher or console needs too,
+#    is that game. In a group several share, a name that says one of them -
+#    callofduty.com, apexlegends.com, eafc.com - is that game; the rest of it
+#    (ea.com, battle.net) is the launcher's, named as such. Anything else
+#    keeps the name service_labels gives it."""
+#    games = GAMES if games is None else games
+#    label = service_labels(catalogue)
+#    need, owner = {}, {}
+#    for game in games:
+#        for ref in game.get("needs") or ():
+#            if game.get("kind") == "platform":
+#                owner.setdefault(ref, game)
+#            else:
+#                need.setdefault(ref, []).append(game)
+#
+#    def game_entry(game):
+#        return ("game:%s" % game["key"], game.get("en") or game.get("name") or game["key"],
+#                "game")
+#
+#    out = {}
+#    for svc in catalogue:
+#        for grp in svc.get("groups") or ():
+#            ref = "%s/%s" % (svc["key"], grp.get("key") or "main")
+#            here = need.get(ref) or []
+#            plat = owner.get(ref)
+#            if len(here) == 1 and not plat:
+#                whole = game_entry(here[0])
+#            elif here and plat and (grp.get("section") or svc.get("section")) != "downloads":
+#                whole = ("platform:%s" % plat["key"], "%s، حساب و فروشگاه"
+#                         % (plat.get("en") or plat.get("name")), "platform")
+#            else:
+#                whole = (ref, label.get(ref, ref), "group")
+#            out[ref] = whole
+#            for d in grp.get("domains") or ():
+#                parts = [_plain(x) for x in d.lower().split(".")[:-1]]
+#                hits = [g for g in here if any(
+#                    _names_game(part, w) for w in _game_words(g, svc["key"]) for part in parts)]
+#                out["%s|%s" % (ref, d)] = game_entry(hits[0]) if len(hits) == 1 else whole
+#    return out
+#
+#
+#def game_of(key, names, label):
+#    """(id, label, kind) for a kept key - "service/group|name", "service/group"
+#    or a bare service - falling back to its group, then to service_labels."""
+#    if key in names:
+#        return names[key]
+#    ref = key.split("|", 1)[0]
+#    if ref in names:
+#        return names[ref]
+#    return (ref, label.get(ref, ref), "group")
+#
+#
+#def online_peaks(store, now_t):
+#    out = {}
+#    for name, ago in (("today", 0), ("yesterday", 1)):
+#        day = usage_buckets(now_t - timedelta(days=ago))["1d"]
+#        row = store.one("SELECT peak, at FROM online_peak WHERE day = ?", (day,))
+#        out[name] = {"day": day, "peak": row["peak"] if row else 0,
+#                     "at": row["at"] if row else None}
+#    return out
+#
+#
+#def activity_view(store, user, catalogue, now_t=None):
+#    """One customer's activity for the operator: online now, how far setup
+#    got, the last seven days, and each game's verdicts over those days."""
+#    now_t = now_t or datetime.now(timezone.utc)
+#    uid = user["id"]
+#    build_online(store, now_t)
+#    since7 = usage_buckets(now_t - timedelta(days=6))["1d"]
+#    ips = store.q("SELECT ip, dns_seen_at FROM ips WHERE user_id = ? ORDER BY id", (uid,))
+#    dns = [r["dns_seen_at"] for r in ips if r["dns_seen_at"]]
+#    ok = store.one("SELECT MAX(last_at) at FROM usage_verdict WHERE user_id = ?"
+#                   " AND verdict = 'ok'", (uid,))
+#    # Last time no exit was reached, apart from the last time anything was
+#    # seen: what an operator matches against "it dropped at nine".
+#    failed = store.one("SELECT MAX(last_at) at FROM usage_verdict WHERE user_id = ?"
+#                       " AND verdict = 'exit_failed'", (uid,))
+#    days = {r["day"]: r for r in store.q(
+#        "SELECT * FROM online_daily WHERE user_id = ? AND day >= ?", (uid, since7))}
+#    used = {r["bucket"]: r["up"] + r["down"] for r in store.q(
+#        "SELECT bucket, up, down FROM usage WHERE user_id = ? AND grain = '1d'"
+#        " AND bucket >= ?", (uid, since7))}
+#    week = []
+#    for ago in range(7):
+#        day = usage_buckets(now_t - timedelta(days=ago))["1d"]
+#        d = days.get(day)
+#        week.append({"day": day, "minutes": d["minutes"] if d else 0,
+#                     "sessions": d["sessions"] if d else 0,
+#                     "first": d["first_at"] if d else None,
+#                     "last": d["last_at"] if d else None, "bytes": used.get(day, 0)})
+#    live = live_catalogue(store, catalogue)
+#    label, names = service_labels(live), game_names(live)
+#    games = {}
+#    for r in store.q("SELECT service, verdict, SUM(conns) n, SUM(bytes) b, MAX(last_at) at"
+#                     " FROM usage_verdict WHERE user_id = ? AND day >= ?"
+#                     " GROUP BY service, verdict", (uid, since7)):
+#        gid, text, kind = game_of(r["service"], names, label)
+#        g = games.setdefault(gid, dict(
+#            {"key": gid, "label": text, "kind": kind, "bytes": 0, "last_at": None,
+#             "failed_at": None},
+#            **{v: 0 for v in VERDICTS}))
+#        g[r["verdict"]] += r["n"]
+#        g["bytes"] += r["b"] or 0
+#        g["last_at"] = max(filter(None, (g["last_at"], r["at"])), default=None)
+#        if r["verdict"] == "exit_failed":
+#            g["failed_at"] = max(filter(None, (g["failed_at"], r["at"])), default=None)
+#    return {
+#        "online": bool(user["last_seen"] and user["last_seen"] >= online_since(now_t)),
+#        "last_seen": user["last_seen"], "server": user["last_server"],
+#        "setup": {"ips": len(ips), "dns_seen_at": max(dns) if dns else None,
+#                  "game_ok_at": ok["at"] if ok else None,
+#                  "failed_at": failed["at"] if failed else None},
+#        "days": week,
+#        "games": sorted(games.values(), key=lambda g: (-g["ok"], -g["bytes"], g["key"])),
+#    }
+#
+#
+#def online_now(store, extra="", more=()):
+#    """The customers online now, most recently seen first."""
+#    return [{"id": r["id"], "telegram_id": r["telegram_id"], "label": who_label(r),
+#             "last_seen": r["last_seen"], "server": r["last_server"]}
+#            for r in store.q("SELECT * FROM users u WHERE last_seen >= ?" + extra
+#                             + " ORDER BY last_seen DESC LIMIT 500",
+#                             (online_since(),) + more)]
+#
+#
+#def activity_day(store, day, catalogue, extra="", more=()):
+#    """A Tehran day across customers: who was on longest, the games most
+#    carried, and the ones most refused or failed."""
+#    live = live_catalogue(store, catalogue)
+#    label, names = service_labels(live), game_names(live)
+#    top = [{"id": r["id"], "telegram_id": r["telegram_id"], "label": who_label(r),
+#            "minutes": r["minutes"], "sessions": r["sessions"],
+#            "first": r["first_at"], "last": r["last_at"]}
+#           for r in store.q("SELECT u.*, o.minutes, o.sessions, o.first_at, o.last_at"
+#                            " FROM online_daily o JOIN users u ON u.id = o.user_id"
+#                            " WHERE o.day = ?" + extra + " ORDER BY o.minutes DESC,"
+#                            " u.id LIMIT 20", (day,) + more)]
+#    active = store.one("SELECT count(*) n FROM online_daily o JOIN users u"
+#                       " ON u.id = o.user_id WHERE o.day = ?" + extra, (day,) + more)["n"]
+#
+#    def by(verdict):
+#        out = {}
+#        for r in store.q("SELECT v.service, v.user_id, SUM(v.conns) n, SUM(v.bytes) b"
+#                         " FROM usage_verdict v JOIN users u ON u.id = v.user_id"
+#                         " WHERE v.day = ? AND v.verdict = ?" + extra +
+#                         " GROUP BY v.service, v.user_id", (day, verdict) + more):
+#            gid, text, kind = game_of(r["service"], names, label)
+#            g = out.setdefault(gid, {"key": gid, "label": text, "kind": kind,
+#                                     "conns": 0, "users": set(), "bytes": 0})
+#            g["conns"] += r["n"] or 0
+#            g["bytes"] += r["b"] or 0
+#            g["users"].add(r["user_id"])
+#        rows = sorted(out.values(), key=lambda g: (-g["conns"], g["key"]))[:20]
+#        return [dict(g, users=len(g["users"])) for g in rows]
+#    peak = store.one("SELECT peak, at FROM online_peak WHERE day = ?", (day,))
+#    return {"day": day, "active_users": active, "top_users": top,
+#            "peak": {"peak": peak["peak"], "at": peak["at"]} if peak else None,
+#            "games_ok": by("ok"), "games_denied": by("sni_denied"),
+#            "games_failed": by("exit_failed")}
 #
 #
 ## ----------------------------------------------------------------- DoH
@@ -12043,6 +12457,7 @@ exit 0
 #            try:
 #                record_services(self.store, body.get("services"), CATALOGUE)
 #                record_exit_usage(self.store, body.get("exit_usage"))
+#                record_verdicts(self.store, body.get("verdicts"), CATALOGUE)
 #            except Exception as e:
 #                log_exception("per-service usage not recorded: %r" % e)
 #            try:
@@ -13149,6 +13564,32 @@ exit 0
 #            return err
 #        return 200, {"ok": True, "user": admin_user_view(self.store, user, self.relays)}
 #
+#    # Online stats (lab branch, karimialireza36-cmd/doctor-dns): the
+#    # operator's, by key with admin rights only - the door above sees to it.
+#    def api_admin_activity_user(self, body, uid):
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        return 200, dict({"ok": True, "user_id": user["id"]},
+#                         **activity_view(self.store, user, CATALOGUE))
+#
+#    def api_admin_online(self, body):
+#        extra, more = self.mine()
+#        rows = online_now(self.store, extra, more)
+#        return 200, {"ok": True, "count": len(rows), "users": rows,
+#                     "peaks": online_peaks(self.store, datetime.now(timezone.utc))}
+#
+#    def api_admin_activity(self, body):
+#        day = (self.query.get("day") or [""])[0].strip()
+#        now_t = datetime.now(timezone.utc)
+#        if not day:
+#            day = usage_buckets(now_t)["1d"]
+#        if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
+#            return 400, refused("bad_day", "day باید به شکل YYYY-MM-DD (روز تهران) باشد")
+#        build_online(self.store, now_t)
+#        extra, more = self.mine()
+#        return 200, dict({"ok": True}, **activity_day(self.store, day, CATALOGUE, extra, more))
+#
 #    def api_admin_status(self, body, uid):
 #        user, err = self.admin_target(uid)
 #        if err:
@@ -13429,6 +13870,10 @@ exit 0
 #         "admin_decide"),
 #        ("GET", re.compile(r"/api/v1/admin/users$"), "admin_users"),
 #        ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})$"), "admin_user"),
+#        # Online stats (lab branch, karimialireza36-cmd/doctor-dns).
+#        ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})/activity$"), "admin_activity_user"),
+#        ("GET", re.compile(r"/api/v1/admin/online$"), "admin_online"),
+#        ("GET", re.compile(r"/api/v1/admin/activity$"), "admin_activity"),
 #        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/status$"), "admin_status"),
 #        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/plan$"), "admin_plan"),
 #        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/wallet$"), "admin_wallet"),
@@ -16344,6 +16789,18 @@ exit 0
 #USAGE_PENDING = {}
 ## The same bytes by which exit carried them: {ip: {exit: [up, down]}}.
 #EXIT_PENDING = {}
+## How each connection ended, by the name it asked for (#33 - after the
+## reporter's online-stats branch, karimialireza36-cmd/doctor-dns):
+## {ip: {name: {verdict: [connections, bytes]}}}. "ok" carried; "sni_denied" a
+## name port 443 does not carry, sent to the closed port; "exit_failed" no exit
+## could be reached. The panel turns the names into services; they go no further.
+#VERDICT_PENDING = {}
+## The names kept per address before the rest go under one: a machine that
+## asks for names without end cannot grow this without end.
+#VERDICT_NAMES_MAX = 300
+## Where nginx sends a name it does not carry: $sni_dest in relay-nginx.conf.
+#DENIED_UPSTREAM = "127.0.0.1:9"
+#EXIT_FAILED_STATUS = ("502", "503")
 #
 #
 #def exit_of(upstream):
@@ -16378,6 +16835,36 @@ exit 0
 #        pair[1] += down
 #
 #
+#def split_status(parts):
+#    """A usage line's fields and how it ended: nginx's $status, last - which a
+#    line written before the field was added does not have (None then)."""
+#    last = parts[-1] if parts else ""
+#    if len(parts) >= 7 and len(last) == 3 and last.isdigit():
+#        return parts[:-1], last
+#    return parts, None
+#
+#
+#def verdict_of(upstream, status):
+#    """How a connection ended: ok, sni_denied or exit_failed - None where the
+#    line does not say."""
+#    if status is None:
+#        return None
+#    if DENIED_UPSTREAM in [u.strip().rstrip(",") for u in upstream.split()]:
+#        return "sni_denied"
+#    if status in EXIT_FAILED_STATUS:
+#        return "exit_failed"
+#    return "ok" if status == "200" else None
+#
+#
+#def count_verdict(ip, name, verdict, n):
+#    per = VERDICT_PENDING.setdefault(ip, {})
+#    if name not in per and len(per) >= VERDICT_NAMES_MAX:
+#        name = "_other"
+#    pair = per.setdefault(name, {}).setdefault(verdict, [0, 0])
+#    pair[0] += 1
+#    pair[1] += n
+#
+#
 #def take_usage():
 #    """What customers' connections asked for since last time: {ip: {name: bytes}}.
 #
@@ -16390,9 +16877,11 @@ exit 0
 #        try:
 #            with open(USAGE_TAKEN, encoding="utf-8", errors="replace") as fh:
 #                for line in fh:
-#                    parts = line.split()
+#                    parts, status = split_status(line.split())
+#                    upstream = ""
 #                    if len(parts) >= 6:
 #                        ip, port, name, sent, got = parts[:5]
+#                        upstream = " ".join(parts[5:])
 #                        count_exit(ip, parts[-1], sent, got)
 #                    elif len(parts) == 5:
 #                        ip, port, name, sent, got = parts
@@ -16409,6 +16898,9 @@ exit 0
 #                        continue
 #                    per = USAGE_PENDING.setdefault(ip, {})
 #                    per[name] = per.get(name, 0) + n
+#                    verdict = verdict_of(upstream, status)
+#                    if verdict:
+#                        count_verdict(ip, name, verdict, n)
 #        finally:
 #            try:
 #                os.remove(USAGE_TAKEN)
@@ -18469,6 +18961,10 @@ exit 0
 #        log(WARN, "usage not read: %s" % e)
 #    if services:
 #        payload["services"] = services
+#    if VERDICT_PENDING:
+#        payload["verdicts"] = {ip: {name: {v: list(pair) for v, pair in per.items()}
+#                                    for name, per in names.items()}
+#                               for ip, names in VERDICT_PENDING.items()}
 #    if EXIT_PENDING:
 #        payload["exit_usage"] = {ip: {to: list(pair) for to, pair in v.items()}
 #                                 for ip, v in EXIT_PENDING.items()}
@@ -18560,6 +19056,8 @@ exit 0
 #        USAGE_PENDING.clear()
 #    if "exit_usage" in payload:
 #        EXIT_PENDING.clear()
+#    if "verdicts" in payload:
+#        VERDICT_PENDING.clear()
 #    if "doh_stats" in payload:
 #        DOH_PENDING["doh"].clear()
 #        DOH_PENDING["dot"].clear()
@@ -49411,6 +49909,7 @@ exit 0
 #"XVideos و XNXX": "XVideos and XNXX",
 #"aggressive — بیشترین حافظه و سرعت": "aggressive - the most memory and speed",
 #"balance — کم‌مصرف، برای سرور کوچک": "balance - light, for a small server",
+#"day باید به شکل YYYY-MM-DD (روز تهران) باشد": "day must look like YYYY-MM-DD (a Tehran day)",
 #"days باید عددی از ۱ تا ۹۰ باشد": "days must be a number from 1 to 90",
 #"dnsmasq نپذیرفت؛ همان قبلی ماند": "dnsmasq refused it; the previous one stayed",
 #"gb باید عددی از ۱ تا ۱۰۰۰ باشد": "gb must be a number from 1 to 1000",
@@ -49466,6 +49965,7 @@ exit 0
 #"، از هر رله و از همان راهی که ترافیک مشتری می‌رود. اگر از سرور خارج نشود، آن سرویس آن سرور را قبول نمی‌کند و از دست ما کاری برنمی‌آید؛ اگر از سرور خارج بشود و از مسیر مشتری نه، مشکل از راه ایران تا خارج است. فقط ۴۴۳ آزموده می‌شود؛ بازی‌هایی که روی پورت‌های دیگر یا UDP بازی می‌کنند این‌جا نیستند.": ", from each relay and along the same path customer traffic takes. If it fails from the exit server, that service does not accept that server and there is nothing we can do; if it works from the exit server but not along the customer’s path, the problem is on the way from Iran to abroad. Only 443 is tested; games that play on other ports or UDP are not here.",
 #"، با کد": ", with code",
 #"، بعد بقیه یکی‌یکی": ", then the rest one by one",
+#"، حساب و فروشگاه": ", account and store",
 #"، در انتظار پلن": ", waiting for a plan",
 #"، درگاه": ", port",
 #"؛ www. هم:": "; www. too:",
