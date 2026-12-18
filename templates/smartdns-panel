@@ -6953,6 +6953,11 @@ class API(http.server.BaseHTTPRequestHandler):
                     key = "relay_tunnel_state:%s:%s" % (who, n_ip)
                     if self.store.setting(key) != text:
                         self.store.set_setting(key, text)
+            # The address its customers are given as DNS now (#16).
+            dns_ip = str(body.get("dns_ip") or "")
+            if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", dns_ip) \
+                    and self.store.setting("relay_dns:" + who) != dns_ip:
+                self.store.set_setting("relay_dns:" + who, dns_ip)
             # How the tunnel the admin panel set for this relay is going.
             state = body.get("tunnel_state")
             if isinstance(state, dict):
@@ -7068,6 +7073,10 @@ class API(http.server.BaseHTTPRequestHandler):
                                     # panel is the one to say.
                                     "tunnel": relay_tunnel(self.store, who, self.relays,
                                                            self.tunnel),
+                                    # The spare address to answer with, while
+                                    # the relay's own is filtered (#16); ""
+                                    # for its own.
+                                    "answer_ip": self.store.setting("relay_answer_ip:" + who) or "",
                                     # Which exit this relay uses, and the
                                     # others after it for when it is down.
                                     "exits": relay_exits(self.store, who, self.relays,
@@ -7569,7 +7578,7 @@ class API(http.server.BaseHTTPRequestHandler):
             # Plans bought to start when this one ends, and the one that did.
             **reserve_view(self.store, user),
             # The relays to type in as DNS 1 and DNS 2 - the same the bot gives.
-            "dns": shown_relays(self.store, user, self.relays),
+            "dns": relay_dns(self.store, shown_relays(self.store, user, self.relays)),
             "must_change": bool(user["must_change_password"]),
             # What can be bought, and what this account already holds - the
             # page warns before a different plan replaces it.
@@ -7727,6 +7736,17 @@ def server_order(store, relays):
     return ordered, hidden
 
 
+def relay_dns(store, ips):
+    """The DNS addresses to give for these relays: each relay's own, or the
+    spare one it answers on while its own is filtered (#16)."""
+    out = []
+    for ip in ips:
+        dns = store.setting("relay_dns:" + ip) or ip
+        if dns not in out:
+            out.append(dns)
+    return out
+
+
 def shown_relays(store, user, relays):
     """The relays a customer is given as DNS addresses, in the admin's order:
     those of their plan when it is sold on some only - the only ones that
@@ -7842,7 +7862,7 @@ def user_view(store, user, relays):
         # What to put in the console or router: the relays the admin shows
         # this customer, first to last - DNS 1, DNS 2. Every relay serves
         # every customer; this is what they are told, not what they may use.
-        "dns": shown_relays(store, user, relays),
+        "dns": relay_dns(store, shown_relays(store, user, relays)),
         "trial": trial_view(store, user),
         # The customer's invitation link and what it has brought them - null
         # while the operator does not pay for invitations.

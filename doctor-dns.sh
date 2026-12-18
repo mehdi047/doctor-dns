@@ -2683,6 +2683,15 @@ if is_relay; then
 
     step "dnsmasq: the routed domain list"
     note_file /etc/dnsmasq.d/smart-dns.conf
+    # The spare address the admin panel switched this relay's answers to
+    # (#16), kept across a re-run - while it is still on this machine.
+    ANSWER_IP="$(sed -n 's/^ANSWER_IP=//p' /etc/smart-dns/sync.env 2>/dev/null | head -1)"
+    if [ -n "$ANSWER_IP" ] && ! ip -4 -o addr show | grep -q "inet $ANSWER_IP/"; then
+        warn "the spare address $ANSWER_IP is no longer on this machine - answering with $RELAY_IP"
+        ANSWER_IP=""
+    fi
+    listen="$LISTEN_IP"
+    [ -n "$ANSWER_IP" ] && [ "$ANSWER_IP" != "$LISTEN_IP" ] && listen="$LISTEN_IP,$ANSWER_IP"
     tmp="$(mktemp)"
     {
         # No timestamp in here. It would make the file differ on every run, so
@@ -2691,10 +2700,10 @@ if is_relay; then
         # The upstream resolvers are in upstream.conf, below: the admin panel
         # changes them, and this file is rewritten on every upgrade.
         printf 'cache-size=10000\ndomain-needed\nbogus-priv\nno-hosts\n'
-        printf 'bind-interfaces\nlisten-address=127.0.0.1,%s\n\n' "$LISTEN_IP"
+        printf 'bind-interfaces\nlisten-address=127.0.0.1,%s\n\n' "$listen"
         printf '# domains answered with this relay, so the traffic leaves via the exit\n'
         payload DOMAINS | while read -r d; do
-            [ -n "$d" ] && printf 'address=/%s/%s\n' "$d" "$RELAY_IP"
+            [ -n "$d" ] && printf 'address=/%s/%s\n' "$d" "${ANSWER_IP:-$RELAY_IP}"
         done
     } > "$tmp"
     if [ -f /etc/dnsmasq.d/smart-dns.conf ] && cmp -s "$tmp" /etc/dnsmasq.d/smart-dns.conf; then
@@ -3494,7 +3503,7 @@ if is_relay; then
     check "dnsmasq running" "$(systemctl is-active dnsmasq)" active
     check "coturn running"  "$(systemctl is-active coturn)"  active
     check "a routed domain resolves to this relay" \
-          "$(dig +short +time=3 @127.0.0.1 github.com A 2>/dev/null | tail -1)" "$RELAY_IP"
+          "$(dig +short +time=3 @127.0.0.1 github.com A 2>/dev/null | tail -1)" "${ANSWER_IP:-$RELAY_IP}"
     check "no IPv6 answers leak around the relay" \
           "$(dig +short +time=3 @127.0.0.1 github.com AAAA 2>/dev/null | grep -c ':' || true)" "0"
     # Two things, not one. A domain we do not route has to answer, and has to
@@ -3508,13 +3517,13 @@ if is_relay; then
     # a failure here is as likely to mean "you added this on purpose" as it is
     # to mean something is wrong. Say which name it used, so the answer is in
     # the message rather than in a debugging session.
-    if [ "$(printf '%s\n' "$unrouted" | grep -c "^${RELAY_IP}$" || true)" != 0 ]; then
+    if [ "$(printf '%s\n' "$unrouted" | grep -c "^${ANSWER_IP:-$RELAY_IP}$" || true)" != 0 ]; then
         warn "example.com resolves to this relay, so it is being routed."
         warn "That is only a problem if you did not mean it - check with:"
         warn "    grep -rn example.com /etc/dnsmasq.d/"
     fi
     check "an unrouted domain is not pointed at this relay" \
-          "$(printf '%s\n' "$unrouted" | grep -c "^${RELAY_IP}$" || true)" "0"
+          "$(printf '%s\n' "$unrouted" | grep -c "^${ANSWER_IP:-$RELAY_IP}$" || true)" "0"
     # With a tunnel, asked more than once: its far end needs a little while
     # to come up, and where the direct path is filtered the first try fails
     # for that alone. One early failure used to fail the whole run, which
@@ -12533,6 +12542,11 @@ exit 0
 #                    key = "relay_tunnel_state:%s:%s" % (who, n_ip)
 #                    if self.store.setting(key) != text:
 #                        self.store.set_setting(key, text)
+#            # The address its customers are given as DNS now (#16).
+#            dns_ip = str(body.get("dns_ip") or "")
+#            if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", dns_ip) \
+#                    and self.store.setting("relay_dns:" + who) != dns_ip:
+#                self.store.set_setting("relay_dns:" + who, dns_ip)
 #            # How the tunnel the admin panel set for this relay is going.
 #            state = body.get("tunnel_state")
 #            if isinstance(state, dict):
@@ -12648,6 +12662,10 @@ exit 0
 #                                    # panel is the one to say.
 #                                    "tunnel": relay_tunnel(self.store, who, self.relays,
 #                                                           self.tunnel),
+#                                    # The spare address to answer with, while
+#                                    # the relay's own is filtered (#16); ""
+#                                    # for its own.
+#                                    "answer_ip": self.store.setting("relay_answer_ip:" + who) or "",
 #                                    # Which exit this relay uses, and the
 #                                    # others after it for when it is down.
 #                                    "exits": relay_exits(self.store, who, self.relays,
@@ -13149,7 +13167,7 @@ exit 0
 #            # Plans bought to start when this one ends, and the one that did.
 #            **reserve_view(self.store, user),
 #            # The relays to type in as DNS 1 and DNS 2 - the same the bot gives.
-#            "dns": shown_relays(self.store, user, self.relays),
+#            "dns": relay_dns(self.store, shown_relays(self.store, user, self.relays)),
 #            "must_change": bool(user["must_change_password"]),
 #            # What can be bought, and what this account already holds - the
 #            # page warns before a different plan replaces it.
@@ -13307,6 +13325,17 @@ exit 0
 #    return ordered, hidden
 #
 #
+#def relay_dns(store, ips):
+#    """The DNS addresses to give for these relays: each relay's own, or the
+#    spare one it answers on while its own is filtered (#16)."""
+#    out = []
+#    for ip in ips:
+#        dns = store.setting("relay_dns:" + ip) or ip
+#        if dns not in out:
+#            out.append(dns)
+#    return out
+#
+#
 #def shown_relays(store, user, relays):
 #    """The relays a customer is given as DNS addresses, in the admin's order:
 #    those of their plan when it is sold on some only - the only ones that
@@ -13422,7 +13451,7 @@ exit 0
 #        # What to put in the console or router: the relays the admin shows
 #        # this customer, first to last - DNS 1, DNS 2. Every relay serves
 #        # every customer; this is what they are told, not what they may use.
-#        "dns": shown_relays(store, user, relays),
+#        "dns": relay_dns(store, shown_relays(store, user, relays)),
 #        "trial": trial_view(store, user),
 #        # The customer's invitation link and what it has brought them - null
 #        # while the operator does not pay for invitations.
@@ -15666,7 +15695,7 @@ exit 0
 #    config: it has to be restarted, and restarting it on every sync would be a
 #    DNS outage twice a minute.
 #    """
-#    self_ip = CFG.get("SELF_IP") or ""
+#    self_ip = answer_ip()
 #    body = ["# Domains added by the operator in the panel. Generated by",
 #            "# smartdns-sync from the panel's database - edit it there, not here."]
 #    body += ["address=/%s/%s" % (d, self_ip) for d in sorted(set(domains))]
@@ -15749,7 +15778,7 @@ exit 0
 #        # Everything not in this list simply has no rule in this resolver, so
 #        # it resolves normally and the client goes straight to it - which is
 #        # what an un-ticked service is supposed to mean.
-#        me = CFG.get("SELF_IP") or ""
+#        me = answer_ip()
 #        # The operator's blocks and forwards for this template. Every other
 #        # rule for a name they cover is left out below: see drop_overridden.
 #        blocked, forwards, taken = template_rules(spec)
@@ -16426,7 +16455,7 @@ exit 0
 #        if sh("systemctl", "is-active", GATE_UNIT).stdout.strip() == "active":
 #            sh("systemctl", "stop", GATE_UNIT)
 #        return False
-#    text = gate_conf_text(names, upstream, (CFG or {}).get("SELF_IP") or "",
+#    text = gate_conf_text(names, upstream, answer_ip(),
 #                          PORTAL["open"])
 #    try:
 #        with open(GATE_CONF) as fh:
@@ -16484,7 +16513,7 @@ exit 0
 #        # own address, which is what "via relay" means.
 #        "qlog_uids": sorted(QLOG_WANT["uids"]),
 #        "qlog_ips": sorted(QLOG_WANT["ips"]),
-#        "self": [CFG.get("SELF_IP")] if (CFG or {}).get("SELF_IP") else [],
+#        "self": sorted({CFG.get("SELF_IP"), answer_ip()} - {None, ""}),
 #    }
 #    text = json.dumps(state, sort_keys=True)
 #    try:
@@ -17477,6 +17506,72 @@ exit 0
 #SNI_NAME_RE = re.compile(r"^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$")
 #
 #
+#def local_ipv4s():
+#    """The IPv4 addresses this machine holds."""
+#    out = sh("ip", "-4", "-o", "addr", "show").stdout or ""
+#    return set(re.findall(r"inet (\d{1,3}(?:\.\d{1,3}){3})/", out))
+#
+#
+#def answer_ip():
+#    """The address routed names are answered with, and customers are given as
+#    their DNS: the relay's own, or a spare one of this machine's the admin
+#    panel switched it to while the main one is filtered (#16)."""
+#    return (CFG or {}).get("ANSWER_IP") or (CFG or {}).get("SELF_IP") or ""
+#
+#
+## The installer's file of routed names, and the main resolver's other files,
+## where the answer address is written out.
+#ANSWER_FILES_GLOB = ("/etc/dnsmasq.d", "/etc/smartdns-base", "/etc/smartdns-profiles")
+#
+#
+#def apply_answer_ip(raw):
+#    """Switch the answers to the spare address the admin panel set, or back
+#    to the relay's own: dnsmasq listening there too, every file that answers
+#    with the old address answering with the new. True when it changed."""
+#    if raw is None:
+#        return False
+#    want = str(raw or "").strip()
+#    self_ip = CFG.get("SELF_IP") or ""
+#    if want and want != self_ip:
+#        if not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", want) or want not in local_ipv4s():
+#            log(WARN, "spare address %s is not on this machine - answers stay on %s"
+#                % (want, answer_ip()))
+#            return False
+#    else:
+#        want = ""
+#    old, new = answer_ip(), want or self_ip
+#    if old == new:
+#        return False
+#    for d in ANSWER_FILES_GLOB:
+#        try:
+#            names = sorted(os.listdir(d))
+#        except OSError:
+#            continue
+#        for f in names:
+#            if not f.endswith(".conf"):
+#                continue
+#            path = os.path.join(d, f)
+#            text = read_text(path) or ""
+#            changed = re.sub(r"^(address=/[^\n]*/)%s$" % re.escape(old), r"\g<1>" + new, text,
+#                             flags=re.M)
+#            if f == "smart-dns.conf":
+#                # Listen there too: a customer's DNS goes to the address they
+#                # were given, and the old one keeps answering whoever has it.
+#                listen = sorted({"127.0.0.1", self_ip, new} - {""})
+#                changed = re.sub(r"^listen-address=.*$", "listen-address=" + ",".join(listen),
+#                                 changed, flags=re.M)
+#            if changed != text:
+#                write_if_changed(path, changed)
+#    set_sync_env({"ANSWER_IP": want})
+#    sh("systemctl", "restart", "dnsmasq")
+#    for unit in (sh("systemctl", "list-units", "--plain", "--no-legend", "smartdns-dns@*")
+#                 .stdout or "").split("\n"):
+#        if unit.strip():
+#            sh("systemctl", "restart", unit.split()[0])
+#    log(INFO, "answers now %s (%s)" % (new, "a spare address" if want else "the relay's own"))
+#    return True
+#
+#
 #def sni_names_in(path, me):
 #    """The names a dnsmasq file answers with this relay's address."""
 #    out = set()
@@ -17501,7 +17596,7 @@ exit 0
 #    resolver's while anybody is answered by it - a customer on no template,
 #    or everybody while the relay is open. A template nobody is on lends it
 #    nothing (#31): its names would otherwise open 443 for everyone else."""
-#    me = CFG.get("SELF_IP") or ""
+#    me = answer_ip()
 #    names = set()
 #    used = {assignment[ip] for ip in want if ip in assignment}
 #    try:
@@ -18937,6 +19032,8 @@ exit 0
 #    url = ("https://%s:%d/" % (CFG["PANEL_DOMAIN"], PANEL_TLS_PORT)
 #           if CFG.get("PANEL_DOMAIN") else "")
 #    payload = {"counters": counters, "host": host, "relay": CFG["SELF_IP"],
+#               # The address customers are given as their DNS now (#16).
+#               "dns_ip": answer_ip(),
 #               # Relay and exit both, so the panel offers it no exits or tunnels.
 #               "single": is_single(),
 #               "panel_url": url,
@@ -19136,6 +19233,10 @@ exit 0
 #        apply_customer_exits(answer.get("customer_exits"))
 #    except Exception as e:
 #        log_exception("customers' exits not applied: %s" % e)
+#    try:
+#        apply_answer_ip(answer.get("answer_ip"))
+#    except Exception as e:
+#        log_exception("spare address not applied: %s" % e)
 #    try:
 #        apply_tunnel(answer.get("tunnel"))
 #    except Exception as e:
@@ -29805,6 +29906,38 @@ exit 0
 #    return "".join(out)
 #
 #
+#def valid_ipv4(text):
+#    try:
+#        ipaddress.IPv4Address(text)
+#        return True
+#    except ValueError:
+#        return False
+#
+#
+#def spare_cell(p, ip):
+#    """The relays card's spare address for one relay (#16): another address
+#    of that machine to answer with - and give customers as their DNS - while
+#    its own is filtered, and back with an empty box."""
+#    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_answer_ip:" + ip,))
+#    want = (row["value"] if row else "") or ""
+#    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_dns:" + ip,))
+#    now_dns = (row["value"] if row else "") or ip
+#    if want and now_dns == want:
+#        state = "<span class='ok'>مشتری‌ها روی %s</span>" % html.escape(want)
+#    elif want:
+#        state = "<span class='warn'>رله هنوز نگرفته است</span>"
+#    else:
+#        state = "<span class='muted'>خاموش — آی‌پی خود رله</span>"
+#    return ("<details><summary>%s</summary><form method='post' action='/%s/relay-spare' "
+#            "style='margin-top:8px'><input type='hidden' name='ip' value='%s'>"
+#            "<input name='spare' value='%s' dir='ltr' style='width:130px' placeholder='آی‌پی دیگر همین سرور'>"
+#            "<button class='ghost'>ذخیره</button></form><p class='muted'>یک آی‌پی دیگرِ همان "
+#            "سرور رله، برای وقتی آی‌پی اصلی فیلتر شده: DNS روی آن هم جواب می‌دهد، دامنه‌ها با "
+#            "آن جواب داده می‌شوند و در پنل و ربات به مشتری‌ها به‌عنوان آدرس DNS نشان داده "
+#            "می‌شود. خالی بگذارید تا به آی‌پی خود رله برگردد.</p></details>"
+#            % (state, p, ip, html.escape(want)))
+#
+#
 #def relays_card(p):
 #    """The node page's card for the relays this exit serves - the single
 #    servers have their own."""
@@ -29812,8 +29945,8 @@ exit 0
 #    exits = bool(node_list())
 #    out = ["<div class='card'><h2>رله‌ها (%d)</h2>" % len(ips)]
 #    if ips:
-#        out.append("<table><tr><th>رله</th><th>آخرین گزارش</th>%s<th>تونل</th><th></th></tr>"
-#                   % ("<th>سرور خارج</th>" if exits else ""))
+#        out.append("<table><tr><th>رله</th><th>آخرین گزارش</th>%s<th>تونل</th><th>آی‌پی یدکی</th>"
+#                   "<th></th></tr>" % ("<th>سرور خارج</th>" if exits else ""))
 #        for ip in ips:
 #            state = seen_cell(ip)
 #            remove = ("" if len(relay_list()) < 2 else
@@ -29822,9 +29955,9 @@ exit 0
 #                      "قطع می‌شوند. ادامه؟')\"><input type='hidden' name='ip' value='%s'>"
 #                      "<button class='danger'>برداشتن</button></form>" % (p, ip))
 #            out.append("<tr><td dir='ltr'><code>%s</code></td><td>%s</td>%s<td>%s</td>"
-#                       "<td>%s</td></tr>" % (
+#                       "<td>%s</td><td>%s</td></tr>" % (
 #                           ip, state, "<td>%s</td>" % exit_cell(p, ip) if exits else "",
-#                           tunnel_cell(p, ip), remove))
+#                           tunnel_cell(p, ip), spare_cell(p, ip), remove))
 #        out.append("</table>")
 #        if len(ips) > 1:
 #            out.append("<p class='muted'>کدام رله‌ها به هر مشتری به‌عنوان DNS اول و دوم نشان "
@@ -34262,7 +34395,7 @@ exit 0
 #    "broadcast-send": "bot", "api-key-new": "bot", "api-key-revoke": "bot",
 #    "api-webhook-save": "bot", "api-webhook-test": "bot",
 #    "node-add": "nodes", "node-del": "nodes", "relay-add": "nodes", "relay-del": "nodes",
-#    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "cap-save": "nodes",
+#    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "relay-spare": "nodes", "cap-save": "nodes",
 #    "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
 #    "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
@@ -39368,6 +39501,20 @@ exit 0
 #                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 #                          ("relay_exit:" + ip, to))
 #            return self.redirect("nodes?m=رلهٔ %s تا یک دقیقه دیگر از %s می‌رود" % (ip, to))
+#
+#        if rest == "relay-spare":
+#            ip = one("ip").strip()
+#            if ip not in relay_list():
+#                return self.redirect("nodes?m=!این رله در فهرست نیست")
+#            spare = one("spare").strip()
+#            if spare and (not valid_ipv4(spare) or spare == ip):
+#                return self.redirect("nodes?m=!آی‌پی یدکی باید یک IPv4 دیگرِ همان سرور باشد")
+#            STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+#                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+#                      ("relay_answer_ip:" + ip, spare))
+#            return self.redirect("nodes?m=%s" % (
+#                "آی‌پی یدکی رلهٔ %s ذخیره شد؛ رله تا یک دقیقه دیگر با %s جواب می‌دهد" % (ip, spare)
+#                if spare else "رلهٔ %s به آی‌پی خودش برگشت" % ip))
 #
 #        if rest == "relay-tunnel":
 #            ip = one("ip").strip()
@@ -50072,6 +50219,7 @@ exit 0
 #"آی‌پی خانگی معمولاً ثابت نیست. اگر مودم را ریست کردید و سرویس قطع شد، دوباره به همین صفحه بیایید و ثبت کنید.": "A home IP is usually not fixed. If you reset your router and the service stops, come back to this page and register again.",
 #"آی‌پی خود سرور، توکن، نقش و آدرس پنل هم خودکارند. همین‌ها برای سرور خارجِ تازه هم به کار می‌رود.": "The server's own IP, the token, its role and the panel's address are automatic too. The same apply to a new server abroad.",
 #"آی‌پی درستی نیست": "is not a valid IP",
+#"آی‌پی دیگر همین سرور": "another address of this server",
 #"آی‌پی رله": "the relay's IP",
 #"آی‌پی سرور ایران را بدهید؛ پنل بقیه را می‌سازد: رله را به سرور خارج وصل می‌کند، تونل را روشن می‌کند و برای هر سرور یک دستور یک‌خطی می‌دهد.": "Give the Iran server's IP and the panel does the rest: it connects the relay to the server abroad, turns the tunnel on and gives each server a one-line command.",
 #"آی‌پی سرور تازه": "New server's IP",
@@ -50084,6 +50232,9 @@ exit 0
 #"آی‌پی نامعتبر": "Invalid IP",
 #"آی‌پی نامعتبر است؛ آی‌پی عمومی اینترنت مشتری لازم است": "Invalid IP; the customer’s public internet IP is needed",
 #"آی‌پی هم‌زمان. هر دستگاه اضافه": "IPs at once. Each extra device is",
+#"آی‌پی یدکی": "spare address",
+#"آی‌پی یدکی باید یک IPv4 دیگرِ همان سرور باشد": "the spare address must be another IPv4 address of the same server",
+#"آی‌پی یدکی رلهٔ": "spare address of relay",
 #"آی‌پی:": "IP:",
 #"آی‌پی‌ها": "IPs",
 #"آی‌پی‌های ثبت‌شده": "Registered IPs",
@@ -50475,6 +50626,7 @@ exit 0
 #"بنویسید یا فقط تکه‌ای از بدنه را؛ CSS در هر دو حالت در head گذاشته می‌شود. هر قالبی که خالی بماند، صفحهٔ خود پنل نشان داده می‌شود. ورود، ثبت‌نام و حساب مشتری همان صفحه‌های پنل‌اند.": "or just a piece of the body; either way the CSS goes in the head. A template left empty shows the panel's own page. Sign-in, sign-up and the customer's account stay the panel's pages.",
 #"به": "to",
 #"به آدرسی داخلی اشاره می‌کند (مثل 127.0.0.1) — اسم خراب است": "points at an internal address (like 127.0.0.1) — the name is broken",
+#"به آی‌پی خودش برگشت": "is back on its own address",
 #"به اینترنت آزاد می‌رسد": "to the open internet",
 #"به تفکیک سرویس — ۳۰ روز اخیر": "By service — last 30 days",
 #"به تفکیک وضعیت": "by status",
@@ -50718,6 +50870,7 @@ exit 0
 #"جواب تیکت #": "Reply to ticket #",
 #"جواب داده شد": "Answered",
 #"جواب فرستاده شد": "Reply sent",
+#"جواب می‌دهد": "",
 #"جواب نداد": "Did not answer",
 #"جوابی از رله‌ها نیامد. رله‌ها باید روی نسخهٔ تازه باشند.": "No answer from the relays. The relays must be on the new version.",
 #"جوابی نیامد": "No answer",
@@ -50793,6 +50946,7 @@ exit 0
 #"خاموش کردن": "Turn off",
 #"خاموش کردن DNS عمومی": "Turn public DNS off",
 #"خاموش کردن و پاک کردن": "Turn off and clear",
+#"خاموش — آی‌پی خود رله": "off — the relay's own address",
 #"خاموش — ایموجی معمولی": "Off - ordinary emoji",
 #"خاموش — رله مستقیم به سرور خارج وصل شود": "Off — the relay connects straight to the exit server",
 #"خاموش — مستقیم": "Off — direct",
@@ -51018,6 +51172,7 @@ exit 0
 #"ذخیره شد؛ بدون محدودیت زمانی": "Saved; no time limit",
 #"ذخیره شد؛ تا ۳۰ ثانیه دیگر روی رله‌ها اعمال می‌شود": "Saved; applied on the relays within 30 seconds",
 #"ذخیره شد؛ حساب فعال شد": "Saved; account activated",
+#"ذخیره شد؛ رله تا یک دقیقه دیگر با": "saved; within a minute the relay answers with",
 #"ذخیره شد؛ رله تا یک دقیقه دیگر سر خودش را برپا می‌کند": "saved; the relay sets up its end within a minute",
 #"ذخیره شد؛ رله تا یک دقیقه دیگر سر خودش را برپا می‌کند — وضعیتش همین‌جاست": "Saved; the relay sets up its end within a minute — its status is right here",
 #"ذخیره شد؛ رله تا یکی دو دقیقه دیگر گواهی": "Saved; within a minute or two the relay gets the certificate",
@@ -51663,6 +51818,7 @@ exit 0
 #"مشتری و همهٔ پلن‌ها، قالب‌ها و رباتش": "customers and all their plans, templates and bot",
 #"مشتری کد را موقع خرید (در پنل خودش یا ربات) وارد می‌کند و قیمت تخفیف‌خورده را می‌بیند؛ همان مبلغ را واریز می‌کند یا از کیف پول می‌پردازد. هر استفاده فقط وقتی شمرده می‌شود که خرید تأیید شود. پورسانت دعوت هم از مبلغی حساب می‌شود که واقعاً پرداخت شده.": "The customer enters the code when buying (in their panel or the bot) and sees the discounted price; they pay that or pay from the wallet. A use is counted only when the purchase is approved. Referral commission is also worked out from what was actually paid.",
 #"مشتری‌اش قطع می‌شود، چیزی از او فروخته نمی‌شود و رباتش خاموش می‌شود. با «فعال کردن» همه‌چیز برمی‌گردد.": "of their customers is cut, nothing of theirs is sold and their bot is turned off. “Enable” brings everything back.",
+#"مشتری‌ها روی": "customers on",
 #"مشتری‌ها، حجم و مدتشان، و آی‌پی‌های ثبت‌شده": "Customers, their quota and days, and registered IPs",
 #"مشتری‌های خودم": "My own customers",
 #"مشتری‌های فعال": "Active customers",
@@ -52288,6 +52444,7 @@ exit 0
 #"یادداشت نسخه": "release notes",
 #"یوبی‌سافت کانکت": "Ubisoft Connect",
 #"یورو تراک": "Euro Truck Simulator",
+#"یک آی‌پی دیگرِ همان سرور رله، برای وقتی آی‌پی اصلی فیلتر شده: DNS روی آن هم جواب می‌دهد، دامنه‌ها با آن جواب داده می‌شوند و در پنل و ربات به مشتری‌ها به‌عنوان آدرس DNS نشان داده می‌شود. خالی بگذارید تا به آی‌پی خود رله برگردد.": "Another address of the same relay server, for when its main one is filtered: DNS answers on it too, names are answered with it, and the panel and the bot give it to customers as their DNS address. Leave it empty to go back to the relay's own address.",
 #"یک ادمین این نام کاربری را دارد": "An admin has this username",
 #"یک استثنا: گروه‌هایی که «پیش‌فرض خاموش» علامت خورده‌اند، حتی در این قالب هم مسیریابی نمی‌شوند. برای روشن کردنشان یک قالب تازه بسازید و آنجا تیکشان بزنید.": "One exception: groups marked “off by default” are not routed even in this template. To turn them on, make a new template and tick them there.",
 #"یک بار": "Once",

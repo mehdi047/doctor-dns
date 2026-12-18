@@ -2683,6 +2683,15 @@ if is_relay; then
 
     step "dnsmasq: the routed domain list"
     note_file /etc/dnsmasq.d/smart-dns.conf
+    # The spare address the admin panel switched this relay's answers to
+    # (#16), kept across a re-run - while it is still on this machine.
+    ANSWER_IP="$(sed -n 's/^ANSWER_IP=//p' /etc/smart-dns/sync.env 2>/dev/null | head -1)"
+    if [ -n "$ANSWER_IP" ] && ! ip -4 -o addr show | grep -q "inet $ANSWER_IP/"; then
+        warn "the spare address $ANSWER_IP is no longer on this machine - answering with $RELAY_IP"
+        ANSWER_IP=""
+    fi
+    listen="$LISTEN_IP"
+    [ -n "$ANSWER_IP" ] && [ "$ANSWER_IP" != "$LISTEN_IP" ] && listen="$LISTEN_IP,$ANSWER_IP"
     tmp="$(mktemp)"
     {
         # No timestamp in here. It would make the file differ on every run, so
@@ -2691,10 +2700,10 @@ if is_relay; then
         # The upstream resolvers are in upstream.conf, below: the admin panel
         # changes them, and this file is rewritten on every upgrade.
         printf 'cache-size=10000\ndomain-needed\nbogus-priv\nno-hosts\n'
-        printf 'bind-interfaces\nlisten-address=127.0.0.1,%s\n\n' "$LISTEN_IP"
+        printf 'bind-interfaces\nlisten-address=127.0.0.1,%s\n\n' "$listen"
         printf '# domains answered with this relay, so the traffic leaves via the exit\n'
         payload DOMAINS | while read -r d; do
-            [ -n "$d" ] && printf 'address=/%s/%s\n' "$d" "$RELAY_IP"
+            [ -n "$d" ] && printf 'address=/%s/%s\n' "$d" "${ANSWER_IP:-$RELAY_IP}"
         done
     } > "$tmp"
     if [ -f /etc/dnsmasq.d/smart-dns.conf ] && cmp -s "$tmp" /etc/dnsmasq.d/smart-dns.conf; then
@@ -3494,7 +3503,7 @@ if is_relay; then
     check "dnsmasq running" "$(systemctl is-active dnsmasq)" active
     check "coturn running"  "$(systemctl is-active coturn)"  active
     check "a routed domain resolves to this relay" \
-          "$(dig +short +time=3 @127.0.0.1 github.com A 2>/dev/null | tail -1)" "$RELAY_IP"
+          "$(dig +short +time=3 @127.0.0.1 github.com A 2>/dev/null | tail -1)" "${ANSWER_IP:-$RELAY_IP}"
     check "no IPv6 answers leak around the relay" \
           "$(dig +short +time=3 @127.0.0.1 github.com AAAA 2>/dev/null | grep -c ':' || true)" "0"
     # Two things, not one. A domain we do not route has to answer, and has to
@@ -3508,13 +3517,13 @@ if is_relay; then
     # a failure here is as likely to mean "you added this on purpose" as it is
     # to mean something is wrong. Say which name it used, so the answer is in
     # the message rather than in a debugging session.
-    if [ "$(printf '%s\n' "$unrouted" | grep -c "^${RELAY_IP}$" || true)" != 0 ]; then
+    if [ "$(printf '%s\n' "$unrouted" | grep -c "^${ANSWER_IP:-$RELAY_IP}$" || true)" != 0 ]; then
         warn "example.com resolves to this relay, so it is being routed."
         warn "That is only a problem if you did not mean it - check with:"
         warn "    grep -rn example.com /etc/dnsmasq.d/"
     fi
     check "an unrouted domain is not pointed at this relay" \
-          "$(printf '%s\n' "$unrouted" | grep -c "^${RELAY_IP}$" || true)" "0"
+          "$(printf '%s\n' "$unrouted" | grep -c "^${ANSWER_IP:-$RELAY_IP}$" || true)" "0"
     # With a tunnel, asked more than once: its far end needs a little while
     # to come up, and where the direct path is filtered the first try fails
     # for that alone. One early failure used to fail the whole run, which
