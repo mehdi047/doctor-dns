@@ -82,6 +82,7 @@ variables = "\n".join(re.findall(
     r"LOCAL_BLIZZARD|REVERSE_TRANSPORTS|DIRECT_TRANSPORTS|L3_TRANSPORTS|L3_REMOVED|DROPIN))=.*$",
     LOGIC, re.M))
 names = ["tunnel_on", "ctunnel_transport_ok", "ctunnel_l4", "ctunnel_userspace", "ctunnel_kernel_port",
+         "ctunnel_quic_key",
          "ctunnel_needs_port", "tunnel_transport_ok", "tunnel_preset_ok", "tunnel_port_problem",
          "parse_tunnel_spec", "tunnel_token", "ctunnel_env", "ask_ctunnel", "l3_block",
          "ctunnel_wg_keys", "ctunnel_iface_env", "ctunnel_bridge"]
@@ -139,10 +140,10 @@ check("the five local ports, each to the exit's own port",
 print("every method")
 l4 = sh('echo $CTUNNEL_L4').split()
 iface = sh('echo $CTUNNEL_IFACE').split()
-check("46 methods: 10 forward ports, 36 make a network", len(l4) == 10 and len(iface) == 36
+check("every IPv4 method of C-Tunnel's 52: 11 forward ports, 36 make a network", len(l4) == 11 and len(iface) == 36
       and not set(l4) & set(iface), (len(l4), len(iface)))
-check("  none of the six that cannot work here",
-      not {"sit", "ip6ip6", "ip6gre", "ipip6", "ip6gretap", "quic-datagram"} & set(l4 + iface))
+check("  and none of the IPv6 ones",
+      not {"sit", "ip6ip6", "ip6gre", "ipip6", "ip6gretap"} & set(l4 + iface) and "quic-datagram" in l4)
 menu = sh("ask_ctunnel", "\n\n")
 check("  every one is in the menu", all(re.search(r"\) %s " % re.escape(t), menu) for t in l4 + iface),
       [t for t in l4 + iface if not re.search(r"\) %s " % re.escape(t), menu)])
@@ -153,9 +154,12 @@ check("a kernel tunnel run direct needs no port",
       sh('parse_tunnel_spec ct-gre-0-d && echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION $TUNNEL_PORT"')
       == "gre direct 0")
 check("a port-forwarding method is refused direct", sh("parse_tunnel_spec ct-pck-8444-d || echo no") == "no")
-got = sh('ask_ctunnel >/dev/null; echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION $TUNNEL_PORT"', "12\n\n")
+def num(name):
+    m = re.search(r"^\s*(\d+)\) %s " % re.escape(name), menu, re.M)
+    return m.group(1) if m else "0"
+got = sh('ask_ctunnel >/dev/null; echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION $TUNNEL_PORT"', num("icmp") + "\n\n")
 check("icmp: reverse, and no port asked", got == "icmp reverse 0", got)
-got = sh('ask_ctunnel >/dev/null; echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION $TUNNEL_PORT"', "29\n2\n")
+got = sh('ask_ctunnel >/dev/null; echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION $TUNNEL_PORT"', num("gre") + "\n2\n")
 check("gre direct: no port asked either", got == "gre direct 0", got)
 
 print("a network method's settings")
@@ -196,6 +200,8 @@ check("xfrm-ipsec: what one sends the other receives, keys of 36 bytes",
       and len(i1["IPSEC_KEY_OUT"]) == 2 + 72 and int(i1["IPSEC_SPI_OUT"], 16) > 255)
 
 print("the relay's bridge")
+# (defined just below)
+
 bridge_file = os.path.join(tmp, "bridge.conf").replace("\\", "/")
 if len(bridge_file) > 1 and bridge_file[1] == ":":
     bridge_file = "/" + bridge_file[0].lower() + bridge_file[2:]
@@ -215,6 +221,25 @@ check("the service brings the interface up first and down after, with no engine 
 check("C-Tunnel's interface script is fetched from the same release and checked",
       "CTUNNEL_KERNEL_SHA=\"69e7121d4a12809f74d88cb5a31e075fc6b6495947e3ca2dd08537ff7b1edfa9\"" in LOGIC
       and "ctunnel-kernel.sh" in function("install_ctunnel_kernel"))
+
+print("quic-datagram")
+q = sh(env_line := 'TUNNEL_TRANSPORT=quic-datagram; TUNNEL_PORT=8444; RELAY_IP=198.51.100.1; EXIT_IP=203.0.113.2; ROLE=exit; ctunnel_env secret123')
+pin = re.search(r"^STREAM_PIN=([0-9a-f]+)$", q, re.M)
+check("quic-datagram: pinned TLS, a 64-digit pin", "STREAM_TLS=1" in q and pin and len(pin.group(1)) == 64, q)
+pem = sh('ctunnel_quic_key "$(tunnel_token secret123)" pem')
+import base64 as _b64
+der = _b64.b64decode("".join(pem.strip().splitlines()[1:-1]))
+P256 = 2**256 - 2**224 + 2**192 + 2**96 - 1
+B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
+x, y = int.from_bytes(der[-64:-32], "big"), int.from_bytes(der[-32:], "big")
+import hashlib as _h
+spki = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200") + der[-65:]
+check("  the key the relay's identity is made from is on P-256",
+      (y * y - (x ** 3 - 3 * x + B)) % P256 == 0)
+check("  and the exit's pin is that key's public half, the way C-Tunnel pins it",
+      pin and _h.sha256(spki).hexdigest() == pin.group(1))
+check("the relay writes its identity beside the engine's settings, owner-only",
+      'install -m 600 "$tmp/id.pem" "$TUNNEL_DIR/transport-identity.pem"' in function("apply_tunnel"))
 
 print("the firewall and the service")
 apply = function("apply_tunnel")

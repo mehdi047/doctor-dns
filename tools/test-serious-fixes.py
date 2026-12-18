@@ -225,7 +225,7 @@ check("a relay opened by hand stays open on a re-run",
       and ': > "$LEFT_OPEN"' in acl and 'rm -f "$LEFT_OPEN"' in acl)
 chain = inst.split('chain=""', 1)[1].split('check "a site loads through the full chain"', 1)[0]
 check("the full-chain check is retried while a tunnel comes up",
-      "for i in $(seq 1 20)" in chain and ("backpack" in chain or "tunnel_on" in chain))
+      "for i in $(seq 1 10)" in chain and ("backpack" in chain or "tunnel_on" in chain))
 
 print("10. the domain list")
 for f in ("domains/domains.txt", "domains/services.json"):

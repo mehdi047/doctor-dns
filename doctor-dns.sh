@@ -325,6 +325,8 @@ install_payload() {
     payload "$name" \
         | sed -e "${SINGLE:+/smartdns-relays\\.conf;\$/d}" \
               -e "${SINGLE:+/^ *allow 127\.0\.0\.1;\$/d}" \
+              -e "${SINGLE:+/^ *allow 127\.0\.0\.2;\$/d}" \
+              -e "${SINGLE:+/# The bridge for a C-Tunnel method with IPv6 inside/d}" \
               -e "${SINGLE:+/^ *deny all;\$/d}" \
               -e "${solo:+/# single begin/,/# single end/d}" \
               -e "s#__HTTPS_TARGET__#${HTTPS_TARGET:-\$upstream}#g" \
@@ -458,10 +460,11 @@ CTUNNEL_BIN=/usr/local/lib/smart-dns/ctunnel-engine
 # The rest make a small network of the two machines' own, on the same pair of
 # addresses BackPack's direct tunnel uses (l3_block), and the relay's nginx
 # carries the five local ports across it to the exit (smartdns-ctunnel-bridge).
-# Left out: sit and ip6ip6 carry only IPv6 inside; ip6gre, ipip6 and
-# ip6gretap need IPv6 on both machines; quic-datagram needs the listener's
-# key fingerprint, which only exists after the relay is installed.
-CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws pck udpmux udp game-kcp"
+# IPv4 only: C-Tunnel's IPv6 methods are left out - sit and ip6ip6 carry IPv6
+# inside, and ip6gre, ipip6, ip6gretap and ip6ip6 travel over IPv6 between
+# the machines. quic-datagram pins the listener's TLS key, which both ends
+# derive from the shared secret.
+CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws pck udpmux udp game-kcp quic-datagram"
 CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls gre ipip 6to4 6to4-gre xgre xgre-ip ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp eoip gretap vxlan geneve l2tpv3 etherip"
 CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE"
 # Run by C-Tunnel's engine whichever way they go; the rest are the kernel's
@@ -482,6 +485,7 @@ ctunnel_transport_ok() { case " $CTUNNEL_TRANSPORTS " in *" $1 "*) return 0 ;; e
 ctunnel_l4() { case " $CTUNNEL_L4 " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_userspace() { case " $CTUNNEL_USERSPACE " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_kernel_port() { case " $CTUNNEL_KERNEL_PORT " in *" $1 "*) return 0 ;; esac; return 1; }
+
 # Whether this method, this way, takes a port: every one in reverse but icmp,
 # which rides ping; direct, the engine's and the few kernel ones above.
 ctunnel_needs_port() {
@@ -704,6 +708,7 @@ pck|ports over hand-made TCP segments, encrypted - where TCP connects, then dies
 udpmux|ports over UDP, encrypted and pooled - for a route that loses packets
 udp|ports over UDP, encrypted
 game-kcp|ports over fast KCP on UDP - low latency
+quic-datagram|ports over QUIC with pinned TLS 1.3 - UDP
 faketcp|a network over hand-made TCP that looks like TLS - where UDP is blocked
 icmp|a network inside ping - for where only ping gets through
 stealth-tcp|a network over encrypted TCP streams that look like TLS
@@ -1081,11 +1086,11 @@ ctunnel_iface_env() {
     secret="$(printf 'doctor-dns-ctunnel:%s' "$secret" | sha256sum | cut -c1-64)"
     printf '# written by doctor dns: the installer\n'
     printf 'NAME="%s"\nINDEX="1"\nDEV="ct-%s"\nROLE="%s"\nKIND="%s"\n' "$CTUNNEL_NAME" "$CTUNNEL_NAME" "$role" "$TUNNEL_TRANSPORT"
-    printf 'LOCAL_IP="%s"\nREMOTE_IP="%s"\nTUN_LOCAL4="%s"\nTUN_REMOTE4="%s"\n' "$me" "$peer" "$tl" "$tr"
     case "$TUNNEL_TRANSPORT" in 6to4|6to4-gre)
         if [ "$role" = iran ]; then printf 'CARRIER_LOCAL6="fd77:1::1"\nCARRIER_REMOTE6="fd77:1::2"\n'
         else printf 'CARRIER_LOCAL6="fd77:1::2"\nCARRIER_REMOTE6="fd77:1::1"\n'; fi ;;
     esac
+    printf 'LOCAL_IP="%s"\nREMOTE_IP="%s"\nTUN_LOCAL4="%s"\nTUN_REMOTE4="%s"\n' "$me" "$peer" "$tl" "$tr"
     printf 'PORT="%s"\nMTU="1280"\nSECRET="%s"\n' "${TUNNEL_PORT:-0}" "$secret"
     case "$TUNNEL_TRANSPORT" in
         xgre|xgre-ip|ecmp-lanes) printf 'LANES="4"\nGRE_KEY="16"\n' ;;
@@ -1141,6 +1146,45 @@ ctunnel_iface_down() {
     return 0
 }
 
+# quic-datagram's listener key, the same at both ends from the tunnel's
+# secret: "pin" prints the SHA-256 of its public key (what the dialer pins),
+# "pem" the key itself, for the listener's certificate.
+ctunnel_quic_key() {
+    python3 - "$1" "$2" <<'PY'
+import base64, hashlib, sys
+p = 2**256 - 2**224 + 2**192 + 2**96 - 1
+n = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+G = (0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
+     0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5)
+def add(P, Q):
+    if P is None: return Q
+    if Q is None: return P
+    if P[0] == Q[0] and (P[1] + Q[1]) % p == 0: return None
+    if P == Q: l = (3 * P[0] * P[0] - 3) * pow(2 * P[1], p - 2, p) % p   # a = -3
+    else: l = (Q[1] - P[1]) * pow(Q[0] - P[0], p - 2, p) % p
+    x = (l * l - P[0] - Q[0]) % p
+    return (x, (l * (P[0] - x) - P[1]) % p)
+def mul(k, P):
+    R = None
+    while k:
+        if k & 1: R = add(R, P)
+        P = add(P, P); k >>= 1
+    return R
+d = int.from_bytes(hashlib.sha256(("doctor-dns-ctunnel-quic|" + sys.argv[1]).encode()).digest(), "big") % (n - 1) + 1
+X, Y = mul(d, G)
+point = b"\x04" + X.to_bytes(32, "big") + Y.to_bytes(32, "big")
+spki = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200") + point
+if sys.argv[2] == "pin":
+    print(hashlib.sha256(spki).hexdigest())
+else:
+    der = (bytes.fromhex("30770201010420") + d.to_bytes(32, "big")
+           + bytes.fromhex("a00a06082a8648ce3d030107a144034200") + point)
+    b = base64.b64encode(der).decode()
+    print("-----BEGIN EC PRIVATE KEY-----\n" + "\n".join(b[i:i + 64] for i in range(0, len(b), 64))
+          + "\n-----END EC PRIVATE KEY-----")
+PY
+}
+
 # C-Tunnel's settings for this end, on stdout: the relay listens (iran), the
 # exit dials it (kharej), and each forwarded port on the relay reaches the
 # exit's own port on its loopback - the same five as BackPack's.
@@ -1150,6 +1194,9 @@ ctunnel_env() {
     printf '# written by doctor dns: the installer\n'
     printf 'NAME=doctor-dns\nDEV=ddns0\nKIND=%s\nROLE=%s\nREVERSE=1\n' "$TUNNEL_TRANSPORT" "$role"
     printf 'REMOTE_IP=%s\nPORT=%s\nSECRET=%s\n' "$peer" "$TUNNEL_PORT" "$(tunnel_token "$1")"
+    if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then
+        printf 'STREAM_TLS=1\nSTREAM_PIN=%s\nQUIC_CONGESTION=bbr\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
+    fi
     printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
            "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
 }
@@ -1318,6 +1365,19 @@ apply_tunnel() {
         ctunnel_env "$secret" > "$tmp"
         cmp -s "$tmp" "$TUNNEL_DIR/tunnel.env" || changed=1
         install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.env"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.toml" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
+        if [ "$TUNNEL_TRANSPORT" = quic-datagram ] && [ "$ROLE" = relay ]; then
+            # The listener's identity, from the key both ends derive: the exit
+            # pins its public half without ever having seen this file.
+            note_file "$TUNNEL_DIR/transport-identity.pem"
+            tmp="$(mktemp -d)"
+            ctunnel_quic_key "$(tunnel_token "$secret")" pem > "$tmp/k.pem"
+            openssl req -x509 -new -key "$tmp/k.pem" -subj /CN=localhost -days 3650 \
+                -addext "subjectAltName=DNS:localhost" -out "$tmp/c.pem" >/dev/null 2>&1 \
+                || warn "the QUIC listener's certificate could not be made"
+            cat "$tmp/c.pem" "$tmp/k.pem" > "$tmp/id.pem" 2>/dev/null
+            install -m 600 "$tmp/id.pem" "$TUNNEL_DIR/transport-identity.pem"; rm -rf "$tmp"
+            changed=1
+        fi
         mkdir -p "$(dirname "$TUNNEL_DROPIN")"
         note_file "$TUNNEL_DROPIN"
         tmp="$(mktemp)"
@@ -3387,8 +3447,10 @@ if is_relay; then
     # for that alone. One early failure used to fail the whole run, which
     # also kept the version file from being written.
     chain=""
-    for i in $(seq 1 20); do
-        chain="$(curl -sS -o /dev/null -m 25 --resolve "github.com:443:${LISTEN_IP}" -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
+    # About two minutes at most: a tunnel that has not come up by then is
+    # one to look at, not to wait nine minutes on.
+    for i in $(seq 1 10); do
+        chain="$(curl -sS -o /dev/null -m 10 --resolve "github.com:443:${LISTEN_IP}" -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
         [ "$chain" = 200 ] && break
         tunnel_on || break
         sleep 3
