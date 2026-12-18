@@ -85,7 +85,7 @@ names = ["tunnel_on", "ctunnel_transport_ok", "ctunnel_l4", "ctunnel_userspace",
          "ctunnel_quic_key",
          "ctunnel_needs_port", "tunnel_transport_ok", "tunnel_preset_ok", "tunnel_port_problem",
          "parse_tunnel_spec", "tunnel_token", "ctunnel_env", "ask_ctunnel", "l3_block",
-         "ctunnel_wg_keys", "ctunnel_iface_env", "ctunnel_bridge"]
+         "ctunnel_wg_keys", "ctunnel_iface_env", "ctunnel_bridge_text", "ctunnel_bridge"]
 bodies = [function(n) for n in names]
 check("the functions are in the installer", all(bodies), [n for n, b in zip(names, bodies) if not b])
 HARNESS = os.path.join(tmp, "harness.sh")
@@ -240,6 +240,101 @@ check("  and the exit's pin is that key's public half, the way C-Tunnel pins it"
       pin and _h.sha256(spki).hexdigest() == pin.group(1))
 check("the relay writes its identity beside the engine's settings, owner-only",
       'install -m 600 "$tmp/id.pem" "$TUNNEL_DIR/transport-identity.pem"' in function("apply_tunnel"))
+
+print("set from the admin panel")
+import subprocess as _sp
+chk = _sp.run([sys.executable, os.path.join(HERE, "build-ctunnel-helper.py"), "--check"], capture_output=True, text=True)
+check("the helper the panel and the relay write through is the installer's own functions",
+      chk.returncode == 0, chk.stdout + chk.stderr)
+admin = load("templates/smartdns-admin", "admin")
+admin.log = lambda *a, **k: None
+sync = load("templates/smartdns-sync", "sync")
+sync.log = lambda *a, **k: None
+check("the three method lists agree: installer, admin panel, relay",
+      list(admin.CTUNNEL_L4) == l4 == list(sync.CTUNNEL_L4)
+      and list(admin.CTUNNEL_IFACE) == iface == list(sync.CTUNNEL_IFACE)
+      and list(admin.CTUNNEL_USERSPACE) == sh("echo $CTUNNEL_USERSPACE").split() == list(sync.CTUNNEL_USERSPACE))
+idx = [admin.ctunnel_index("198.51.100.%d" % i) for i in range(1, 60)]
+check("each relay's index: the same at both ends, never the installer's 1",
+      all(admin.ctunnel_index("198.51.100.%d" % i) == sync.ctunnel_index("198.51.100.%d" % i)
+          for i in range(1, 60)) and min(idx) >= 2 and max(idx) <= 241)
+check("the exit's name for it fits C-Tunnel's names",
+      re.fullmatch(r"[a-z0-9][a-z0-9-]{0,9}", admin.ctunnel_name("198.51.100.7")) is not None)
+for m in l4 + iface:
+    for d in ("reverse", "direct"):
+        want = sh("ctunnel_needs_port %s %s && echo y || echo n" % (m, d)) == "y"
+        if admin.ctunnel_needs_port(m, d) != want:
+            check("the admin panel knows when %s %s takes a port" % (m, d), False)
+            break
+check("the admin panel knows when each method takes a port, as the installer does", True)
+good = sync.clean_tunnel({"on": True, "engine": "ctunnel", "transport": "faketcp",
+                          "direction": "reverse", "port": 8461})
+check("the relay takes a C-Tunnel tunnel from the panel",
+      good == {"engine": "ctunnel", "direction": "reverse", "transport": "faketcp", "port": 8461}, good)
+check("  a kernel tunnel direct with no port",
+      sync.clean_tunnel({"on": True, "engine": "ctunnel", "transport": "gre", "direction": "direct"})
+      == {"engine": "ctunnel", "direction": "direct", "transport": "gre", "port": 0})
+check("  and refuses a method it does not know, a port-forwarding one direct, or no port where one is needed",
+      sync.clean_tunnel({"on": True, "engine": "ctunnel", "transport": "ip6gre", "direction": "direct"}) is None
+      and sync.clean_tunnel({"on": True, "engine": "ctunnel", "transport": "pck", "direction": "direct",
+                             "port": 8444}) is None
+      and sync.clean_tunnel({"on": True, "engine": "ctunnel", "transport": "faketcp",
+                             "direction": "reverse"}) is None)
+
+HELPER = posix(os.path.join(ROOT, "templates", "smartdns-ctunnel"))
+def run_helper(env, cmd, *args):
+    e = dict(os.environ, **env)
+    r = _sp.run([BASH, HELPER, cmd] + list(args), capture_output=True, timeout=60, env=e)
+    return r.stdout.decode().replace("\r\n", "\n")
+sync.CFG = {"SELF_IP": "198.51.100.1", "SYNC_SECRET": "s3cret"}
+calls = []
+sync.ctunnel_helper = (lambda cmd, spec, exit_ip, *args: type("R", (), {
+    "returncode": 0, "stderr": "", "stdout": run_helper({
+        "ROLE": "relay", "RELAY_IP": "198.51.100.1", "EXIT_IP": exit_ip,
+        "TUNNEL_TRANSPORT": spec["transport"], "TUNNEL_DIRECTION": spec["direction"],
+        "TUNNEL_PORT": str(spec["port"]), "CTUNNEL_NAME": "ddns",
+        "CTUNNEL_INDEX": str(sync.ctunnel_index("198.51.100.1"))}, cmd, *args)})())
+for name in ("TUNNEL_DIR", "TUNNEL_ENV", "CTUNNEL_ENV", "TUNNEL_DROPIN", "CTUNNEL_BRIDGE", "TUNNEL_TOML",
+             "CTUNNEL_DIR"):
+    pass
+d2 = tempfile.mkdtemp()
+sync.TUNNEL_DIR = d2; sync.TUNNEL_ENV = os.path.join(d2, "tunnel.env")
+sync.TUNNEL_TOML = os.path.join(d2, "tunnel.toml")
+sync.CTUNNEL_DIR = os.path.join(d2, "ct"); sync.CTUNNEL_ENV = os.path.join(d2, "ct", "tunnels", "ddns.env")
+sync.TUNNEL_DROPIN = os.path.join(d2, "engine.conf"); sync.CTUNNEL_BRIDGE = os.path.join(d2, "bridge.conf")
+sync.CTUNNEL_BIN = sync.CTUNNEL_HELPER = sync.CTUNNEL_KERNEL = sys.executable
+sync.sh = lambda *a: calls.append(a) or type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+changed, why = sync.apply_ctunnel({"engine": "ctunnel", "transport": "stealth-tcp", "direction": "reverse",
+                                   "port": 8462}, "203.0.113.2")
+inst_env = sh('RELAY_IP=198.51.100.1; EXIT_IP=203.0.113.2; TUNNEL_TRANSPORT=stealth-tcp; '
+              'TUNNEL_DIRECTION=reverse; TUNNEL_PORT=8462; ROLE=relay; CTUNNEL_INDEX=%d; '
+              'ctunnel_iface_env s3cret' % sync.ctunnel_index("198.51.100.1"))
+got_env = open(sync.CTUNNEL_ENV).read().strip() if os.path.exists(sync.CTUNNEL_ENV) else ""
+check("the relay's end, set from the panel, is the installer's to the byte (index aside)",
+      changed and not why and got_env == inst_env.strip(), (why, got_env[:200], inst_env[:200]))
+drop = open(sync.TUNNEL_DROPIN).read()
+check("  its interface up before the engine, down after",
+      "ExecStartPre=%s up ddns" % sync.CTUNNEL_KERNEL in drop and "-config %s/tunnels/ddns.env" % sync.CTUNNEL_DIR in drop)
+check("  and nginx carries the local ports across it", "proxy_pass " in open(sync.CTUNNEL_BRIDGE).read())
+changed, why = sync.apply_ctunnel({"engine": "ctunnel", "transport": "pck", "direction": "reverse",
+                                   "port": 8460}, "203.0.113.2")
+check("a port-forwarding method set from the panel: its layer-4 settings, no network left behind",
+      not why and os.path.exists(sync.TUNNEL_ENV) and not os.path.exists(sync.CTUNNEL_ENV)
+      and "KIND=pck" in open(sync.TUNNEL_ENV).read() and "server {" not in open(sync.CTUNNEL_BRIDGE).read())
+nft_text = sync.tunnel_nft_text(8460, "203.0.113.2", (18443, 18080))
+check("  its local ports answer loopback only", 'iif != "lo" tcp dport { 18443, 18080 } drop' in nft_text)
+
+src = read("templates", "smartdns-admin")
+check("the admin panel's tunnel card offers C-Tunnel, every method, on the main exit's line",
+      "value='ct'" in src and "ctunnel_fields(spec) if main else" in src and "name='ct_method'" in src)
+form = admin.ctunnel_fields({})
+check("  all 47 methods in the form", all(("<option value='%s'" % m) in form for m in l4 + iface))
+check("the exit's end through the same helper, the engine picked for that relay by a drop-in",
+      'ctunnel_helper("l4" if l4 else "iface", ip, spec, secret)' in src
+      and "smartdns-tunnel@%s.service.d/engine.conf" in src)
+check("the installer puts C-Tunnel and the helper on every relay and exit",
+      "payload SMARTDNS_CTUNNEL > /usr/local/lib/smart-dns/smartdns-ctunnel" in LOGIC
+      and '{ install_ctunnel && install_ctunnel_kernel; } >/dev/null 2>&1' in LOGIC)
 
 print("the firewall and the service")
 apply = function("apply_tunnel")

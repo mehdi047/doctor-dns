@@ -115,7 +115,8 @@ check("only an exit considers it - or a single machine or a node, which are exit
 check("it needs a real IPv6 connection to Google",
       "curl -6 -s -o /dev/null -m 10 https://www.google.com/" in det)
 check("and an nginx with ipv4=off, 1.23.1 or later", "1.23.1" in det and "sort -V" in det)
-check("and says which way it went", det.count("info ") == 2)
+check("and says which way it went",
+      len([l for l in det.splitlines() if "info " in l and "C-Tunnel" not in l]) == 2)
 
 print("the version test, run")
 version_line = [l for l in det.splitlines() if "sort -V" in l][0].strip()

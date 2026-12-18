@@ -1950,6 +1950,149 @@ def relays_cell(p, user, ips):
 RELAY_TUNNELS = "/etc/smart-dns/relay-tunnels"
 TUNNEL_INSTANCE_UNIT = "/etc/systemd/system/smartdns-tunnel@.service"
 BACKPACK_BIN = "/usr/local/lib/smart-dns/backpack"
+# C-Tunnel, the second engine a relay's tunnel can run on: its engine, its
+# interface script, the helper that writes its settings from the installer's
+# own functions, and where a network method's settings go.
+CTUNNEL_BIN = "/usr/local/lib/smart-dns/ctunnel-engine"
+CTUNNEL_KERNEL = "/usr/local/lib/smart-dns/ctunnel-kernel"
+CTUNNEL_HELPER = "/usr/local/lib/smart-dns/smartdns-ctunnel"
+CTUNNEL_DIR = "/etc/smart-dns/ctunnel"
+# Its methods, as the installer has them (test-ctunnel holds them together).
+CTUNNEL_L4 = (
+    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
+    "quic-datagram")
+CTUNNEL_IFACE = (
+    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
+    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4",
+    "6to4-gre", "xgre", "xgre-ip", "ecmp-lanes", "wireguard", "xfrm-ipsec", "fou-gre",
+    "gue-ipip", "bareudp", "eoip", "gretap", "vxlan", "geneve", "l2tpv3", "etherip")
+CTUNNEL_USERSPACE = (
+    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
+    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "eoip", "etherip")
+CTUNNEL_KERNEL_PORT = ("wireguard", "fou-gre", "gue-ipip", "bareudp", "vxlan", "geneve")
+
+
+def ctunnel_needs_port(method, direction):
+    """Whether this C-Tunnel method, this way, takes a port: every one in
+    reverse but icmp; direct, the engine's own and a few kernel tunnels."""
+    if method == "icmp":
+        return False
+    return direction == "reverse" or method in CTUNNEL_USERSPACE or method in CTUNNEL_KERNEL_PORT
+
+
+def ctunnel_index(relay):
+    """The index of a relay's C-Tunnel network method - the same at both ends
+    (smartdns-sync makes it the same way), never 1, the installer's."""
+    return 2 + int(hashlib.sha256(("doctor-dns-ctunnel-index|%s" % relay).encode())
+                   .hexdigest()[:4], 16) % 240
+
+
+def ctunnel_name(relay):
+    """This exit's name for its C-Tunnel tunnel to one relay: short enough for
+    C-Tunnel's names (10) and the interface's (ct-NAME, 15)."""
+    return "r" + hashlib.sha256(relay.encode()).hexdigest()[:6]
+
+
+def ctunnel_dropin(relay):
+    return "/etc/systemd/system/smartdns-tunnel@%s.service.d/engine.conf" % relay
+
+
+def ctunnel_helper(cmd, relay, spec, *args):
+    env = dict(os.environ, ROLE="exit", RELAY_IP=relay, EXIT_IP=exit_address(),
+               TUNNEL_TRANSPORT=spec["transport"], TUNNEL_DIRECTION=spec["direction"],
+               TUNNEL_PORT=str(spec["port"]), CTUNNEL_NAME=ctunnel_name(relay),
+               CTUNNEL_INDEX=str(ctunnel_index(relay)))
+    return subprocess.run([CTUNNEL_HELPER, cmd] + list(args), capture_output=True, text=True,
+                          timeout=60, env=env)
+
+
+def ctunnel_down(relay):
+    """A relay's C-Tunnel end gone from this exit: its interface, its
+    settings and the drop-in that picked the engine. True if there was one."""
+    name = ctunnel_name(relay)
+    env_path = os.path.join(CTUNNEL_DIR, "tunnels", name + ".env")
+    there = os.path.exists(ctunnel_dropin(relay))
+    if os.path.exists(env_path):
+        subprocess.run(["systemctl", "stop", "smartdns-tunnel@%s.service" % relay],
+                       capture_output=True, timeout=60)
+        subprocess.run(["env", "CT_DIR=" + CTUNNEL_DIR, CTUNNEL_KERNEL, "down", name],
+                       capture_output=True, timeout=60)
+        os.unlink(env_path)
+        there = True
+    if os.path.exists(ctunnel_dropin(relay)):
+        shutil.rmtree(os.path.dirname(ctunnel_dropin(relay)), ignore_errors=True)
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
+    return there
+
+
+def write_private(path, text):
+    """Write a file owner-only when it changed. True if it did."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            if fh.read() == text:
+                return False
+    except OSError:
+        pass
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.chmod(path + ".tmp", 0o600)
+    os.replace(path + ".tmp", path)
+    return True
+
+
+def apply_exit_ctunnel(ip, spec, where):
+    """This exit's end of a relay's C-Tunnel tunnel: its settings through the
+    helper, and the engine picked for that relay's tunnel service by a
+    drop-in. (changed, error)."""
+    l4 = spec["transport"] in CTUNNEL_L4
+    if not os.access(CTUNNEL_BIN, os.X_OK) or not os.access(CTUNNEL_HELPER, os.X_OK) \
+            or (not l4 and not os.access(CTUNNEL_KERNEL, os.X_OK)):
+        return False, ("C-Tunnel روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار دیگر "
+                       "روی همین سرور اجرا کنید")
+    secret = read_env(PANEL_ENV).get("SYNC_SECRET") or ""
+    if not secret:
+        return False, "SYNC_SECRET در panel.env نیست"
+    made = ctunnel_helper("l4" if l4 else "iface", ip, spec, secret)
+    if made.returncode != 0 or not made.stdout:
+        return False, "تنظیمات C-Tunnel ساخته نشد: %s" % made.stderr.strip()[:150]
+    name = ctunnel_name(ip)
+    os.makedirs(where, mode=0o700, exist_ok=True)
+    if os.path.exists(os.path.join(where, "tunnel.toml")):
+        os.unlink(os.path.join(where, "tunnel.toml"))
+    if l4:
+        if os.path.exists(os.path.join(CTUNNEL_DIR, "tunnels", name + ".env")):
+            ctunnel_down(ip)
+        changed = write_private(os.path.join(where, "tunnel.env"), made.stdout)
+        run = "%s -config %s/tunnel.env" % (CTUNNEL_BIN, where)
+        dropin = ("# written by the doctor dns admin panel: this tunnel runs on C-Tunnel\n"
+                  "[Service]\nExecStart=\nExecStart=%s\nLimitNOFILE=1048576\n" % run)
+    else:
+        os.makedirs(os.path.join(CTUNNEL_DIR, "tunnels"), mode=0o700, exist_ok=True)
+        changed = write_private(os.path.join(CTUNNEL_DIR, "tunnels", name + ".env"), made.stdout)
+        if os.path.exists(os.path.join(where, "tunnel.env")):
+            os.unlink(os.path.join(where, "tunnel.env"))
+        engine = spec["transport"] in CTUNNEL_USERSPACE or spec["direction"] == "reverse"
+        run = ("%s -config %s/tunnels/%s.env" % (CTUNNEL_BIN, CTUNNEL_DIR, name)) if engine \
+            else "/bin/sleep infinity"
+        dropin = ("# written by the doctor dns admin panel: this tunnel runs on C-Tunnel\n"
+                  "[Service]\nEnvironment=CT_DIR=%s\nExecStartPre=%s up %s\nExecStart=\n"
+                  "ExecStart=%s\nExecStopPost=%s down %s\nLimitNOFILE=1048576\n"
+                  % (CTUNNEL_DIR, CTUNNEL_KERNEL, name, run, CTUNNEL_KERNEL, name))
+    path = ctunnel_dropin(ip)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            same = fh.read() == dropin
+    except OSError:
+        same = False
+    if not same:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(dropin)
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
+        changed = True
+    return changed, ""
 TUNNEL_TRANSPORTS = {
     "reverse": ("stealth", "wss", "wssmux", "tcp", "tcpmux", "kcp", "pck", "quic", "ws",
                 "wsmux", "xdi", "udp"),
@@ -2455,6 +2598,7 @@ def apply_exit_tunnel(ip):
     where = os.path.join(RELAY_TUNNELS, ip)
     nft_path, table = tunnel_nft_path(ip), tunnel_nft_table(ip)
     if not spec:
+        ctunnel_down(ip)
         if os.path.isdir(where) or os.path.exists(nft_path):
             subprocess.run(["systemctl", "disable", "--now", unit], capture_output=True, timeout=60)
             shutil.rmtree(where, ignore_errors=True)
@@ -2464,26 +2608,29 @@ def apply_exit_tunnel(ip):
                            timeout=30)
             log(INFO, "tunnel to relay %s taken down" % ip)
         return ""
-    if not os.access(BACKPACK_BIN, os.X_OK) or not os.path.exists(TUNNEL_INSTANCE_UNIT):
-        return ("BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار "
-                "دیگر روی همین سرور اجرا کنید")
-    secret = read_env(PANEL_ENV).get("SYNC_SECRET") or ""
-    if not secret:
-        return "SYNC_SECRET در panel.env نیست"
-    os.makedirs(where, mode=0o700, exist_ok=True)
-    path = os.path.join(where, "tunnel.toml")
-    text = exit_tunnel_toml(ip, spec, secret, where)
-    try:
-        with open(path, encoding="utf-8") as fh:
-            changed = fh.read() != text
-    except OSError:
-        changed = True
-    if changed:
-        with open(path + ".tmp", "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(path + ".tmp", 0o600)
-        os.replace(path + ".tmp", path)
-    if spec["direction"] != "reverse":
+    if spec.get("engine") == "ctunnel":
+        if not os.path.exists(TUNNEL_INSTANCE_UNIT):
+            return "سرویس تونل روی این سرور نیست؛ نصب‌کنندهٔ نسخهٔ تازه را دوباره اجرا کنید"
+        changed, why = apply_exit_ctunnel(ip, spec, where)
+        if why:
+            return why
+    else:
+        if not os.access(BACKPACK_BIN, os.X_OK) or not os.path.exists(TUNNEL_INSTANCE_UNIT):
+            return ("BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار "
+                    "دیگر روی همین سرور اجرا کنید")
+        secret = read_env(PANEL_ENV).get("SYNC_SECRET") or ""
+        if not secret:
+            return "SYNC_SECRET در panel.env نیست"
+        os.makedirs(where, mode=0o700, exist_ok=True)
+        # Back to BackPack from C-Tunnel: its engine and its interface away.
+        changed = ctunnel_down(ip)
+        for left in ("tunnel.env", "transport-identity.pem"):
+            if os.path.exists(os.path.join(where, left)):
+                os.unlink(os.path.join(where, left))
+        path = os.path.join(where, "tunnel.toml")
+        text = exit_tunnel_toml(ip, spec, secret, where)
+        changed = write_private(path, text) or changed
+    if spec["direction"] != "reverse" and spec["port"]:
         # This end listens: its port answers that relay and nobody else.
         port = spec["port"]
         rules = ("# written by the doctor dns admin panel: the tunnel's port answers %s only\n"
@@ -2571,7 +2718,13 @@ def tunnel_block(p, ip, to):
             row = STORE.one("SELECT value FROM settings WHERE key = ?",
                             ("node_tunnel_state:%s:%s" % (to, ip),))
             there = bool(row and row["value"] == "1")
-        summary = "%s، %s، درگاه %d" % (spec["transport"],
+        if spec.get("engine") == "ctunnel":
+            summary = "C-Tunnel، %s، %s%s" % (
+                spec["transport"], "معکوس" if spec["direction"] == "reverse" else "مستقیم",
+                "، درگاه %d" % spec["port"] if spec["port"] else "")
+        else:
+            summary = ""
+        summary = summary or "%s، %s، درگاه %d" % (spec["transport"],
                                          DIRECTION_WORDS.get(spec["direction"], ""),
                                          spec["port"]) + (
             "، " + spec["preset"] if spec.get("preset") else "")
@@ -2615,6 +2768,7 @@ def tunnel_block(p, ip, to):
         "<label style='display:block'><input type='radio' name='on' value='0'%s> خاموش — رله "
         "مستقیم به سرور خارج وصل شود</label>"
         "<label style='display:block'><input type='radio' name='on' value='1'%s> تونل BackPack</label>"
+        "%s"
         "<label style='display:block'>کدام سر وصل شود: <select name='direction'>"
         "<option value='reverse'%s>معکوس — سرور خارج به رله وصل می‌شود</option>"
         "%s%s</select></label>"
@@ -2633,7 +2787,8 @@ def tunnel_block(p, ip, to):
         "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>%s"
         "<button class='ghost'>ذخیرهٔ تونل</button></form>%s</details>"
         % (label, summary, p, ip, html.escape(to), "" if spec else " checked",
-           " checked" if spec else "",
+           " checked" if spec and spec.get("engine") != "ctunnel" else "",
+           ctunnel_fields(spec) if main else "",
            " selected" if direction == "reverse" else "",
            "<option value='l3'%s>مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو "
            "سرور</option>" % (" selected" if direction == "l3" else ""),
@@ -2641,6 +2796,32 @@ def tunnel_block(p, ip, to):
            "<option value='direct' selected>مستقیم قدیمی — دیگر انتخاب نمی‌شود</option>"
            if direction == "direct" else "", options,
            spec.get("port") or 8444, presets, custom_fields(spec), TUNNEL_PICK))
+
+def ctunnel_fields(spec):
+    """The tunnel form's C-Tunnel choice: its method and which end starts it.
+    The fields under it (port) are shared with BackPack's."""
+    ct = spec.get("engine") == "ctunnel"
+    cur = spec.get("transport") if ct else "faketcp"
+    groups = (("پورت‌ها — بدون شبکه", CTUNNEL_L4), ("شبکهٔ دو سرور", CTUNNEL_IFACE))
+    options = "".join(
+        "<optgroup label='%s'>%s</optgroup>" % (g, "".join(
+            "<option value='%s'%s>%s</option>" % (m, " selected" if m == cur else "", m)
+            for m in ms))
+        for g, ms in groups)
+    d = spec.get("direction") if ct else "reverse"
+    return (
+        "<label style='display:block'><input type='radio' name='on' value='ct'%s> تونل C-Tunnel"
+        "</label><div style='margin:0 22px 6px'>"
+        "<label style='display:block'>روش C-Tunnel: <select name='ct_method'>%s</select></label>"
+        "<label style='display:block'>کدام سر شروع کند: <select name='ct_direction'>"
+        "<option value='reverse'%s>معکوس — سرور خارج به رله وصل می‌شود</option>"
+        "<option value='direct'%s>مستقیم — رله وصل می‌شود، یا تونل کرنل در دو سر</option>"
+        "</select></label>"
+        "<p class='muted'>روش‌های «پورت‌ها» فقط معکوس‌اند. icmp و تونل‌های کرنلی که مستقیم "
+        "می‌روند درگاه نمی‌خواهند؛ درگاه پایین برای بقیه است.</p></div>"
+        % (" checked" if ct else "", options, " selected" if d == "reverse" else "",
+           " selected" if d == "direct" else ""))
+
 
 def preset_problem(direction, transport, preset):
     """Why this tunnel cannot have this preset, or "" when it can."""
@@ -14641,6 +14822,35 @@ class Admin(http.server.BaseHTTPRequestHandler):
             if mine and ip == mine["relay"]:
                 return self.redirect("nodes?m=!تونل این رله مال نصب‌کننده است؛ با --tunnel "
                                      "عوضش کنید")
+            if one("on") == "ct":
+                method, direction = one("ct_method"), one("ct_direction")
+                if method not in CTUNNEL_L4 + CTUNNEL_IFACE:
+                    return self.redirect("nodes?m=!روش C-Tunnel را از فهرست انتخاب کنید")
+                if direction not in ("reverse", "direct"):
+                    return self.redirect("nodes?m=!جهت تونل را انتخاب کنید")
+                if method in CTUNNEL_L4 and direction != "reverse":
+                    return self.redirect("nodes?m=!روش‌های «پورت‌ها»ی C-Tunnel فقط معکوس‌اند")
+                port = 0
+                if ctunnel_needs_port(method, direction):
+                    try:
+                        port = int(one("port").strip())
+                    except ValueError:
+                        return self.redirect("nodes?m=!درگاه را عددی بنویسید")
+                    why = tunnel_port_problem(port, ip, "reverse" if direction == "reverse"
+                                              else "direct")
+                    if why:
+                        return self.redirect("nodes?m=!%s" % why)
+                spec = {"engine": "ctunnel", "transport": method, "direction": direction,
+                        "port": port, "exit": exit_address()}
+                STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                          ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
+                STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel_state:" + ip,))
+                why = apply_exit_tunnel(ip)
+                if why:
+                    return self.redirect("nodes?m=!%s" % why)
+                return self.redirect("nodes?m=تونل C-Tunnel رلهٔ %s ذخیره شد؛ رله تا یک دقیقه "
+                                     "دیگر سر خودش را برپا می‌کند" % ip)
             if one("on") != "1":
                 STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel:" + ip,))
                 apply_exit_tunnel(ip)

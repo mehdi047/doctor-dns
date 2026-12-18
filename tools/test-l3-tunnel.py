@@ -179,7 +179,7 @@ check("nginx's list: every relay, and each one's tunnel address",
 check("the sync API", 'not in getattr(self, "l3_relays", ())' in panel_src
       and "API.l3_relays = frozenset(l3_relay(r) for r in API.relays)" in panel_src)
 check("the exit's port answers the relay alone, as for direct",
-      'if spec["direction"] != "reverse":' in admin_src
+      'if spec["direction"] != "reverse" and spec["port"]:' in admin_src
       and '[ "$TUNNEL_DIRECTION" != reverse ]; }; }; then' in LOGIC)
 
 print("a relay's tunnel to a node")

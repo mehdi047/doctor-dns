@@ -1085,7 +1085,7 @@ ctunnel_iface_env() {
     else role=kharej; peerrole=iran; me="${LISTEN_IP:-$EXIT_IP}"; peer="$RELAY_IP"; tl="$L3_EXIT"; tr="$L3_RELAY"; fi
     secret="$(printf 'doctor-dns-ctunnel:%s' "$secret" | sha256sum | cut -c1-64)"
     printf '# written by doctor dns: the installer\n'
-    printf 'NAME="%s"\nINDEX="1"\nDEV="ct-%s"\nROLE="%s"\nKIND="%s"\n' "$CTUNNEL_NAME" "$CTUNNEL_NAME" "$role" "$TUNNEL_TRANSPORT"
+    printf 'NAME="%s"\nINDEX="%s"\nDEV="ct-%s"\nROLE="%s"\nKIND="%s"\n' "$CTUNNEL_NAME" "${CTUNNEL_INDEX:-1}" "$CTUNNEL_NAME" "$role" "$TUNNEL_TRANSPORT"
     case "$TUNNEL_TRANSPORT" in 6to4|6to4-gre)
         if [ "$role" = iran ]; then printf 'CARRIER_LOCAL6="fd77:1::1"\nCARRIER_REMOTE6="fd77:1::2"\n'
         else printf 'CARRIER_LOCAL6="fd77:1::2"\nCARRIER_REMOTE6="fd77:1::1"\n'; fi ;;
@@ -1119,20 +1119,22 @@ ctunnel_iface_env() {
 # The relay's nginx carries the five local ports across a network method's
 # tunnel to the exit's own ports - where the layer-4 methods and BackPack
 # listen on them themselves. Empty for those.
+ctunnel_bridge_text() {
+    local line
+    printf '# written by doctor dns: C-Tunnel network methods carry the local ports here\n'
+    if [ "${TUNNEL:-}" = ctunnel ] && ! ctunnel_l4 "${TUNNEL_TRANSPORT:-}"; then
+        l3_block "$RELAY_IP"
+        for line in "$TUNNEL_LOCAL_HTTPS 443" "$TUNNEL_LOCAL_HTTP 80" "$TUNNEL_LOCAL_API 8443" \
+                    "$TUNNEL_LOCAL_SPOTIFY 4070" "$TUNNEL_LOCAL_BLIZZARD 1119"; do
+            set -- $line
+            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 10s;\n    proxy_timeout 10m;\n    proxy_pass %s:%s;\n}\n' \
+                   "$1" "$L3_EXIT" "$2"
+        done
+    fi
+}
 ctunnel_bridge() {
     note_file "$CTUNNEL_BRIDGE"
-    {
-        printf '# written by doctor dns: C-Tunnel network methods carry the local ports here\n'
-        if [ "${TUNNEL:-}" = ctunnel ] && ! ctunnel_l4 "${TUNNEL_TRANSPORT:-}"; then
-            l3_block "$RELAY_IP"
-            for line in "$TUNNEL_LOCAL_HTTPS 443" "$TUNNEL_LOCAL_HTTP 80" "$TUNNEL_LOCAL_API 8443" \
-                        "$TUNNEL_LOCAL_SPOTIFY 4070" "$TUNNEL_LOCAL_BLIZZARD 1119"; do
-                set -- $line
-                printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 10s;\n    proxy_timeout 10m;\n    proxy_pass %s:%s;\n}\n' \
-                       "$1" "$L3_EXIT" "$2"
-            done
-        fi
-    } > "$CTUNNEL_BRIDGE"
+    ctunnel_bridge_text > "$CTUNNEL_BRIDGE"
     chmod 644 "$CTUNNEL_BRIDGE"
 }
 
@@ -2255,6 +2257,7 @@ if [ -z "$TUNNEL" ]; then
         TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-$(env_get /etc/smart-dns/panel.env TUNNEL_TRANSPORT)}"
         TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-$(env_get /etc/smart-dns/panel.env TUNNEL_DIRECTION)}"
         TUNNEL_PORT="${TUNNEL_PORT:-$(env_get /etc/smart-dns/panel.env TUNNEL_PORT)}"
+        CTUNNEL_INDEX="${CTUNNEL_INDEX:-$(env_get /etc/smart-dns/panel.env CTUNNEL_INDEX)}"
         TUNNEL_PRESET="${TUNNEL_PRESET-$(env_get /etc/smart-dns/panel.env TUNNEL_PRESET)}"
     elif [ "$ROLE" = relay ]; then
         spec="$(printf '%s' "${SYNC_TOKEN:-}" | cut -s -d. -f3)"
@@ -2268,6 +2271,7 @@ if [ -z "$TUNNEL" ]; then
             TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-$(env_get /etc/smart-dns/sync.env TUNNEL_TRANSPORT)}"
             TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-$(env_get /etc/smart-dns/sync.env TUNNEL_DIRECTION)}"
             TUNNEL_PORT="${TUNNEL_PORT:-$(env_get /etc/smart-dns/sync.env TUNNEL_PORT)}"
+        CTUNNEL_INDEX="${CTUNNEL_INDEX:-$(env_get /etc/smart-dns/sync.env CTUNNEL_INDEX)}"
             TUNNEL_PRESET="${TUNNEL_PRESET-$(env_get /etc/smart-dns/sync.env TUNNEL_PRESET)}"
         fi
     fi
@@ -2577,6 +2581,12 @@ elif [ "$TUNNEL" != backpack ] && [ "$ROLE" != single ]; then
     # able to fetch it is no failure of this run.
     BACKPACK_QUIET=1 install_backpack || true
 fi
+# C-Tunnel likewise, its engine and its interface script both, for a tunnel
+# the admin panel sets on C-Tunnel.
+if [ "$TUNNEL" != ctunnel ] && [ "$ROLE" != single ] && [ "$ROLE" != node ]; then
+    { install_ctunnel && install_ctunnel_kernel; } >/dev/null 2>&1 \
+        || info "C-Tunnel could not be installed now - a C-Tunnel tunnel from the admin panel needs it"
+fi
 if [ "$ROLE" = relay ]; then exit_upstreams; ctunnel_bridge; fi
 # The names 443 lets on to the exit, which nginx.conf includes on a relay and
 # a single machine. smartdns-sync keeps it to the names the resolvers in use
@@ -2825,6 +2835,12 @@ note_file /usr/local/bin/smartdns-restart
 payload SMARTDNS_TUNNEL > /usr/local/bin/smartdns-tunnel
 chmod +x /usr/local/bin/smartdns-tunnel
 note_file /usr/local/bin/smartdns-tunnel
+# C-Tunnel's settings for a tunnel the admin panel sets - the admin panel on
+# the exit and smartdns-sync on the relay write them through this.
+mkdir -p /usr/local/lib/smart-dns
+payload SMARTDNS_CTUNNEL > /usr/local/lib/smart-dns/smartdns-ctunnel
+chmod +x /usr/local/lib/smart-dns/smartdns-ctunnel
+note_file /usr/local/lib/smart-dns/smartdns-ctunnel
 payload SMARTDNS_MENU > /usr/local/bin/smartdns-menu
 chmod +x /usr/local/bin/smartdns-menu
 note_file /usr/local/bin/smartdns-menu
@@ -2981,6 +2997,7 @@ EOF
     set_env_key /etc/smart-dns/panel.env TUNNEL_TRANSPORT "${TUNNEL_TRANSPORT:-}"
     set_env_key /etc/smart-dns/panel.env TUNNEL_DIRECTION "${TUNNEL_DIRECTION:-}"
     set_env_key /etc/smart-dns/panel.env TUNNEL_PORT "${TUNNEL_PORT:-}"
+    set_env_key /etc/smart-dns/panel.env CTUNNEL_INDEX "${CTUNNEL_INDEX:-}"
     set_env_key /etc/smart-dns/panel.env TUNNEL_PRESET "${TUNNEL_PRESET:-}"
     umask 022
     chmod 600 /etc/smart-dns/panel.env
@@ -3313,6 +3330,7 @@ EOF
     set_env_key /etc/smart-dns/sync.env TUNNEL_TRANSPORT "${TUNNEL_TRANSPORT:-}"
     set_env_key /etc/smart-dns/sync.env TUNNEL_DIRECTION "${TUNNEL_DIRECTION:-}"
     set_env_key /etc/smart-dns/sync.env TUNNEL_PORT "${TUNNEL_PORT:-}"
+    set_env_key /etc/smart-dns/sync.env CTUNNEL_INDEX "${CTUNNEL_INDEX:-}"
     set_env_key /etc/smart-dns/sync.env TUNNEL_PRESET "${TUNNEL_PRESET:-}"
     umask 022
     chmod 600 /etc/smart-dns/sync.env

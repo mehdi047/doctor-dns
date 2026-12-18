@@ -2048,6 +2048,117 @@ TUNNEL_ENV = TUNNEL_DIR + "/tunnel.env"
 CTUNNEL_ENV = "/etc/smart-dns/ctunnel/tunnels/ddns.env"
 CTUNNEL_KERNEL = "/usr/local/lib/smart-dns/ctunnel-kernel"
 CTUNNEL_BRIDGE = "/etc/nginx/smartdns-ctunnel-bridge.conf"
+CTUNNEL_BIN = "/usr/local/lib/smart-dns/ctunnel-engine"
+CTUNNEL_HELPER = "/usr/local/lib/smart-dns/smartdns-ctunnel"
+CTUNNEL_DIR = "/etc/smart-dns/ctunnel"
+# C-Tunnel's methods, as the installer has them (test-ctunnel holds the two
+# lists together): forwarding ports, then making a network of the two machines.
+CTUNNEL_L4 = (
+    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
+    "quic-datagram")
+CTUNNEL_IFACE = (
+    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
+    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4",
+    "6to4-gre", "xgre", "xgre-ip", "ecmp-lanes", "wireguard", "xfrm-ipsec", "fou-gre",
+    "gue-ipip", "bareudp", "eoip", "gretap", "vxlan", "geneve", "l2tpv3", "etherip")
+
+
+def ctunnel_index(relay):
+    """A C-Tunnel network method's index, which picks the pair of addresses
+    its reverse carrier runs on: the same at both ends, from the relay's
+    address, and never 1 - the installer's own tunnel has that."""
+    return 2 + int(hashlib.sha256(("doctor-dns-ctunnel-index|%s" % relay).encode())
+                   .hexdigest()[:4], 16) % 240
+
+
+def ctunnel_helper(cmd, spec, exit_ip, *args):
+    """Run the C-Tunnel helper for this relay's end of the tunnel."""
+    env = dict(os.environ, ROLE="relay", RELAY_IP=CFG.get("SELF_IP") or "", EXIT_IP=exit_ip,
+               TUNNEL_TRANSPORT=spec["transport"], TUNNEL_DIRECTION=spec["direction"],
+               TUNNEL_PORT=str(spec["port"]), CTUNNEL_NAME="ddns",
+               CTUNNEL_INDEX=str(ctunnel_index(CFG.get("SELF_IP") or "")))
+    return subprocess.run([CTUNNEL_HELPER, cmd] + list(args), capture_output=True, text=True,
+                          timeout=60, env=env)
+
+
+def ctunnel_dropin_text(spec):
+    """The tunnel service's engine, for C-Tunnel: its layer-4 engine, or a
+    network method's interface brought up first and down after - with no
+    engine at all for a kernel tunnel run direct. The installer's, to the line."""
+    if spec["transport"] in CTUNNEL_L4:
+        return ("# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\n"
+                "Description=doctor dns tunnel between the relay and the exit (C-Tunnel)\n"
+                "[Service]\nExecStart=\nExecStart=%s -config %s/tunnel.env\nLimitNOFILE=1048576\n"
+                % (CTUNNEL_BIN, TUNNEL_DIR))
+    userspace = ctunnel_helper_userspace(spec["transport"]) or spec["direction"] == "reverse"
+    run = ("%s -config %s/tunnels/ddns.env" % (CTUNNEL_BIN, CTUNNEL_DIR)) if userspace \
+        else "/bin/sleep infinity"
+    return ("# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\n"
+            "Description=doctor dns tunnel between the relay and the exit (C-Tunnel)\n"
+            "[Service]\nEnvironment=CT_DIR=%s\nExecStartPre=\nExecStartPre=-/usr/sbin/nft -f %s\n"
+            "ExecStartPre=%s up ddns\nExecStart=\nExecStart=%s\nExecStopPost=%s down ddns\n"
+            "LimitNOFILE=1048576\n"
+            % (CTUNNEL_DIR, TUNNEL_NFT, CTUNNEL_KERNEL, run, CTUNNEL_KERNEL))
+
+
+# Run by C-Tunnel's engine whichever way they go (the installer's list).
+CTUNNEL_USERSPACE = (
+    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
+    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "eoip", "etherip")
+
+
+def ctunnel_helper_userspace(method):
+    return method in CTUNNEL_USERSPACE
+
+
+def apply_ctunnel(spec, exit_ip):
+    """This relay's end of a C-Tunnel tunnel the admin panel set, written
+    through the helper the installer's own functions make. (changed, error)."""
+    if not os.access(CTUNNEL_BIN, os.X_OK) or not os.access(CTUNNEL_HELPER, os.X_OK):
+        return False, "C-Tunnel روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید"
+    l4 = spec["transport"] in CTUNNEL_L4
+    if not l4 and not os.access(CTUNNEL_KERNEL, os.X_OK):
+        return False, "اسکریپت شبکهٔ C-Tunnel روی این رله نیست؛ نصب‌کننده را دوباره اجرا کنید"
+    secret = CFG["SYNC_SECRET"]
+    made = ctunnel_helper("l4" if l4 else "iface", spec, exit_ip, secret)
+    if made.returncode != 0 or not made.stdout:
+        return False, "تنظیمات C-Tunnel ساخته نشد: %s" % made.stderr.strip()[:150]
+    os.makedirs(TUNNEL_DIR, mode=0o700, exist_ok=True)
+    if l4:
+        changed = write_if_changed(TUNNEL_ENV, made.stdout, 0o600)
+        if os.path.exists(CTUNNEL_ENV):
+            sh("env", "CT_DIR=" + CTUNNEL_DIR, CTUNNEL_KERNEL, "down", "ddns")
+            os.unlink(CTUNNEL_ENV)
+            changed = True
+        if spec["transport"] == "quic-datagram":
+            ident = os.path.join(TUNNEL_DIR, "transport-identity.pem")
+            if changed or not os.path.exists(ident):
+                ctunnel_helper("identity", spec, exit_ip, secret, ident)
+    else:
+        os.makedirs(os.path.join(CTUNNEL_DIR, "tunnels"), mode=0o700, exist_ok=True)
+        changed = write_if_changed(CTUNNEL_ENV, made.stdout, 0o600)
+        if os.path.exists(TUNNEL_ENV):
+            os.unlink(TUNNEL_ENV)
+            changed = True
+    for path in (TUNNEL_TOML,):
+        if os.path.exists(path):
+            os.unlink(path)
+            changed = True
+    os.makedirs(os.path.dirname(TUNNEL_DROPIN), exist_ok=True)
+    if write_if_changed(TUNNEL_DROPIN, ctunnel_dropin_text(spec)):
+        sh("systemctl", "daemon-reload")
+        changed = True
+    # The local ports: carried across a network method's tunnel by nginx, or
+    # listened on by a layer-4 method itself.
+    bridge = ctunnel_helper("bridge", spec, exit_ip)
+    if bridge.returncode == 0 and write_if_changed(CTUNNEL_BRIDGE, bridge.stdout):
+        if sh("nginx", "-t").returncode == 0:
+            sh("systemctl", "reload", "nginx")
+        else:
+            return changed, "nginx پل C-Tunnel را نپذیرفت"
+    return changed, ""
 
 
 def tunnel_engine_on():
@@ -2152,7 +2263,7 @@ def exit_conf_text(exit_ip, tunnel, order=None, down=(), nodes=None):
     return "".join(out)
 
 
-def tunnel_nft_text(port, peer):
+def tunnel_nft_text(port, peer, loopback_ports=()):
     return ("# written by doctor dns: the tunnel's port answers %(peer)s only\n"
             "table inet smartdns_tunnel\n"
             "delete table inet smartdns_tunnel\n"
@@ -2163,8 +2274,11 @@ def tunnel_nft_text(port, peer):
             "        udp dport %(port)s ip saddr != %(peer)s drop\n"
             "        meta nfproto ipv6 tcp dport %(port)s drop\n"
             "        meta nfproto ipv6 udp dport %(port)s drop\n"
+            "%(lo)s"
             "    }\n"
-            "}\n" % {"port": port, "peer": peer})
+            "}\n" % {"port": port, "peer": peer, "lo": "".join(
+                "        iif != \"lo\" %s dport { %s } drop\n" % (p, ", ".join(map(str, loopback_ports)))
+                for p in ("tcp", "udp")) if loopback_ports else ""})
 
 
 def tunnel_cert():
@@ -2313,6 +2427,23 @@ def clean_tunnel(spec):
         return None
     if not spec.get("on"):
         return {}
+    if spec.get("engine") == "ctunnel":
+        transport, direction = spec.get("transport"), spec.get("direction")
+        if transport not in CTUNNEL_L4 + CTUNNEL_IFACE or direction not in ("reverse", "direct"):
+            return None
+        if transport in CTUNNEL_L4 and direction != "reverse":
+            return None
+        try:
+            port = int(spec.get("port") or 0)
+        except (TypeError, ValueError):
+            return None
+        needs = transport != "icmp" and (direction == "reverse" or transport in CTUNNEL_USERSPACE
+                                         or transport in ("wireguard", "fou-gre", "gue-ipip",
+                                                          "bareudp", "vxlan", "geneve"))
+        if needs and not 1 <= port <= 65535:
+            return None
+        return {"engine": "ctunnel", "direction": direction, "transport": transport,
+                "port": port if needs else 0}
     direction = spec.get("direction")
     transport = spec.get("transport")
     try:
@@ -2612,7 +2743,10 @@ def apply_tunnel(raw):
         TUNNEL_REPORT["state"] = {"on": False, "error": "آدرس سرور خارج معلوم نیست"}
         return
     error = ""
-    if spec and not os.access(BACKPACK_BIN, os.X_OK):
+    ctunnel = bool(spec) and spec.get("engine") == "ctunnel"
+    if ctunnel:
+        pass                        # checked by apply_ctunnel
+    elif spec and not os.access(BACKPACK_BIN, os.X_OK):
         spec, error = {}, ("BackPack روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله "
                            "اجرا کنید")
     elif spec and not os.path.exists(TUNNEL_UNIT_FILE):
@@ -2621,7 +2755,7 @@ def apply_tunnel(raw):
         if tunnel_engine_on() or os.path.exists(TUNNEL_TOML) or os.path.exists(TUNNEL_DROPIN):
             sh("systemctl", "disable", "--now", "smartdns-tunnel")
             drop_ctunnel()
-            for path in (TUNNEL_TOML, TUNNEL_NFT):
+            for path in (TUNNEL_TOML, TUNNEL_NFT, TUNNEL_ENV):
                 if os.path.exists(path):
                     os.unlink(path)
             nft("delete", "table", "inet", "smartdns_tunnel")
@@ -2629,24 +2763,33 @@ def apply_tunnel(raw):
         if not point_exit_nginx(exit_ip, False):
             error = error or "nginx راه مستقیم را نپذیرفت"
         set_sync_env({"TUNNEL": "off", "TUNNEL_TRANSPORT": "", "TUNNEL_DIRECTION": "",
-                      "TUNNEL_PORT": "", "TUNNEL_PRESET": ""})
+                      "TUNNEL_PORT": "", "TUNNEL_PRESET": "", "CTUNNEL_INDEX": ""})
         TUNNEL_REPORT["state"] = {"on": False, "error": error}
         return
-    os.makedirs(TUNNEL_DIR, mode=0o700, exist_ok=True)
-    changed = write_if_changed(TUNNEL_TOML, tunnel_toml_text(spec, exit_ip, CFG["SYNC_SECRET"]),
-                               0o600)
-    # A tunnel the installer put on C-Tunnel, now set from the admin panel:
-    # BackPack's again.
-    changed = drop_ctunnel() or changed
-    if spec["direction"] == "reverse":
+    if ctunnel:
+        changed, why = apply_ctunnel(spec, exit_ip)
+        if why and not changed and not os.path.exists(TUNNEL_DROPIN):
+            TUNNEL_REPORT["state"] = {"on": False, "error": why}
+            return
+        error = why
+    else:
+        os.makedirs(TUNNEL_DIR, mode=0o700, exist_ok=True)
+        changed = write_if_changed(TUNNEL_TOML, tunnel_toml_text(spec, exit_ip, CFG["SYNC_SECRET"]),
+                                   0o600)
+        # A tunnel the installer put on C-Tunnel, now set from the admin
+        # panel on BackPack: BackPack's again.
+        changed = drop_ctunnel() or changed
+    lo = ((18443, 18080, 18843, 14070, 11119)
+          if ctunnel and spec["transport"] in CTUNNEL_L4 else ())
+    if spec["direction"] == "reverse" and spec["port"]:
         os.makedirs(os.path.dirname(TUNNEL_NFT), exist_ok=True)
-        if write_if_changed(TUNNEL_NFT, tunnel_nft_text(spec["port"], exit_ip)) or changed:
+        if write_if_changed(TUNNEL_NFT, tunnel_nft_text(spec["port"], exit_ip, lo)) or changed:
             if nft("-f", TUNNEL_NFT).returncode != 0:
                 error = "قاعدهٔ فایروال تونل بار نشد؛ درگاه %d به روی همه باز است" % spec["port"]
     elif os.path.exists(TUNNEL_NFT):
         os.unlink(TUNNEL_NFT)
         nft("delete", "table", "inet", "smartdns_tunnel")
-    if changed or CFG.get("TUNNEL") != "backpack":
+    if changed or CFG.get("TUNNEL") != ("ctunnel" if ctunnel else "backpack"):
         sh("systemctl", "enable", "smartdns-tunnel")
     running = sh("systemctl", "is-active", "smartdns-tunnel").returncode == 0
     if changed or not running:
@@ -2658,9 +2801,12 @@ def apply_tunnel(raw):
         error = error or "nginx راه تونل را نپذیرفت؛ رله مستقیم به سرور خارج می‌رود"
     if TUNNEL_DOWN["down"]:
         error = error or "تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به سرور خارج می‌رود"
-    set_sync_env({"TUNNEL": "backpack", "TUNNEL_TRANSPORT": spec["transport"],
+    set_sync_env({"TUNNEL": "ctunnel" if ctunnel else "backpack",
+                  "TUNNEL_TRANSPORT": spec["transport"],
                   "TUNNEL_DIRECTION": spec["direction"], "TUNNEL_PORT": str(spec["port"]),
-                  "TUNNEL_PRESET": spec.get("preset") or ""})
+                  "TUNNEL_PRESET": spec.get("preset") or "",
+                  # The installer, run again here, writes the same tunnel.
+                  "CTUNNEL_INDEX": str(ctunnel_index(CFG.get("SELF_IP") or "")) if ctunnel else ""})
     TUNNEL_REPORT["state"] = {"on": True, "error": error, "running": running}
 
 

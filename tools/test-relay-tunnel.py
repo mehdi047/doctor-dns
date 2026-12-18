@@ -339,7 +339,7 @@ check("  but a reverse one may - that port is on the relay",
 cell = admin.tunnel_cell("p", "198.51.100.2")
 check("the card shows it, with the relay's word on it",
       "xdi، مستقیم، درگاه 9000" in cell and "رله هنوز نگرفته است" in cell
-      and "action='/p/relay-tunnel'" in cell and "value='direct'" not in cell)
+      and "action='/p/relay-tunnel'" in cell and "مستقیم قدیمی — دیگر انتخاب نمی‌شود" not in cell)
 admin.STORE.run("UPDATE settings SET value = ? WHERE key = 'relay_tunnel:198.51.100.2'",
                 (json.dumps({"transport": "stealth", "direction": "direct", "port": 9000,
                              "exit": "203.0.113.9"}),))
