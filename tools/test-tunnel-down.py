@@ -109,7 +109,7 @@ check("the panel's tunnel: straight to the exit while it is down, and the panel 
       'point_exit_nginx(exit_ip, not TUNNEL_DOWN["down"])' in src
       and "تونل وصل است ولی چیزی رد نمی‌کند" in src)
 check("the installer's tunnel likewise",
-      '== "backpack"\n                            and not TUNNEL_DOWN["down"]):' in src)
+      'tunnel_engine_on()\n                            and not TUNNEL_DOWN["down"]):' in src)
 
 print()
 if fails:

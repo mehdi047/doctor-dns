@@ -11,7 +11,8 @@
 # --tunnel on the exit and then on the relay.
 #
 # The tunnel itself is BackPack, the work of Amin Mohammadi:
-# github.com/AminMGMT/BackPack (AGPL-3.0).
+# github.com/AminMGMT/BackPack (AGPL-3.0) - or, when the installer set it up
+# so, C-Tunnel by CIAUB: github.com/CIAUB/C-Tunnel (AGPL-3.0).
 set -uo pipefail
 
 # Where this machine's config lives. A variable only so a test can point it
@@ -38,8 +39,12 @@ set_key() {
     printf '%s=%s\n' "$1" "$2" >> "$tmp"
     cat "$tmp" > "$env"; rm -f "$tmp"
 }
-# Set up by the installer, whether on or off at the moment.
-configured() { [ -f "$ETC/tunnel/tunnel.toml" ] && [ -n "$(get TUNNEL_TRANSPORT)" ]; }
+# Set up by the installer, whether on or off at the moment - on BackPack
+# (tunnel.toml) or on C-Tunnel (tunnel.env, the service's engine.conf drop-in).
+configured() { { [ -f "$ETC/tunnel/tunnel.toml" ] || [ -f "$ETC/tunnel/tunnel.env" ]; } \
+               && [ -n "$(get TUNNEL_TRANSPORT)" ]; }
+engine() { if [ -f "$ETC/tunnel/tunnel.env" ]; then echo ctunnel; else echo backpack; fi; }
+engine_name() { if [ "$(engine)" = ctunnel ]; then echo C-Tunnel; else echo BackPack; fi; }
 
 show() {
     if ! configured; then
@@ -48,8 +53,8 @@ show() {
         return 0
     fi
     local port; port="$(get TUNNEL_PORT)"
-    printf 'tunnel     BackPack, %s, %s, port %s\n' "$(get TUNNEL_TRANSPORT)" "$(get TUNNEL_DIRECTION)" "$port"
-    printf 'setting    %s\n' "$([ "$(get TUNNEL)" = backpack ] && echo on || echo off)"
+    printf 'tunnel     %s, %s, %s, port %s\n' "$(engine_name)" "$(get TUNNEL_TRANSPORT)" "$(get TUNNEL_DIRECTION)" "$port"
+    printf 'setting    %s\n' "$([ "$(get TUNNEL)" = "$(engine)" ] && echo on || echo off)"
     printf 'service    %s\n' "$(systemctl is-active $UNIT 2>/dev/null || true)"
     if [ "$role" = relay ]; then
         # Straight at the tunnel's own end: through nginx the fallback would
@@ -83,7 +88,7 @@ off)
     ;;
 on)
     if ! configured; then show; exit 1; fi
-    set_key TUNNEL backpack
+    set_key TUNNEL "$(engine)"
     systemctl enable --now "$UNIT" >/dev/null 2>&1 || true
     sleep 4
     show

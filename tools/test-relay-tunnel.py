@@ -91,7 +91,7 @@ def installer(script):
 
 
 if bash:
-    body = func(logic, "exit_upstreams")
+    body = func(logic, "tunnel_on") + func(logic, "exit_upstreams")
     for tunnel in (True, False):
         out = os.path.join(tmp, "exit.conf").replace("\\", "/")
         if len(out) > 1 and out[1] == ":":
@@ -116,6 +116,8 @@ if bash:
 nft = sync.tunnel_nft_text("8444", "203.0.113.9")
 block = logic[logic.index('cat > "$TUNNEL_NFT" <<EOF\n') + 26:]
 block = block[:block.index("\nEOF\n") + 1]
+# Less the lines only a C-Tunnel relay gets (test-ctunnel holds those).
+block = block[:block.index("$(if [ \"$TUNNEL\" = ctunnel ]")] + block[block.index("fi)\n") + 4:]
 check("  and the firewall rule on the listening end",
       block.replace("$TUNNEL_PORT", "8444").replace("$peer", "203.0.113.9") == nft,
       block + "---\n" + nft)

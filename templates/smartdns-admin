@@ -2014,10 +2014,14 @@ TUNNEL_RESERVED = {22: "ssh", 53: "DNS", 80: "پراکسی", 443: "پراکسی"
 def installer_tunnel():
     """The installer's tunnel, to the first relay: its settings, or None."""
     env = read_env(PANEL_ENV)
-    if env.get("TUNNEL") != "backpack":
+    # BackPack, or C-Tunnel - a second engine the installer can set up for
+    # this same tunnel (reverse only); the admin panel's own tunnels are
+    # BackPack's.
+    if env.get("TUNNEL") not in ("backpack", "ctunnel"):
         return None
     return {"transport": env.get("TUNNEL_TRANSPORT") or "", "port": env.get("TUNNEL_PORT") or "",
-            "direction": env.get("TUNNEL_DIRECTION") or "", "relay": (relay_list() or [""])[0]}
+            "direction": env.get("TUNNEL_DIRECTION") or "", "relay": (relay_list() or [""])[0],
+            "engine": env.get("TUNNEL")}
 
 
 def relay_tunnel(ip, to=None):

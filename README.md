@@ -828,6 +828,13 @@ reach the service from.
   between the relay and the exit. It is his work, released under the AGPL-3.0:
   this project only downloads his own unmodified releases, checks them against
   a pinned hash, and runs them. Thank you, Amin.
+- **[C-Tunnel](https://github.com/CIAUB/C-Tunnel)**, by **CIAUB**, is the second engine the
+  installer can put on that same tunnel (reverse, its layer-4 methods). Released under the
+  AGPL-3.0: this project only downloads its unmodified engine binary, checks it against a
+  pinned hash, and runs it.
+
+  Based on C-Tunnel by CIAUB
+  https://github.com/CIAUB/C-Tunnel
 - **[Vazirmatn](https://github.com/rastikerdar/vazirmatn)**, by **Saber Rastikerdar**,
   is the font of both panels. It is released under the SIL Open Font License 1.1
   and travels inside the installer with its licence. With thanks to him and the

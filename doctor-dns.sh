@@ -445,6 +445,19 @@ BACKPACK_LEGACY_VERSION="v1.8.5"
 BACKPACK_LEGACY_SHA_amd64="e80c4da9bdcece9e7a82305e572fdfde9a395a68a985fdd835c1af8ff248b395"
 BACKPACK_LEGACY_SHA_arm64="9d9eaa951f8bd3f7b786be94916517c4ec900af0eeaac893b89d03d9867643f4"
 TUNNEL_L3_REMOVED="udp quic"
+# C-Tunnel (CIAUB, AGPL-3.0) - a second engine for the same tunnel: its own
+# engine binary alone, none of its menu or panel, checked against the hashes
+# its release published. Layer-4 reverse only: the exit dials the relay, which
+# listens on the tunnel's port and on the same five local ports as BackPack.
+CTUNNEL_VERSION="v2.2.0"
+CTUNNEL_SHA_amd64="afcaec3753571b225a6ce7b0f539b3f11156480a3d5e3b0e1efc25edc33f9d0f"
+CTUNNEL_SHA_arm64="03d17ef3ee8337c9cebc3111c6af50257f3b7045af4b9b2711e2bac33cd4dcf0"
+CTUNNEL_BIN=/usr/local/lib/smart-dns/ctunnel-engine
+CTUNNEL_TRANSPORTS="wssmux wss tcpmux tcp wsmux ws pck udpmux udp"
+# The tunnel service runs one engine or the other: a drop-in picks C-Tunnel's.
+TUNNEL_DROPIN=/etc/systemd/system/smartdns-tunnel.service.d/engine.conf
+tunnel_on() { [ "${TUNNEL:-off}" = backpack ] || [ "${TUNNEL:-off}" = ctunnel ]; }
+ctunnel_transport_ok() { case " $CTUNNEL_TRANSPORTS " in *" $1 "*) return 0 ;; esac; return 1; }
 BACKPACK_BIN=/usr/local/lib/smart-dns/backpack
 TUNNEL_DIR=/etc/smart-dns/tunnel
 TUNNEL_NFT=/etc/nftables.d/40-smartdns-tunnel.conf
@@ -601,6 +614,15 @@ tunnel_port_problem() {
 # pairing token so the two ends are never set up differently.
 parse_tunnel_spec() {
     local s="$1" d
+    # ct-tcpmux-8444-r: C-Tunnel, reverse, on that method and port.
+    case "$s" in ct-*-*-r)
+        s="${s#ct-}"; s="${s%-r}"
+        TUNNEL_PORT="${s##*-}"; TUNNEL_TRANSPORT="${s%-*}"; TUNNEL_DIRECTION=reverse; TUNNEL_PRESET=""
+        ctunnel_transport_ok "$TUNNEL_TRANSPORT" || return 1
+        [ -z "$(tunnel_port_problem "$TUNNEL_PORT")" ] || return 1
+        TUNNEL=ctunnel
+        return 0 ;;
+    esac
     # bp-xdi-8477-l-turbo: a preset, when the exit picked one.
     TUNNEL_PRESET=""
     case "$s" in *-balance|*-turbo|*-aggressive|*-throughput) TUNNEL_PRESET="${s##*-}"; s="${s%-*}" ;; esac
@@ -627,6 +649,44 @@ tunnel_pair_token() {
     else tunnel_token "$1"; fi
 }
 
+# C-Tunnel's questions: its method and its port. Reverse only - the exit dials.
+ask_ctunnel() {
+    local a list="" i=0 t note d3=1
+    TUNNEL_DIRECTION=reverse; TUNNEL_PRESET=""
+    printf '\n  C-Tunnel method:\n\n'
+    while IFS='|' read -r t note; do
+        i=$((i + 1)); list="$list $t"
+        [ "$t" = "${CUR_TRANSPORT:-}" ] && d3=$i
+        printf '  %2d) %-8s %s\n' "$i" "$t" "$note"
+    done <<'NOTES'
+wssmux|looks like an ordinary HTTPS website, pooled - recommended
+wss|looks like an ordinary HTTPS website
+tcpmux|plain and pooled - not encrypted: site names show
+tcp|plain - not encrypted: site names show
+wsmux|websocket, pooled - not encrypted: site names show
+ws|websocket - not encrypted: site names show
+pck|hand-made TCP segments, encrypted - for where TCP connects, then dies
+udpmux|over UDP, encrypted and pooled - for a route that loses packets
+udp|over UDP, encrypted
+NOTES
+    printf '\n'
+    read -r -p "  choice [$d3]: " a
+    a="${a:-$d3}"
+    case "$a" in *[!0-9]*) die "answer with the number" ;; esac
+    # shellcheck disable=SC2086
+    TUNNEL_TRANSPORT="$(echo $list | cut -d' ' -f"$a")"
+    [ -n "$TUNNEL_TRANSPORT" ] || die "there is no method number $a"
+    while :; do
+        read -r -p "  tunnel port [${CUR_PORT:-8444}]: " a
+        a="${a:-${CUR_PORT:-8444}}"
+        t="$(tunnel_port_problem "$a")"
+        [ -z "$t" ] && { TUNNEL_PORT="$a"; break; }
+        warn "port $a cannot carry the tunnel: $t - pick another"
+    done
+    case "$TUNNEL_TRANSPORT" in udp|udpmux) info "open UDP port $TUNNEL_PORT to this exit in the relay's firewall, if it has one" ;;
+        *) info "open port $TUNNEL_PORT to this exit in the relay's firewall, if it has one" ;; esac
+}
+
 ask_tunnel() {
     local a list="" i=0 t note
     # What this machine has now, when there is one, is the answer enter gives:
@@ -634,18 +694,24 @@ ask_tunnel() {
     # line typed, not four.
     local d1=1 d2=1 d3=1
     [ "${CUR_TUNNEL:-}" = backpack ] && d1=2
+    [ "${CUR_TUNNEL:-}" = ctunnel ] && d1=3
     [ "${CUR_DIRECTION:-}" = l3 ] && d2=2
     printf '\n%sBetween the relay and this exit%s\n\n' "$B" "$N"
-    if [ "${CUR_TUNNEL:-}" = backpack ]; then
+    if [ "${CUR_TUNNEL:-}" = ctunnel ]; then
+        printf '  now: C-Tunnel, %s, reverse, port %s\n\n' "${CUR_TRANSPORT:-?}" "${CUR_PORT:-?}"
+    elif [ "${CUR_TUNNEL:-}" = backpack ]; then
         case "${CUR_DIRECTION:-}" in l3) t=direct ;; direct) t="the old direct" ;; *) t="${CUR_DIRECTION:-?}" ;; esac
         printf '  now: BackPack, %s, %s, port %s\n\n' "${CUR_TRANSPORT:-?}" "$t" "${CUR_PORT:-?}"
     elif [ -n "${CUR_TUNNEL:-}" ]; then
         printf '  now: direct TCP\n\n'
     fi
     printf '  1) direct TCP        as it has always been - nothing extra installed\n'
-    printf '  2) BackPack tunnel   hides the names of the sites from filtering on the way\n\n'
+    printf '  2) BackPack tunnel   hides the names of the sites from filtering on the way\n'
+    printf '  3) C-Tunnel          another tunnel engine, the same idea - this exit dials the relay\n\n'
     read -r -p "  choice [$d1]: " a
-    case "${a:-$d1}" in 1) TUNNEL=off; return 0 ;; 2) TUNNEL=backpack ;; *) die "answer 1 or 2" ;; esac
+    case "${a:-$d1}" in 1) TUNNEL=off; return 0 ;; 2) TUNNEL=backpack ;; 3) TUNNEL=ctunnel ;;
+        *) die "answer 1, 2 or 3" ;; esac
+    if [ "$TUNNEL" = ctunnel ]; then ask_ctunnel; return 0; fi
     # Direct is BackPack's direct as its own menu makes it now - the layer-3
     # one, l3 here. The older direct engine is not offered any more; a
     # machine that has it keeps it until it is asked again.
@@ -817,6 +883,60 @@ install_backpack() {
     info "BackPack is the work of Amin Mohammadi - github.com/AminMGMT/BackPack (AGPL-3.0)"
 }
 
+# Fetch C-Tunnel's engine - the one binary, nothing of its menu, panel or
+# installer - and refuse anything whose hash is not the one pinned here.
+install_ctunnel() {
+    local arch sha tmp
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) warn "C-Tunnel has no build for $(uname -m) in this installer"; return 1 ;;
+    esac
+    eval "sha=\$CTUNNEL_SHA_$arch"
+    if [ -x "$CTUNNEL_BIN" ] && [ "$(cat "$CTUNNEL_BIN.version" 2>/dev/null)" = "$CTUNNEL_VERSION $sha" ]; then
+        info "C-Tunnel $CTUNNEL_VERSION already here"
+        return 0
+    fi
+    tmp="$(mktemp -d)"
+    if [ -n "${CTUNNEL_FILE:-}" ]; then
+        cp "$CTUNNEL_FILE" "$tmp/engine" || { warn "cannot read $CTUNNEL_FILE"; rm -rf "$tmp"; return 1; }
+    elif ! curl -fsSL -m 300 -o "$tmp/engine" \
+            "https://github.com/CIAUB/C-Tunnel/releases/download/$CTUNNEL_VERSION/ctunnel-engine-linux-$arch"; then
+        warn "could not download C-Tunnel from GitHub. Without internet, fetch"
+        warn "ctunnel-engine-linux-$arch ($CTUNNEL_VERSION) elsewhere and run with"
+        warn "    CTUNNEL_FILE=/path/to/it"
+        rm -rf "$tmp"; return 1
+    fi
+    if [ "$(sha256sum "$tmp/engine" | cut -d' ' -f1)" != "$sha" ]; then
+        warn "that C-Tunnel engine does not match the hash pinned for $CTUNNEL_VERSION - not installing it"
+        rm -rf "$tmp"; return 1
+    fi
+    mkdir -p "$(dirname "$CTUNNEL_BIN")"
+    note_file "$CTUNNEL_BIN"
+    note_file "$CTUNNEL_BIN.version"
+    install -m 755 "$tmp/engine" "$CTUNNEL_BIN"
+    printf '%s %s\n' "$CTUNNEL_VERSION" "$sha" > "$CTUNNEL_BIN.version"
+    rm -rf "$tmp"
+    info "C-Tunnel $CTUNNEL_VERSION installed, its hash checked"
+    if systemctl is-active --quiet smartdns-tunnel.service 2>/dev/null && [ -f "$TUNNEL_DROPIN" ]; then
+        systemctl restart smartdns-tunnel.service && info "the tunnel restarted on the new C-Tunnel"
+    fi
+    info "Based on C-Tunnel by CIAUB - github.com/CIAUB/C-Tunnel (AGPL-3.0)"
+}
+
+# C-Tunnel's settings for this end, on stdout: the relay listens (iran), the
+# exit dials it (kharej), and each forwarded port on the relay reaches the
+# exit's own port on its loopback - the same five as BackPack's.
+ctunnel_env() {
+    local role peer
+    if [ "$ROLE" = relay ]; then role=iran; peer="$EXIT_IP"; else role=kharej; peer="$RELAY_IP"; fi
+    printf '# written by doctor dns: the installer\n'
+    printf 'NAME=doctor-dns\nDEV=ddns0\nKIND=%s\nROLE=%s\nREVERSE=1\n' "$TUNNEL_TRANSPORT" "$role"
+    printf 'REMOTE_IP=%s\nPORT=%s\nSECRET=%s\n' "$peer" "$TUNNEL_PORT" "$(tunnel_token "$1")"
+    printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
+           "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
+}
+
 # The relay's way to the exit, which its nginx.conf includes: through the
 # tunnel's end here first, or straight to the exit. smartdns-sync writes the
 # same file, to the byte, when the admin panel turns the tunnel on or off.
@@ -831,7 +951,7 @@ exit_upstreams() {
         for line in "https $TUNNEL_LOCAL_HTTPS 443" "http $TUNNEL_LOCAL_HTTP 80" \
                     "spotify $TUNNEL_LOCAL_SPOTIFY 4070" "blizzard $TUNNEL_LOCAL_BLIZZARD 1119"; do
             read -r name here there <<<"$line"
-            if [ "$TUNNEL" = backpack ]; then
+            if tunnel_on; then
                 printf 'upstream to_exit_%s {\n    server 127.0.0.1:%s;\n    server %s:%s backup;\n}\n' \
                        "$name" "$here" "$EXIT_IP" "$there"
             else
@@ -849,7 +969,7 @@ exit_upstreams() {
     note_file "$EXIT_CONF"
     if [ -f "$EXIT_CONF" ] && cmp -s "$tmp" "$EXIT_CONF"; then rm -f "$tmp"; return 0; fi
     mv "$tmp" "$EXIT_CONF"; chmod 644 "$EXIT_CONF"
-    if [ "$TUNNEL" = backpack ]; then info "nginx reaches the exit through the tunnel, directly when it is down"
+    if tunnel_on; then info "nginx reaches the exit through the tunnel, directly when it is down"
     else info "nginx reaches the exit directly"; fi
 }
 
@@ -928,7 +1048,8 @@ apply_tunnel() {
         install_payload TUNNEL_INSTANCE /etc/systemd/system/smartdns-tunnel@.service || true
         systemctl daemon-reload
     fi
-    if [ "${TUNNEL:-off}" != backpack ]; then
+    if ! tunnel_on; then
+        if [ -f "$TUNNEL_DROPIN" ]; then rm -f "$TUNNEL_DROPIN"; systemctl daemon-reload; fi
         if systemctl is-enabled --quiet smartdns-tunnel.service 2>/dev/null \
            || systemctl is-active --quiet smartdns-tunnel.service 2>/dev/null; then
             systemctl disable --now smartdns-tunnel.service >/dev/null 2>&1 || true
@@ -940,17 +1061,37 @@ apply_tunnel() {
         nft delete table inet smartdns_tunnel >/dev/null 2>&1 || true
         return 0
     fi
-    step "Tunnel: BackPack $BACKPACK_VERSION - $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, port $TUNNEL_PORT"
+    if [ "$TUNNEL" = ctunnel ]; then
+        step "Tunnel: C-Tunnel $CTUNNEL_VERSION - $TUNNEL_TRANSPORT, reverse, port $TUNNEL_PORT"
+    else
+        step "Tunnel: BackPack $BACKPACK_VERSION - $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, port $TUNNEL_PORT"
+    fi
     if [ -z "$secret" ]; then
         warn "no pairing, so no tunnel - the relay reaches the exit directly"
         TUNNEL=off; return 0
     fi
     mkdir -p "$TUNNEL_DIR"; chmod 700 "$TUNNEL_DIR"
-    note_file "$TUNNEL_DIR/tunnel.toml"
     tmp="$(mktemp)"
-    tunnel_toml "$secret" > "$tmp"
-    cmp -s "$tmp" "$TUNNEL_DIR/tunnel.toml" || changed=1
-    install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.toml"; rm -f "$tmp"
+    if [ "$TUNNEL" = ctunnel ]; then
+        # The same service, running C-Tunnel's engine from its own file.
+        note_file "$TUNNEL_DIR/tunnel.env"
+        ctunnel_env "$secret" > "$tmp"
+        cmp -s "$tmp" "$TUNNEL_DIR/tunnel.env" || changed=1
+        install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.env"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.toml"
+        mkdir -p "$(dirname "$TUNNEL_DROPIN")"
+        note_file "$TUNNEL_DROPIN"
+        tmp="$(mktemp)"
+        printf '# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\nDescription=doctor dns tunnel between the relay and the exit (C-Tunnel)\n[Service]\nExecStart=\nExecStart=%s -config %s/tunnel.env\nLimitNOFILE=1048576\n' \
+               "$CTUNNEL_BIN" "$TUNNEL_DIR" > "$tmp"
+        cmp -s "$tmp" "$TUNNEL_DROPIN" || changed=1
+        install -m 644 "$tmp" "$TUNNEL_DROPIN"; rm -f "$tmp"
+    else
+        note_file "$TUNNEL_DIR/tunnel.toml"
+        tunnel_toml "$secret" > "$tmp"
+        cmp -s "$tmp" "$TUNNEL_DIR/tunnel.toml" || changed=1
+        install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.toml"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.env"
+        if [ -f "$TUNNEL_DROPIN" ]; then rm -f "$TUNNEL_DROPIN"; changed=1; fi
+    fi
     # The end that listens lets the other machine in and nobody else. Loaded
     # by the service itself as well, so it holds on a machine whose nftables
     # service does not read /etc/nftables.d.
@@ -970,6 +1111,12 @@ table inet smartdns_tunnel {
         udp dport $TUNNEL_PORT ip saddr != $peer drop
         meta nfproto ipv6 tcp dport $TUNNEL_PORT drop
         meta nfproto ipv6 udp dport $TUNNEL_PORT drop
+$(if [ "$TUNNEL" = ctunnel ] && [ "$ROLE" = relay ]; then
+    # C-Tunnel opens the forwarded ports on every address, not on loopback as
+    # BackPack does: only this machine's own nginx and sync may reach them.
+    lp="$TUNNEL_LOCAL_HTTPS, $TUNNEL_LOCAL_HTTP, $TUNNEL_LOCAL_API, $TUNNEL_LOCAL_SPOTIFY, $TUNNEL_LOCAL_BLIZZARD"
+    printf '        iif != "lo" tcp dport { %s } drop\n        iif != "lo" udp dport { %s } drop\n' "$lp" "$lp"
+fi)
     }
 }
 EOF
@@ -1035,7 +1182,7 @@ case "${1:-}" in
         printf '  DELETE_DB=1    on --uninstall, delete the database too, without asking\n'
         printf '  PURGE_PACKAGES=1  on --uninstall, remove nginx, dnsmasq, coturn and certbot\n'
         printf '                 too, with their config, without asking\n'
-        printf '  TUNNEL=backpack|off  TUNNEL_TRANSPORT=stealth  TUNNEL_DIRECTION=reverse|l3\n'
+        printf '  TUNNEL=backpack|ctunnel|off  TUNNEL_TRANSPORT=stealth  TUNNEL_DIRECTION=reverse|l3\n'
         printf '                 (l3 is BackPack'"'"'s direct, as its menu makes it now)\n'
         printf '  TUNNEL_PORT=8444     the tunnel between relay and exit, asked on the exit\n'
         printf '  TUNNEL_PRESET=turbo  balance|turbo|aggressive|throughput - BackPack'"'"'s, or none\n'
@@ -1830,8 +1977,22 @@ fi
 case "${TUNNEL:-off}" in
     off|no|direct|"") TUNNEL=off ;;
     backpack|on|yes) TUNNEL=backpack ;;
-    *) die "TUNNEL must be backpack or off" ;;
+    ctunnel|c-tunnel) TUNNEL=ctunnel ;;
+    *) die "TUNNEL must be backpack, ctunnel or off" ;;
 esac
+if [ "$TUNNEL" = ctunnel ]; then
+    TUNNEL_DIRECTION=reverse; TUNNEL_PRESET=""
+    TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-wssmux}"
+    TUNNEL_PORT="${TUNNEL_PORT:-8444}"
+    ctunnel_transport_ok "$TUNNEL_TRANSPORT" \
+        || die "C-Tunnel has no method called '$TUNNEL_TRANSPORT' here - one of: $CTUNNEL_TRANSPORTS"
+    why="$(tunnel_port_problem "$TUNNEL_PORT")"
+    [ -z "$why" ] || die "port $TUNNEL_PORT cannot carry the tunnel: $why"
+    if [ "$ROLE" = relay ] && [ -n "${PANEL_IP:-}" ] && [ "$PANEL_IP" != "$EXIT_IP" ]; then
+        warn "the panel is on $PANEL_IP, not on this relay's exit - no tunnel"
+        TUNNEL=off
+    fi
+fi
 if [ "$TUNNEL" = backpack ]; then
     TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-reverse}"
     TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-stealth}"
@@ -1851,8 +2012,11 @@ if [ "$TUNNEL" = backpack ]; then
     fi
 fi
 [ "$TUNNEL" = backpack ] && TUNNEL_SPEC="bp-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")${TUNNEL_PRESET:+-$TUNNEL_PRESET}"
+[ "$TUNNEL" = ctunnel ] && TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-r"
 [ "$TUNNEL" = backpack ] || TUNNEL_PRESET=""
-if [ "$TUNNEL" = backpack ]; then
+if [ "$TUNNEL" = ctunnel ]; then
+    TUNNEL_OUT="C-Tunnel, $TUNNEL_TRANSPORT, reverse, port $TUNNEL_PORT"
+elif [ "$TUNNEL" = backpack ]; then
     case "$TUNNEL_DIRECTION" in l3) d=direct ;; direct) d="the old direct" ;; *) d="$TUNNEL_DIRECTION" ;; esac
     TUNNEL_OUT="BackPack, $TUNNEL_TRANSPORT, $d, port $TUNNEL_PORT${TUNNEL_PRESET:+, $TUNNEL_PRESET}"
 else
@@ -2087,6 +2251,13 @@ if [ "$TUNNEL" = backpack ] && ! install_backpack; then
     else
         warn "no tunnel this run - the relay reaches the exit directly"
         TUNNEL=off; TUNNEL_SPEC=""; TUNNEL_OUT="none - BackPack could not be installed"
+    fi
+elif [ "$TUNNEL" = ctunnel ] && ! install_ctunnel; then
+    if [ -x "$CTUNNEL_BIN" ]; then
+        warn "keeping the C-Tunnel engine that is already here"
+    else
+        warn "no tunnel this run - the relay reaches the exit directly"
+        TUNNEL=off; TUNNEL_SPEC=""; TUNNEL_OUT="none - C-Tunnel could not be installed"
     fi
 elif [ "$TUNNEL" != backpack ] && [ "$ROLE" != single ]; then
     # Here all the same, on a relay or an exit with no tunnel now: the admin
@@ -2967,7 +3138,7 @@ if is_relay; then
     for i in $(seq 1 20); do
         chain="$(curl -sS -o /dev/null -m 25 --resolve "github.com:443:${LISTEN_IP}" -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
         [ "$chain" = 200 ] && break
-        [ "${TUNNEL:-off}" = backpack ] || break
+        tunnel_on || break
         sleep 3
     done
     check "a site loads through the full chain" "$chain" "200"
@@ -2990,7 +3161,7 @@ if is_relay; then
     # failing is no failure of the sync, and saying so here sent people
     # looking for a fault that was not there.
     if [ "$api_got" != 501 ] && [ "$ROLE" = relay ] && [ -z "$JOINED" ] \
-            && [ "${TUNNEL:-off}" = backpack ]; then
+            && tunnel_on; then
         if [ "$(api_code 127.0.0.1 "$TUNNEL_LOCAL_API")" = 501 ]; then
             api_got=501
             warn "The exit's sync API answers through the tunnel only: the direct path to"
@@ -3007,7 +3178,7 @@ if [ "$ROLE" = node ]; then
     check "the panel's API answers this node" \
           "$(curl -sk -o /dev/null -m 20 --resolve "sync.example.com:8443:${PANEL_IP}" -w '%{http_code}' "https://sync.example.com:8443/" 2>/dev/null || true)" "501"
 fi
-if [ "$TUNNEL" = backpack ]; then
+if tunnel_on; then
     check "the tunnel service is running" "$(systemctl is-active smartdns-tunnel.service)" active
     if [ "$ROLE" = relay ]; then
         # Straight at the tunnel's own end, so that the fallback in nginx
@@ -3137,7 +3308,7 @@ elif [ -n "$ADMIN_USER_OUT" ]; then
 ' "$B" "$N" "$ADMIN_USER_OUT"
 fi
 
-if [ "$TUNNEL" = backpack ]; then
+if tunnel_on; then
     printf '    %sTunnel%s - %s. The relay'"'"'s nginx goes through it, and
     straight to the exit only while it is down. Its log is in smartdns-logs.
 
@@ -13922,7 +14093,7 @@ exit 0
 #    except ValueError:
 #        port = API_PORT
 #    direct = (CFG["PANEL_HOST"], port)
-#    ways = [direct] if (CFG.get("TUNNEL") or "off") != "backpack" \
+#    ways = [direct] if not tunnel_engine_on() \
 #        else [("127.0.0.1", API_TUNNEL_PORT), direct]
 #    # The standby, last: it answers only once it has taken the panel over,
 #    # with the same certificate, which is checked all the same.
@@ -15766,6 +15937,29 @@ exit 0
 ## files are the installer's own, written the same way to the byte, so an
 ## installer run afterwards finds them as they should be and changes nothing.
 #TUNNEL_DIR = "/etc/smart-dns/tunnel"
+## The installer can run this relay's tunnel on C-Tunnel instead of BackPack:
+## the same service, its engine picked by this drop-in, its settings in
+## tunnel.env. The admin panel's tunnels are BackPack's, so one set there
+## takes the drop-in away.
+#TUNNEL_DROPIN = "/etc/systemd/system/smartdns-tunnel.service.d/engine.conf"
+#TUNNEL_ENV = TUNNEL_DIR + "/tunnel.env"
+#
+#
+#def tunnel_engine_on():
+#    """Whether this relay has a tunnel to its exit, on either engine."""
+#    return (CFG.get("TUNNEL") or "off") in ("backpack", "ctunnel")
+#
+#
+#def drop_ctunnel():
+#    """Back to BackPack's engine for the tunnel service. True when C-Tunnel's
+#    drop-in was there to take away."""
+#    if not os.path.exists(TUNNEL_DROPIN):
+#        return False
+#    os.unlink(TUNNEL_DROPIN)
+#    if os.path.exists(TUNNEL_ENV):
+#        os.unlink(TUNNEL_ENV)
+#    sh("systemctl", "daemon-reload")
+#    return True
 #TUNNEL_TOML = TUNNEL_DIR + "/tunnel.toml"
 #TUNNEL_NFT = "/etc/nftables.d/40-smartdns-tunnel.conf"
 #TUNNEL_UNIT_FILE = "/etc/systemd/system/smartdns-tunnel.service"
@@ -16311,8 +16505,9 @@ exit 0
 #    elif spec and not os.path.exists(TUNNEL_UNIT_FILE):
 #        spec, error = {}, "سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید"
 #    if not spec:
-#        if CFG.get("TUNNEL") == "backpack" or os.path.exists(TUNNEL_TOML):
+#        if tunnel_engine_on() or os.path.exists(TUNNEL_TOML) or os.path.exists(TUNNEL_DROPIN):
 #            sh("systemctl", "disable", "--now", "smartdns-tunnel")
+#            drop_ctunnel()
 #            for path in (TUNNEL_TOML, TUNNEL_NFT):
 #                if os.path.exists(path):
 #                    os.unlink(path)
@@ -16327,6 +16522,9 @@ exit 0
 #    os.makedirs(TUNNEL_DIR, mode=0o700, exist_ok=True)
 #    changed = write_if_changed(TUNNEL_TOML, tunnel_toml_text(spec, exit_ip, CFG["SYNC_SECRET"]),
 #                               0o600)
+#    # A tunnel the installer put on C-Tunnel, now set from the admin panel:
+#    # BackPack's again.
+#    changed = drop_ctunnel() or changed
 #    if spec["direction"] == "reverse":
 #        os.makedirs(os.path.dirname(TUNNEL_NFT), exist_ok=True)
 #        if write_if_changed(TUNNEL_NFT, tunnel_nft_text(spec["port"], exit_ip)) or changed:
@@ -16573,7 +16771,7 @@ exit 0
 #        return
 #    main = current_exit_ip()
 #    order = EXIT_PLAN["order"] or ([main] if is_ipv4(main) else [])
-#    tunnel = (CFG.get("TUNNEL") or "off") == "backpack"
+#    tunnel = tunnel_engine_on()
 #    seen = {}
 #
 #    def check(ip):
@@ -16798,7 +16996,7 @@ exit 0
 #    changed = EXIT_PLAN["order"] != order[:8]
 #    EXIT_PLAN.update(main=main, order=order[:8],
 #                     capped={ip for ip in raw.get("capped") or [] if is_ipv4(ip)})
-#    if not point_exit_nginx(main, (CFG.get("TUNNEL") or "off") == "backpack"
+#    if not point_exit_nginx(main, tunnel_engine_on()
 #                            and not TUNNEL_DOWN["down"]):
 #        log(WARN, "nginx refused the way to the exits - kept the one it had")
 #    elif changed:
@@ -25205,10 +25403,14 @@ exit 0
 #def installer_tunnel():
 #    """The installer's tunnel, to the first relay: its settings, or None."""
 #    env = read_env(PANEL_ENV)
-#    if env.get("TUNNEL") != "backpack":
+#    # BackPack, or C-Tunnel - a second engine the installer can set up for
+#    # this same tunnel (reverse only); the admin panel's own tunnels are
+#    # BackPack's.
+#    if env.get("TUNNEL") not in ("backpack", "ctunnel"):
 #        return None
 #    return {"transport": env.get("TUNNEL_TRANSPORT") or "", "port": env.get("TUNNEL_PORT") or "",
-#            "direction": env.get("TUNNEL_DIRECTION") or "", "relay": (relay_list() or [""])[0]}
+#            "direction": env.get("TUNNEL_DIRECTION") or "", "relay": (relay_list() or [""])[0],
+#            "engine": env.get("TUNNEL")}
 #
 #
 #def relay_tunnel(ip, to=None):
@@ -40213,7 +40415,8 @@ exit 0
 ## --tunnel on the exit and then on the relay.
 ##
 ## The tunnel itself is BackPack, the work of Amin Mohammadi:
-## github.com/AminMGMT/BackPack (AGPL-3.0).
+## github.com/AminMGMT/BackPack (AGPL-3.0) - or, when the installer set it up
+## so, C-Tunnel by CIAUB: github.com/CIAUB/C-Tunnel (AGPL-3.0).
 #set -uo pipefail
 #
 ## Where this machine's config lives. A variable only so a test can point it
@@ -40240,8 +40443,12 @@ exit 0
 #    printf '%s=%s\n' "$1" "$2" >> "$tmp"
 #    cat "$tmp" > "$env"; rm -f "$tmp"
 #}
-## Set up by the installer, whether on or off at the moment.
-#configured() { [ -f "$ETC/tunnel/tunnel.toml" ] && [ -n "$(get TUNNEL_TRANSPORT)" ]; }
+## Set up by the installer, whether on or off at the moment - on BackPack
+## (tunnel.toml) or on C-Tunnel (tunnel.env, the service's engine.conf drop-in).
+#configured() { { [ -f "$ETC/tunnel/tunnel.toml" ] || [ -f "$ETC/tunnel/tunnel.env" ]; } \
+#               && [ -n "$(get TUNNEL_TRANSPORT)" ]; }
+#engine() { if [ -f "$ETC/tunnel/tunnel.env" ]; then echo ctunnel; else echo backpack; fi; }
+#engine_name() { if [ "$(engine)" = ctunnel ]; then echo C-Tunnel; else echo BackPack; fi; }
 #
 #show() {
 #    if ! configured; then
@@ -40250,8 +40457,8 @@ exit 0
 #        return 0
 #    fi
 #    local port; port="$(get TUNNEL_PORT)"
-#    printf 'tunnel     BackPack, %s, %s, port %s\n' "$(get TUNNEL_TRANSPORT)" "$(get TUNNEL_DIRECTION)" "$port"
-#    printf 'setting    %s\n' "$([ "$(get TUNNEL)" = backpack ] && echo on || echo off)"
+#    printf 'tunnel     %s, %s, %s, port %s\n' "$(engine_name)" "$(get TUNNEL_TRANSPORT)" "$(get TUNNEL_DIRECTION)" "$port"
+#    printf 'setting    %s\n' "$([ "$(get TUNNEL)" = "$(engine)" ] && echo on || echo off)"
 #    printf 'service    %s\n' "$(systemctl is-active $UNIT 2>/dev/null || true)"
 #    if [ "$role" = relay ]; then
 #        # Straight at the tunnel's own end: through nginx the fallback would
@@ -40285,7 +40492,7 @@ exit 0
 #    ;;
 #on)
 #    if ! configured; then show; exit 1; fi
-#    set_key TUNNEL backpack
+#    set_key TUNNEL "$(engine)"
 #    systemctl enable --now "$UNIT" >/dev/null 2>&1 || true
 #    sleep 4
 #    show

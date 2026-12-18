@@ -193,7 +193,7 @@ def api_endpoints():
     except ValueError:
         port = API_PORT
     direct = (CFG["PANEL_HOST"], port)
-    ways = [direct] if (CFG.get("TUNNEL") or "off") != "backpack" \
+    ways = [direct] if not tunnel_engine_on() \
         else [("127.0.0.1", API_TUNNEL_PORT), direct]
     # The standby, last: it answers only once it has taken the panel over,
     # with the same certificate, which is checked all the same.
@@ -2037,6 +2037,29 @@ def take_usage():
 # files are the installer's own, written the same way to the byte, so an
 # installer run afterwards finds them as they should be and changes nothing.
 TUNNEL_DIR = "/etc/smart-dns/tunnel"
+# The installer can run this relay's tunnel on C-Tunnel instead of BackPack:
+# the same service, its engine picked by this drop-in, its settings in
+# tunnel.env. The admin panel's tunnels are BackPack's, so one set there
+# takes the drop-in away.
+TUNNEL_DROPIN = "/etc/systemd/system/smartdns-tunnel.service.d/engine.conf"
+TUNNEL_ENV = TUNNEL_DIR + "/tunnel.env"
+
+
+def tunnel_engine_on():
+    """Whether this relay has a tunnel to its exit, on either engine."""
+    return (CFG.get("TUNNEL") or "off") in ("backpack", "ctunnel")
+
+
+def drop_ctunnel():
+    """Back to BackPack's engine for the tunnel service. True when C-Tunnel's
+    drop-in was there to take away."""
+    if not os.path.exists(TUNNEL_DROPIN):
+        return False
+    os.unlink(TUNNEL_DROPIN)
+    if os.path.exists(TUNNEL_ENV):
+        os.unlink(TUNNEL_ENV)
+    sh("systemctl", "daemon-reload")
+    return True
 TUNNEL_TOML = TUNNEL_DIR + "/tunnel.toml"
 TUNNEL_NFT = "/etc/nftables.d/40-smartdns-tunnel.conf"
 TUNNEL_UNIT_FILE = "/etc/systemd/system/smartdns-tunnel.service"
@@ -2582,8 +2605,9 @@ def apply_tunnel(raw):
     elif spec and not os.path.exists(TUNNEL_UNIT_FILE):
         spec, error = {}, "سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید"
     if not spec:
-        if CFG.get("TUNNEL") == "backpack" or os.path.exists(TUNNEL_TOML):
+        if tunnel_engine_on() or os.path.exists(TUNNEL_TOML) or os.path.exists(TUNNEL_DROPIN):
             sh("systemctl", "disable", "--now", "smartdns-tunnel")
+            drop_ctunnel()
             for path in (TUNNEL_TOML, TUNNEL_NFT):
                 if os.path.exists(path):
                     os.unlink(path)
@@ -2598,6 +2622,9 @@ def apply_tunnel(raw):
     os.makedirs(TUNNEL_DIR, mode=0o700, exist_ok=True)
     changed = write_if_changed(TUNNEL_TOML, tunnel_toml_text(spec, exit_ip, CFG["SYNC_SECRET"]),
                                0o600)
+    # A tunnel the installer put on C-Tunnel, now set from the admin panel:
+    # BackPack's again.
+    changed = drop_ctunnel() or changed
     if spec["direction"] == "reverse":
         os.makedirs(os.path.dirname(TUNNEL_NFT), exist_ok=True)
         if write_if_changed(TUNNEL_NFT, tunnel_nft_text(spec["port"], exit_ip)) or changed:
@@ -2844,7 +2871,7 @@ def probe_exits():
         return
     main = current_exit_ip()
     order = EXIT_PLAN["order"] or ([main] if is_ipv4(main) else [])
-    tunnel = (CFG.get("TUNNEL") or "off") == "backpack"
+    tunnel = tunnel_engine_on()
     seen = {}
 
     def check(ip):
@@ -3069,7 +3096,7 @@ def apply_exits(raw):
     changed = EXIT_PLAN["order"] != order[:8]
     EXIT_PLAN.update(main=main, order=order[:8],
                      capped={ip for ip in raw.get("capped") or [] if is_ipv4(ip)})
-    if not point_exit_nginx(main, (CFG.get("TUNNEL") or "off") == "backpack"
+    if not point_exit_nginx(main, tunnel_engine_on()
                             and not TUNNEL_DOWN["down"]):
         log(WARN, "nginx refused the way to the exits - kept the one it had")
     elif changed:
