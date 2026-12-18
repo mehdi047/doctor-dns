@@ -98,6 +98,8 @@ check("the relay open to everybody: the main resolver's names",
       {"google.com", "youtube.com"} <= sync.sni_allowed_names(set(), {}, True, True))
 check("templates that failed to be made: every template's, so nobody is cut",
       {"playstation.net", "netflix.com"} <= sync.sni_allowed_names({"203.0.113.5"}, {}, False, False))
+check("nobody let in: the main resolver's names, for the relay's own checks",
+      {"google.com", "youtube.com"} <= sync.sni_allowed_names(set(), {}, True, False))
 text = sync.sni_map_text({"google.com"})
 check("each name and everything under it", ".google.com 1;" in text)
 

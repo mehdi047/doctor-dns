@@ -2097,10 +2097,10 @@ fi
 if [ "$ROLE" = relay ]; then exit_upstreams; fi
 # The names 443 lets on to the exit, which nginx.conf includes on a relay and
 # a single machine. smartdns-sync keeps it to the names the resolvers in use
-# route; until its first sync, the whole routed list. Kept as it is on a
-# re-run - it is smartdns-sync's from then on.
+# route; until its first sync, or while it has no names, the whole routed
+# list. Kept as it is otherwise - it is smartdns-sync's from then on.
 SNI_MAP=/etc/nginx/smartdns-sni-allow.map
-if is_relay && [ ! -s "$SNI_MAP" ]; then
+if is_relay && ! grep -q ' 1;$' "$SNI_MAP" 2>/dev/null; then
     note_file "$SNI_MAP"
     {
         printf '# The names 443 carries to the exit - kept by smartdns-sync.\n'
@@ -16191,7 +16191,11 @@ exit 0
 #            continue
 #        if not profiles_ok or key in used:
 #            names |= sni_names_in(os.path.join(PROFILE_DIR, f), me)
-#    if open_to_all or not profiles_ok or any(ip not in assignment for ip in want):
+#    # With nobody let in, the main resolver's list: nobody outside reaches 443
+#    # then anyway - the gate stops them - but the relay's own checks do (the
+#    # installer's, the admin panel's diagnosis), and an empty list failed them.
+#    if open_to_all or not profiles_ok or not want \
+#            or any(ip not in assignment for ip in want):
 #        try:
 #            main = sorted(os.listdir(DNSMASQ_D))
 #        except OSError:

@@ -2462,7 +2462,11 @@ def sni_allowed_names(want, assignment, profiles_ok, open_to_all):
             continue
         if not profiles_ok or key in used:
             names |= sni_names_in(os.path.join(PROFILE_DIR, f), me)
-    if open_to_all or not profiles_ok or any(ip not in assignment for ip in want):
+    # With nobody let in, the main resolver's list: nobody outside reaches 443
+    # then anyway - the gate stops them - but the relay's own checks do (the
+    # installer's, the admin panel's diagnosis), and an empty list failed them.
+    if open_to_all or not profiles_ok or not want \
+            or any(ip not in assignment for ip in want):
         try:
             main = sorted(os.listdir(DNSMASQ_D))
         except OSError:

@@ -2097,10 +2097,10 @@ fi
 if [ "$ROLE" = relay ]; then exit_upstreams; fi
 # The names 443 lets on to the exit, which nginx.conf includes on a relay and
 # a single machine. smartdns-sync keeps it to the names the resolvers in use
-# route; until its first sync, the whole routed list. Kept as it is on a
-# re-run - it is smartdns-sync's from then on.
+# route; until its first sync, or while it has no names, the whole routed
+# list. Kept as it is otherwise - it is smartdns-sync's from then on.
 SNI_MAP=/etc/nginx/smartdns-sni-allow.map
-if is_relay && [ ! -s "$SNI_MAP" ]; then
+if is_relay && ! grep -q ' 1;$' "$SNI_MAP" 2>/dev/null; then
     note_file "$SNI_MAP"
     {
         printf '# The names 443 carries to the exit - kept by smartdns-sync.\n'
