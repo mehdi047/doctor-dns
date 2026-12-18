@@ -252,7 +252,7 @@ conf = read("templates/relay-nginx.conf")
 check("  by the customer's address, this relay's own exit for everybody else",
       "map $remote_addr $to_exit {\n        include /etc/nginx/smartdns-customer-exits.map;\n"
       "        default to_exit;" in conf and "1       ${to_exit}_https;" in conf
-      and "default       $sni_dest;" in conf)
+      and "default       $sni_out;" in conf)
 check("  the installer leaves the list empty, never naming upstreams it did not write",
       'CUSTOMER_EXITS=/etc/nginx/smartdns-customer-exits.map' in logic
       and '> "$CUSTOMER_EXITS"' in logic)

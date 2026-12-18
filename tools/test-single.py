@@ -146,7 +146,7 @@ check("an upgrade knows it by having both files",
 check("behind NAT, dnsmasq and coturn listen on the private address, and coturn hands out the public",
       'grep -qw "inet $RELAY_IP"' in LOGIC
       and 'LISTEN_IP="$local_ip"; TURN_EXTERNAL="$RELAY_IP/$local_ip"' in LOGIC
-      and "listen-address=127.0.0.1,%s\\n\\n' \"$LISTEN_IP\"" in LOGIC)
+      and "listen-address=127.0.0.1,%s\\n\\n' \"$listen\"" in LOGIC and 'listen="$LISTEN_IP"' in LOGIC)
 turn = open(os.path.join(ROOT, "templates", "turnserver.conf"), encoding="utf-8").read()
 check("which the coturn config takes from the installer - the public address when it is on the machine",
       "listening-ip=__LISTEN_IP__" in turn and "external-ip=__TURN_EXTERNAL__" in turn
