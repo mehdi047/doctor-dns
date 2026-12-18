@@ -177,6 +177,25 @@ admin = load("templates/smartdns-admin", "admin")
 check("the admin panel offers no carrier v2.0.0 removed",
       admin.TUNNEL_TRANSPORTS["l3"] == ("xdi", "pck", "sni"))
 
+print("#29 the backup password without the bot")
+admin = load("templates/smartdns-admin", "admin")
+admin.BOT_ENV = os.path.join(tmp, "nobot.env")
+admin.BACKUP_PASS_FILE = os.path.join(tmp, "backup.pass")
+class _Store:
+    def one(self, *a, **k): return None
+admin.STORE = _Store()
+card = admin.backup_card("p")
+check("the card offers the password box with no bot", "name='password'" in card
+      and "action='/p/backup-auto'" in card and "سرور پشتیبان" in card)
+src_admin = read("templates/smartdns-admin")
+check("  and saving it alone saves just the password",
+      'if password and not one("on") and not one("days"):' in src_admin)
+
+print("#37 no resolver for a default template nobody is on")
+src_sync = read("templates/smartdns-sync")
+check("the stand-in is made only while somebody gets the default template",
+      "if stand_in and any(ip not in assignment for ip in want):" in src_sync)
+
 print()
 if fails:
     print("%d FAILED" % len(fails))

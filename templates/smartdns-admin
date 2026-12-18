@@ -870,8 +870,18 @@ def backup_card(p):
         last = {}
     out = ["<div class='card'><h2>بکاپ خودکار در تلگرام</h2>"]
     if not ready:
+        # The password all the same: the standby server's card needs it too,
+        # and without the bot there was no other place to set it (#29).
         out.append("<p class='muted'>اول ربات را در صفحهٔ «ربات» راه بیندازید و آی‌دی تلگرام "
-                   "ادمین را تعیین کنید؛ بکاپ برای ادمین‌های ربات فرستاده می‌شود.</p></div>")
+                   "ادمین را تعیین کنید؛ بکاپ برای ادمین‌های ربات فرستاده می‌شود.</p>"
+                   "<form method='post' action='/%s/backup-auto'>"
+                   "<label style='display:block'>رمز بکاپ: <input name='password' "
+                   "type='password' autocomplete='new-password' dir='ltr' placeholder='%s'>"
+                   "</label><button class='ghost'>ذخیرهٔ رمز</button></form>"
+                   "<p class='muted'>همین رمز برای «سرور پشتیبان» هم لازم است؛ فایل‌های بکاپ "
+                   "با آن رمزگذاری می‌شوند. جایی جدا نگهش دارید.</p></div>"
+                   % (p, "رمز گذاشته شده؛ خالی بگذارید تا بماند" if backup_password()
+                      else "دست‌کم ۸ نویسه"))
         return "".join(out)
     if last:
         out.append("<p>%s — %s</p>" % (
@@ -14423,6 +14433,9 @@ class Admin(http.server.BaseHTTPRequestHandler):
                     fh.write(password + "\n")
                 os.chmod(BACKUP_PASS_FILE + ".tmp", 0o600)
                 os.replace(BACKUP_PASS_FILE + ".tmp", BACKUP_PASS_FILE)
+            if password and not one("on") and not one("days"):
+                # The card without the bot: the password alone (#29).
+                return self.redirect("settings?m=رمز بکاپ ذخیره شد")
             STORE.run("INSERT INTO settings (key, value) VALUES ('backup_every_days', ?)"
                       " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                       (days if one("on") else "",))

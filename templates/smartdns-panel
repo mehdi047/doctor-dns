@@ -7635,6 +7635,95 @@ class AdminAPI:
         return 200, {"ok": True, "balance": balance,
                      "user": admin_user_view(self.store, user, self.relays)}
 
+    def api_admin_extend(self, body, uid):
+        """Days added to the account's current end - compensation for an
+        outage, a gift from a sales bot (#19). The allowance is not touched;
+        a plan reserved for later starts after the new end. The name and the
+        behaviour are the ones the requesters' bots already call."""
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        try:
+            days = int(body.get("days"))
+        except (TypeError, ValueError):
+            days = 0
+        if not 1 <= days <= 90:
+            return 400, refused("bad_days", "days باید عددی از ۱ تا ۹۰ باشد")
+        note = str(body.get("note") or "").strip()[:200]
+        stamp = datetime.now(timezone.utc)
+        end = parse_ts(user["expires_at"])
+        revived = False
+        if user["status"] == "expired" or (end and end <= stamp):
+            if not body.get("revive"):
+                return 409, refused("expired", "دورهٔ این حساب تمام شده؛ برای برگرداندنش "
+                                               "\"revive\": true بفرستید")
+            new_end, revived = stamp + timedelta(days=days), True
+        elif not end:
+            return 409, refused("no_end", "این حساب تاریخ پایان ندارد")
+        else:
+            new_end = end + timedelta(days=days)
+        new_end_s = new_end.isoformat(timespec="seconds")
+        reset = parse_ts(user["quota_reset_at"]) if user["quota_mode"] == "monthly" else None
+        with self.store.lock:
+            self.store.db.execute(
+                "UPDATE users SET expires_at = ?, warned = warned & ?,"
+                " quota_reset_at = COALESCE(?, quota_reset_at),"
+                # A suspended account stays suspended; an expired one revived
+                # is active again.
+                " status = CASE WHEN ? AND status = 'expired' THEN 'active' ELSE status END"
+                " WHERE id = ?",
+                (new_end_s, ~WARNED_EXPIRING,
+                 (reset + timedelta(days=days)).isoformat(timespec="seconds") if reset else None,
+                 1 if revived else 0, user["id"]))
+            self.store.db.commit()
+        self.admin_log("user #%d +%d days%s" % (user["id"], days, " (revived)" if revived else ""))
+        message = "%d روز به سرویس شما اضافه شد%s. پایان تازه: %s" % (
+            days, " (%s)" % note if note else "", show_date(new_end_s, calendar_of(self.store)))
+        emit(self.store, user, "plan.extended", {"days": days, "revived": revived,
+                                                 "expires_at": new_end_s, "text": "🎁 " + message})
+        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+        return 200, {"ok": True, "days": days, "revived": revived, "expires_at": new_end_s,
+                     "message": message, "user": admin_user_view(self.store, user, self.relays)}
+
+    def api_admin_quota(self, body, uid):
+        """Gigabytes added to the account's current allowance - an extra data
+        pack sold by a bot, with no new plan (#25). Days, plan and usage are not
+        touched; an account over its allowance with some left again is active
+        at once. The requesters' name and behaviour."""
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        try:
+            gb = int(body.get("gb"))
+        except (TypeError, ValueError):
+            gb = 0
+        if not 1 <= gb <= 1000:
+            return 400, refused("bad_gb", "gb باید عددی از ۱ تا ۱۰۰۰ باشد")
+        note = str(body.get("note") or "").strip()[:200]
+        if not user["quota_bytes"]:
+            return 409, refused("unlimited", "حجم این حساب نامحدود است")
+        end = parse_ts(user["expires_at"])
+        if user["status"] == "expired" or (end and end <= datetime.now(timezone.utc)):
+            return 409, refused("expired", "دورهٔ این حساب تمام شده")
+        quota = user["quota_bytes"] + gb * GB
+        reactivated = user["status"] == "over_quota" and user["used_bytes"] < quota
+        with self.store.lock:
+            self.store.db.execute(
+                # The warnings about the allowance are due again; a suspended
+                # account stays suspended.
+                "UPDATE users SET quota_bytes = ?, warned = warned & ?,"
+                " status = CASE WHEN ? THEN 'active' ELSE status END WHERE id = ?",
+                (quota, WARNED_EXPIRING, 1 if reactivated else 0, user["id"]))
+            self.store.db.commit()
+        self.admin_log("user #%d +%d GB%s" % (user["id"], gb, " (active again)" if reactivated else ""))
+        message = "%d گیگابایت به حجم شما اضافه شد%s." % (gb, " (%s)" % note if note else "")
+        emit(self.store, user, "plan.quota_added", {"gb": gb, "quota_bytes": quota,
+                                                    "reactivated": reactivated, "text": "📦 " + message})
+        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+        return 200, {"ok": True, "gb": gb, "reactivated": reactivated, "quota_bytes": quota,
+                     "used_bytes": user["used_bytes"], "message": message,
+                     "user": admin_user_view(self.store, user, self.relays)}
+
     def api_admin_tickets(self, body):
         which = (self.query.get("status") or ["open"])[0]
         if which not in ("open", "answered", "closed", "all"):
@@ -7765,6 +7854,8 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/status$"), "admin_status"),
         ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/plan$"), "admin_plan"),
         ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/wallet$"), "admin_wallet"),
+        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/extend$"), "admin_extend"),
+        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/quota$"), "admin_quota"),
         ("GET", re.compile(r"/api/v1/admin/tickets$"), "admin_tickets"),
         ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})$"), "admin_ticket"),
         ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})/messages/(\d{1,12})/image$"),

@@ -356,6 +356,8 @@ curl -s -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
 | `password.reset_code` | مشتری در پنل وب «بازیابی رمز» زد | `code` (شش رقم)، `minutes` |
 | `wallet.referral` | کسی که با لینک این مشتری آمده بود خرید کرد و پورسانتش به کیف پول رفت | `amount`، `balance` |
 | `wallet.changed` | ادمین دستی موجودی را عوض کرد | `amount` (منفی یعنی کم شد)، `balance` |
+| `plan.extended` | ادمین روز به پایان اشتراک اضافه کرد | `days`، `revived`، `expires_at` |
+| `plan.quota_added` | ادمین حجم به حساب اضافه کرد | `gb`، `quota_bytes`، `reactivated` |
 | `broadcast` | ادمین «پیام همگانی» فرستاد؛ برای هر گیرنده یک خبر | `broadcast_id`، `text` (ممکن است خالی باشد)، و اگر عکس یا فیلم دارد `media`: فهرست نوع‌ها به ترتیب، مثل `["photo", "video"]` |
 | `ping` | دکمهٔ «ارسال آزمایشی» | — (`telegram_id` خالی است) |
 
@@ -396,6 +398,8 @@ def from_panel(secret, header, body):      # body: bytes، همان‌طور ک�
 | `POST /admin/users/{id}/status` | `{"status": "suspended"}` یا `{"status": "active"}` |
 | `POST /admin/users/{id}/plan` | `{"plan_id": 1}` — دادن پلن بدون رسید (مثلاً پرداخت نقدی) |
 | `POST /admin/users/{id}/wallet` | `{"amount": "50000", "note": "هدیه"}` — اضافه کردن به کیف پول؛ `"-50000"` کم می‌کند. کمتر از صفر نمی‌شود (`409` با `wallet_short`). به مشتری خبر `wallet.changed` می‌رود |
+| `POST /admin/users/{id}/extend` | `{"days": 3, "note": "جبران قطعی"}` — روز به **پایان فعلی** اضافه می‌شود (۱ تا ۹۰)؛ حجم دست نمی‌خورد و پلن رزرو بعد از پایان تازه شروع می‌شود. حساب تمام‌شده فقط با `"revive": true` برمی‌گردد (از همین حالا)، وگرنه `409` با `expired`؛ حساب بی تاریخ پایان `409` با `no_end`. مسدود، مسدود می‌ماند. جواب: `days`، `revived`، `expires_at`، `message`، `user`. خبر `plan.extended` |
+| `POST /admin/users/{id}/quota` | `{"gb": 10, "note": "بستهٔ حجم اضافه"}` — گیگ‌ها به **حجم فعلی** اضافه می‌شوند (۱ تا ۱۰۰۰)؛ روز، پلن و مصرف دست نمی‌خورند. حسابی که حجمش تمام شده و دوباره حجم دارد همان لحظه فعال می‌شود. نامحدود `409` با `unlimited`، تمام‌شده `409` با `expired`. مسدود، مسدود می‌ماند. جواب: `gb`، `reactivated`، `quota_bytes`، `used_bytes`، `message`، `user`. خبر `plan.quota_added` |
 | `GET /admin/tickets?status=open` | تیکت‌ها؛ `open` (پیش‌فرض)، `answered`، `closed`، `all` |
 | `GET /admin/tickets/{id}` | یک تیکت با پیام‌ها و صاحبش |
 | `GET /admin/tickets/{id}/messages/{message_id}/image` | عکس یک پیام تیکت: `{"content_type", "data"}` (base64) |

@@ -13213,6 +13213,95 @@ exit 0
 #        return 200, {"ok": True, "balance": balance,
 #                     "user": admin_user_view(self.store, user, self.relays)}
 #
+#    def api_admin_extend(self, body, uid):
+#        """Days added to the account's current end - compensation for an
+#        outage, a gift from a sales bot (#19). The allowance is not touched;
+#        a plan reserved for later starts after the new end. The name and the
+#        behaviour are the ones the requesters' bots already call."""
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        try:
+#            days = int(body.get("days"))
+#        except (TypeError, ValueError):
+#            days = 0
+#        if not 1 <= days <= 90:
+#            return 400, refused("bad_days", "days باید عددی از ۱ تا ۹۰ باشد")
+#        note = str(body.get("note") or "").strip()[:200]
+#        stamp = datetime.now(timezone.utc)
+#        end = parse_ts(user["expires_at"])
+#        revived = False
+#        if user["status"] == "expired" or (end and end <= stamp):
+#            if not body.get("revive"):
+#                return 409, refused("expired", "دورهٔ این حساب تمام شده؛ برای برگرداندنش "
+#                                               "\"revive\": true بفرستید")
+#            new_end, revived = stamp + timedelta(days=days), True
+#        elif not end:
+#            return 409, refused("no_end", "این حساب تاریخ پایان ندارد")
+#        else:
+#            new_end = end + timedelta(days=days)
+#        new_end_s = new_end.isoformat(timespec="seconds")
+#        reset = parse_ts(user["quota_reset_at"]) if user["quota_mode"] == "monthly" else None
+#        with self.store.lock:
+#            self.store.db.execute(
+#                "UPDATE users SET expires_at = ?, warned = warned & ?,"
+#                " quota_reset_at = COALESCE(?, quota_reset_at),"
+#                # A suspended account stays suspended; an expired one revived
+#                # is active again.
+#                " status = CASE WHEN ? AND status = 'expired' THEN 'active' ELSE status END"
+#                " WHERE id = ?",
+#                (new_end_s, ~WARNED_EXPIRING,
+#                 (reset + timedelta(days=days)).isoformat(timespec="seconds") if reset else None,
+#                 1 if revived else 0, user["id"]))
+#            self.store.db.commit()
+#        self.admin_log("user #%d +%d days%s" % (user["id"], days, " (revived)" if revived else ""))
+#        message = "%d روز به سرویس شما اضافه شد%s. پایان تازه: %s" % (
+#            days, " (%s)" % note if note else "", show_date(new_end_s, calendar_of(self.store)))
+#        emit(self.store, user, "plan.extended", {"days": days, "revived": revived,
+#                                                 "expires_at": new_end_s, "text": "🎁 " + message})
+#        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+#        return 200, {"ok": True, "days": days, "revived": revived, "expires_at": new_end_s,
+#                     "message": message, "user": admin_user_view(self.store, user, self.relays)}
+#
+#    def api_admin_quota(self, body, uid):
+#        """Gigabytes added to the account's current allowance - an extra data
+#        pack sold by a bot, with no new plan (#25). Days, plan and usage are not
+#        touched; an account over its allowance with some left again is active
+#        at once. The requesters' name and behaviour."""
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        try:
+#            gb = int(body.get("gb"))
+#        except (TypeError, ValueError):
+#            gb = 0
+#        if not 1 <= gb <= 1000:
+#            return 400, refused("bad_gb", "gb باید عددی از ۱ تا ۱۰۰۰ باشد")
+#        note = str(body.get("note") or "").strip()[:200]
+#        if not user["quota_bytes"]:
+#            return 409, refused("unlimited", "حجم این حساب نامحدود است")
+#        end = parse_ts(user["expires_at"])
+#        if user["status"] == "expired" or (end and end <= datetime.now(timezone.utc)):
+#            return 409, refused("expired", "دورهٔ این حساب تمام شده")
+#        quota = user["quota_bytes"] + gb * GB
+#        reactivated = user["status"] == "over_quota" and user["used_bytes"] < quota
+#        with self.store.lock:
+#            self.store.db.execute(
+#                # The warnings about the allowance are due again; a suspended
+#                # account stays suspended.
+#                "UPDATE users SET quota_bytes = ?, warned = warned & ?,"
+#                " status = CASE WHEN ? THEN 'active' ELSE status END WHERE id = ?",
+#                (quota, WARNED_EXPIRING, 1 if reactivated else 0, user["id"]))
+#            self.store.db.commit()
+#        self.admin_log("user #%d +%d GB%s" % (user["id"], gb, " (active again)" if reactivated else ""))
+#        message = "%d گیگابایت به حجم شما اضافه شد%s." % (gb, " (%s)" % note if note else "")
+#        emit(self.store, user, "plan.quota_added", {"gb": gb, "quota_bytes": quota,
+#                                                    "reactivated": reactivated, "text": "📦 " + message})
+#        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+#        return 200, {"ok": True, "gb": gb, "reactivated": reactivated, "quota_bytes": quota,
+#                     "used_bytes": user["used_bytes"], "message": message,
+#                     "user": admin_user_view(self.store, user, self.relays)}
+#
 #    def api_admin_tickets(self, body):
 #        which = (self.query.get("status") or ["open"])[0]
 #        if which not in ("open", "answered", "closed", "all"):
@@ -13343,6 +13432,8 @@ exit 0
 #        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/status$"), "admin_status"),
 #        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/plan$"), "admin_plan"),
 #        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/wallet$"), "admin_wallet"),
+#        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/extend$"), "admin_extend"),
+#        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/quota$"), "admin_quota"),
 #        ("GET", re.compile(r"/api/v1/admin/tickets$"), "admin_tickets"),
 #        ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})$"), "admin_ticket"),
 #        ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})/messages/(\d{1,12})/image$"),
@@ -18582,7 +18673,10 @@ exit 0
 #                      for a in allowed if a.get("profile")}
 #        profiles = dict(answer.get("profiles") or {})
 #        stand_in = default_profile(answer.get("default_rules"), custom)
-#        if stand_in:
+#        # Only while somebody is on the default template: with nobody there
+#        # its resolver was one more dnsmasq doing nothing, and its names
+#        # widened what 443 lets through (#37).
+#        if stand_in and any(ip not in assignment for ip in want):
 #            profiles[DEFAULT_PROFILE] = stand_in
 #            for ip in want:
 #                assignment.setdefault(ip, DEFAULT_PROFILE)
@@ -24820,8 +24914,18 @@ exit 0
 #        last = {}
 #    out = ["<div class='card'><h2>بکاپ خودکار در تلگرام</h2>"]
 #    if not ready:
+#        # The password all the same: the standby server's card needs it too,
+#        # and without the bot there was no other place to set it (#29).
 #        out.append("<p class='muted'>اول ربات را در صفحهٔ «ربات» راه بیندازید و آی‌دی تلگرام "
-#                   "ادمین را تعیین کنید؛ بکاپ برای ادمین‌های ربات فرستاده می‌شود.</p></div>")
+#                   "ادمین را تعیین کنید؛ بکاپ برای ادمین‌های ربات فرستاده می‌شود.</p>"
+#                   "<form method='post' action='/%s/backup-auto'>"
+#                   "<label style='display:block'>رمز بکاپ: <input name='password' "
+#                   "type='password' autocomplete='new-password' dir='ltr' placeholder='%s'>"
+#                   "</label><button class='ghost'>ذخیرهٔ رمز</button></form>"
+#                   "<p class='muted'>همین رمز برای «سرور پشتیبان» هم لازم است؛ فایل‌های بکاپ "
+#                   "با آن رمزگذاری می‌شوند. جایی جدا نگهش دارید.</p></div>"
+#                   % (p, "رمز گذاشته شده؛ خالی بگذارید تا بماند" if backup_password()
+#                      else "دست‌کم ۸ نویسه"))
 #        return "".join(out)
 #    if last:
 #        out.append("<p>%s — %s</p>" % (
@@ -38373,6 +38477,9 @@ exit 0
 #                    fh.write(password + "\n")
 #                os.chmod(BACKUP_PASS_FILE + ".tmp", 0o600)
 #                os.replace(BACKUP_PASS_FILE + ".tmp", BACKUP_PASS_FILE)
+#            if password and not one("on") and not one("days"):
+#                # The card without the bot: the password alone (#29).
+#                return self.redirect("settings?m=رمز بکاپ ذخیره شد")
 #            STORE.run("INSERT INTO settings (key, value) VALUES ('backup_every_days', ?)"
 #                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 #                      (days if one("on") else "",))
@@ -49223,9 +49330,11 @@ exit 0
 #". رله‌ها ظرف یک دقیقه خودشان امتحان و اعمال می‌کنند": ". The relays try it and apply it themselves within a minute",
 #". ستون هر رله می‌گوید آن DNS از خود رله جواب می‌دهد یا نه (هر ده دقیقه). دامنهٔ مسدود بر این مقدم است. هر دامنهٔ تازه برای همهٔ قالب‌هاست؛ در صفحهٔ هر قالب می‌شود تیکش را برداشت.": ". Each relay’s column says whether that DNS answers from the relay itself (every ten minutes). A blocked domain wins over this. Every new domain is for all templates; on each template’s page you can untick it.",
 #". هر دو مال همین سرویس‌اند و یکسان جواب می‌دهند؛ اگر یکی در دسترس نبود، دستگاه سراغ دیگری می‌رود. DNS دیگری کنارشان نگذارید — سرویس گاهی کار می‌کند و گاهی نه.": ". Both belong to this service and answer the same; if one is unreachable, the device uses the other. Do not put another DNS next to them — the service would work sometimes and sometimes not.",
+#". پایان تازه:": ". New end:",
 #". پورت ۸۴۴۵ را اگر فایروال سرور یا دیتاسنتر دارد باز کنید.": ". Open port 8445 if the server or data center has a firewall.",
 #". یک بار، با یک کلیک، بدون رسید.": ". Once, with one click, no receipt.",
 #"50000 یا -50000": "50000 or -50000",
+#": true بفرستید": ": true",
 #": این نوع تونل این پروفایل را ندارد": ": this kind of tunnel does not have this preset",
 #"API ربات": "Bot API",
 #"API همگام‌سازی": "sync API",
@@ -49302,7 +49411,9 @@ exit 0
 #"XVideos و XNXX": "XVideos and XNXX",
 #"aggressive — بیشترین حافظه و سرعت": "aggressive - the most memory and speed",
 #"balance — کم‌مصرف، برای سرور کوچک": "balance - light, for a small server",
+#"days باید عددی از ۱ تا ۹۰ باشد": "days must be a number from 1 to 90",
 #"dnsmasq نپذیرفت؛ همان قبلی ماند": "dnsmasq refused it; the previous one stayed",
+#"gb باید عددی از ۱ تا ۱۰۰۰ باشد": "gb must be a number from 1 to 1000",
 #"nginx راه تونل را نپذیرفت؛ رله مستقیم به سرور خارج می‌رود": "nginx refused the tunnel path; the relay goes straight to the exit server",
 #"nginx راه مستقیم را نپذیرفت": "nginx refused the direct path",
 #"nginx نپذیرفت": "nginx refused it",
@@ -49636,6 +49747,7 @@ exit 0
 #"این تیکت مال مشتری‌های شما نیست": "This ticket is not from your customers",
 #"این تیکت پیدا نشد": "Ticket not found",
 #"این حساب به تلگرام وصل نیست": "This account is not linked to Telegram",
+#"این حساب تاریخ پایان ندارد": "this account has no end date",
 #"این حساب رمز ندارد؛ با پشتیبانی تماس بگیرید": "This account has no password; contact support",
 #"این حساب فقط با تلگرام کار می‌کند و جدا کردنش یعنی دیگر کسی واردش نمی‌شود": "This account only works through Telegram, and unlinking it means nobody can get into it any more",
 #"این حساب فقط با تلگرام کار می‌کند؛ جدا کردنش یعنی دیگر کسی واردش نمی‌شود": "This account only works through Telegram; unlinking it means nobody can get into it any more",
@@ -50114,6 +50226,7 @@ exit 0
 #"حالت مستقیم فقط xdi، pck و sni را دارد (udp و quic از BackPack 2.0.0 حذف شده‌اند)": "direct has only xdi, pck and sni (udp and quic were removed in BackPack 2.0.0)",
 #"حجم": "Traffic",
 #"حجم (گیگ)": "Quota (GB)",
+#"حجم این حساب نامحدود است": "this account's allowance is unlimited",
 #"حجم تمام شده": "Out of data",
 #"حجم تمام شده ⛔": "Quota used up ⛔",
 #"حجم را به گیگ بنویسید، یا تیک «نامحدود» را بزنید": "Write the quota in GB, or tick “Unlimited”",
@@ -50381,6 +50494,8 @@ exit 0
 #"دوره تمام شده": "Expired",
 #"دوره تمام شده ⛔": "Period ended ⛔",
 #"دورهٔ": "period",
+#"دورهٔ این حساب تمام شده": "this account's term has ended",
+#"دورهٔ این حساب تمام شده؛ برای برگرداندنش": "this account's term has ended; to bring it back send",
 #"دورهٔ سرویس شما": "Your service period",
 #"دورهٔ سرویس شما تمام شد. برای ادامه، پلن را تمدید کنید.": "Your service period has ended. To continue, renew your plan.",
 #"دورهٔ شما تمام شد": "Your period has ended",
@@ -50526,6 +50641,7 @@ exit 0
 #"رمز باید دست‌کم ۸ نویسه باشد": "The password must be at least 8 characters",
 #"رمز بکاپ تعیین نشده": "No backup password set",
 #"رمز بکاپ دست‌کم ۸ نویسه باشد": "The backup password must be at least 8 characters",
+#"رمز بکاپ ذخیره شد": "backup password saved",
 #"رمز بکاپ را می‌پرسد.": "It asks for the backup password.",
 #"رمز بکاپ:": "Backup password:",
 #"رمز تازه": "New password",
@@ -50561,6 +50677,7 @@ exit 0
 #"روز": "days",
 #"روز ·": "days ·",
 #"روز بعد پاک می‌شوند؛ متن می‌ماند.": "days later; the text stays.",
+#"روز به سرویس شما اضافه شد": "days were added to your service",
 #"روز دیگر": "days",
 #"روز دیگر منقضی می‌شود و هنوز تمدید نشده؛ لاگ «تمدید گواهی» را ببینید.": "days and has not been renewed; see the “certificate renewal” log.",
 #"روز قبل": "days before",
@@ -51276,6 +51393,7 @@ exit 0
 #"همین الان": "Just now",
 #"همین حالا بفرست": "Send now",
 #"همین حالا:": "Right now:",
+#"همین رمز برای «سرور پشتیبان» هم لازم است؛ فایل‌های بکاپ با آن رمزگذاری می‌شوند. جایی جدا نگهش دارید.": "The standby server needs this same password; backup files are encrypted with it. Keep it somewhere safe.",
 #"همین سرور پنل —": "This panel's server -",
 #"همین سرویس، ولی رمزگذاری‌شده. مثل DNS معمولی، فقط روی اینترنتی کار می‌کند که آی‌پی‌اش را ثبت کرده‌اید. این آدرس مخصوص حساب شماست و به رله می‌گوید قالب شما کدام است.": "The same service, encrypted. Like plain DNS, it works only on the internet connection whose IP you registered. This address is your account’s own and tells the relay which template is yours.",
 #"همین سرویس، ولی رمزگذاری‌شده. مثل DNS معمولی، فقط روی اینترنتی کار می‌کند که آی‌پی‌اش را ثبت کرده‌اید. هر سرور آدرس‌های خودش را دارد؛ اگر یکی فیلتر شد، سراغ دیگری بروید. آدرس‌های DoH مخصوص حساب شماست.": "The same service, encrypted. Like plain DNS, it works only on the internet connection whose IP you registered. Each server has its own addresses; if one is filtered, use another. The DoH addresses are your account’s own.",
@@ -51659,6 +51777,7 @@ exit 0
 #"گیگ": "GB",
 #"گیگ در ماه": "GB a month",
 #"گیگابایت": "GB",
+#"گیگابایت به حجم شما اضافه شد": "GB were added to your allowance",
 #"گیگابایت، ۰=نامحدود": "GB, 0 = unlimited",
 #"یا آی‌پی دلخواه": "or a custom IP",
 #"یا آی‌پی را همین‌جا بفرستید.": "Or send the IP here.",

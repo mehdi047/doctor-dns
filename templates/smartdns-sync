@@ -4280,7 +4280,10 @@ def sync_once():
                       for a in allowed if a.get("profile")}
         profiles = dict(answer.get("profiles") or {})
         stand_in = default_profile(answer.get("default_rules"), custom)
-        if stand_in:
+        # Only while somebody is on the default template: with nobody there
+        # its resolver was one more dnsmasq doing nothing, and its names
+        # widened what 443 lets through (#37).
+        if stand_in and any(ip not in assignment for ip in want):
             profiles[DEFAULT_PROFILE] = stand_in
             for ip in want:
                 assignment.setdefault(ip, DEFAULT_PROFILE)
