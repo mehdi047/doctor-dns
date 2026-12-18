@@ -9,6 +9,7 @@
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/mehdi047/doctor-dns?label=license&color=555"></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white">
   <img alt="Debian / Ubuntu" src="https://img.shields.io/badge/Debian%20%2F%20Ubuntu-22.04%2B-E95420?logo=ubuntu&logoColor=white">
+  <a href="https://t.me/BlackProtocolsGroup"><img alt="Telegram: @BlackProtocolsGroup" src="https://img.shields.io/badge/Telegram-@BlackProtocolsGroup-26A5E4?logo=telegram&logoColor=white"></a>
 </p>
 
 <p align="center"><a href="#install">Install</a> · <a href="#what-it-looks-like">Screenshots</a> · <a href="README.fa.md">فارسی</a> · <a href="https://github.com/mehdi047/doctor-dns/issues">Issues</a> · <a href="https://github.com/mehdi047/doctor-dns/releases">Releases</a></p>
