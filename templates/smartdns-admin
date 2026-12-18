@@ -857,6 +857,23 @@ def backup_loop():
             log(WARN, "standby's backup not made: %r" % e)
 
 
+def local_names_card(p):
+    """Names that leave from the relay itself, not from the exit (#20)."""
+    row = STORE.one("SELECT value FROM settings WHERE key = 'local_names'")
+    names = (row["value"] if row else "") or ""
+    return ("<div class='card'><h2>خروج از خود رله (ایران)</h2>"
+            "<form method='post' action='/%s/local-names'>"
+            "<textarea name='names' dir='ltr' rows='5' style='width:100%%' "
+            "placeholder='ps5.np.playstation.net&#10;rex-ps5-loginservice.prod.demonware.net'>%s</textarea>"
+            "<button class='ghost'>ذخیره</button></form>"
+            "<p class='muted'>نام‌هایی که نه مستقیم و نه از سرور خارج، بلکه از خود رلهٔ ایران "
+            "(آی‌پی دیتاسنتر داخلی) باز شوند: رله با آی‌پی خودش جوابشان را می‌دهد و روی ۴۴۳ "
+            "خودش به آدرس واقعی‌شان وصل می‌شود. برای وقتی بعضی اینترنت‌ها بخشی از آی‌پی‌های یک "
+            "CDN را خفه می‌کنند ولی همان‌ها از دیتاسنترهای ایران سالم‌اند - مثل ایرانسل و "
+            "آکامای برای کالاف و PSN. هر نام در یک خط؛ زیرنام‌هایش را هم می‌گیرد.</p></div>"
+            % (p, html.escape(names)))
+
+
 def backup_card(p):
     """The settings page's card for the backup the bot sends."""
     env = read_env(BOT_ENV)
@@ -870,8 +887,18 @@ def backup_card(p):
         last = {}
     out = ["<div class='card'><h2>بکاپ خودکار در تلگرام</h2>"]
     if not ready:
+        # The password all the same: the standby server's card needs it too,
+        # and without the bot there was no other place to set it (#29).
         out.append("<p class='muted'>اول ربات را در صفحهٔ «ربات» راه بیندازید و آی‌دی تلگرام "
-                   "ادمین را تعیین کنید؛ بکاپ برای ادمین‌های ربات فرستاده می‌شود.</p></div>")
+                   "ادمین را تعیین کنید؛ بکاپ برای ادمین‌های ربات فرستاده می‌شود.</p>"
+                   "<form method='post' action='/%s/backup-auto'>"
+                   "<label style='display:block'>رمز بکاپ: <input name='password' "
+                   "type='password' autocomplete='new-password' dir='ltr' placeholder='%s'>"
+                   "</label><button class='ghost'>ذخیرهٔ رمز</button></form>"
+                   "<p class='muted'>همین رمز برای «سرور پشتیبان» هم لازم است؛ فایل‌های بکاپ "
+                   "با آن رمزگذاری می‌شوند. جایی جدا نگهش دارید.</p></div>"
+                   % (p, "رمز گذاشته شده؛ خالی بگذارید تا بماند" if backup_password()
+                      else "دست‌کم ۸ نویسه"))
         return "".join(out)
     if last:
         out.append("<p>%s — %s</p>" % (
@@ -1950,19 +1977,164 @@ def relays_cell(p, user, ips):
 RELAY_TUNNELS = "/etc/smart-dns/relay-tunnels"
 TUNNEL_INSTANCE_UNIT = "/etc/systemd/system/smartdns-tunnel@.service"
 BACKPACK_BIN = "/usr/local/lib/smart-dns/backpack"
+# C-Tunnel, the second engine a relay's tunnel can run on: its engine, its
+# interface script, the helper that writes its settings from the installer's
+# own functions, and where a network method's settings go.
+CTUNNEL_BIN = "/usr/local/lib/smart-dns/ctunnel-engine"
+CTUNNEL_KERNEL = "/usr/local/lib/smart-dns/ctunnel-kernel"
+CTUNNEL_HELPER = "/usr/local/lib/smart-dns/smartdns-ctunnel"
+CTUNNEL_DIR = "/etc/smart-dns/ctunnel"
+# Its methods, as the installer has them (test-ctunnel holds them together).
+CTUNNEL_L4 = (
+    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
+    "quic-datagram")
+CTUNNEL_IFACE = (
+    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
+    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4",
+    "6to4-gre", "xgre", "xgre-ip", "ecmp-lanes", "wireguard", "xfrm-ipsec", "fou-gre",
+    "gue-ipip", "bareudp", "eoip", "gretap", "vxlan", "geneve", "l2tpv3", "etherip")
+CTUNNEL_USERSPACE = (
+    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
+    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "eoip", "etherip")
+CTUNNEL_KERNEL_PORT = ("wireguard", "fou-gre", "gue-ipip", "bareudp", "vxlan", "geneve")
+
+
+def ctunnel_needs_port(method, direction):
+    """Whether this C-Tunnel method, this way, takes a port: every one in
+    reverse but icmp; direct, the engine's own and a few kernel tunnels."""
+    if method == "icmp":
+        return False
+    return direction == "reverse" or method in CTUNNEL_USERSPACE or method in CTUNNEL_KERNEL_PORT
+
+
+def ctunnel_index(relay):
+    """The index of a relay's C-Tunnel network method - the same at both ends
+    (smartdns-sync makes it the same way), never 1, the installer's."""
+    return 2 + int(hashlib.sha256(("doctor-dns-ctunnel-index|%s" % relay).encode())
+                   .hexdigest()[:4], 16) % 240
+
+
+def ctunnel_name(relay):
+    """This exit's name for its C-Tunnel tunnel to one relay: short enough for
+    C-Tunnel's names (10) and the interface's (ct-NAME, 15)."""
+    return "r" + hashlib.sha256(relay.encode()).hexdigest()[:6]
+
+
+def ctunnel_dropin(relay):
+    return "/etc/systemd/system/smartdns-tunnel@%s.service.d/engine.conf" % relay
+
+
+def ctunnel_helper(cmd, relay, spec, *args):
+    env = dict(os.environ, ROLE="exit", RELAY_IP=relay, EXIT_IP=exit_address(),
+               TUNNEL_TRANSPORT=spec["transport"], TUNNEL_DIRECTION=spec["direction"],
+               TUNNEL_PORT=str(spec["port"]), CTUNNEL_NAME=ctunnel_name(relay),
+               CTUNNEL_INDEX=str(ctunnel_index(relay)))
+    return subprocess.run([CTUNNEL_HELPER, cmd] + list(args), capture_output=True, text=True,
+                          timeout=60, env=env)
+
+
+def ctunnel_down(relay):
+    """A relay's C-Tunnel end gone from this exit: its interface, its
+    settings and the drop-in that picked the engine. True if there was one."""
+    name = ctunnel_name(relay)
+    env_path = os.path.join(CTUNNEL_DIR, "tunnels", name + ".env")
+    there = os.path.exists(ctunnel_dropin(relay))
+    if os.path.exists(env_path):
+        subprocess.run(["systemctl", "stop", "smartdns-tunnel@%s.service" % relay],
+                       capture_output=True, timeout=60)
+        subprocess.run(["env", "CT_DIR=" + CTUNNEL_DIR, CTUNNEL_KERNEL, "down", name],
+                       capture_output=True, timeout=60)
+        os.unlink(env_path)
+        there = True
+    if os.path.exists(ctunnel_dropin(relay)):
+        shutil.rmtree(os.path.dirname(ctunnel_dropin(relay)), ignore_errors=True)
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
+    return there
+
+
+def write_private(path, text):
+    """Write a file owner-only when it changed. True if it did."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            if fh.read() == text:
+                return False
+    except OSError:
+        pass
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.chmod(path + ".tmp", 0o600)
+    os.replace(path + ".tmp", path)
+    return True
+
+
+def apply_exit_ctunnel(ip, spec, where):
+    """This exit's end of a relay's C-Tunnel tunnel: its settings through the
+    helper, and the engine picked for that relay's tunnel service by a
+    drop-in. (changed, error)."""
+    l4 = spec["transport"] in CTUNNEL_L4
+    if not os.access(CTUNNEL_BIN, os.X_OK) or not os.access(CTUNNEL_HELPER, os.X_OK) \
+            or (not l4 and not os.access(CTUNNEL_KERNEL, os.X_OK)):
+        return False, ("C-Tunnel روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار دیگر "
+                       "روی همین سرور اجرا کنید")
+    secret = read_env(PANEL_ENV).get("SYNC_SECRET") or ""
+    if not secret:
+        return False, "SYNC_SECRET در panel.env نیست"
+    made = ctunnel_helper("l4" if l4 else "iface", ip, spec, secret)
+    if made.returncode != 0 or not made.stdout:
+        return False, "تنظیمات C-Tunnel ساخته نشد: %s" % made.stderr.strip()[:150]
+    name = ctunnel_name(ip)
+    os.makedirs(where, mode=0o700, exist_ok=True)
+    if os.path.exists(os.path.join(where, "tunnel.toml")):
+        os.unlink(os.path.join(where, "tunnel.toml"))
+    if l4:
+        if os.path.exists(os.path.join(CTUNNEL_DIR, "tunnels", name + ".env")):
+            ctunnel_down(ip)
+        changed = write_private(os.path.join(where, "tunnel.env"), made.stdout)
+        run = "%s -config %s/tunnel.env" % (CTUNNEL_BIN, where)
+        dropin = ("# written by the doctor dns admin panel: this tunnel runs on C-Tunnel\n"
+                  "[Service]\nExecStart=\nExecStart=%s\nLimitNOFILE=1048576\n" % run)
+    else:
+        os.makedirs(os.path.join(CTUNNEL_DIR, "tunnels"), mode=0o700, exist_ok=True)
+        changed = write_private(os.path.join(CTUNNEL_DIR, "tunnels", name + ".env"), made.stdout)
+        if os.path.exists(os.path.join(where, "tunnel.env")):
+            os.unlink(os.path.join(where, "tunnel.env"))
+        engine = spec["transport"] in CTUNNEL_USERSPACE or spec["direction"] == "reverse"
+        run = ("%s -config %s/tunnels/%s.env" % (CTUNNEL_BIN, CTUNNEL_DIR, name)) if engine \
+            else "/bin/sleep infinity"
+        dropin = ("# written by the doctor dns admin panel: this tunnel runs on C-Tunnel\n"
+                  "[Service]\nEnvironment=CT_DIR=%s\nExecStartPre=%s up %s\nExecStart=\n"
+                  "ExecStart=%s\nExecStopPost=%s down %s\nLimitNOFILE=1048576\n"
+                  % (CTUNNEL_DIR, CTUNNEL_KERNEL, name, run, CTUNNEL_KERNEL, name))
+    path = ctunnel_dropin(ip)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            same = fh.read() == dropin
+    except OSError:
+        same = False
+    if not same:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(dropin)
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
+        changed = True
+    return changed, ""
 TUNNEL_TRANSPORTS = {
     "reverse": ("stealth", "wss", "wssmux", "tcp", "tcpmux", "kcp", "pck", "quic", "ws",
                 "wsmux", "xdi", "udp"),
     "direct": ("stealth", "wss", "tcp", "ws"),
     # BackPack's layer-3 direct tunnel: the relay dials, and the two machines
     # share a small network the ports ride on. Carriers, not transports.
-    "l3": ("xdi", "pck", "sni", "udp", "quic"),
+    # BackPack v2.0.0 removed its udp and quic carriers - a file that names
+    # one is refused at start - so they are not offered any more.
+    "l3": ("xdi", "pck", "sni"),
 }
 # What a direction can carry, said when something else is picked.
 TRANSPORT_LIMIT = {
     "reverse": "این ترنسپورت در حالت معکوس نیست",
     "direct": "مستقیم قدیمی فقط stealth، wss، tcp و ws را دارد",
-    "l3": "حالت مستقیم فقط xdi، pck، sni، udp و quic را دارد",
+    "l3": "حالت مستقیم فقط xdi، pck و sni را دارد (udp و quic از BackPack 2.0.0 حذف شده‌اند)",
 }
 # Direct is BackPack's direct as its own menu makes it now - the layer-3 one,
 # "l3" in the settings. The older direct engine ("direct") is not offered
@@ -2012,10 +2184,14 @@ TUNNEL_RESERVED = {22: "ssh", 53: "DNS", 80: "پراکسی", 443: "پراکسی"
 def installer_tunnel():
     """The installer's tunnel, to the first relay: its settings, or None."""
     env = read_env(PANEL_ENV)
-    if env.get("TUNNEL") != "backpack":
+    # BackPack, or C-Tunnel - a second engine the installer can set up for
+    # this same tunnel (reverse only); the admin panel's own tunnels are
+    # BackPack's.
+    if env.get("TUNNEL") not in ("backpack", "ctunnel", "custom"):
         return None
     return {"transport": env.get("TUNNEL_TRANSPORT") or "", "port": env.get("TUNNEL_PORT") or "",
-            "direction": env.get("TUNNEL_DIRECTION") or "", "relay": (relay_list() or [""])[0]}
+            "direction": env.get("TUNNEL_DIRECTION") or "", "relay": (relay_list() or [""])[0],
+            "engine": env.get("TUNNEL")}
 
 
 def relay_tunnel(ip, to=None):
@@ -2449,6 +2625,7 @@ def apply_exit_tunnel(ip):
     where = os.path.join(RELAY_TUNNELS, ip)
     nft_path, table = tunnel_nft_path(ip), tunnel_nft_table(ip)
     if not spec:
+        ctunnel_down(ip)
         if os.path.isdir(where) or os.path.exists(nft_path):
             subprocess.run(["systemctl", "disable", "--now", unit], capture_output=True, timeout=60)
             shutil.rmtree(where, ignore_errors=True)
@@ -2458,26 +2635,29 @@ def apply_exit_tunnel(ip):
                            timeout=30)
             log(INFO, "tunnel to relay %s taken down" % ip)
         return ""
-    if not os.access(BACKPACK_BIN, os.X_OK) or not os.path.exists(TUNNEL_INSTANCE_UNIT):
-        return ("BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار "
-                "دیگر روی همین سرور اجرا کنید")
-    secret = read_env(PANEL_ENV).get("SYNC_SECRET") or ""
-    if not secret:
-        return "SYNC_SECRET در panel.env نیست"
-    os.makedirs(where, mode=0o700, exist_ok=True)
-    path = os.path.join(where, "tunnel.toml")
-    text = exit_tunnel_toml(ip, spec, secret, where)
-    try:
-        with open(path, encoding="utf-8") as fh:
-            changed = fh.read() != text
-    except OSError:
-        changed = True
-    if changed:
-        with open(path + ".tmp", "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(path + ".tmp", 0o600)
-        os.replace(path + ".tmp", path)
-    if spec["direction"] != "reverse":
+    if spec.get("engine") == "ctunnel":
+        if not os.path.exists(TUNNEL_INSTANCE_UNIT):
+            return "سرویس تونل روی این سرور نیست؛ نصب‌کنندهٔ نسخهٔ تازه را دوباره اجرا کنید"
+        changed, why = apply_exit_ctunnel(ip, spec, where)
+        if why:
+            return why
+    else:
+        if not os.access(BACKPACK_BIN, os.X_OK) or not os.path.exists(TUNNEL_INSTANCE_UNIT):
+            return ("BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار "
+                    "دیگر روی همین سرور اجرا کنید")
+        secret = read_env(PANEL_ENV).get("SYNC_SECRET") or ""
+        if not secret:
+            return "SYNC_SECRET در panel.env نیست"
+        os.makedirs(where, mode=0o700, exist_ok=True)
+        # Back to BackPack from C-Tunnel: its engine and its interface away.
+        changed = ctunnel_down(ip)
+        for left in ("tunnel.env", "transport-identity.pem"):
+            if os.path.exists(os.path.join(where, left)):
+                os.unlink(os.path.join(where, left))
+        path = os.path.join(where, "tunnel.toml")
+        text = exit_tunnel_toml(ip, spec, secret, where)
+        changed = write_private(path, text) or changed
+    if spec["direction"] != "reverse" and spec["port"]:
         # This end listens: its port answers that relay and nobody else.
         port = spec["port"]
         rules = ("# written by the doctor dns admin panel: the tunnel's port answers %s only\n"
@@ -2545,6 +2725,9 @@ def tunnel_block(p, ip, to):
     main = to == here
     label = ("<b dir='ltr'>%s</b>: " % html.escape(to)) if node_list() else ""
     mine = installer_tunnel()
+    if main and mine and ip == mine["relay"] and mine.get("engine") == "custom":
+        return ("<div>%s<span class='muted'>تونل دلخواه خود ادمین — از نصب‌کننده؛ با "
+                "<code>--tunnel</code> عوض می‌شود</span></div>" % label)
     if main and mine and ip == mine["relay"]:
         return ("<div>%s<span class='muted'>BackPack، %s، %s، درگاه %s — از نصب‌کننده؛ با "
                 "<code>--tunnel</code> عوض می‌شود</span></div>"
@@ -2565,7 +2748,13 @@ def tunnel_block(p, ip, to):
             row = STORE.one("SELECT value FROM settings WHERE key = ?",
                             ("node_tunnel_state:%s:%s" % (to, ip),))
             there = bool(row and row["value"] == "1")
-        summary = "%s، %s، درگاه %d" % (spec["transport"],
+        if spec.get("engine") == "ctunnel":
+            summary = "C-Tunnel، %s، %s%s" % (
+                spec["transport"], "معکوس" if spec["direction"] == "reverse" else "مستقیم",
+                "، درگاه %d" % spec["port"] if spec["port"] else "")
+        else:
+            summary = ""
+        summary = summary or "%s، %s، درگاه %d" % (spec["transport"],
                                          DIRECTION_WORDS.get(spec["direction"], ""),
                                          spec["port"]) + (
             "، " + spec["preset"] if spec.get("preset") else "")
@@ -2609,6 +2798,7 @@ def tunnel_block(p, ip, to):
         "<label style='display:block'><input type='radio' name='on' value='0'%s> خاموش — رله "
         "مستقیم به سرور خارج وصل شود</label>"
         "<label style='display:block'><input type='radio' name='on' value='1'%s> تونل BackPack</label>"
+        "%s"
         "<label style='display:block'>کدام سر وصل شود: <select name='direction'>"
         "<option value='reverse'%s>معکوس — سرور خارج به رله وصل می‌شود</option>"
         "%s%s</select></label>"
@@ -2621,13 +2811,14 @@ def tunnel_block(p, ip, to):
         "در حالت معکوس throughput فقط روی kcp است. با عوض کردن پروفایل، تونل یک بار "
         "ری‌استارت می‌شود.</p>"
         "<p class='muted'>مستقیم همان Direct منوی خود BackPack است: رله به سرور خارج وصل "
-        "می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck، sni، udp و quic را "
+        "می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck و sni را "
         "دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی "
         "رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش "
         "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>%s"
         "<button class='ghost'>ذخیرهٔ تونل</button></form>%s</details>"
         % (label, summary, p, ip, html.escape(to), "" if spec else " checked",
-           " checked" if spec else "",
+           " checked" if spec and spec.get("engine") != "ctunnel" else "",
+           ctunnel_fields(spec) if main else "",
            " selected" if direction == "reverse" else "",
            "<option value='l3'%s>مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو "
            "سرور</option>" % (" selected" if direction == "l3" else ""),
@@ -2635,6 +2826,32 @@ def tunnel_block(p, ip, to):
            "<option value='direct' selected>مستقیم قدیمی — دیگر انتخاب نمی‌شود</option>"
            if direction == "direct" else "", options,
            spec.get("port") or 8444, presets, custom_fields(spec), TUNNEL_PICK))
+
+def ctunnel_fields(spec):
+    """The tunnel form's C-Tunnel choice: its method and which end starts it.
+    The fields under it (port) are shared with BackPack's."""
+    ct = spec.get("engine") == "ctunnel"
+    cur = spec.get("transport") if ct else "faketcp"
+    groups = (("پورت‌ها — بدون شبکه", CTUNNEL_L4), ("شبکهٔ دو سرور", CTUNNEL_IFACE))
+    options = "".join(
+        "<optgroup label='%s'>%s</optgroup>" % (g, "".join(
+            "<option value='%s'%s>%s</option>" % (m, " selected" if m == cur else "", m)
+            for m in ms))
+        for g, ms in groups)
+    d = spec.get("direction") if ct else "reverse"
+    return (
+        "<label style='display:block'><input type='radio' name='on' value='ct'%s> تونل C-Tunnel"
+        "</label><div style='margin:0 22px 6px'>"
+        "<label style='display:block'>روش C-Tunnel: <select name='ct_method'>%s</select></label>"
+        "<label style='display:block'>کدام سر شروع کند: <select name='ct_direction'>"
+        "<option value='reverse'%s>معکوس — سرور خارج به رله وصل می‌شود</option>"
+        "<option value='direct'%s>مستقیم — رله وصل می‌شود، یا تونل کرنل در دو سر</option>"
+        "</select></label>"
+        "<p class='muted'>روش‌های «پورت‌ها» فقط معکوس‌اند. icmp و تونل‌های کرنلی که مستقیم "
+        "می‌روند درگاه نمی‌خواهند؛ درگاه پایین برای بقیه است.</p></div>"
+        % (" checked" if ct else "", options, " selected" if d == "reverse" else "",
+           " selected" if d == "direct" else ""))
+
 
 def preset_problem(direction, transport, preset):
     """Why this tunnel cannot have this preset, or "" when it can."""
@@ -5063,6 +5280,56 @@ def singles_card(p):
     return "".join(out)
 
 
+def valid_ipv4(text):
+    try:
+        ipaddress.IPv4Address(text)
+        return True
+    except ValueError:
+        return False
+
+
+def spare_cell(p, ip):
+    """The relays card's spare address for one relay (#16): another address
+    of that machine to answer with - and give customers as their DNS - while
+    its own is filtered, and back with an empty box."""
+    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_answer_ip:" + ip,))
+    want = (row["value"] if row else "") or ""
+    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_dns:" + ip,))
+    now_dns = (row["value"] if row else "") or ip
+    if want and now_dns == want:
+        state = "<span class='ok'>مشتری‌ها روی %s</span>" % html.escape(want)
+    elif want:
+        state = "<span class='warn'>رله هنوز نگرفته است</span>"
+    else:
+        state = "<span class='muted'>خاموش — آی‌پی خود رله</span>"
+    return ("<details><summary>%s</summary><form method='post' action='/%s/relay-spare' "
+            "style='margin-top:8px'><input type='hidden' name='ip' value='%s'>"
+            "<input name='spare' value='%s' dir='ltr' style='width:130px' placeholder='آی‌پی دیگر همین سرور'>"
+            "<button class='ghost'>ذخیره</button></form><p class='muted'>یک آی‌پی دیگرِ همان "
+            "سرور رله، برای وقتی آی‌پی اصلی فیلتر شده: DNS روی آن هم جواب می‌دهد، دامنه‌ها با "
+            "آن جواب داده می‌شوند و در پنل و ربات به مشتری‌ها به‌عنوان آدرس DNS نشان داده "
+            "می‌شود. خالی بگذارید تا به آی‌پی خود رله برگردد.</p></details>"
+            % (state, p, ip, html.escape(want)))
+
+
+def qos_cell(p, ip):
+    """The relays card's EA FC address for one relay (#10)."""
+    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_qos_ip:" + ip,))
+    want = (row["value"] if row else "") or ""
+    state = ("<span class='ok'>روی %s</span>" % html.escape(want) if want
+             else "<span class='muted'>خاموش</span>")
+    return ("<details><summary>%s</summary><form method='post' action='/%s/relay-qos' "
+            "style='margin-top:8px'><input type='hidden' name='ip' value='%s'>"
+            "<input name='qos' value='%s' dir='ltr' style='width:130px' placeholder='%s'>"
+            "<button class='ghost'>ذخیره</button></form><p class='muted'>برای Ultimate Team "
+            "در EA FC: رله نام qoscoordinator.gameservices.ea.com را با این آی‌پی جواب می‌دهد و "
+            "پورت‌های TCP 10010 و 11000 آن را از سرور خارج می‌فرستد. آی‌پی خود رله یا یک آی‌پی "
+            "دیگرِ همان سرور. پورت‌های 10010 و 11000 را در فایروال سرور خارج (مثلاً Security "
+            "Group) برای رله باز کنید؛ این دو پورت از تونل نمی‌روند و مسیر مستقیم رله به خارج "
+            "باید باز باشد. خالی بگذارید تا خاموش شود.</p></details>"
+            % (state, p, ip, html.escape(want), ip))
+
+
 def relays_card(p):
     """The node page's card for the relays this exit serves - the single
     servers have their own."""
@@ -5070,8 +5337,8 @@ def relays_card(p):
     exits = bool(node_list())
     out = ["<div class='card'><h2>رله‌ها (%d)</h2>" % len(ips)]
     if ips:
-        out.append("<table><tr><th>رله</th><th>آخرین گزارش</th>%s<th>تونل</th><th></th></tr>"
-                   % ("<th>سرور خارج</th>" if exits else ""))
+        out.append("<table><tr><th>رله</th><th>آخرین گزارش</th>%s<th>تونل</th><th>آی‌پی یدکی</th>"
+                   "<th>EA FC</th><th></th></tr>" % ("<th>سرور خارج</th>" if exits else ""))
         for ip in ips:
             state = seen_cell(ip)
             remove = ("" if len(relay_list()) < 2 else
@@ -5080,9 +5347,9 @@ def relays_card(p):
                       "قطع می‌شوند. ادامه؟')\"><input type='hidden' name='ip' value='%s'>"
                       "<button class='danger'>برداشتن</button></form>" % (p, ip))
             out.append("<tr><td dir='ltr'><code>%s</code></td><td>%s</td>%s<td>%s</td>"
-                       "<td>%s</td></tr>" % (
+                       "<td>%s</td><td>%s</td><td>%s</td></tr>" % (
                            ip, state, "<td>%s</td>" % exit_cell(p, ip) if exits else "",
-                           tunnel_cell(p, ip), remove))
+                           tunnel_cell(p, ip), spare_cell(p, ip), qos_cell(p, ip), remove))
         out.append("</table>")
         if len(ips) > 1:
             out.append("<p class='muted'>کدام رله‌ها به هر مشتری به‌عنوان DNS اول و دوم نشان "
@@ -8737,7 +9004,7 @@ def http_probe(host, address=None, timeout=6.0):
 
 
 # The names the exit forwards on port 80: its server_name there, the same.
-CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$")
+CONSOLE_HTTP = re.compile(r"^(.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
 
 
 def check_host(host, address=None):
@@ -9520,12 +9787,12 @@ ACTION_SECTION = {
     "broadcast-send": "bot", "api-key-new": "bot", "api-key-revoke": "bot",
     "api-webhook-save": "bot", "api-webhook-test": "bot",
     "node-add": "nodes", "node-del": "nodes", "relay-add": "nodes", "relay-del": "nodes",
-    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "cap-save": "nodes",
+    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "relay-spare": "nodes", "relay-qos": "nodes", "cap-save": "nodes",
     "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
     "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
     "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
     "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs",
-    "me-password": ANYONE, "view-as-stop": ANYONE}
+    "local-names": "settings", "me-password": ANYONE, "view-as-stop": ANYONE}
 # Everything else - the owner's password, the panel's address, backups and
 # restoring them, the standby, upgrading from GitHub, the admins - is the
 # owner's alone.
@@ -12779,6 +13046,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
             "تأیید می‌خواهد. بکاپی که ربات فرستاده (<code>.enc</code>) با رمز بکاپش "
             "باز می‌شود.</p>%s</div>" % (p, p, sealing_note(p)))
         out.append(backup_card(p))
+        out.append(local_names_card(p))
         out.append(github_card(p))
         out.append(public_dns_card(p))
         if one_server():
@@ -14147,9 +14415,18 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 if domain == r["domain"] or domain.endswith("." + r["domain"]):
                     return self.redirect("domains?m=!%s برای همهٔ قالب‌ها مسدود است (%s)"
                                          % (domain, r["domain"]))
+            ids = [r["id"] for r in STORE.q("SELECT id FROM templates ORDER BY id")]
+            picked = sorted({int(x) for x in params.get("t") or [] if x.isdigit()} & set(ids))
+            # A form that carries the choice (scoped) and ticks nothing is a
+            # mistake to point out; one that does not carry it - an older
+            # page, a script - keeps the old meaning, every template.
+            if one("scoped") and not picked:
+                return self.redirect("domains?m=!یک قالب را تیک بزنید")
             STORE.run("INSERT INTO dns_forwards (domain, servers, note, added_at)"
                       " VALUES (?, ?, ?, ?)",
                       (domain, " ".join(servers), one("note") or None, now()))
+            if one("scoped") and picked != ids:
+                set_scope("dns_forwards", domain, False, picked)
             also = [svc["label"] for svc in catalogue_now() if svc["key"] != "custom"
                     and any(d == domain or d.endswith("." + domain)
                             for g in svc["groups"] for d in g["domains"])]
@@ -14216,6 +14493,23 @@ class Admin(http.server.BaseHTTPRequestHandler):
         if rest == "restore":
             return self.take_upload()
 
+        if rest == "local-names":
+            names = []
+            for n in re.split(r"[\s,،]+", one("names").lower()):
+                n = n.strip().rstrip(".")
+                if not n:
+                    continue
+                if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", n):
+                    return self.redirect("settings?m=!«%s» نام دامنه نیست" % n)
+                if n not in names:
+                    names.append(n)
+            if len(names) > 500:
+                return self.redirect("settings?m=!حداکثر ۵۰۰ نام")
+            put_setting("local_names", "\n".join(names))
+            return self.redirect("settings?m=%s" % (
+                "%d نام از خود رله خارج می‌شود؛ رله‌ها تا یک دقیقه دیگر می‌گیرند" % len(names)
+                if names else "فهرست خروج از رله خالی شد"))
+
         if rest == "backup-auto":
             days = one("days").strip()
             password = one("password")
@@ -14233,6 +14527,9 @@ class Admin(http.server.BaseHTTPRequestHandler):
                     fh.write(password + "\n")
                 os.chmod(BACKUP_PASS_FILE + ".tmp", 0o600)
                 os.replace(BACKUP_PASS_FILE + ".tmp", BACKUP_PASS_FILE)
+            if password and not one("on") and not one("days"):
+                # The card without the bot: the password alone (#29).
+                return self.redirect("settings?m=رمز بکاپ ذخیره شد")
             STORE.run("INSERT INTO settings (key, value) VALUES ('backup_every_days', ?)"
                       " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                       (days if one("on") else "",))
@@ -14624,6 +14921,34 @@ class Admin(http.server.BaseHTTPRequestHandler):
                           ("relay_exit:" + ip, to))
             return self.redirect("nodes?m=رلهٔ %s تا یک دقیقه دیگر از %s می‌رود" % (ip, to))
 
+        if rest == "relay-qos":
+            ip = one("ip").strip()
+            if ip not in relay_list():
+                return self.redirect("nodes?m=!این رله در فهرست نیست")
+            qos = one("qos").strip()
+            if qos and not valid_ipv4(qos):
+                return self.redirect("nodes?m=!آی‌پی EA FC باید یک IPv4 همان سرور رله باشد")
+            STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                      ("relay_qos_ip:" + ip, qos))
+            return self.redirect("nodes?m=%s" % (
+                "EA FC روی رلهٔ %s با %s؛ تا یک دقیقه دیگر" % (ip, qos) if qos
+                else "EA FC روی رلهٔ %s خاموش شد" % ip))
+
+        if rest == "relay-spare":
+            ip = one("ip").strip()
+            if ip not in relay_list():
+                return self.redirect("nodes?m=!این رله در فهرست نیست")
+            spare = one("spare").strip()
+            if spare and (not valid_ipv4(spare) or spare == ip):
+                return self.redirect("nodes?m=!آی‌پی یدکی باید یک IPv4 دیگرِ همان سرور باشد")
+            STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                      ("relay_answer_ip:" + ip, spare))
+            return self.redirect("nodes?m=%s" % (
+                "آی‌پی یدکی رلهٔ %s ذخیره شد؛ رله تا یک دقیقه دیگر با %s جواب می‌دهد" % (ip, spare)
+                if spare else "رلهٔ %s به آی‌پی خودش برگشت" % ip))
+
         if rest == "relay-tunnel":
             ip = one("ip").strip()
             if ip not in relay_list():
@@ -14635,6 +14960,35 @@ class Admin(http.server.BaseHTTPRequestHandler):
             if mine and ip == mine["relay"]:
                 return self.redirect("nodes?m=!تونل این رله مال نصب‌کننده است؛ با --tunnel "
                                      "عوضش کنید")
+            if one("on") == "ct":
+                method, direction = one("ct_method"), one("ct_direction")
+                if method not in CTUNNEL_L4 + CTUNNEL_IFACE:
+                    return self.redirect("nodes?m=!روش C-Tunnel را از فهرست انتخاب کنید")
+                if direction not in ("reverse", "direct"):
+                    return self.redirect("nodes?m=!جهت تونل را انتخاب کنید")
+                if method in CTUNNEL_L4 and direction != "reverse":
+                    return self.redirect("nodes?m=!روش‌های «پورت‌ها»ی C-Tunnel فقط معکوس‌اند")
+                port = 0
+                if ctunnel_needs_port(method, direction):
+                    try:
+                        port = int(one("port").strip())
+                    except ValueError:
+                        return self.redirect("nodes?m=!درگاه را عددی بنویسید")
+                    why = tunnel_port_problem(port, ip, "reverse" if direction == "reverse"
+                                              else "direct")
+                    if why:
+                        return self.redirect("nodes?m=!%s" % why)
+                spec = {"engine": "ctunnel", "transport": method, "direction": direction,
+                        "port": port, "exit": exit_address()}
+                STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                          ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
+                STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel_state:" + ip,))
+                why = apply_exit_tunnel(ip)
+                if why:
+                    return self.redirect("nodes?m=!%s" % why)
+                return self.redirect("nodes?m=تونل C-Tunnel رلهٔ %s ذخیره شد؛ رله تا یک دقیقه "
+                                     "دیگر سر خودش را برپا می‌کند" % ip)
             if one("on") != "1":
                 STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel:" + ip,))
                 apply_exit_tunnel(ip)
@@ -15380,7 +15734,12 @@ def forwards_card(p):
            "<input name='domain' placeholder='example.com' style='min-width:200px'>"
            "<input name='servers' placeholder='1.1.1.1' dir='ltr' style='min-width:160px'>"
            "<input name='note' placeholder='یادداشت (اختیاری)'>"
-           "<button>افزودن</button></form>" % p]
+           "<input type='hidden' name='scoped' value='1'>%s"
+           "<button>افزودن</button></form>"
+           % (p, "".join(
+               "<label style='display:inline'><input type='checkbox' name='t' value='%d' checked>"
+               " %s</label> " % (r["id"], html.escape(r["name"]))
+               for r in STORE.q("SELECT id, name FROM templates ORDER BY id")))]
     if rows:
         out.append("<table><tr><th>دامنه</th><th>DNS</th><th>قالب‌ها</th>%s<th>یادداشت</th>"
                    "<th></th></tr>"
@@ -15413,8 +15772,9 @@ def forwards_card(p):
                "می‌برد، دیگر از رله نمی‌رود و جواب همین DNS به مشتری داده می‌شود. چند DNS را با "
                "فاصله بنویسید؛ پورت غیر ۵۳ با #، مثل <code dir='ltr'>10.0.0.2#5353</code>. "
                "ستون هر رله می‌گوید آن DNS از خود رله جواب می‌دهد یا نه (هر ده دقیقه). "
-               "دامنهٔ مسدود بر این مقدم است. هر دامنهٔ تازه برای همهٔ قالب‌هاست؛ در صفحهٔ "
-               "هر قالب می‌شود تیکش را برداشت.</p></div>")
+               "دامنهٔ مسدود بر این مقدم است. هنگام افزودن قالب‌ها را انتخاب کنید؛ اگر همه "
+               "تیک باشند، قالب‌های بعدی هم شامل می‌شوند. در صفحهٔ هر قالب هم می‌شود "
+               "تیکش را برداشت.</p></div>")
     return "".join(out)
 
 

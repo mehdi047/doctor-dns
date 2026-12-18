@@ -29,7 +29,7 @@ set -u
 # nginx's workers: nobody, as this installer's nginx.conf leaves them, or
 # www-data, as Debian's own would.
 NGINX_UIDS="33, 65534"
-PROXIED="80, 443, 1119, 4070"
+PROXIED="80, 443, 1119, 4070, 10010, 11000"
 PRIVATE="0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16"
 
 # Variables only so a test can point them somewhere else; nothing else sets them.

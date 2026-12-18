@@ -1,0 +1,197 @@
+#!/bin/bash
+# smartdns-ctunnel - C-Tunnel's settings for one end of a relay's tunnel, for
+# the admin panel (the exit's end) and smartdns-sync (the relay's end) when
+# the admin panel sets the tunnel. The functions below are the installer's
+# own, copied by tools/build-ctunnel-helper.py and held to them by
+# tools/test-ctunnel.py, so a tunnel is written the same way however it is
+# set. C-Tunnel is the work of CIAUB: github.com/CIAUB/C-Tunnel (AGPL-3.0).
+#
+#   smartdns-ctunnel kind METHOD             l4 or iface; exit 1 if unknown
+#   smartdns-ctunnel needs-port METHOD DIR   exit 0 when it takes a port
+#   smartdns-ctunnel userspace METHOD        exit 0 when the engine runs it
+#   smartdns-ctunnel l4 SECRET               a layer-4 method's settings
+#   smartdns-ctunnel iface SECRET            a network method's settings
+#   smartdns-ctunnel identity SECRET FILE    quic-datagram's listener identity
+#   smartdns-ctunnel bridge                  the relay's nginx bridge
+#
+# Read from the environment: ROLE (relay or exit), RELAY_IP, EXIT_IP,
+# TUNNEL_TRANSPORT, TUNNEL_DIRECTION, TUNNEL_PORT, CTUNNEL_NAME, CTUNNEL_INDEX.
+set -euo pipefail
+CTUNNEL_NAME="${CTUNNEL_NAME:-ddns}"
+TUNNEL=ctunnel
+
+TUNNEL_LOCAL_HTTPS=18443
+TUNNEL_LOCAL_HTTP=18080
+TUNNEL_LOCAL_API=18843
+TUNNEL_LOCAL_SPOTIFY=14070
+TUNNEL_LOCAL_BLIZZARD=11119
+CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws pck udpmux udp game-kcp quic-datagram"
+CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls gre ipip 6to4 6to4-gre xgre xgre-ip ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp eoip gretap vxlan geneve l2tpv3 etherip"
+CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE"
+CTUNNEL_USERSPACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
+CTUNNEL_KERNEL_PORT="wireguard fou-gre gue-ipip bareudp vxlan geneve"
+
+l3_block() {
+    local h n o3 o4
+    h="$(printf 'doctor-dns-l3:%s' "$1" | sha256sum | cut -c1-4)"
+    n=$((16#$h % 16384)); o3=$((n / 64)); o4=$(((n % 64) * 4))
+    L3_RELAY="10.10.$o3.$((o4 + 1))"; L3_EXIT="10.10.$o3.$((o4 + 2))"; L3_IFACE="ddl$h"
+}
+
+tunnel_token() { printf 'doctor-dns-tunnel:%s' "$1" | sha256sum | cut -c1-48; }
+
+ctunnel_transport_ok() { case " $CTUNNEL_TRANSPORTS " in *" $1 "*) return 0 ;; esac; return 1; }
+
+ctunnel_l4() { case " $CTUNNEL_L4 " in *" $1 "*) return 0 ;; esac; return 1; }
+
+ctunnel_userspace() { case " $CTUNNEL_USERSPACE " in *" $1 "*) return 0 ;; esac; return 1; }
+
+ctunnel_kernel_port() { case " $CTUNNEL_KERNEL_PORT " in *" $1 "*) return 0 ;; esac; return 1; }
+
+ctunnel_needs_port() {
+    [ "$1" = icmp ] && return 1
+    [ "$2" = reverse ] && return 0
+    ctunnel_userspace "$1" || ctunnel_kernel_port "$1"
+}
+
+ctunnel_env() {
+    local role peer
+    if [ "$ROLE" = relay ]; then role=iran; peer="$EXIT_IP"; else role=kharej; peer="$RELAY_IP"; fi
+    printf '# written by doctor dns: the installer\n'
+    printf 'NAME=doctor-dns\nDEV=ddns0\nKIND=%s\nROLE=%s\nREVERSE=1\n' "$TUNNEL_TRANSPORT" "$role"
+    printf 'REMOTE_IP=%s\nPORT=%s\nSECRET=%s\n' "$peer" "$TUNNEL_PORT" "$(tunnel_token "$1")"
+    if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then
+        printf 'STREAM_TLS=1\nSTREAM_PIN=%s\nQUIC_CONGESTION=bbr\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
+    fi
+    printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
+           "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
+}
+
+ctunnel_iface_env() {
+    local secret="$1" role me peer tl tr peerrole wg kin kout
+    l3_block "$RELAY_IP"
+    if [ "$ROLE" = relay ]; then role=iran; peerrole=kharej; me="${LISTEN_IP:-$RELAY_IP}"; peer="$EXIT_IP"; tl="$L3_RELAY"; tr="$L3_EXIT"
+    else role=kharej; peerrole=iran; me="${LISTEN_IP:-$EXIT_IP}"; peer="$RELAY_IP"; tl="$L3_EXIT"; tr="$L3_RELAY"; fi
+    secret="$(printf 'doctor-dns-ctunnel:%s' "$secret" | sha256sum | cut -c1-64)"
+    printf '# written by doctor dns: the installer\n'
+    printf 'NAME="%s"\nINDEX="%s"\nDEV="ct-%s"\nROLE="%s"\nKIND="%s"\n' "$CTUNNEL_NAME" "${CTUNNEL_INDEX:-1}" "$CTUNNEL_NAME" "$role" "$TUNNEL_TRANSPORT"
+    case "$TUNNEL_TRANSPORT" in 6to4|6to4-gre)
+        if [ "$role" = iran ]; then printf 'CARRIER_LOCAL6="fd77:1::1"\nCARRIER_REMOTE6="fd77:1::2"\n'
+        else printf 'CARRIER_LOCAL6="fd77:1::2"\nCARRIER_REMOTE6="fd77:1::1"\n'; fi ;;
+    esac
+    printf 'LOCAL_IP="%s"\nREMOTE_IP="%s"\nTUN_LOCAL4="%s"\nTUN_REMOTE4="%s"\n' "$me" "$peer" "$tl" "$tr"
+    printf 'PORT="%s"\nMTU="1280"\nSECRET="%s"\n' "${TUNNEL_PORT:-0}" "$secret"
+    case "$TUNNEL_TRANSPORT" in
+        xgre|xgre-ip|ecmp-lanes) printf 'LANES="4"\nGRE_KEY="16"\n' ;;
+        *) printf 'LANES="1"\nGRE_KEY="0"\n' ;;
+    esac
+    case "$TUNNEL_TRANSPORT" in vxlan|geneve) printf 'VNI="%s"\n' "$((1000 + 16#${secret:0:6} % 16000000))" ;; esac
+    case "$TUNNEL_TRANSPORT" in eoip|l2tpv3) printf 'TUNNEL_ID="101"\n' ;; esac
+    case "$TUNNEL_TRANSPORT" in
+        faketcp|icmp|stealth-tcp|stealth-ws|wg-stealth|rudp-fec|quic-v1|stun-turn|gtp-u|esp-udp|srtp-direct|dnscrypt-udp|ntp-direct|openvpn-dco|game-udp|game-fec|game-dup|game-dtls)
+            printf 'PADDING="16"\n' ;;
+    esac
+    if [ "$TUNNEL_DIRECTION" = reverse ]; then printf 'REVERSE="1"\n'; else printf 'REVERSE="0"\n'; fi
+    printf 'PROFILE="eco"\n'
+    if [ "$TUNNEL_TRANSPORT" = wireguard ]; then
+        read -r wg _ <<<"$(ctunnel_wg_keys "$secret|$role")"
+        printf 'WG_PRIVATE="%s"\nWG_PEER_PUBLIC="%s"\n' "$wg" "$(ctunnel_wg_keys "$secret|$peerrole" | cut -d' ' -f2)"
+    fi
+    if [ "$TUNNEL_TRANSPORT" = xfrm-ipsec ]; then
+        kout="$(printf 'ipsec|%s|%s' "$secret" "$role" | sha256sum | cut -c1-64)"
+        kin="$(printf 'ipsec|%s|%s' "$secret" "$peerrole" | sha256sum | cut -c1-64)"
+        printf 'IPSEC_SPI_OUT="0x%08x"\nIPSEC_KEY_OUT="0x%s%s"\n' "$(( (16#${kout:0:8} | 0x1000) & 0xffffffff ))" "$kout" "${kout:0:8}"
+        printf 'IPSEC_SPI_IN="0x%08x"\nIPSEC_KEY_IN="0x%s%s"\n' "$(( (16#${kin:0:8} | 0x1000) & 0xffffffff ))" "$kin" "${kin:0:8}"
+    fi
+}
+
+ctunnel_wg_keys() {
+    python3 - "$1" <<'PY'
+import base64, hashlib, sys
+P = 2**255 - 19
+def x25519(k, u):
+    k = bytearray(k); k[0] &= 248; k[31] &= 127; k[31] |= 64
+    k = int.from_bytes(k, "little"); x1, x2, z2, x3, z3, swap = u, 1, 0, u, 1, 0
+    for t in reversed(range(255)):
+        b = (k >> t) & 1; swap ^= b
+        if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = b
+        a, aa = x2 + z2, (x2 + z2) ** 2; c, bb = x2 - z2, (x2 - z2) ** 2; e = aa - bb
+        d, cc = x3 + z3, x3 - z3; da, cb = d * c, cc * a
+        x3, z3 = (da + cb) ** 2 % P, x1 * (da - cb) ** 2 % P
+        x2, z2 = aa * bb % P, e * (aa + 121665 * e) % P
+    if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+    return (x2 * pow(z2, P - 2, P) % P).to_bytes(32, "little")
+k = hashlib.sha256(("doctor-dns-ctunnel-wg|" + sys.argv[1]).encode()).digest()
+print(base64.b64encode(k).decode(), base64.b64encode(x25519(k, 9)).decode())
+PY
+}
+
+ctunnel_quic_key() {
+    python3 - "$1" "$2" <<'PY'
+import base64, hashlib, sys
+p = 2**256 - 2**224 + 2**192 + 2**96 - 1
+n = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+G = (0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
+     0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5)
+def add(P, Q):
+    if P is None: return Q
+    if Q is None: return P
+    if P[0] == Q[0] and (P[1] + Q[1]) % p == 0: return None
+    if P == Q: l = (3 * P[0] * P[0] - 3) * pow(2 * P[1], p - 2, p) % p   # a = -3
+    else: l = (Q[1] - P[1]) * pow(Q[0] - P[0], p - 2, p) % p
+    x = (l * l - P[0] - Q[0]) % p
+    return (x, (l * (P[0] - x) - P[1]) % p)
+def mul(k, P):
+    R = None
+    while k:
+        if k & 1: R = add(R, P)
+        P = add(P, P); k >>= 1
+    return R
+d = int.from_bytes(hashlib.sha256(("doctor-dns-ctunnel-quic|" + sys.argv[1]).encode()).digest(), "big") % (n - 1) + 1
+X, Y = mul(d, G)
+point = b"\x04" + X.to_bytes(32, "big") + Y.to_bytes(32, "big")
+spki = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200") + point
+if sys.argv[2] == "pin":
+    print(hashlib.sha256(spki).hexdigest())
+else:
+    der = (bytes.fromhex("30770201010420") + d.to_bytes(32, "big")
+           + bytes.fromhex("a00a06082a8648ce3d030107a144034200") + point)
+    b = base64.b64encode(der).decode()
+    print("-----BEGIN EC PRIVATE KEY-----\n" + "\n".join(b[i:i + 64] for i in range(0, len(b), 64))
+          + "\n-----END EC PRIVATE KEY-----")
+PY
+}
+
+ctunnel_bridge_text() {
+    local line
+    printf '# written by doctor dns: C-Tunnel network methods carry the local ports here\n'
+    if [ "${TUNNEL:-}" = ctunnel ] && ! ctunnel_l4 "${TUNNEL_TRANSPORT:-}"; then
+        l3_block "$RELAY_IP"
+        for line in "$TUNNEL_LOCAL_HTTPS 443" "$TUNNEL_LOCAL_HTTP 80" "$TUNNEL_LOCAL_API 8443" \
+                    "$TUNNEL_LOCAL_SPOTIFY 4070" "$TUNNEL_LOCAL_BLIZZARD 1119"; do
+            set -- $line
+            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 10s;\n    proxy_timeout 10m;\n    proxy_pass %s:%s;\n}\n' \
+                   "$1" "$L3_EXIT" "$2"
+        done
+    fi
+}
+
+case "${1:-}" in
+    kind)
+        ctunnel_transport_ok "$2" || exit 1
+        if ctunnel_l4 "$2"; then echo l4; else echo iface; fi ;;
+    needs-port) ctunnel_needs_port "$2" "$3" ;;
+    userspace) ctunnel_userspace "$2" ;;
+    l4) ctunnel_env "$2" ;;
+    iface) ctunnel_iface_env "$2" ;;
+    identity)
+        tmp="$(mktemp -d)"
+        ctunnel_quic_key "$(tunnel_token "$2")" pem > "$tmp/k.pem"
+        openssl req -x509 -new -key "$tmp/k.pem" -subj /CN=localhost -days 3650 \
+            -addext "subjectAltName=DNS:localhost" -out "$tmp/c.pem" >/dev/null 2>&1
+        cat "$tmp/c.pem" "$tmp/k.pem" > "$tmp/id.pem"
+        install -m 600 "$tmp/id.pem" "$3"; rm -rf "$tmp" ;;
+    bridge) ctunnel_bridge_text ;;
+    *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

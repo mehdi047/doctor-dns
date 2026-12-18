@@ -67,10 +67,11 @@ check("reaches the exit through the upstreams in their own file",
       conf.count("include /etc/nginx/smartdns-exit.conf;") == 1 and "__EXIT_" not in conf
       and not re.search(r"^\s*upstream ", conf, re.M))
 check("  on every port it passes on",
-      all(("proxy_pass ${to_exit}_%s;" % n) in conf for n in ("https", "http", "spotify", "blizzard"))
-      and "default       ${to_exit}_https;" in conf)
+      all(("proxy_pass ${to_exit}_%s;" % n) in conf for n in ("http", "spotify", "blizzard"))
+      and "1       ${to_exit}_https;" in conf and "default       $sni_out;" in conf
+      and "proxy_pass $sni_out;" in conf)
 check("the installer writes that file on a relay, before its nginx",
-      logic.index('if [ "$ROLE" = relay ]; then exit_upstreams; fi')
+      logic.index('if [ "$ROLE" = relay ]; then exit_upstreams; ctunnel_bridge; fi')
       < logic.index("install_payload RELAY_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1"))
 
 bash = shutil.which("bash")
@@ -90,7 +91,7 @@ def installer(script):
 
 
 if bash:
-    body = func(logic, "exit_upstreams")
+    body = func(logic, "tunnel_on") + func(logic, "exit_upstreams")
     for tunnel in (True, False):
         out = os.path.join(tmp, "exit.conf").replace("\\", "/")
         if len(out) > 1 and out[1] == ":":
@@ -115,6 +116,8 @@ if bash:
 nft = sync.tunnel_nft_text("8444", "203.0.113.9")
 block = logic[logic.index('cat > "$TUNNEL_NFT" <<EOF\n') + 26:]
 block = block[:block.index("\nEOF\n") + 1]
+# Less the lines only a C-Tunnel relay gets (test-ctunnel holds those).
+block = block[:block.index("$(if [ \"$TUNNEL\" = ctunnel ]")] + block[block.index("fi)\n") + 4:]
 check("  and the firewall rule on the listening end",
       block.replace("$TUNNEL_PORT", "8444").replace("$peer", "203.0.113.9") == nft,
       block + "---\n" + nft)
@@ -336,7 +339,7 @@ check("  but a reverse one may - that port is on the relay",
 cell = admin.tunnel_cell("p", "198.51.100.2")
 check("the card shows it, with the relay's word on it",
       "xdi، مستقیم، درگاه 9000" in cell and "رله هنوز نگرفته است" in cell
-      and "action='/p/relay-tunnel'" in cell and "value='direct'" not in cell)
+      and "action='/p/relay-tunnel'" in cell and "مستقیم قدیمی — دیگر انتخاب نمی‌شود" not in cell)
 admin.STORE.run("UPDATE settings SET value = ? WHERE key = 'relay_tunnel:198.51.100.2'",
                 (json.dumps({"transport": "stealth", "direction": "direct", "port": 9000,
                              "exit": "203.0.113.9"}),))

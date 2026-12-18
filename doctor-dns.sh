@@ -37,7 +37,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # What this file is. Written to the machine once an install finishes, so the
 # next run can tell whether it is an upgrade, a re-run, or somebody about to
 # put an older version over a newer one by accident.
-VERSION="0.11.0"
+VERSION="0.11.1"
 
 # What this install did, so uninstall can undo exactly that and nothing more.
 # Without it, removal would be guesswork: whether dnsmasq was ours or already
@@ -220,6 +220,8 @@ print("; ".join(dict.fromkeys(why)))
 doh_paths() {
     DOH_ON=""; NO_DOH=1; DOH_HOST=""; DOH_CERT=""; DOH_KEY=""
     HTTPS_TARGET='$upstream'
+    # A single machine's 443 lets only routed names on (exit-nginx.conf).
+    if [ "$ROLE" = single ]; then HTTPS_TARGET='$sni_upstream'; fi
     is_relay && [ -n "${PANEL_DOMAIN:-}" ] || return 0
     if [ -n "${PANEL_CERT:-}" ]; then
         DOH_CERT="$PANEL_CERT"; DOH_KEY="${PANEL_KEY:-}"
@@ -323,6 +325,8 @@ install_payload() {
     payload "$name" \
         | sed -e "${SINGLE:+/smartdns-relays\\.conf;\$/d}" \
               -e "${SINGLE:+/^ *allow 127\.0\.0\.1;\$/d}" \
+              -e "${SINGLE:+/^ *allow 127\.0\.0\.2;\$/d}" \
+              -e "${SINGLE:+/# The bridge for a C-Tunnel method with IPv6 inside/d}" \
               -e "${SINGLE:+/^ *deny all;\$/d}" \
               -e "${solo:+/# single begin/,/# single end/d}" \
               -e "s#__HTTPS_TARGET__#${HTTPS_TARGET:-\$upstream}#g" \
@@ -432,9 +436,87 @@ enable_service() {
 # fetched from his own releases when asked for and checked against the hashes
 # pinned here - never copied into this project, and never a version nobody here
 # has tried.
-BACKPACK_VERSION="v1.8.5"
-BACKPACK_SHA_amd64="e80c4da9bdcece9e7a82305e572fdfde9a395a68a985fdd835c1af8ff248b395"
-BACKPACK_SHA_arm64="9d9eaa951f8bd3f7b786be94916517c4ec900af0eeaac893b89d03d9867643f4"
+BACKPACK_VERSION="v2.0.0"
+BACKPACK_SHA_amd64="6e38749a1d749cbf11eb293457ddc94142a96659350acf6047fc7ef44a6115d3"
+BACKPACK_SHA_arm64="7f709943079b257856349ddbb370cdd1b386ea7059e11584d9ae1fcab40616fe"
+# v2.0.0 removed the old [direct] stream tunnel and the udp and quic carriers
+# of the direct (l3) one - a file that still names one is refused at start, by
+# both ends. A machine with such a tunnel stays on v1.8.5 until it is asked
+# again with --tunnel; see backpack_pick.
+BACKPACK_LEGACY_VERSION="v1.8.5"
+BACKPACK_LEGACY_SHA_amd64="e80c4da9bdcece9e7a82305e572fdfde9a395a68a985fdd835c1af8ff248b395"
+BACKPACK_LEGACY_SHA_arm64="9d9eaa951f8bd3f7b786be94916517c4ec900af0eeaac893b89d03d9867643f4"
+TUNNEL_L3_REMOVED="udp quic"
+# C-Tunnel (CIAUB, AGPL-3.0) - a second engine for the same tunnel: its own
+# engine binary alone, none of its menu or panel, checked against the hashes
+# its release published. Layer-4 reverse only: the exit dials the relay, which
+# listens on the tunnel's port and on the same five local ports as BackPack.
+CTUNNEL_VERSION="v2.2.0"
+CTUNNEL_SHA_amd64="afcaec3753571b225a6ce7b0f539b3f11156480a3d5e3b0e1efc25edc33f9d0f"
+CTUNNEL_SHA_arm64="03d17ef3ee8337c9cebc3111c6af50257f3b7045af4b9b2711e2bac33cd4dcf0"
+CTUNNEL_BIN=/usr/local/lib/smart-dns/ctunnel-engine
+# Its methods, two kinds. Layer 4: the relay listens on the tunnel's port and
+# on the five local ports, each reaching the exit's own port - no interface.
+# The rest make a small network of the two machines' own, on the same pair of
+# addresses BackPack's direct tunnel uses (l3_block), and the relay's nginx
+# carries the five local ports across it to the exit (smartdns-ctunnel-bridge).
+# IPv4 only: C-Tunnel's IPv6 methods are left out - sit and ip6ip6 carry IPv6
+# inside, and ip6gre, ipip6, ip6gretap and ip6ip6 travel over IPv6 between
+# the machines. quic-datagram pins the listener's TLS key, which both ends
+# derive from the shared secret.
+CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws pck udpmux udp game-kcp quic-datagram"
+CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls gre ipip 6to4 6to4-gre xgre xgre-ip ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp eoip gretap vxlan geneve l2tpv3 etherip"
+CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE"
+# Run by C-Tunnel's engine whichever way they go; the rest are the kernel's
+# own tunnels, which need the engine only in reverse.
+CTUNNEL_USERSPACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
+# Kernel tunnels that need a port of their own even direct.
+CTUNNEL_KERNEL_PORT="wireguard fou-gre gue-ipip bareudp vxlan geneve"
+# C-Tunnel's script that builds and removes the interfaces, checked the same way.
+CTUNNEL_KERNEL=/usr/local/lib/smart-dns/ctunnel-kernel
+CTUNNEL_KERNEL_SHA="69e7121d4a12809f74d88cb5a31e075fc6b6495947e3ca2dd08537ff7b1edfa9"
+CTUNNEL_DIR=/etc/smart-dns/ctunnel
+CTUNNEL_NAME=ddns
+CTUNNEL_BRIDGE=/etc/nginx/smartdns-ctunnel-bridge.conf
+# The tunnel service runs one engine or the other: a drop-in picks C-Tunnel's.
+TUNNEL_DROPIN=/etc/systemd/system/smartdns-tunnel.service.d/engine.conf
+# A tunnel between the relay and the exit, carried by BackPack, by C-Tunnel,
+# or by the operator's own tool (custom): nginx goes to the local ports first.
+tunnel_on() { case "${TUNNEL:-off}" in backpack|ctunnel|custom) return 0 ;; esac; return 1; }
+# One this installer runs, in the tunnel service.
+tunnel_engine() { [ "${TUNNEL:-off}" = backpack ] || [ "${TUNNEL:-off}" = ctunnel ]; }
+
+# The ports a custom tunnel has to carry, for the operator to set up in their
+# own tool: each a TCP port on the relay's loopback, reaching the same
+# service on the exit's loopback.
+custom_tunnel_ports() {
+    printf '\n  %sYour own tunnel - carry these ports from the relay to the exit:%s\n\n' "$B" "$N"
+    printf '    on the relay (listen)      on the exit (deliver to)   protocol\n'
+    printf '    127.0.0.1:%-5s       ->   127.0.0.1:443              TCP   the sites, HTTPS - needed\n' "$TUNNEL_LOCAL_HTTPS"
+    printf '    127.0.0.1:%-5s       ->   127.0.0.1:8443             TCP   the sync with the panel - needed\n' "$TUNNEL_LOCAL_API"
+    printf '    127.0.0.1:%-5s       ->   127.0.0.1:80               TCP   plain HTTP, console downloads\n' "$TUNNEL_LOCAL_HTTP"
+    printf '    127.0.0.1:%-5s       ->   127.0.0.1:4070             TCP   Spotify\n' "$TUNNEL_LOCAL_SPOTIFY"
+    printf '    127.0.0.1:%-5s       ->   127.0.0.1:1119             TCP   Battle.net\n\n' "$TUNNEL_LOCAL_BLIZZARD"
+    printf '  TCP only - nothing on UDP. Have your tunnel listen on the relay and hand\n'
+    printf '  each connection to 127.0.0.1 on the exit: the exit'"'"'s services let in its\n'
+    printf '  own loopback and the relay'"'"'s address, nobody else. On the relay these five\n'
+    printf '  ports answer the relay itself only, whatever address they listen on.\n'
+    printf '  Until a port answers, nginx goes straight to the exit for it, as with no\n'
+    printf '  tunnel. The tunnel'"'"'s own port between the two machines is yours to pick\n'
+    printf '  and to open in their firewalls.\n'
+}
+ctunnel_transport_ok() { case " $CTUNNEL_TRANSPORTS " in *" $1 "*) return 0 ;; esac; return 1; }
+ctunnel_l4() { case " $CTUNNEL_L4 " in *" $1 "*) return 0 ;; esac; return 1; }
+ctunnel_userspace() { case " $CTUNNEL_USERSPACE " in *" $1 "*) return 0 ;; esac; return 1; }
+ctunnel_kernel_port() { case " $CTUNNEL_KERNEL_PORT " in *" $1 "*) return 0 ;; esac; return 1; }
+
+# Whether this method, this way, takes a port: every one in reverse but icmp,
+# which rides ping; direct, the engine's and the few kernel ones above.
+ctunnel_needs_port() {
+    [ "$1" = icmp ] && return 1
+    [ "$2" = reverse ] && return 0
+    ctunnel_userspace "$1" || ctunnel_kernel_port "$1"
+}
 BACKPACK_BIN=/usr/local/lib/smart-dns/backpack
 TUNNEL_DIR=/etc/smart-dns/tunnel
 TUNNEL_NFT=/etc/nftables.d/40-smartdns-tunnel.conf
@@ -591,6 +673,24 @@ tunnel_port_problem() {
 # pairing token so the two ends are never set up differently.
 parse_tunnel_spec() {
     local s="$1" d
+    # custom: the operator carries the ports with a tool of their own.
+    if [ "$s" = custom ]; then
+        TUNNEL=custom; TUNNEL_TRANSPORT=""; TUNNEL_DIRECTION=""; TUNNEL_PORT=""; TUNNEL_PRESET=""
+        return 0
+    fi
+    # ct-tcpmux-8444-r: C-Tunnel, reverse, on that method and port.
+    case "$s" in ct-*-*-r|ct-*-*-d)
+        d="${s##*-}"; s="${s#ct-}"; s="${s%-*}"
+        TUNNEL_PORT="${s##*-}"; TUNNEL_TRANSPORT="${s%-*}"; TUNNEL_PRESET=""
+        if [ "$d" = r ]; then TUNNEL_DIRECTION=reverse; else TUNNEL_DIRECTION=direct; fi
+        ctunnel_transport_ok "$TUNNEL_TRANSPORT" || return 1
+        if ctunnel_l4 "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; then return 1; fi
+        if ctunnel_needs_port "$TUNNEL_TRANSPORT" "$TUNNEL_DIRECTION"; then
+            [ -z "$(tunnel_port_problem "$TUNNEL_PORT")" ] || return 1
+        fi
+        TUNNEL=ctunnel
+        return 0 ;;
+    esac
     # bp-xdi-8477-l-turbo: a preset, when the exit picked one.
     TUNNEL_PRESET=""
     case "$s" in *-balance|*-turbo|*-aggressive|*-throughput) TUNNEL_PRESET="${s##*-}"; s="${s%-*}" ;; esac
@@ -617,6 +717,102 @@ tunnel_pair_token() {
     else tunnel_token "$1"; fi
 }
 
+# C-Tunnel's questions: its method and its port. Reverse only - the exit dials.
+ask_ctunnel() {
+    local a list="" i=0 t note d3=1 d2=1
+    TUNNEL_PRESET=""
+    printf '\n  C-Tunnel method:\n\n'
+    while IFS='|' read -r t note; do
+        i=$((i + 1)); list="$list $t"
+        [ "$t" = "${CUR_TRANSPORT:-}" ] && d3=$i
+        printf '  %2d) %-12s %s\n' "$i" "$t" "$note"
+    done <<'NOTES'
+wssmux|ports over pooled websockets in TLS - looks like HTTPS - recommended
+wss|ports over websockets in TLS - looks like HTTPS
+tcpmux|ports over a few plain TCP connections - not encrypted
+tcp|ports over plain TCP - not encrypted
+wsmux|ports over pooled websockets - not encrypted
+ws|ports over websockets - not encrypted
+pck|ports over hand-made TCP segments, encrypted - where TCP connects, then dies
+udpmux|ports over UDP, encrypted and pooled - for a route that loses packets
+udp|ports over UDP, encrypted
+game-kcp|ports over fast KCP on UDP - low latency
+quic-datagram|ports over QUIC with pinned TLS 1.3 - UDP
+faketcp|a network over hand-made TCP that looks like TLS - where UDP is blocked
+icmp|a network inside ping - for where only ping gets through
+stealth-tcp|a network over encrypted TCP streams that look like TLS
+stealth-ws|a network over encrypted websockets
+wg-stealth|a network over encrypted UDP with a random look
+rudp-fec|a network over encrypted UDP with error correction - lossy routes
+quic-v1|a network over encrypted UDP that looks like QUIC
+stun-turn|a network over encrypted UDP that looks like a video call relay
+gtp-u|a network over encrypted UDP that looks like mobile-core traffic
+esp-udp|a network over encrypted UDP that looks like an IPsec VPN
+srtp-direct|a network over encrypted UDP that looks like RTP media
+dnscrypt-udp|a network over encrypted UDP that looks like DNS answers
+ntp-direct|a network over encrypted UDP that looks like NTP
+openvpn-dco|a network over encrypted UDP that looks like OpenVPN
+game-udp|a network over light UDP - lowest ping
+game-fec|a network over UDP with error correction - lossy routes
+game-dup|a network over UDP sent twice - bursty loss
+game-dtls|a network over encrypted DTLS
+gre|a kernel GRE network - fast, not encrypted
+ipip|a kernel IP-in-IP network - fast, not encrypted
+6to4|a kernel 6to4 network - not encrypted
+6to4-gre|a kernel 6to4 network with GRE inside - not encrypted
+xgre|kernel GRE over several keyed lanes - not encrypted
+xgre-ip|IP-in-IP over several keyed GRE lanes - not encrypted
+ecmp-lanes|kernel GRE over parallel lanes - not encrypted
+wireguard|a kernel WireGuard network - encrypted
+xfrm-ipsec|kernel GRE inside IPsec ESP - encrypted
+fou-gre|kernel GRE inside UDP - not encrypted
+gue-ipip|kernel IP-in-IP inside GUE/UDP - not encrypted
+bareudp|kernel IP straight inside UDP - not encrypted
+eoip|MikroTik's Ethernet over GRE - not encrypted
+gretap|Ethernet over GRE - not encrypted
+vxlan|Ethernet over UDP (VXLAN) - not encrypted
+geneve|Ethernet over UDP (GENEVE) - not encrypted
+l2tpv3|an L2TPv3 pseudowire - not encrypted
+etherip|Ethernet over IP (EtherIP) - not encrypted
+NOTES
+    printf '\n'
+    read -r -p "  choice [$d3]: " a
+    a="${a:-$d3}"
+    case "$a" in *[!0-9]*) die "answer with the number" ;; esac
+    # shellcheck disable=SC2086
+    TUNNEL_TRANSPORT="$(echo $list | cut -d' ' -f"$a")"
+    [ -n "$TUNNEL_TRANSPORT" ] || die "there is no method number $a"
+    TUNNEL_DIRECTION=reverse
+    if ! ctunnel_l4 "$TUNNEL_TRANSPORT"; then
+        [ "${CUR_DIRECTION:-}" = direct ] && d2=2
+        printf '\n  Which end starts it?\n\n'
+        printf '  1) reverse   this exit dials the relay - for where connections into Iran get through\n'
+        printf '  2) direct    the relay dials this exit, or the kernel tunnel just runs both ways\n\n'
+        read -r -p "  choice [$d2]: " a
+        case "${a:-$d2}" in 1) TUNNEL_DIRECTION=reverse ;; 2) TUNNEL_DIRECTION=direct ;;
+            *) die "answer 1 or 2" ;; esac
+    fi
+    TUNNEL_PORT=0
+    if ctunnel_needs_port "$TUNNEL_TRANSPORT" "$TUNNEL_DIRECTION"; then
+        while :; do
+            read -r -p "  tunnel port [${CUR_PORT:-8444}]: " a
+            a="${a:-${CUR_PORT:-8444}}"
+            t="$(tunnel_port_problem "$a")"
+            [ -z "$t" ] && { TUNNEL_PORT="$a"; break; }
+            warn "port $a cannot carry the tunnel: $t - pick another"
+        done
+        if [ "$TUNNEL_DIRECTION" = reverse ]; then
+            info "open port $TUNNEL_PORT (TCP and UDP) to this exit in the relay's firewall, if it has one"
+        else
+            info "open port $TUNNEL_PORT (TCP and UDP) to the relay in this exit's firewall, if it has one"
+        fi
+    elif [ "$TUNNEL_TRANSPORT" = icmp ]; then
+        info "icmp needs no port - only ping, both ways"
+    else
+        info "$TUNNEL_TRANSPORT is the kernel's own tunnel - its IP protocol has to pass both ways"
+    fi
+}
+
 ask_tunnel() {
     local a list="" i=0 t note
     # What this machine has now, when there is one, is the answer enter gives:
@@ -624,18 +820,30 @@ ask_tunnel() {
     # line typed, not four.
     local d1=1 d2=1 d3=1
     [ "${CUR_TUNNEL:-}" = backpack ] && d1=2
+    [ "${CUR_TUNNEL:-}" = ctunnel ] && d1=3
+    [ "${CUR_TUNNEL:-}" = custom ] && d1=4
     [ "${CUR_DIRECTION:-}" = l3 ] && d2=2
     printf '\n%sBetween the relay and this exit%s\n\n' "$B" "$N"
-    if [ "${CUR_TUNNEL:-}" = backpack ]; then
+    if [ "${CUR_TUNNEL:-}" = custom ]; then
+        printf '  now: your own tunnel\n\n'
+    elif [ "${CUR_TUNNEL:-}" = ctunnel ]; then
+        printf '  now: C-Tunnel, %s, reverse, port %s\n\n' "${CUR_TRANSPORT:-?}" "${CUR_PORT:-?}"
+    elif [ "${CUR_TUNNEL:-}" = backpack ]; then
         case "${CUR_DIRECTION:-}" in l3) t=direct ;; direct) t="the old direct" ;; *) t="${CUR_DIRECTION:-?}" ;; esac
         printf '  now: BackPack, %s, %s, port %s\n\n' "${CUR_TRANSPORT:-?}" "$t" "${CUR_PORT:-?}"
     elif [ -n "${CUR_TUNNEL:-}" ]; then
         printf '  now: direct TCP\n\n'
     fi
     printf '  1) direct TCP        as it has always been - nothing extra installed\n'
-    printf '  2) BackPack tunnel   hides the names of the sites from filtering on the way\n\n'
+    printf '  2) BackPack tunnel   hides the names of the sites from filtering on the way\n'
+    printf '  3) C-Tunnel          another tunnel engine, the same idea - this exit dials the relay\n'
+    printf '  4) custom tunnel     your own tool - nothing installed; the ports it must carry are listed\n\n'
     read -r -p "  choice [$d1]: " a
-    case "${a:-$d1}" in 1) TUNNEL=off; return 0 ;; 2) TUNNEL=backpack ;; *) die "answer 1 or 2" ;; esac
+    case "${a:-$d1}" in 1) TUNNEL=off; return 0 ;; 2) TUNNEL=backpack ;; 3) TUNNEL=ctunnel ;;
+        4) TUNNEL=custom; TUNNEL_TRANSPORT=""; TUNNEL_DIRECTION=""; TUNNEL_PORT=""; TUNNEL_PRESET=""
+           custom_tunnel_ports; return 0 ;;
+        *) die "answer 1, 2, 3 or 4" ;; esac
+    if [ "$TUNNEL" = ctunnel ]; then ask_ctunnel; return 0; fi
     # Direct is BackPack's direct as its own menu makes it now - the layer-3
     # one, l3 here. The older direct engine is not offered any more; a
     # machine that has it keeps it until it is asked again.
@@ -652,6 +860,11 @@ ask_tunnel() {
     printf '\n  Transport:\n\n'
     while IFS='|' read -r t note; do
         tunnel_transport_ok "$TUNNEL_DIRECTION" "$t" || continue
+        # Gone from BackPack v2.0.0's direct tunnel: still read from a token
+        # or a machine that has them, never offered for a new one.
+        if [ "$TUNNEL_DIRECTION" = l3 ]; then
+            case " $TUNNEL_L3_REMOVED " in *" $t "*) continue ;; esac
+        fi
         i=$((i + 1)); list="$list $t"
         [ "$t" = "${CUR_TRANSPORT:-}" ] && d3=$i
         printf '  %2d) %-8s %s\n' "$i" "$t" "$note"
@@ -718,8 +931,40 @@ PRESETS
 
 # Fetch the pinned BackPack, or take it from BACKPACK_TARBALL. Refuses anything
 # whose hash does not match. Returns non-zero, having said why, on failure.
+backpack_legacy_needed() {
+    # This run's tunnel, then every tunnel file already on this machine: the
+    # installer's, each relay's to a node, the exit's to each relay.
+    local f
+    [ "${TUNNEL:-}" = backpack ] && [ "${TUNNEL_DIRECTION:-}" = direct ] && return 0
+    if [ "${TUNNEL:-}" = backpack ] && [ "${TUNNEL_DIRECTION:-}" = l3 ]; then
+        case " $TUNNEL_L3_REMOVED " in *" ${TUNNEL_TRANSPORT:-} "*) return 0 ;; esac
+    fi
+    for f in "$TUNNEL_DIR/tunnel.toml" /etc/smart-dns/relay-tunnels/*/tunnel.toml; do
+        [ -f "$f" ] || continue
+        grep -q '^\[direct\]' "$f" && return 0
+        if grep -q '^\[l3\]' "$f" && grep -Eq '^carrier = "(udp|quic)"' "$f"; then return 0; fi
+    done
+    return 1
+}
+
+# Which BackPack this machine gets: v2.0.0, unless a tunnel here still uses
+# what v2.0.0 removed - then v1.8.5, which runs it, and the way out is said.
+backpack_pick() {
+    if backpack_legacy_needed; then
+        BACKPACK_VERSION="$BACKPACK_LEGACY_VERSION"
+        BACKPACK_SHA_amd64="$BACKPACK_LEGACY_SHA_amd64"
+        BACKPACK_SHA_arm64="$BACKPACK_LEGACY_SHA_arm64"
+        warn "a tunnel here uses the old direct engine or the udp/quic direct carrier,"
+        warn "which BackPack v2.0.0 removed - this machine stays on $BACKPACK_LEGACY_VERSION."
+        warn "To move to v2.0.0, pick another transport on both ends: on the exit"
+        warn "    sudo bash doctor-dns.sh --tunnel"
+        warn "then on the relay, or on the relay's tunnel card in the admin panel."
+    fi
+}
+
 install_backpack() {
     local arch sha tmp
+    backpack_pick
     case "$(uname -m)" in
         x86_64|amd64) arch=amd64 ;;
         aarch64|arm64) arch=arm64 ;;
@@ -770,6 +1015,229 @@ install_backpack() {
     info "BackPack is the work of Amin Mohammadi - github.com/AminMGMT/BackPack (AGPL-3.0)"
 }
 
+# Fetch C-Tunnel's engine - the one binary, nothing of its menu, panel or
+# installer - and refuse anything whose hash is not the one pinned here.
+install_ctunnel() {
+    local arch sha tmp
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) warn "C-Tunnel has no build for $(uname -m) in this installer"; return 1 ;;
+    esac
+    eval "sha=\$CTUNNEL_SHA_$arch"
+    if [ -x "$CTUNNEL_BIN" ] && [ "$(cat "$CTUNNEL_BIN.version" 2>/dev/null)" = "$CTUNNEL_VERSION $sha" ]; then
+        info "C-Tunnel $CTUNNEL_VERSION already here"
+        ctunnel_l4 "${TUNNEL_TRANSPORT:-}" || install_ctunnel_kernel || return 1
+        return 0
+    fi
+    tmp="$(mktemp -d)"
+    if [ -n "${CTUNNEL_FILE:-}" ]; then
+        cp "$CTUNNEL_FILE" "$tmp/engine" || { warn "cannot read $CTUNNEL_FILE"; rm -rf "$tmp"; return 1; }
+    elif ! curl -fsSL -m 300 -o "$tmp/engine" \
+            "https://github.com/CIAUB/C-Tunnel/releases/download/$CTUNNEL_VERSION/ctunnel-engine-linux-$arch"; then
+        warn "could not download C-Tunnel from GitHub. Without internet, fetch"
+        warn "ctunnel-engine-linux-$arch ($CTUNNEL_VERSION) elsewhere and run with"
+        warn "    CTUNNEL_FILE=/path/to/it"
+        rm -rf "$tmp"; return 1
+    fi
+    if [ "$(sha256sum "$tmp/engine" | cut -d' ' -f1)" != "$sha" ]; then
+        warn "that C-Tunnel engine does not match the hash pinned for $CTUNNEL_VERSION - not installing it"
+        rm -rf "$tmp"; return 1
+    fi
+    mkdir -p "$(dirname "$CTUNNEL_BIN")"
+    note_file "$CTUNNEL_BIN"
+    note_file "$CTUNNEL_BIN.version"
+    install -m 755 "$tmp/engine" "$CTUNNEL_BIN"
+    printf '%s %s\n' "$CTUNNEL_VERSION" "$sha" > "$CTUNNEL_BIN.version"
+    rm -rf "$tmp"
+    info "C-Tunnel $CTUNNEL_VERSION installed, its hash checked"
+    ctunnel_l4 "${TUNNEL_TRANSPORT:-}" || install_ctunnel_kernel || return 1
+    if systemctl is-active --quiet smartdns-tunnel.service 2>/dev/null && [ -f "$TUNNEL_DROPIN" ]; then
+        systemctl restart smartdns-tunnel.service && info "the tunnel restarted on the new C-Tunnel"
+    fi
+    info "Based on C-Tunnel by CIAUB - github.com/CIAUB/C-Tunnel (AGPL-3.0)"
+}
+
+# C-Tunnel's script that brings the network methods' interfaces up and down,
+# fetched from the same release and checked against its pinned hash, with the
+# tools it calls: iptables, and wireguard-tools for WireGuard.
+install_ctunnel_kernel() {
+    local tmp
+    if ! [ -x "$CTUNNEL_KERNEL" ] || [ "$(sha256sum "$CTUNNEL_KERNEL" | cut -d' ' -f1)" != "$CTUNNEL_KERNEL_SHA" ]; then
+        tmp="$(mktemp -d)"
+        if ! curl -fsSL -m 120 -o "$tmp/k" \
+                "https://github.com/CIAUB/C-Tunnel/releases/download/$CTUNNEL_VERSION/ctunnel-kernel.sh"; then
+            warn "could not download C-Tunnel's interface script from GitHub"
+            rm -rf "$tmp"; return 1
+        fi
+        if [ "$(sha256sum "$tmp/k" | cut -d' ' -f1)" != "$CTUNNEL_KERNEL_SHA" ]; then
+            warn "C-Tunnel's interface script does not match the hash pinned for $CTUNNEL_VERSION"
+            rm -rf "$tmp"; return 1
+        fi
+        note_file "$CTUNNEL_KERNEL"
+        install -m 755 "$tmp/k" "$CTUNNEL_KERNEL"; rm -rf "$tmp"
+    fi
+    command -v iptables >/dev/null 2>&1 || apt-get install -y -qq iptables >/dev/null 2>&1 \
+        || { warn "iptables could not be installed - C-Tunnel's network methods need it"; return 1; }
+    if [ "${TUNNEL_TRANSPORT:-}" = wireguard ] && ! command -v wg >/dev/null 2>&1; then
+        apt-get install -y -qq wireguard-tools >/dev/null 2>&1 \
+            || { warn "wireguard-tools could not be installed"; return 1; }
+    fi
+    return 0
+}
+
+# WireGuard's key pair for one end, from the tunnel's token: both ends make
+# both, so neither has to be told the other's. "private public", base64.
+ctunnel_wg_keys() {
+    python3 - "$1" <<'PY'
+import base64, hashlib, sys
+P = 2**255 - 19
+def x25519(k, u):
+    k = bytearray(k); k[0] &= 248; k[31] &= 127; k[31] |= 64
+    k = int.from_bytes(k, "little"); x1, x2, z2, x3, z3, swap = u, 1, 0, u, 1, 0
+    for t in reversed(range(255)):
+        b = (k >> t) & 1; swap ^= b
+        if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = b
+        a, aa = x2 + z2, (x2 + z2) ** 2; c, bb = x2 - z2, (x2 - z2) ** 2; e = aa - bb
+        d, cc = x3 + z3, x3 - z3; da, cb = d * c, cc * a
+        x3, z3 = (da + cb) ** 2 % P, x1 * (da - cb) ** 2 % P
+        x2, z2 = aa * bb % P, e * (aa + 121665 * e) % P
+    if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+    return (x2 * pow(z2, P - 2, P) % P).to_bytes(32, "little")
+k = hashlib.sha256(("doctor-dns-ctunnel-wg|" + sys.argv[1]).encode()).digest()
+print(base64.b64encode(k).decode(), base64.b64encode(x25519(k, 9)).decode())
+PY
+}
+
+# C-Tunnel's settings for one end of a network method, in its own format: the
+# pair of addresses BackPack's direct tunnel has (so the exit, the sync API and
+# the panel know them already), a conservative MTU, and what the method needs.
+ctunnel_iface_env() {
+    local secret="$1" role me peer tl tr peerrole wg kin kout
+    l3_block "$RELAY_IP"
+    if [ "$ROLE" = relay ]; then role=iran; peerrole=kharej; me="${LISTEN_IP:-$RELAY_IP}"; peer="$EXIT_IP"; tl="$L3_RELAY"; tr="$L3_EXIT"
+    else role=kharej; peerrole=iran; me="${LISTEN_IP:-$EXIT_IP}"; peer="$RELAY_IP"; tl="$L3_EXIT"; tr="$L3_RELAY"; fi
+    secret="$(printf 'doctor-dns-ctunnel:%s' "$secret" | sha256sum | cut -c1-64)"
+    printf '# written by doctor dns: the installer\n'
+    printf 'NAME="%s"\nINDEX="%s"\nDEV="ct-%s"\nROLE="%s"\nKIND="%s"\n' "$CTUNNEL_NAME" "${CTUNNEL_INDEX:-1}" "$CTUNNEL_NAME" "$role" "$TUNNEL_TRANSPORT"
+    case "$TUNNEL_TRANSPORT" in 6to4|6to4-gre)
+        if [ "$role" = iran ]; then printf 'CARRIER_LOCAL6="fd77:1::1"\nCARRIER_REMOTE6="fd77:1::2"\n'
+        else printf 'CARRIER_LOCAL6="fd77:1::2"\nCARRIER_REMOTE6="fd77:1::1"\n'; fi ;;
+    esac
+    printf 'LOCAL_IP="%s"\nREMOTE_IP="%s"\nTUN_LOCAL4="%s"\nTUN_REMOTE4="%s"\n' "$me" "$peer" "$tl" "$tr"
+    printf 'PORT="%s"\nMTU="1280"\nSECRET="%s"\n' "${TUNNEL_PORT:-0}" "$secret"
+    case "$TUNNEL_TRANSPORT" in
+        xgre|xgre-ip|ecmp-lanes) printf 'LANES="4"\nGRE_KEY="16"\n' ;;
+        *) printf 'LANES="1"\nGRE_KEY="0"\n' ;;
+    esac
+    case "$TUNNEL_TRANSPORT" in vxlan|geneve) printf 'VNI="%s"\n' "$((1000 + 16#${secret:0:6} % 16000000))" ;; esac
+    case "$TUNNEL_TRANSPORT" in eoip|l2tpv3) printf 'TUNNEL_ID="101"\n' ;; esac
+    case "$TUNNEL_TRANSPORT" in
+        faketcp|icmp|stealth-tcp|stealth-ws|wg-stealth|rudp-fec|quic-v1|stun-turn|gtp-u|esp-udp|srtp-direct|dnscrypt-udp|ntp-direct|openvpn-dco|game-udp|game-fec|game-dup|game-dtls)
+            printf 'PADDING="16"\n' ;;
+    esac
+    if [ "$TUNNEL_DIRECTION" = reverse ]; then printf 'REVERSE="1"\n'; else printf 'REVERSE="0"\n'; fi
+    printf 'PROFILE="eco"\n'
+    if [ "$TUNNEL_TRANSPORT" = wireguard ]; then
+        read -r wg _ <<<"$(ctunnel_wg_keys "$secret|$role")"
+        printf 'WG_PRIVATE="%s"\nWG_PEER_PUBLIC="%s"\n' "$wg" "$(ctunnel_wg_keys "$secret|$peerrole" | cut -d' ' -f2)"
+    fi
+    if [ "$TUNNEL_TRANSPORT" = xfrm-ipsec ]; then
+        kout="$(printf 'ipsec|%s|%s' "$secret" "$role" | sha256sum | cut -c1-64)"
+        kin="$(printf 'ipsec|%s|%s' "$secret" "$peerrole" | sha256sum | cut -c1-64)"
+        printf 'IPSEC_SPI_OUT="0x%08x"\nIPSEC_KEY_OUT="0x%s%s"\n' "$(( (16#${kout:0:8} | 0x1000) & 0xffffffff ))" "$kout" "${kout:0:8}"
+        printf 'IPSEC_SPI_IN="0x%08x"\nIPSEC_KEY_IN="0x%s%s"\n' "$(( (16#${kin:0:8} | 0x1000) & 0xffffffff ))" "$kin" "${kin:0:8}"
+    fi
+}
+
+# The relay's nginx carries the five local ports across a network method's
+# tunnel to the exit's own ports - where the layer-4 methods and BackPack
+# listen on them themselves. Empty for those.
+ctunnel_bridge_text() {
+    local line
+    printf '# written by doctor dns: C-Tunnel network methods carry the local ports here\n'
+    if [ "${TUNNEL:-}" = ctunnel ] && ! ctunnel_l4 "${TUNNEL_TRANSPORT:-}"; then
+        l3_block "$RELAY_IP"
+        for line in "$TUNNEL_LOCAL_HTTPS 443" "$TUNNEL_LOCAL_HTTP 80" "$TUNNEL_LOCAL_API 8443" \
+                    "$TUNNEL_LOCAL_SPOTIFY 4070" "$TUNNEL_LOCAL_BLIZZARD 1119"; do
+            set -- $line
+            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 10s;\n    proxy_timeout 10m;\n    proxy_pass %s:%s;\n}\n' \
+                   "$1" "$L3_EXIT" "$2"
+        done
+    fi
+}
+ctunnel_bridge() {
+    note_file "$CTUNNEL_BRIDGE"
+    ctunnel_bridge_text > "$CTUNNEL_BRIDGE"
+    chmod 644 "$CTUNNEL_BRIDGE"
+}
+
+# A network method's interface and firewall rules away, when moving off it.
+ctunnel_iface_down() {
+    if [ -x "$CTUNNEL_KERNEL" ] && [ -f "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env" ]; then
+        systemctl stop smartdns-tunnel.service >/dev/null 2>&1 || true
+        CT_DIR="$CTUNNEL_DIR" "$CTUNNEL_KERNEL" down "$CTUNNEL_NAME" >/dev/null 2>&1 || true
+        rm -f "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
+    fi
+    return 0
+}
+
+# quic-datagram's listener key, the same at both ends from the tunnel's
+# secret: "pin" prints the SHA-256 of its public key (what the dialer pins),
+# "pem" the key itself, for the listener's certificate.
+ctunnel_quic_key() {
+    python3 - "$1" "$2" <<'PY'
+import base64, hashlib, sys
+p = 2**256 - 2**224 + 2**192 + 2**96 - 1
+n = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+G = (0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
+     0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5)
+def add(P, Q):
+    if P is None: return Q
+    if Q is None: return P
+    if P[0] == Q[0] and (P[1] + Q[1]) % p == 0: return None
+    if P == Q: l = (3 * P[0] * P[0] - 3) * pow(2 * P[1], p - 2, p) % p   # a = -3
+    else: l = (Q[1] - P[1]) * pow(Q[0] - P[0], p - 2, p) % p
+    x = (l * l - P[0] - Q[0]) % p
+    return (x, (l * (P[0] - x) - P[1]) % p)
+def mul(k, P):
+    R = None
+    while k:
+        if k & 1: R = add(R, P)
+        P = add(P, P); k >>= 1
+    return R
+d = int.from_bytes(hashlib.sha256(("doctor-dns-ctunnel-quic|" + sys.argv[1]).encode()).digest(), "big") % (n - 1) + 1
+X, Y = mul(d, G)
+point = b"\x04" + X.to_bytes(32, "big") + Y.to_bytes(32, "big")
+spki = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200") + point
+if sys.argv[2] == "pin":
+    print(hashlib.sha256(spki).hexdigest())
+else:
+    der = (bytes.fromhex("30770201010420") + d.to_bytes(32, "big")
+           + bytes.fromhex("a00a06082a8648ce3d030107a144034200") + point)
+    b = base64.b64encode(der).decode()
+    print("-----BEGIN EC PRIVATE KEY-----\n" + "\n".join(b[i:i + 64] for i in range(0, len(b), 64))
+          + "\n-----END EC PRIVATE KEY-----")
+PY
+}
+
+# C-Tunnel's settings for this end, on stdout: the relay listens (iran), the
+# exit dials it (kharej), and each forwarded port on the relay reaches the
+# exit's own port on its loopback - the same five as BackPack's.
+ctunnel_env() {
+    local role peer
+    if [ "$ROLE" = relay ]; then role=iran; peer="$EXIT_IP"; else role=kharej; peer="$RELAY_IP"; fi
+    printf '# written by doctor dns: the installer\n'
+    printf 'NAME=doctor-dns\nDEV=ddns0\nKIND=%s\nROLE=%s\nREVERSE=1\n' "$TUNNEL_TRANSPORT" "$role"
+    printf 'REMOTE_IP=%s\nPORT=%s\nSECRET=%s\n' "$peer" "$TUNNEL_PORT" "$(tunnel_token "$1")"
+    if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then
+        printf 'STREAM_TLS=1\nSTREAM_PIN=%s\nQUIC_CONGESTION=bbr\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
+    fi
+    printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
+           "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
+}
+
 # The relay's way to the exit, which its nginx.conf includes: through the
 # tunnel's end here first, or straight to the exit. smartdns-sync writes the
 # same file, to the byte, when the admin panel turns the tunnel on or off.
@@ -784,7 +1252,7 @@ exit_upstreams() {
         for line in "https $TUNNEL_LOCAL_HTTPS 443" "http $TUNNEL_LOCAL_HTTP 80" \
                     "spotify $TUNNEL_LOCAL_SPOTIFY 4070" "blizzard $TUNNEL_LOCAL_BLIZZARD 1119"; do
             read -r name here there <<<"$line"
-            if [ "$TUNNEL" = backpack ]; then
+            if tunnel_on; then
                 printf 'upstream to_exit_%s {\n    server 127.0.0.1:%s;\n    server %s:%s backup;\n}\n' \
                        "$name" "$here" "$EXIT_IP" "$there"
             else
@@ -802,7 +1270,7 @@ exit_upstreams() {
     note_file "$EXIT_CONF"
     if [ -f "$EXIT_CONF" ] && cmp -s "$tmp" "$EXIT_CONF"; then rm -f "$tmp"; return 0; fi
     mv "$tmp" "$EXIT_CONF"; chmod 644 "$EXIT_CONF"
-    if [ "$TUNNEL" = backpack ]; then info "nginx reaches the exit through the tunnel, directly when it is down"
+    if tunnel_on; then info "nginx reaches the exit through the tunnel, directly when it is down"
     else info "nginx reaches the exit directly"; fi
 }
 
@@ -881,7 +1349,9 @@ apply_tunnel() {
         install_payload TUNNEL_INSTANCE /etc/systemd/system/smartdns-tunnel@.service || true
         systemctl daemon-reload
     fi
-    if [ "${TUNNEL:-off}" != backpack ]; then
+    if ! tunnel_engine; then
+        ctunnel_iface_down
+        if [ -f "$TUNNEL_DROPIN" ]; then rm -f "$TUNNEL_DROPIN"; systemctl daemon-reload; fi
         if systemctl is-enabled --quiet smartdns-tunnel.service 2>/dev/null \
            || systemctl is-active --quiet smartdns-tunnel.service 2>/dev/null; then
             systemctl disable --now smartdns-tunnel.service >/dev/null 2>&1 || true
@@ -891,24 +1361,96 @@ apply_tunnel() {
         rm -f "$TUNNEL_NFT"
         rm -rf "$TUNNEL_DIR"
         nft delete table inet smartdns_tunnel >/dev/null 2>&1 || true
+        if [ "${TUNNEL:-off}" = custom ]; then
+            step "Tunnel: your own"
+            if [ "$ROLE" = relay ]; then
+                # Whatever address the operator's tool listens on, the five
+                # local ports answer this machine only - never a back door
+                # past the gate to the exit.
+                mkdir -p /etc/nftables.d
+                note_file "$TUNNEL_NFT"
+                lp="$TUNNEL_LOCAL_HTTPS, $TUNNEL_LOCAL_HTTP, $TUNNEL_LOCAL_API, $TUNNEL_LOCAL_SPOTIFY, $TUNNEL_LOCAL_BLIZZARD"
+                printf '# written by doctor dns: a custom tunnel'"'"'s local ports answer this machine only\ntable inet smartdns_tunnel\ndelete table inet smartdns_tunnel\ntable inet smartdns_tunnel {\n    chain input {\n        type filter hook input priority -5 ; policy accept ;\n        iif != "lo" tcp dport { %s } drop\n        iif != "lo" udp dport { %s } drop\n    }\n}\n' \
+                       "$lp" "$lp" > "$TUNNEL_NFT"
+                nft -f "$TUNNEL_NFT" 2>/dev/null && info "ports $lp answer this machine only" \
+                    || warn "could not load the rule that keeps the tunnel's local ports to this machine"
+            fi
+            custom_tunnel_ports
+        fi
         return 0
     fi
-    step "Tunnel: BackPack $BACKPACK_VERSION - $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, port $TUNNEL_PORT"
+    if [ "$TUNNEL" = ctunnel ]; then
+        step "Tunnel: C-Tunnel $CTUNNEL_VERSION - $TUNNEL_TRANSPORT, reverse, port $TUNNEL_PORT"
+    else
+        step "Tunnel: BackPack $BACKPACK_VERSION - $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, port $TUNNEL_PORT"
+    fi
     if [ -z "$secret" ]; then
         warn "no pairing, so no tunnel - the relay reaches the exit directly"
         TUNNEL=off; return 0
     fi
     mkdir -p "$TUNNEL_DIR"; chmod 700 "$TUNNEL_DIR"
-    note_file "$TUNNEL_DIR/tunnel.toml"
     tmp="$(mktemp)"
-    tunnel_toml "$secret" > "$tmp"
-    cmp -s "$tmp" "$TUNNEL_DIR/tunnel.toml" || changed=1
-    install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.toml"; rm -f "$tmp"
+    if [ "$TUNNEL" = ctunnel ] && ! ctunnel_l4 "$TUNNEL_TRANSPORT"; then
+        # A network method: its settings where C-Tunnel's interface script
+        # reads them, the interface brought up before the engine and down after,
+        # and for a kernel tunnel run direct, no engine at all.
+        mkdir -p "$CTUNNEL_DIR/tunnels"; chmod 700 "$CTUNNEL_DIR"
+        note_file "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
+        ctunnel_iface_env "$secret" > "$tmp"
+        cmp -s "$tmp" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env" || changed=1
+        install -m 600 "$tmp" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.toml" "$TUNNEL_DIR/tunnel.env"
+        local run
+        if ctunnel_userspace "$TUNNEL_TRANSPORT" || [ "$TUNNEL_DIRECTION" = reverse ]; then
+            run="$CTUNNEL_BIN -config $CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
+        else
+            run="/bin/sleep infinity"
+        fi
+        mkdir -p "$(dirname "$TUNNEL_DROPIN")"
+        note_file "$TUNNEL_DROPIN"
+        tmp="$(mktemp)"
+        printf '# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\nDescription=doctor dns tunnel between the relay and the exit (C-Tunnel)\n[Service]\nEnvironment=CT_DIR=%s\nExecStartPre=\nExecStartPre=-/usr/sbin/nft -f %s\nExecStartPre=%s up %s\nExecStart=\nExecStart=%s\nExecStopPost=%s down %s\nLimitNOFILE=1048576\n' \
+               "$CTUNNEL_DIR" "$TUNNEL_NFT" "$CTUNNEL_KERNEL" "$CTUNNEL_NAME" "$run" "$CTUNNEL_KERNEL" "$CTUNNEL_NAME" > "$tmp"
+        cmp -s "$tmp" "$TUNNEL_DROPIN" || changed=1
+        install -m 644 "$tmp" "$TUNNEL_DROPIN"; rm -f "$tmp"
+    elif [ "$TUNNEL" = ctunnel ]; then
+        # The same service, running C-Tunnel's engine from its own file.
+        note_file "$TUNNEL_DIR/tunnel.env"
+        ctunnel_env "$secret" > "$tmp"
+        cmp -s "$tmp" "$TUNNEL_DIR/tunnel.env" || changed=1
+        install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.env"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.toml" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
+        if [ "$TUNNEL_TRANSPORT" = quic-datagram ] && [ "$ROLE" = relay ]; then
+            # The listener's identity, from the key both ends derive: the exit
+            # pins its public half without ever having seen this file.
+            note_file "$TUNNEL_DIR/transport-identity.pem"
+            tmp="$(mktemp -d)"
+            ctunnel_quic_key "$(tunnel_token "$secret")" pem > "$tmp/k.pem"
+            openssl req -x509 -new -key "$tmp/k.pem" -subj /CN=localhost -days 3650 \
+                -addext "subjectAltName=DNS:localhost" -out "$tmp/c.pem" >/dev/null 2>&1 \
+                || warn "the QUIC listener's certificate could not be made"
+            cat "$tmp/c.pem" "$tmp/k.pem" > "$tmp/id.pem" 2>/dev/null
+            install -m 600 "$tmp/id.pem" "$TUNNEL_DIR/transport-identity.pem"; rm -rf "$tmp"
+            changed=1
+        fi
+        mkdir -p "$(dirname "$TUNNEL_DROPIN")"
+        note_file "$TUNNEL_DROPIN"
+        tmp="$(mktemp)"
+        printf '# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\nDescription=doctor dns tunnel between the relay and the exit (C-Tunnel)\n[Service]\nExecStart=\nExecStart=%s -config %s/tunnel.env\nLimitNOFILE=1048576\n' \
+               "$CTUNNEL_BIN" "$TUNNEL_DIR" > "$tmp"
+        cmp -s "$tmp" "$TUNNEL_DROPIN" || changed=1
+        install -m 644 "$tmp" "$TUNNEL_DROPIN"; rm -f "$tmp"
+    else
+        note_file "$TUNNEL_DIR/tunnel.toml"
+        tunnel_toml "$secret" > "$tmp"
+        cmp -s "$tmp" "$TUNNEL_DIR/tunnel.toml" || changed=1
+        install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.toml"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.env" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
+        ctunnel_iface_down
+        if [ -f "$TUNNEL_DROPIN" ]; then rm -f "$TUNNEL_DROPIN"; changed=1; fi
+    fi
     # The end that listens lets the other machine in and nobody else. Loaded
     # by the service itself as well, so it holds on a machine whose nftables
     # service does not read /etc/nftables.d.
-    if { [ "$ROLE" = relay ] && [ "$TUNNEL_DIRECTION" = reverse ]; } \
-       || { [ "$ROLE" = exit ] && [ "$TUNNEL_DIRECTION" != reverse ]; }; then
+    if [ "${TUNNEL_PORT:-0}" != 0 ] && { { [ "$ROLE" = relay ] && [ "$TUNNEL_DIRECTION" = reverse ]; } \
+       || { [ "$ROLE" = exit ] && [ "$TUNNEL_DIRECTION" != reverse ]; }; }; then
         if [ "$ROLE" = relay ]; then peer="$EXIT_IP"; else peer="$RELAY_IP"; fi
         mkdir -p /etc/nftables.d
         note_file "$TUNNEL_NFT"
@@ -923,6 +1465,12 @@ table inet smartdns_tunnel {
         udp dport $TUNNEL_PORT ip saddr != $peer drop
         meta nfproto ipv6 tcp dport $TUNNEL_PORT drop
         meta nfproto ipv6 udp dport $TUNNEL_PORT drop
+$(if [ "$TUNNEL" = ctunnel ] && [ "$ROLE" = relay ] && ctunnel_l4 "$TUNNEL_TRANSPORT"; then
+    # C-Tunnel opens the forwarded ports on every address, not on loopback as
+    # BackPack does: only this machine's own nginx and sync may reach them.
+    lp="$TUNNEL_LOCAL_HTTPS, $TUNNEL_LOCAL_HTTP, $TUNNEL_LOCAL_API, $TUNNEL_LOCAL_SPOTIFY, $TUNNEL_LOCAL_BLIZZARD"
+    printf '        iif != "lo" tcp dport { %s } drop\n        iif != "lo" udp dport { %s } drop\n' "$lp" "$lp"
+fi)
     }
 }
 EOF
@@ -988,7 +1536,7 @@ case "${1:-}" in
         printf '  DELETE_DB=1    on --uninstall, delete the database too, without asking\n'
         printf '  PURGE_PACKAGES=1  on --uninstall, remove nginx, dnsmasq, coturn and certbot\n'
         printf '                 too, with their config, without asking\n'
-        printf '  TUNNEL=backpack|off  TUNNEL_TRANSPORT=stealth  TUNNEL_DIRECTION=reverse|l3\n'
+        printf '  TUNNEL=backpack|ctunnel|custom|off  TUNNEL_TRANSPORT=stealth  TUNNEL_DIRECTION=reverse|l3\n'
         printf '                 (l3 is BackPack'"'"'s direct, as its menu makes it now)\n'
         printf '  TUNNEL_PORT=8444     the tunnel between relay and exit, asked on the exit\n'
         printf '  TUNNEL_PRESET=turbo  balance|turbo|aggressive|throughput - BackPack'"'"'s, or none\n'
@@ -1760,6 +2308,7 @@ if [ -z "$TUNNEL" ]; then
         TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-$(env_get /etc/smart-dns/panel.env TUNNEL_TRANSPORT)}"
         TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-$(env_get /etc/smart-dns/panel.env TUNNEL_DIRECTION)}"
         TUNNEL_PORT="${TUNNEL_PORT:-$(env_get /etc/smart-dns/panel.env TUNNEL_PORT)}"
+        CTUNNEL_INDEX="${CTUNNEL_INDEX:-$(env_get /etc/smart-dns/panel.env CTUNNEL_INDEX)}"
         TUNNEL_PRESET="${TUNNEL_PRESET-$(env_get /etc/smart-dns/panel.env TUNNEL_PRESET)}"
     elif [ "$ROLE" = relay ]; then
         spec="$(printf '%s' "${SYNC_TOKEN:-}" | cut -s -d. -f3)"
@@ -1773,6 +2322,7 @@ if [ -z "$TUNNEL" ]; then
             TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-$(env_get /etc/smart-dns/sync.env TUNNEL_TRANSPORT)}"
             TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-$(env_get /etc/smart-dns/sync.env TUNNEL_DIRECTION)}"
             TUNNEL_PORT="${TUNNEL_PORT:-$(env_get /etc/smart-dns/sync.env TUNNEL_PORT)}"
+        CTUNNEL_INDEX="${CTUNNEL_INDEX:-$(env_get /etc/smart-dns/sync.env CTUNNEL_INDEX)}"
             TUNNEL_PRESET="${TUNNEL_PRESET-$(env_get /etc/smart-dns/sync.env TUNNEL_PRESET)}"
         fi
     fi
@@ -1783,8 +2333,33 @@ fi
 case "${TUNNEL:-off}" in
     off|no|direct|"") TUNNEL=off ;;
     backpack|on|yes) TUNNEL=backpack ;;
-    *) die "TUNNEL must be backpack or off" ;;
+    ctunnel|c-tunnel) TUNNEL=ctunnel ;;
+    custom|own) TUNNEL=custom; TUNNEL_TRANSPORT=""; TUNNEL_DIRECTION=""; TUNNEL_PORT=""; TUNNEL_PRESET="" ;;
+    *) die "TUNNEL must be backpack, ctunnel, custom or off" ;;
 esac
+if [ "$TUNNEL" = ctunnel ]; then
+    TUNNEL_PRESET=""
+    TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-wssmux}"
+    TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-reverse}"
+    ctunnel_transport_ok "$TUNNEL_TRANSPORT" \
+        || die "C-Tunnel has no method called '$TUNNEL_TRANSPORT' here - one of: $CTUNNEL_TRANSPORTS"
+    case "$TUNNEL_DIRECTION" in reverse|direct) ;; *) die "C-Tunnel's TUNNEL_DIRECTION is reverse or direct" ;; esac
+    if ctunnel_l4 "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; then
+        die "C-Tunnel's $TUNNEL_TRANSPORT forwards ports, which here is reverse only"
+    fi
+    if ctunnel_needs_port "$TUNNEL_TRANSPORT" "$TUNNEL_DIRECTION"; then
+        TUNNEL_PORT="${TUNNEL_PORT:-8444}"
+        [ "$TUNNEL_PORT" != 0 ] || TUNNEL_PORT=8444
+        why="$(tunnel_port_problem "$TUNNEL_PORT")"
+        [ -z "$why" ] || die "port $TUNNEL_PORT cannot carry the tunnel: $why"
+    else
+        TUNNEL_PORT=0
+    fi
+    if [ "$ROLE" = relay ] && [ -n "${PANEL_IP:-}" ] && [ "$PANEL_IP" != "$EXIT_IP" ]; then
+        warn "the panel is on $PANEL_IP, not on this relay's exit - no tunnel"
+        TUNNEL=off
+    fi
+fi
 if [ "$TUNNEL" = backpack ]; then
     TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-reverse}"
     TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-stealth}"
@@ -1804,8 +2379,15 @@ if [ "$TUNNEL" = backpack ]; then
     fi
 fi
 [ "$TUNNEL" = backpack ] && TUNNEL_SPEC="bp-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")${TUNNEL_PRESET:+-$TUNNEL_PRESET}"
+[ "$TUNNEL" = ctunnel ] && TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")"
+[ "$TUNNEL" = custom ] && TUNNEL_SPEC="custom"
 [ "$TUNNEL" = backpack ] || TUNNEL_PRESET=""
-if [ "$TUNNEL" = backpack ]; then
+if [ "$TUNNEL" = custom ]; then
+    TUNNEL_OUT="your own tunnel - it carries the ports listed below"
+elif [ "$TUNNEL" = ctunnel ]; then
+    if [ "$TUNNEL_PORT" = 0 ]; then TUNNEL_OUT="C-Tunnel, $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, no port"
+    else TUNNEL_OUT="C-Tunnel, $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, port $TUNNEL_PORT"; fi
+elif [ "$TUNNEL" = backpack ]; then
     case "$TUNNEL_DIRECTION" in l3) d=direct ;; direct) d="the old direct" ;; *) d="$TUNNEL_DIRECTION" ;; esac
     TUNNEL_OUT="BackPack, $TUNNEL_TRANSPORT, $d, port $TUNNEL_PORT${TUNNEL_PRESET:+, $TUNNEL_PRESET}"
 else
@@ -2041,13 +2623,53 @@ if [ "$TUNNEL" = backpack ] && ! install_backpack; then
         warn "no tunnel this run - the relay reaches the exit directly"
         TUNNEL=off; TUNNEL_SPEC=""; TUNNEL_OUT="none - BackPack could not be installed"
     fi
+elif [ "$TUNNEL" = ctunnel ] && ! install_ctunnel; then
+    if [ -x "$CTUNNEL_BIN" ]; then
+        warn "keeping the C-Tunnel engine that is already here"
+    else
+        warn "no tunnel this run - the relay reaches the exit directly"
+        TUNNEL=off; TUNNEL_SPEC=""; TUNNEL_OUT="none - C-Tunnel could not be installed"
+    fi
 elif [ "$TUNNEL" != backpack ] && [ "$ROLE" != single ]; then
     # Here all the same, on a relay or an exit with no tunnel now: the admin
     # panel can give any relay one later, without this installer. Not being
     # able to fetch it is no failure of this run.
     BACKPACK_QUIET=1 install_backpack || true
 fi
-if [ "$ROLE" = relay ]; then exit_upstreams; fi
+# C-Tunnel likewise, its engine and its interface script both, for a tunnel
+# the admin panel sets on C-Tunnel.
+if [ "$TUNNEL" != ctunnel ] && [ "$ROLE" != single ] && [ "$ROLE" != node ]; then
+    { install_ctunnel && install_ctunnel_kernel; } >/dev/null 2>&1 \
+        || info "C-Tunnel could not be installed now - a C-Tunnel tunnel from the admin panel needs it"
+fi
+if [ "$ROLE" = relay ]; then exit_upstreams; ctunnel_bridge; fi
+# The names 443 lets on to the exit, which nginx.conf includes on a relay and
+# a single machine. smartdns-sync keeps it to the names the resolvers in use
+# route; until its first sync, or while it has no names, the whole routed
+# list. Kept as it is otherwise - it is smartdns-sync's from then on.
+SNI_MAP=/etc/nginx/smartdns-sni-allow.map
+# The names that leave from the relay itself (#20) - smartdns-sync's from the
+# admin panel's list; empty until it says.
+if [ "$ROLE" = relay ] && [ ! -f /etc/nginx/smartdns-local-names.map ]; then
+    note_file /etc/nginx/smartdns-local-names.map
+    printf '# The names that leave from this relay itself - kept by smartdns-sync.\n' \
+        > /etc/nginx/smartdns-local-names.map
+fi
+# EA's QoS coordinator forward (#10) - smartdns-sync's, empty until the admin
+# panel gives it an address.
+if [ "$ROLE" = relay ] && [ ! -f /etc/nginx/smartdns-ea-qos.conf ]; then
+    note_file /etc/nginx/smartdns-ea-qos.conf
+    printf '# EA QoS coordinator forward - kept by smartdns-sync.\n' > /etc/nginx/smartdns-ea-qos.conf
+fi
+if is_relay && ! grep -q ' 1;$' "$SNI_MAP" 2>/dev/null; then
+    note_file "$SNI_MAP"
+    {
+        printf '# The names 443 carries to the exit - kept by smartdns-sync.\n'
+        payload DOMAINS | tr 'A-Z' 'a-z' | grep -E '^[a-z0-9_.-]+$' | sort -u \
+            | sed 's/^\(.*\)$/.\1 1;/'
+    } > "$SNI_MAP"
+    chmod 644 "$SNI_MAP"
+fi
 # DNS over HTTPS and TLS, on a relay that has a name and a certificate for
 # it. On a first install the certificate comes later in this run, so this is
 # decided again once it is there - see relay_doh.
@@ -2074,6 +2696,15 @@ if is_relay; then
 
     step "dnsmasq: the routed domain list"
     note_file /etc/dnsmasq.d/smart-dns.conf
+    # The spare address the admin panel switched this relay's answers to
+    # (#16), kept across a re-run - while it is still on this machine.
+    ANSWER_IP="$(sed -n 's/^ANSWER_IP=//p' /etc/smart-dns/sync.env 2>/dev/null | head -1)"
+    if [ -n "$ANSWER_IP" ] && ! ip -4 -o addr show | grep -q "inet $ANSWER_IP/"; then
+        warn "the spare address $ANSWER_IP is no longer on this machine - answering with $RELAY_IP"
+        ANSWER_IP=""
+    fi
+    listen="$LISTEN_IP"
+    [ -n "$ANSWER_IP" ] && [ "$ANSWER_IP" != "$LISTEN_IP" ] && listen="$LISTEN_IP,$ANSWER_IP"
     tmp="$(mktemp)"
     {
         # No timestamp in here. It would make the file differ on every run, so
@@ -2082,10 +2713,10 @@ if is_relay; then
         # The upstream resolvers are in upstream.conf, below: the admin panel
         # changes them, and this file is rewritten on every upgrade.
         printf 'cache-size=10000\ndomain-needed\nbogus-priv\nno-hosts\n'
-        printf 'bind-interfaces\nlisten-address=127.0.0.1,%s\n\n' "$LISTEN_IP"
+        printf 'bind-interfaces\nlisten-address=127.0.0.1,%s\n\n' "$listen"
         printf '# domains answered with this relay, so the traffic leaves via the exit\n'
         payload DOMAINS | while read -r d; do
-            [ -n "$d" ] && printf 'address=/%s/%s\n' "$d" "$RELAY_IP"
+            [ -n "$d" ] && printf 'address=/%s/%s\n' "$d" "${ANSWER_IP:-$RELAY_IP}"
         done
     } > "$tmp"
     if [ -f /etc/dnsmasq.d/smart-dns.conf ] && cmp -s "$tmp" /etc/dnsmasq.d/smart-dns.conf; then
@@ -2281,6 +2912,12 @@ note_file /usr/local/bin/smartdns-restart
 payload SMARTDNS_TUNNEL > /usr/local/bin/smartdns-tunnel
 chmod +x /usr/local/bin/smartdns-tunnel
 note_file /usr/local/bin/smartdns-tunnel
+# C-Tunnel's settings for a tunnel the admin panel sets - the admin panel on
+# the exit and smartdns-sync on the relay write them through this.
+mkdir -p /usr/local/lib/smart-dns
+payload SMARTDNS_CTUNNEL > /usr/local/lib/smart-dns/smartdns-ctunnel
+chmod +x /usr/local/lib/smart-dns/smartdns-ctunnel
+note_file /usr/local/lib/smart-dns/smartdns-ctunnel
 payload SMARTDNS_MENU > /usr/local/bin/smartdns-menu
 chmod +x /usr/local/bin/smartdns-menu
 note_file /usr/local/bin/smartdns-menu
@@ -2437,6 +3074,7 @@ EOF
     set_env_key /etc/smart-dns/panel.env TUNNEL_TRANSPORT "${TUNNEL_TRANSPORT:-}"
     set_env_key /etc/smart-dns/panel.env TUNNEL_DIRECTION "${TUNNEL_DIRECTION:-}"
     set_env_key /etc/smart-dns/panel.env TUNNEL_PORT "${TUNNEL_PORT:-}"
+    set_env_key /etc/smart-dns/panel.env CTUNNEL_INDEX "${CTUNNEL_INDEX:-}"
     set_env_key /etc/smart-dns/panel.env TUNNEL_PRESET "${TUNNEL_PRESET:-}"
     umask 022
     chmod 600 /etc/smart-dns/panel.env
@@ -2530,6 +3168,7 @@ EOF
                     warn " 18119    the exit's own route to Battle.net"
                     warn "  1119    Battle.net's launcher"
                     warn "  4070    Spotify's access point"
+                    warn " 10010    EA's QoS coordinator (and 11000)"
                     warn "on a relay, 3478 is taken as well."
                     warn "pick anything else, and open it in your firewall."
                     printf '\n'
@@ -2567,6 +3206,7 @@ EOF
                 853|3478) if [ "$ROLE" = single ]; then die "port $ADMIN_PORT is taken on a single machine - DoT and STUN"; fi ;;
                 1119) die "port 1119 carries Battle.net's launcher" ;;
                 4070) die "port 4070 carries Spotify's access point" ;;
+                10010|11000) die "port $ADMIN_PORT carries EA's QoS coordinator" ;;
                 53|80|443) die "port $ADMIN_PORT is the service's own - pick
     another. 22, 53, 80, 443, 1119, 4070, 8443, 8445, 8446 and 18119 are all taken." ;;
                 "${TUNNEL_PORT:-none}") die "port $ADMIN_PORT carries the tunnel - pick another" ;;
@@ -2769,6 +3409,7 @@ EOF
     set_env_key /etc/smart-dns/sync.env TUNNEL_TRANSPORT "${TUNNEL_TRANSPORT:-}"
     set_env_key /etc/smart-dns/sync.env TUNNEL_DIRECTION "${TUNNEL_DIRECTION:-}"
     set_env_key /etc/smart-dns/sync.env TUNNEL_PORT "${TUNNEL_PORT:-}"
+    set_env_key /etc/smart-dns/sync.env CTUNNEL_INDEX "${CTUNNEL_INDEX:-}"
     set_env_key /etc/smart-dns/sync.env TUNNEL_PRESET "${TUNNEL_PRESET:-}"
     umask 022
     chmod 600 /etc/smart-dns/sync.env
@@ -2877,7 +3518,7 @@ if is_relay; then
     check "dnsmasq running" "$(systemctl is-active dnsmasq)" active
     check "coturn running"  "$(systemctl is-active coturn)"  active
     check "a routed domain resolves to this relay" \
-          "$(dig +short +time=3 @127.0.0.1 github.com A 2>/dev/null | tail -1)" "$RELAY_IP"
+          "$(dig +short +time=3 @127.0.0.1 github.com A 2>/dev/null | tail -1)" "${ANSWER_IP:-$RELAY_IP}"
     check "no IPv6 answers leak around the relay" \
           "$(dig +short +time=3 @127.0.0.1 github.com AAAA 2>/dev/null | grep -c ':' || true)" "0"
     # Two things, not one. A domain we do not route has to answer, and has to
@@ -2891,22 +3532,24 @@ if is_relay; then
     # a failure here is as likely to mean "you added this on purpose" as it is
     # to mean something is wrong. Say which name it used, so the answer is in
     # the message rather than in a debugging session.
-    if [ "$(printf '%s\n' "$unrouted" | grep -c "^${RELAY_IP}$" || true)" != 0 ]; then
+    if [ "$(printf '%s\n' "$unrouted" | grep -c "^${ANSWER_IP:-$RELAY_IP}$" || true)" != 0 ]; then
         warn "example.com resolves to this relay, so it is being routed."
         warn "That is only a problem if you did not mean it - check with:"
         warn "    grep -rn example.com /etc/dnsmasq.d/"
     fi
     check "an unrouted domain is not pointed at this relay" \
-          "$(printf '%s\n' "$unrouted" | grep -c "^${RELAY_IP}$" || true)" "0"
+          "$(printf '%s\n' "$unrouted" | grep -c "^${ANSWER_IP:-$RELAY_IP}$" || true)" "0"
     # With a tunnel, asked more than once: its far end needs a little while
     # to come up, and where the direct path is filtered the first try fails
     # for that alone. One early failure used to fail the whole run, which
     # also kept the version file from being written.
     chain=""
-    for i in $(seq 1 20); do
-        chain="$(curl -sS -o /dev/null -m 25 --resolve "github.com:443:${LISTEN_IP}" -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
+    # About two minutes at most: a tunnel that has not come up by then is
+    # one to look at, not to wait nine minutes on.
+    for i in $(seq 1 10); do
+        chain="$(curl -sS -o /dev/null -m 10 --resolve "github.com:443:${LISTEN_IP}" -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
         [ "$chain" = 200 ] && break
-        [ "${TUNNEL:-off}" = backpack ] || break
+        tunnel_on || break
         sleep 3
     done
     check "a site loads through the full chain" "$chain" "200"
@@ -2929,7 +3572,7 @@ if is_relay; then
     # failing is no failure of the sync, and saying so here sent people
     # looking for a fault that was not there.
     if [ "$api_got" != 501 ] && [ "$ROLE" = relay ] && [ -z "$JOINED" ] \
-            && [ "${TUNNEL:-off}" = backpack ]; then
+            && tunnel_on; then
         if [ "$(api_code 127.0.0.1 "$TUNNEL_LOCAL_API")" = 501 ]; then
             api_got=501
             warn "The exit's sync API answers through the tunnel only: the direct path to"
@@ -2946,7 +3589,14 @@ if [ "$ROLE" = node ]; then
     check "the panel's API answers this node" \
           "$(curl -sk -o /dev/null -m 20 --resolve "sync.example.com:8443:${PANEL_IP}" -w '%{http_code}' "https://sync.example.com:8443/" 2>/dev/null || true)" "501"
 fi
-if [ "$TUNNEL" = backpack ]; then
+if [ "${TUNNEL:-off}" = custom ] && [ "$ROLE" = relay ]; then
+    # Not a failure when it is not up yet: the operator sets it up after.
+    tun="$(curl -s -o /dev/null -m 8 --connect-to "github.com:443:127.0.0.1:$TUNNEL_LOCAL_HTTPS" \
+           -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
+    if [ "$tun" = 200 ]; then info "your tunnel carries the sites - 127.0.0.1:$TUNNEL_LOCAL_HTTPS answers"
+    else warn "your tunnel is not carrying anything yet - until it does, nginx goes straight to the exit"; fi
+fi
+if tunnel_engine; then
     check "the tunnel service is running" "$(systemctl is-active smartdns-tunnel.service)" active
     if [ "$ROLE" = relay ]; then
         # Straight at the tunnel's own end, so that the fallback in nginx
@@ -3076,11 +3726,14 @@ elif [ -n "$ADMIN_USER_OUT" ]; then
 ' "$B" "$N" "$ADMIN_USER_OUT"
 fi
 
-if [ "$TUNNEL" = backpack ]; then
+if tunnel_engine; then
     printf '    %sTunnel%s - %s. The relay'"'"'s nginx goes through it, and
     straight to the exit only while it is down. Its log is in smartdns-logs.
 
 ' "$B" "$N" "$TUNNEL_OUT"
+elif [ "${TUNNEL:-off}" = custom ]; then
+    custom_tunnel_ports
+    printf '\n'
 fi
 
 if [ -n "$SYNC_TOKEN_OUT" ]; then
@@ -3209,6 +3862,16 @@ exit 0
 ##
 ##      demonware.net          lsg, genesis.stun, loginservice, user-consent
 ##
+##    One name under it is routed on purpose: objectstore-publishers-rex, the
+##    HTTPS object store that streams Warzone's textures. It is on 443, and a
+##    longer rule beats this one, so it goes through the relay while everything
+##    else under demonware.net - rex-steam-loginservice above all - stays
+##    direct. Login and lobby have to come from the same address, so the login
+##    service must never be routed.
+##
+##    War Thunder Mobile's game gateways are on 8443 and 7853, which the relay
+##    does not carry either; the four mgate-wtm names below resolve directly.
+##
 ## 2. The service is reachable from Iran anyway, and routing it costs something.
 ##    ps5.np.playstation.net is the console's STUN server as well as a PSN API
 ##    host, and it answers fine from an Iranian address - routing it sent NAT
@@ -3258,12 +3921,26 @@ exit 0
 #server=/gameservices.ea.com/#
 #server=/tnt-ea.com/#
 #server=/demonware.net/#
+#server=/mgate-wtm-01.warthunder.com/#
+#server=/mgate-wtm-02.warthunder.com/#
+#server=/mgate-wtm-03.warthunder.com/#
+#server=/mgate-wtm-fallback-01.warthunder.com/#
 #server=/np.playstation.net/#
 #server=/np.dl.playstation.net/#
 #server=/ol.epicgames.com/#
 #server=/ogs.live.on.epicgames.com/#
 #server=/edea.live.use1a.on.epicgames.com/#
 #server=/core.windows.net/#
+#
+## Logins that refuse an address other than the game's own: Rockstar sees the
+## exit's address on its sign-in while the console plays from Iran, and stops
+## GTA Online with 0x50060190; Enlisted's login servers are on TCP 7853 and
+## 8443, which the relay does not carry. Both answer an Iranian address.
+#server=/ros.rockstargames.com/#
+#server=/cloud.rockstargames.com/#
+#server=/prod-locator-cloud.rockstargames.com/#
+#server=/mgate-jupiter-01.enlisted.net/#
+#server=/mgate-jupiter-02.enlisted.net/#
 #
 ## Voice, and two control channels, none of which the relay can carry.
 ##
@@ -3422,13 +4099,17 @@ exit 0
 #    # Xbox it was a download that never started at all, with the console
 #    # re-resolving assets1.xboxlive.com dozens of times a minute.
 #    #
-#    # Forward these over HTTP instead of redirecting. Scoped to the console
+#    # Forward these over HTTP instead of redirecting. Call of Duty's texture
+#    # streaming (cod-assets.cdn.callofduty.com) and the Xbox, PC and Battle.net
+#    # game updates (dl.delivery.mp.microsoft.com, *.blizzard.com) are plain
+#    # HTTP too, and their downloaders do not follow a redirect either: skins
+#    # stayed blank and Warzone stopped at "Applying Update". Scoped to these
 #    # domains deliberately: the relay's port 80 is open to the internet, and a
 #    # forward proxy that accepted any Host would be an open proxy.
 #    server {
 #        listen 80;
 #        listen [::]:80;
-#        server_name ~^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$;
+#        server_name ~^(.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$;
 #        # The relays this exit serves, one allow line each: written by the
 #        # installer and rewritten by the admin panel when a relay is added
 #        # or taken off - so a second relay no longer means re-running the
@@ -3500,6 +4181,11 @@ exit 0
 #}
 #
 #stream {
+#    # Room for the list of names 443 lets on (smartdns-sni-allow.map) on a
+#    # single machine. Set before any map: the first map fixes the sizes.
+#    map_hash_max_size 16384;
+#    map_hash_bucket_size 256;
+#
 #    # single begin
 #    # One line per connection, for the customer's usage by service - the same
 #    # as a relay keeps, and read and deleted the same way by smartdns-sync.
@@ -3537,6 +4223,18 @@ exit 0
 #    }
 #
 #    # single begin
+#    # A single machine is its own relay: customers reach this 443 straight,
+#    # so, as on a relay, only the names its resolvers route go on - kept by
+#    # smartdns-sync - and any other name is shut at once.
+#    map $ssl_preread_server_name $sni_routed {
+#        hostnames;
+#        include /etc/nginx/smartdns-sni-allow.map;
+#        default 0;
+#    }
+#    map $sni_routed $sni_upstream {
+#        1       $upstream;
+#        default 127.0.0.1:9;
+#    }
 #    # doh begin
 #    # A single machine answers DNS over HTTPS on its own name, like a relay;
 #    # every other name goes on as below.
@@ -3544,7 +4242,7 @@ exit 0
 #        # The DoH names this machine answers - its own, and any the admin
 #        # panel set - kept by the installer and smartdns-sync.
 #        include /etc/nginx/smartdns-doh-names.map;
-#        default       $upstream;
+#        default       $sni_upstream;
 #    }
 #    # DNS over TLS, as on a relay: TLS ends here and the stream goes to
 #    # smartdns-doh with a PROXY line saying who connected. 8853 is the same
@@ -3617,6 +4315,28 @@ exit 0
 #        proxy_pass ap.spotify.com:4070;
 #    }
 #
+#    # EA's QoS coordinator (#10). FC's Ultimate Team measures the line to its
+#    # game servers through qoscoordinator.gameservices.ea.com on TCP 10010 and
+#    # 11000, and turns a session down when that comes from Iran. A relay the
+#    # admin panel gave an address for it answers that one name with it and
+#    # forwards both ports here; nothing on them names a host, so the port is
+#    # the answer, as with Spotify. Resolved when asked, through a variable, so
+#    # a resolver that fails at start cannot keep nginx from starting.
+#    map $server_port $ea_qos {
+#        default qoscoordinator.gameservices.ea.com:$server_port;
+#    }
+#    server {
+#        listen 10010;
+#        listen 11000;
+#        resolver __RESOLVERS__ ipv6=off;
+#        include /etc/nginx/smartdns-relays.conf;
+#        allow 127.0.0.1;
+#        deny all;
+#        proxy_connect_timeout 10s;
+#        proxy_timeout 10m;
+#        proxy_pass $ea_qos;
+#    }
+#
 #    # Battle.net. The desktop launcher signs in to {region}.actual.battle.net
 #    # and asks {region}.patch.battle.net for versions, both on 1119 and on
 #    # nothing else, so with battle.net routed and 1119 not carried the
@@ -3682,6 +4402,11 @@ exit 0
 #}
 #
 #stream {
+#    # Room for the list of names 443 lets on (smartdns-sni-allow.map), several
+#    # hundred of them. Set before any map: the first map fixes the sizes.
+#    map_hash_max_size 16384;
+#    map_hash_bucket_size 256;
+#
 #    # One line per connection, for the customer's "used by service" chart:
 #    # who, which port, which name they asked for, and how much went each way.
 #    # smartdns-sync reads it every half minute, adds it up by service and
@@ -3691,7 +4416,9 @@ exit 0
 #    # daily logrotate would have kept a copy for two weeks.
 #    # Last, where it went: which exit carried it, for the usage per server -
 #    # "a:443, b:443" when the first refused and nginx went on to the next.
-#    log_format usage '$remote_addr $server_port $ssl_preread_server_name $bytes_sent $bytes_received $upstream_addr';
+#    # And how it ended, last of all ($status: 200 carried, 502 or 503 no exit
+#    # reached), for the per-service connection results (#33).
+#    log_format usage '$remote_addr $server_port $ssl_preread_server_name $bytes_sent $bytes_received $upstream_addr $status';
 #    access_log /run/smartdns-usage usage buffer=32k flush=10s;
 #
 #    # The way to the exit: the upstreams to_exit_https, _http, _spotify and
@@ -3701,6 +4428,9 @@ exit 0
 #    # the tunnel is down. Written by the installer, and by smartdns-sync when
 #    # the admin panel turns this relay's tunnel on or off.
 #    include /etc/nginx/smartdns-exit.conf;
+#    # With a C-Tunnel network method, the local ports above carried across its
+#    # tunnel to the exit by nginx itself - empty otherwise. Kept by the installer.
+#    include /etc/nginx/smartdns-ctunnel-bridge.conf;
 #    # Which exit each customer goes through: this relay's own - to_exit -
 #    # unless the admin panel sent them through another, whose upstreams put
 #    # it first. By their address; kept by smartdns-sync.
@@ -3709,18 +4439,49 @@ exit 0
 #        default to_exit;
 #    }
 #
+#    # Only the names this relay routes go on to the exit: the ones its
+#    # resolvers answer with this relay's address, kept by smartdns-sync. Any
+#    # other name - set by hand in a hosts file, say - is shut at once. 443
+#    # used to carry every name, which made the relay a VPN for anybody let in.
+#    map $ssl_preread_server_name $sni_routed {
+#        hostnames;
+#        include /etc/nginx/smartdns-sni-allow.map;
+#        default 0;
+#    }
+#    map $sni_routed $sni_dest {
+#        1       ${to_exit}_https;
+#        default 127.0.0.1:9;
+#    }
+#    # Names that leave from this relay itself, not from the exit (#20): some
+#    # lines inside Iran choke on part of a CDN's addresses (Irancell and
+#    # Akamai, for one), while the same addresses answer from a datacentre in
+#    # Iran. Answered with this relay's address, and on 443 sent straight on to
+#    # the name's own address - resolved by public resolvers, never by this
+#    # relay, which would answer with itself. Kept by smartdns-sync from the
+#    # admin panel's list.
+#    resolver 1.1.1.1 9.9.9.9 ipv6=off valid=60s;
+#    resolver_timeout 5s;
+#    map $ssl_preread_server_name $local_name {
+#        hostnames;
+#        include /etc/nginx/smartdns-local-names.map;
+#        default 0;
+#    }
+#    map $local_name $sni_out {
+#        1       $ssl_preread_server_name:443;
+#        default $sni_dest;
+#    }
+#
 #    # doh begin
-#    # Port 443 carries two things: everything a customer opens, which goes on
-#    # to the exit untouched, and DNS over HTTPS to this relay's own name, which
-#    # does not. nginx reads the name the client asked for - it decrypts nothing
-#    # to do it - and sends the relay's own name to the DoH server further down.
-#    # Every other name goes exactly where it always went, and a client that
-#    # sends no name at all goes to the exit, as before.
+#    # Port 443 carries two things: every routed name a customer opens, which
+#    # goes on to the exit untouched, and DNS over HTTPS to this relay's own
+#    # name, which does not. nginx reads the name the client asked for - it
+#    # decrypts nothing to do it - and sends the relay's own name to the DoH
+#    # server further down, a routed one to the exit, and anything else nowhere.
 #    map $ssl_preread_server_name $https_target {
 #        # The DoH names this machine answers - its own, and any the admin
 #        # panel set - kept by the installer and smartdns-sync.
 #        include /etc/nginx/smartdns-doh-names.map;
-#        default       ${to_exit}_https;
+#        default       $sni_out;
 #    }
 #    server {
 #        listen 443;
@@ -3774,11 +4535,12 @@ exit 0
 #    # nodoh begin
 #    server {
 #        listen 443;
-#        # Only to read the name for the usage chart; nothing is decrypted.
+#        # To read the name - which names go on, and the usage chart; nothing
+#        # is decrypted.
 #        ssl_preread on;
 #        proxy_connect_timeout 10s;
 #        proxy_timeout 10m;
-#        proxy_pass ${to_exit}_https;
+#        proxy_pass $sni_out;
 #    }
 #    # nodoh end
 #
@@ -3801,6 +4563,11 @@ exit 0
 #        proxy_timeout 10m;
 #        proxy_pass ${to_exit}_spotify;
 #    }
+#
+#    # EA's QoS coordinator on 10010 and 11000, on the address the admin panel
+#    # gave it for this relay, carried to the exit (#10) - see the exit's config.
+#    # Empty until it is set; kept by smartdns-sync.
+#    include /etc/nginx/smartdns-ea-qos.conf;
 #
 #    # Battle.net on 1119 - see the exit's config for why.
 #    server {
@@ -4134,7 +4901,7 @@ exit 0
 #    chain count_in {
 #        type filter hook input priority 10 ; policy accept ;
 #        ip saddr @allowed udp dport 53 update @up { ip saddr counter }
-#        ip saddr @allowed tcp dport { 53, 80, 443, 853, 1119, 4070 } update @up { ip saddr counter }
+#        ip saddr @allowed tcp dport { 53, 80, 443, 853, 1119, 4070, 10010, 11000 } update @up { ip saddr counter }
 #        ip saddr @allowed udp dport 53 update @dns { ip saddr counter }
 #        ip saddr @allowed tcp dport 53 update @dns { ip saddr counter }
 #    }
@@ -4145,7 +4912,7 @@ exit 0
 #    chain count_out {
 #        type filter hook output priority 10 ; policy accept ;
 #        ip daddr @allowed udp sport 53 update @down { ip daddr counter }
-#        ip daddr @allowed tcp sport { 53, 80, 443, 853, 1119, 4070 } update @down { ip daddr counter }
+#        ip daddr @allowed tcp sport { 53, 80, 443, 853, 1119, 4070, 10010, 11000 } update @down { ip daddr counter }
 #    }
 #
 #    # Amplification defence. An open resolver is worth roughly its bandwidth
@@ -4303,7 +5070,7 @@ exit 0
 #    fi
 #}
 #
-#registered() { dump | cut -d"$SEP" -f1 | grep -qxF "$1"; }
+#registered() { dump | cut -d"$SEP" -f1 | grep -xF "$1" >/dev/null; }
 #
 #case "${1:-}" in
 #
@@ -4456,7 +5223,14 @@ exit 0
 #add rule inet smartdns gate iif "lo" accept
 #
 #add rule inet smartdns gate ip saddr != @allowed udp dport 53 drop
-#add rule inet smartdns gate ip saddr != @allowed tcp dport { 53, 80, 443, 853, 1119, 4070 } drop
+#add rule inet smartdns gate ip saddr != @allowed tcp dport { 53, 80, 443, 853, 1119, 4070, 10010, 11000 } drop
+#
+## The templates' own resolvers, one per template on 5300-5999. Customers reach
+## them only through the redirect from 53, so they arrive here already let in;
+## asked on those ports directly, they used to answer anybody - the whole lock
+## walked round, and an open resolver for anyone to amplify with. 5299, the
+## resolver for addresses not let in, stays open: that is its job.
+#add rule inet smartdns gate ip saddr != @allowed meta l4proto { tcp, udp } th dport 5300-5999 drop
 #RULES
 #        # Emptying the chain and filling it again go to nft as one file, which
 #        # it applies as one transaction: both or neither. Flushed first by a
@@ -4497,7 +5271,7 @@ exit 0
 #        printf '%sopen%s - nothing is being blocked\n' "$Y" "$N"
 #        ;;
 #    status)
-#        if nft list chain $TABLE gate 2>/dev/null | grep -q drop; then
+#        if nft list chain $TABLE gate 2>/dev/null | grep drop >/dev/null; then
 #            printf 'enforcing - %s address(es) allowed\n' "$(dump | grep -c .)"
 #        else
 #            printf 'open - counting only, nothing is blocked\n'
@@ -5322,6 +6096,46 @@ exit 0
 #    service TEXT NOT NULL,
 #    bytes   INTEGER NOT NULL DEFAULT 0,
 #    PRIMARY KEY (user_id, day, service)
+#);
+#
+#-- Online stats (lab branch, karimialireza36-cmd/doctor-dns), for the
+#-- operator's key only. How each customer's connections to a service ended,
+#-- per day: ok carried, sni_denied a name port 443 does not carry,
+#-- exit_failed no exit reached. By service, as usage_service: the names a
+#-- relay saw go no further. Kept thirty days (VERDICT_KEEP_DAYS).
+#CREATE TABLE IF NOT EXISTS usage_verdict (
+#    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+#    day     TEXT NOT NULL,
+#    service TEXT NOT NULL,
+#    verdict TEXT NOT NULL,
+#    conns   INTEGER NOT NULL DEFAULT 0,
+#    bytes   INTEGER NOT NULL DEFAULT 0,
+#    last_at TEXT,
+#    PRIMARY KEY (user_id, day, service, verdict)
+#);
+#-- Each five minutes in which a customer was online, by the same test as
+#-- users.last_seen. Kept as long as the five-minute usage (USAGE_KEEP).
+#CREATE TABLE IF NOT EXISTS online_5m (
+#    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+#    bucket  TEXT NOT NULL,
+#    PRIMARY KEY (user_id, bucket)
+#);
+#CREATE INDEX IF NOT EXISTS online_5m_bucket ON online_5m(bucket);
+#-- Built from online_5m before it goes: each customer's Tehran day online,
+#-- and each day's most customers online at once. Kept ninety days.
+#CREATE TABLE IF NOT EXISTS online_daily (
+#    user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+#    day      TEXT NOT NULL,
+#    minutes  INTEGER NOT NULL DEFAULT 0,
+#    sessions INTEGER NOT NULL DEFAULT 0,
+#    first_at TEXT,
+#    last_at  TEXT,
+#    PRIMARY KEY (user_id, day)
+#);
+#CREATE TABLE IF NOT EXISTS online_peak (
+#    day   TEXT PRIMARY KEY,
+#    peak  INTEGER NOT NULL DEFAULT 0,
+#    at    TEXT
 #);
 #
 #-- Domains the operator added themselves, on top of the list that ships with
@@ -6844,6 +7658,8 @@ exit 0
 #                if delta >= ONLINE_MIN_BYTES:
 #                    self.db.execute("UPDATE users SET last_seen = ?, last_server = ?"
 #                                    " WHERE id = ?", (now(), relay, row["user_id"]))
+#                    self.db.execute("INSERT OR IGNORE INTO online_5m (user_id, bucket)"
+#                                    " VALUES (?, ?)", (row["user_id"], usage_buckets()["5m"]))
 #                # Upload and download apart, for the charts. The relay sends
 #                # both beside the total; one that does not is an older relay,
 #                # and its growth goes down as download rather than nowhere.
@@ -8830,6 +9646,13 @@ exit 0
 ## How long each grain is kept, in days.
 #USAGE_KEEP = {"5m": 2, "1h": 7, "1d": 90}
 #SERVICE_KEEP_DAYS = 30
+## Online stats (lab branch): verdicts by service, and the days built from
+## online_5m. A gap of this long or more between two online stretches makes
+## the second a new session.
+#VERDICT_KEEP_DAYS = 30
+#ONLINE_DAILY_KEEP_DAYS = 90
+#SESSION_GAP_MIN = 10
+#VERDICTS = ("ok", "sni_denied", "exit_failed")
 #
 #
 #def usage_buckets(when=None):
@@ -9149,6 +9972,16 @@ exit 0
 #        store.run("DELETE FROM server_usage WHERE grain = ? AND bucket < ?", (grain, cutoff))
 #    cutoff = usage_buckets(now_t - timedelta(days=SERVICE_KEEP_DAYS))["1d"]
 #    store.run("DELETE FROM usage_service WHERE day < ?", (cutoff,))
+#    # Today and yesterday from the five minutes first, while all of both
+#    # are still there; then what is past keeping.
+#    build_online(store, now_t)
+#    store.run("DELETE FROM online_5m WHERE bucket < ?",
+#              (usage_buckets(now_t - timedelta(days=USAGE_KEEP["5m"]))["5m"],))
+#    cutoff = usage_buckets(now_t - timedelta(days=VERDICT_KEEP_DAYS))["1d"]
+#    store.run("DELETE FROM usage_verdict WHERE day < ?", (cutoff,))
+#    cutoff = usage_buckets(now_t - timedelta(days=ONLINE_DAILY_KEEP_DAYS))["1d"]
+#    store.run("DELETE FROM online_daily WHERE day < ?", (cutoff,))
+#    store.run("DELETE FROM online_peak WHERE day < ?", (cutoff,))
 #    cutoff = usage_buckets(now_t - timedelta(days=90))["1d"]
 #    store.run("DELETE FROM doh_daily WHERE day < ?", (cutoff,))
 #    store.run("DELETE FROM user_server_usage WHERE day < ?", (cutoff,))
@@ -9227,6 +10060,359 @@ exit 0
 #                             " WHERE user_id = ? AND day >= ? GROUP BY service"
 #                             " ORDER BY b DESC", (uid, cutoff))]
 #    return out
+#
+#
+## ------------------------------------------------------------ online stats
+## Lab branch, karimialireza36-cmd/doctor-dns. What the operator's bot shows
+## of each customer: online now, their days, and how their games went. Only
+## through a key with admin rights; the names a relay saw never get here,
+## only the catalogue group they belong to - most groups are one game.
+#def group_index(catalogue):
+#    """Every catalogue name, mapped to "service/group": finer than the
+#    service, which lumps twenty shooters, or a console's store and its
+#    downloads, under one name."""
+#    out = {}
+#    for svc in catalogue:
+#        for grp in svc.get("groups") or ():
+#            for d in grp.get("domains") or ():
+#                out[d] = "%s/%s" % (svc["key"], grp.get("key") or "main")
+#    return out
+#
+#
+#def domain_index(catalogue):
+#    """Every catalogue name, mapped to "service/group|name": the name is the
+#    catalogue's own entry, never the host a customer asked for. Kept this
+#    fine because one group can hold several games - Blizzard's has Call of
+#    Duty, Diablo and Overwatch - and only the name tells them apart."""
+#    out = {}
+#    for svc in catalogue:
+#        for grp in svc.get("groups") or ():
+#            for d in grp.get("domains") or ():
+#                out[d] = "%s/%s|%s" % (svc["key"], grp.get("key") or "main", d)
+#    return out
+#
+#
+#def live_catalogue(store, catalogue):
+#    """The catalogue with the operator's own domains filled in, as the admin
+#    panel's catalogue_now does: the ones in no group under "custom", each
+#    named group a service "cg<id>" of its own. They live in the database, so
+#    a domain or a group added or removed there counts from the next sync."""
+#    try:
+#        rows = store.q("SELECT domain, group_id FROM custom_domains ORDER BY domain")
+#        groups = store.q("SELECT id, name FROM custom_groups ORDER BY id")
+#    except sqlite3.OperationalError:
+#        return catalogue
+#    loose = [r["domain"] for r in rows if r["group_id"] is None]
+#    out = [dict(svc, groups=[dict(g, domains=loose) for g in svc["groups"]])
+#           if svc["key"] == "custom" else svc for svc in catalogue]
+#    for grp in groups:
+#        out.append({"key": "cg%d" % grp["id"], "label": grp["name"], "section": "mine",
+#                    "groups": [{"key": "main", "label": grp["name"],
+#                                "domains": [r["domain"] for r in rows
+#                                            if r["group_id"] == grp["id"]]}]})
+#    return out
+#
+#
+#def record_verdicts(store, rows, catalogue):
+#    """How a relay's customers' connections ended, since the last sync:
+#    {ip: {name: {verdict: [connections, bytes]}}}. Kept by the catalogue's
+#    own name, "service/group|name" (game_names reads it); rows from before
+#    carry "service/group" or the bare service key and still read."""
+#    if not isinstance(rows, dict) or not rows:
+#        return
+#    index = domain_index(live_catalogue(store, catalogue))
+#    day, at = usage_buckets()["1d"], now()
+#    for ip, names in list(rows.items())[:5000]:
+#        if not isinstance(names, dict):
+#            continue
+#        owner = store.one("SELECT user_id FROM ips WHERE ip = ?", (ip,))
+#        if not owner:
+#            continue
+#        per = {}
+#        for name, verdicts in list(names.items())[:1000]:
+#            if not isinstance(verdicts, dict):
+#                continue
+#            key = service_of(str(name), index)
+#            for v, pair in verdicts.items():
+#                if v not in VERDICTS:
+#                    continue
+#                try:
+#                    n, b = int(pair[0]), int(pair[1])
+#                except (TypeError, ValueError, IndexError):
+#                    continue
+#                if n > 0 and b >= 0:
+#                    got = per.setdefault((key, v), [0, 0])
+#                    got[0] += n
+#                    got[1] += b
+#        for (key, v), (n, b) in per.items():
+#            store.run("INSERT INTO usage_verdict (user_id, day, service, verdict, conns,"
+#                      " bytes, last_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+#                      " ON CONFLICT(user_id, day, service, verdict) DO UPDATE SET"
+#                      " conns = conns + excluded.conns, bytes = bytes + excluded.bytes,"
+#                      " last_at = excluded.last_at",
+#                      (owner["user_id"], day, key, v, n, b, at))
+#
+#
+#def online_stretches(buckets):
+#    """A day's online five-minute buckets ("YYYY-MM-DDTHH:MM", sorted) as
+#    (minutes, sessions, first, last): a session ends where SESSION_GAP_MIN
+#    or more pass with nothing."""
+#    if not buckets:
+#        return 0, 0, None, None
+#    times = [datetime.strptime(b, "%Y-%m-%dT%H:%M") for b in buckets]
+#    sessions = 1
+#    for a, b in zip(times, times[1:]):
+#        if (b - a).total_seconds() / 60 - 5 >= SESSION_GAP_MIN:
+#            sessions += 1
+#    return (5 * len(times), sessions, times[0].strftime("%H:%M"),
+#            (times[-1] + timedelta(minutes=5)).strftime("%H:%M"))
+#
+#
+#def build_online(store, now_t=None):
+#    """online_daily and online_peak for today and yesterday, Tehran time,
+#    from online_5m - written over each time, so running it again changes
+#    nothing. Earlier days are left as they were: their five minutes are
+#    already partly gone."""
+#    now_t = now_t or datetime.now(timezone.utc)
+#    for day in (usage_buckets(now_t - timedelta(days=1))["1d"], usage_buckets(now_t)["1d"]):
+#        lo, hi = day + "T00:00", day + "T23:59"
+#        rows = store.q("SELECT user_id, bucket FROM online_5m WHERE bucket BETWEEN ? AND ?"
+#                       " ORDER BY user_id, bucket", (lo, hi))
+#        per, count = {}, {}
+#        for r in rows:
+#            per.setdefault(r["user_id"], []).append(r["bucket"])
+#            count[r["bucket"]] = count.get(r["bucket"], 0) + 1
+#        for uid, buckets in per.items():
+#            minutes, sessions, first, last = online_stretches(buckets)
+#            store.run("INSERT INTO online_daily (user_id, day, minutes, sessions, first_at,"
+#                      " last_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, day)"
+#                      " DO UPDATE SET minutes = excluded.minutes, sessions ="
+#                      " excluded.sessions, first_at = excluded.first_at,"
+#                      " last_at = excluded.last_at",
+#                      (uid, day, minutes, sessions, first, last))
+#        if count:
+#            at, peak = max(sorted(count.items()), key=lambda kv: kv[1])
+#            store.run("INSERT INTO online_peak (day, peak, at) VALUES (?, ?, ?)"
+#                      " ON CONFLICT(day) DO UPDATE SET peak = excluded.peak, at = excluded.at",
+#                      (day, peak, at[11:]))
+#
+#
+#def service_labels(catalogue):
+#    """Names for both service keys and "service/group" keys. A group named
+#    for a game (Latin letters: "ARC Raiders", "Call of Duty — Demonware")
+#    stands alone; a service's only group, or its "all", is the service; any
+#    other group says whose it is: "PlayStation، دانلود بازی"."""
+#    label = {}
+#    for svc in catalogue:
+#        name = svc.get("label") or svc["key"]
+#        label[svc["key"]] = name
+#        groups = svc.get("groups") or ()
+#        for grp in groups:
+#            g = grp.get("label") or grp.get("key") or ""
+#            if len(groups) == 1 or not g or g == "همه":
+#                text = name
+#            elif re.search(r"[A-Za-z]", g):
+#                text = g
+#            else:
+#                text = "%s، %s" % (name, g)
+#            label["%s/%s" % (svc["key"], grp.get("key") or "main")] = text
+#    label.update({"_http": "دانلود کنسول و HTTP", "_dns": "DNS رمزگذاری‌شده",
+#                  "_other": "سایر"})
+#    return label
+#
+#
+#GAME_WORD_MIN = 5
+#
+#
+#def _plain(text):
+#    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+#
+#
+#def _game_words(game, service_key):
+#    """What a catalogue name may carry to say it is this game: its key, its
+#    name run together, the service's key before its key ("ea" + "fc"), and
+#    the first long word of its name ("rainbow" for Rainbow Six Siege)."""
+#    words = {_plain(game.get("key")), _plain(game.get("en") or game.get("name")),
+#             _plain(service_key) + _plain(game.get("key"))}
+#    first = [w for w in re.split(r"[^a-z0-9]+", (game.get("en") or "").lower())
+#             if len(w) >= GAME_WORD_MIN]
+#    if first:
+#        words.add(first[0])
+#    return {w for w in words if len(w) >= 2}
+#
+#
+#def _names_game(label, word):
+#    return label == word or (len(word) >= 3 and label.startswith(word)) \
+#        or (len(word) >= 4 and word in label)
+#
+#
+#def game_names(catalogue, games=None):
+#    """Who each kept key is, built from the live catalogue and the game
+#    index on every call - nothing to edit by hand, and a game, a name or a
+#    group added or taken away (by an upgrade, or the operator's own groups)
+#    is named from then on. {key: (id, label, kind)}, kind "game",
+#    "platform" or "group"; the id is what rows of one game add up under.
+#
+#    A group only one game needs, and that no launcher or console needs too,
+#    is that game. In a group several share, a name that says one of them -
+#    callofduty.com, apexlegends.com, eafc.com - is that game; the rest of it
+#    (ea.com, battle.net) is the launcher's, named as such. Anything else
+#    keeps the name service_labels gives it."""
+#    games = GAMES if games is None else games
+#    label = service_labels(catalogue)
+#    need, owner = {}, {}
+#    for game in games:
+#        for ref in game.get("needs") or ():
+#            if game.get("kind") == "platform":
+#                owner.setdefault(ref, game)
+#            else:
+#                need.setdefault(ref, []).append(game)
+#
+#    def game_entry(game):
+#        return ("game:%s" % game["key"], game.get("en") or game.get("name") or game["key"],
+#                "game")
+#
+#    out = {}
+#    for svc in catalogue:
+#        for grp in svc.get("groups") or ():
+#            ref = "%s/%s" % (svc["key"], grp.get("key") or "main")
+#            here = need.get(ref) or []
+#            plat = owner.get(ref)
+#            if len(here) == 1 and not plat:
+#                whole = game_entry(here[0])
+#            elif here and plat and (grp.get("section") or svc.get("section")) != "downloads":
+#                whole = ("platform:%s" % plat["key"], "%s، حساب و فروشگاه"
+#                         % (plat.get("en") or plat.get("name")), "platform")
+#            else:
+#                whole = (ref, label.get(ref, ref), "group")
+#            out[ref] = whole
+#            for d in grp.get("domains") or ():
+#                parts = [_plain(x) for x in d.lower().split(".")[:-1]]
+#                hits = [g for g in here if any(
+#                    _names_game(part, w) for w in _game_words(g, svc["key"]) for part in parts)]
+#                out["%s|%s" % (ref, d)] = game_entry(hits[0]) if len(hits) == 1 else whole
+#    return out
+#
+#
+#def game_of(key, names, label):
+#    """(id, label, kind) for a kept key - "service/group|name", "service/group"
+#    or a bare service - falling back to its group, then to service_labels."""
+#    if key in names:
+#        return names[key]
+#    ref = key.split("|", 1)[0]
+#    if ref in names:
+#        return names[ref]
+#    return (ref, label.get(ref, ref), "group")
+#
+#
+#def online_peaks(store, now_t):
+#    out = {}
+#    for name, ago in (("today", 0), ("yesterday", 1)):
+#        day = usage_buckets(now_t - timedelta(days=ago))["1d"]
+#        row = store.one("SELECT peak, at FROM online_peak WHERE day = ?", (day,))
+#        out[name] = {"day": day, "peak": row["peak"] if row else 0,
+#                     "at": row["at"] if row else None}
+#    return out
+#
+#
+#def activity_view(store, user, catalogue, now_t=None):
+#    """One customer's activity for the operator: online now, how far setup
+#    got, the last seven days, and each game's verdicts over those days."""
+#    now_t = now_t or datetime.now(timezone.utc)
+#    uid = user["id"]
+#    build_online(store, now_t)
+#    since7 = usage_buckets(now_t - timedelta(days=6))["1d"]
+#    ips = store.q("SELECT ip, dns_seen_at FROM ips WHERE user_id = ? ORDER BY id", (uid,))
+#    dns = [r["dns_seen_at"] for r in ips if r["dns_seen_at"]]
+#    ok = store.one("SELECT MAX(last_at) at FROM usage_verdict WHERE user_id = ?"
+#                   " AND verdict = 'ok'", (uid,))
+#    # Last time no exit was reached, apart from the last time anything was
+#    # seen: what an operator matches against "it dropped at nine".
+#    failed = store.one("SELECT MAX(last_at) at FROM usage_verdict WHERE user_id = ?"
+#                       " AND verdict = 'exit_failed'", (uid,))
+#    days = {r["day"]: r for r in store.q(
+#        "SELECT * FROM online_daily WHERE user_id = ? AND day >= ?", (uid, since7))}
+#    used = {r["bucket"]: r["up"] + r["down"] for r in store.q(
+#        "SELECT bucket, up, down FROM usage WHERE user_id = ? AND grain = '1d'"
+#        " AND bucket >= ?", (uid, since7))}
+#    week = []
+#    for ago in range(7):
+#        day = usage_buckets(now_t - timedelta(days=ago))["1d"]
+#        d = days.get(day)
+#        week.append({"day": day, "minutes": d["minutes"] if d else 0,
+#                     "sessions": d["sessions"] if d else 0,
+#                     "first": d["first_at"] if d else None,
+#                     "last": d["last_at"] if d else None, "bytes": used.get(day, 0)})
+#    live = live_catalogue(store, catalogue)
+#    label, names = service_labels(live), game_names(live)
+#    games = {}
+#    for r in store.q("SELECT service, verdict, SUM(conns) n, SUM(bytes) b, MAX(last_at) at"
+#                     " FROM usage_verdict WHERE user_id = ? AND day >= ?"
+#                     " GROUP BY service, verdict", (uid, since7)):
+#        gid, text, kind = game_of(r["service"], names, label)
+#        g = games.setdefault(gid, dict(
+#            {"key": gid, "label": text, "kind": kind, "bytes": 0, "last_at": None,
+#             "failed_at": None},
+#            **{v: 0 for v in VERDICTS}))
+#        g[r["verdict"]] += r["n"]
+#        g["bytes"] += r["b"] or 0
+#        g["last_at"] = max(filter(None, (g["last_at"], r["at"])), default=None)
+#        if r["verdict"] == "exit_failed":
+#            g["failed_at"] = max(filter(None, (g["failed_at"], r["at"])), default=None)
+#    return {
+#        "online": bool(user["last_seen"] and user["last_seen"] >= online_since(now_t)),
+#        "last_seen": user["last_seen"], "server": user["last_server"],
+#        "setup": {"ips": len(ips), "dns_seen_at": max(dns) if dns else None,
+#                  "game_ok_at": ok["at"] if ok else None,
+#                  "failed_at": failed["at"] if failed else None},
+#        "days": week,
+#        "games": sorted(games.values(), key=lambda g: (-g["ok"], -g["bytes"], g["key"])),
+#    }
+#
+#
+#def online_now(store, extra="", more=()):
+#    """The customers online now, most recently seen first."""
+#    return [{"id": r["id"], "telegram_id": r["telegram_id"], "label": who_label(r),
+#             "last_seen": r["last_seen"], "server": r["last_server"]}
+#            for r in store.q("SELECT * FROM users u WHERE last_seen >= ?" + extra
+#                             + " ORDER BY last_seen DESC LIMIT 500",
+#                             (online_since(),) + more)]
+#
+#
+#def activity_day(store, day, catalogue, extra="", more=()):
+#    """A Tehran day across customers: who was on longest, the games most
+#    carried, and the ones most refused or failed."""
+#    live = live_catalogue(store, catalogue)
+#    label, names = service_labels(live), game_names(live)
+#    top = [{"id": r["id"], "telegram_id": r["telegram_id"], "label": who_label(r),
+#            "minutes": r["minutes"], "sessions": r["sessions"],
+#            "first": r["first_at"], "last": r["last_at"]}
+#           for r in store.q("SELECT u.*, o.minutes, o.sessions, o.first_at, o.last_at"
+#                            " FROM online_daily o JOIN users u ON u.id = o.user_id"
+#                            " WHERE o.day = ?" + extra + " ORDER BY o.minutes DESC,"
+#                            " u.id LIMIT 20", (day,) + more)]
+#    active = store.one("SELECT count(*) n FROM online_daily o JOIN users u"
+#                       " ON u.id = o.user_id WHERE o.day = ?" + extra, (day,) + more)["n"]
+#
+#    def by(verdict):
+#        out = {}
+#        for r in store.q("SELECT v.service, v.user_id, SUM(v.conns) n, SUM(v.bytes) b"
+#                         " FROM usage_verdict v JOIN users u ON u.id = v.user_id"
+#                         " WHERE v.day = ? AND v.verdict = ?" + extra +
+#                         " GROUP BY v.service, v.user_id", (day, verdict) + more):
+#            gid, text, kind = game_of(r["service"], names, label)
+#            g = out.setdefault(gid, {"key": gid, "label": text, "kind": kind,
+#                                     "conns": 0, "users": set(), "bytes": 0})
+#            g["conns"] += r["n"] or 0
+#            g["bytes"] += r["b"] or 0
+#            g["users"].add(r["user_id"])
+#        rows = sorted(out.values(), key=lambda g: (-g["conns"], g["key"]))[:20]
+#        return [dict(g, users=len(g["users"])) for g in rows]
+#    peak = store.one("SELECT peak, at FROM online_peak WHERE day = ?", (day,))
+#    return {"day": day, "active_users": active, "top_users": top,
+#            "peak": {"peak": peak["peak"], "at": peak["at"]} if peak else None,
+#            "games_ok": by("ok"), "games_denied": by("sni_denied"),
+#            "games_failed": by("exit_failed")}
 #
 #
 ## ----------------------------------------------------------------- DoH
@@ -10960,7 +12146,9 @@ exit 0
 #    """What the admin panel set for this relay's tunnel, for its sync: None
 #    for the first relay while the exit's installer tunnels to it - that one
 #    stays the installer's - and for a machine that is not one of our relays."""
-#    if relay not in relays or (installer_tunnel == "backpack" and relay == relays[0]) \
+#    # The installer's tunnel on either engine: BackPack, or C-Tunnel. Read as
+#    # "none", a C-Tunnel tunnel was switched off by the relay's next sync.
+#    if relay not in relays or (installer_tunnel in ("backpack", "ctunnel", "custom") and relay == relays[0]) \
 #            or store.setting("single:" + relay) == "1":
 #        return None
 #    try:
@@ -11352,6 +12540,7 @@ exit 0
 #            try:
 #                record_services(self.store, body.get("services"), CATALOGUE)
 #                record_exit_usage(self.store, body.get("exit_usage"))
+#                record_verdicts(self.store, body.get("verdicts"), CATALOGUE)
 #            except Exception as e:
 #                log_exception("per-service usage not recorded: %r" % e)
 #            try:
@@ -11427,6 +12616,11 @@ exit 0
 #                    key = "relay_tunnel_state:%s:%s" % (who, n_ip)
 #                    if self.store.setting(key) != text:
 #                        self.store.set_setting(key, text)
+#            # The address its customers are given as DNS now (#16).
+#            dns_ip = str(body.get("dns_ip") or "")
+#            if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", dns_ip) \
+#                    and self.store.setting("relay_dns:" + who) != dns_ip:
+#                self.store.set_setting("relay_dns:" + who, dns_ip)
 #            # How the tunnel the admin panel set for this relay is going.
 #            state = body.get("tunnel_state")
 #            if isinstance(state, dict):
@@ -11516,6 +12710,9 @@ exit 0
 #                log_exception("DoH tokens not built: %r" % e)
 #            return self.reply(200, {"allowed": allowed, "profiles": profiles,
 #                                    "extra_domains": extra, "doh": doh,
+#                                    # Names that leave from the relay itself (#20).
+#                                    "local_names": [n for n in (self.store.setting("local_names")
+#                                                                or "").split() if n],
 #                                    # Closed for everybody; the relay takes
 #                                    # them out of every rule that routes them.
 #                                    # The default template's blocks and
@@ -11542,6 +12739,13 @@ exit 0
 #                                    # panel is the one to say.
 #                                    "tunnel": relay_tunnel(self.store, who, self.relays,
 #                                                           self.tunnel),
+#                                    # The spare address to answer with, while
+#                                    # the relay's own is filtered (#16); ""
+#                                    # for its own.
+#                                    "answer_ip": self.store.setting("relay_answer_ip:" + who) or "",
+#                                    # The address that forwards EA's QoS
+#                                    # coordinator to the exit (#10); "" for off.
+#                                    "qos_ip": self.store.setting("relay_qos_ip:" + who) or "",
 #                                    # Which exit this relay uses, and the
 #                                    # others after it for when it is down.
 #                                    "exits": relay_exits(self.store, who, self.relays,
@@ -12043,7 +13247,7 @@ exit 0
 #            # Plans bought to start when this one ends, and the one that did.
 #            **reserve_view(self.store, user),
 #            # The relays to type in as DNS 1 and DNS 2 - the same the bot gives.
-#            "dns": shown_relays(self.store, user, self.relays),
+#            "dns": relay_dns(self.store, shown_relays(self.store, user, self.relays)),
 #            "must_change": bool(user["must_change_password"]),
 #            # What can be bought, and what this account already holds - the
 #            # page warns before a different plan replaces it.
@@ -12201,6 +13405,17 @@ exit 0
 #    return ordered, hidden
 #
 #
+#def relay_dns(store, ips):
+#    """The DNS addresses to give for these relays: each relay's own, or the
+#    spare one it answers on while its own is filtered (#16)."""
+#    out = []
+#    for ip in ips:
+#        dns = store.setting("relay_dns:" + ip) or ip
+#        if dns not in out:
+#            out.append(dns)
+#    return out
+#
+#
 #def shown_relays(store, user, relays):
 #    """The relays a customer is given as DNS addresses, in the admin's order:
 #    those of their plan when it is sold on some only - the only ones that
@@ -12316,7 +13531,7 @@ exit 0
 #        # What to put in the console or router: the relays the admin shows
 #        # this customer, first to last - DNS 1, DNS 2. Every relay serves
 #        # every customer; this is what they are told, not what they may use.
-#        "dns": shown_relays(store, user, relays),
+#        "dns": relay_dns(store, shown_relays(store, user, relays)),
 #        "trial": trial_view(store, user),
 #        # The customer's invitation link and what it has brought them - null
 #        # while the operator does not pay for invitations.
@@ -12458,6 +13673,32 @@ exit 0
 #            return err
 #        return 200, {"ok": True, "user": admin_user_view(self.store, user, self.relays)}
 #
+#    # Online stats (lab branch, karimialireza36-cmd/doctor-dns): the
+#    # operator's, by key with admin rights only - the door above sees to it.
+#    def api_admin_activity_user(self, body, uid):
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        return 200, dict({"ok": True, "user_id": user["id"]},
+#                         **activity_view(self.store, user, CATALOGUE))
+#
+#    def api_admin_online(self, body):
+#        extra, more = self.mine()
+#        rows = online_now(self.store, extra, more)
+#        return 200, {"ok": True, "count": len(rows), "users": rows,
+#                     "peaks": online_peaks(self.store, datetime.now(timezone.utc))}
+#
+#    def api_admin_activity(self, body):
+#        day = (self.query.get("day") or [""])[0].strip()
+#        now_t = datetime.now(timezone.utc)
+#        if not day:
+#            day = usage_buckets(now_t)["1d"]
+#        if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
+#            return 400, refused("bad_day", "day باید به شکل YYYY-MM-DD (روز تهران) باشد")
+#        build_online(self.store, now_t)
+#        extra, more = self.mine()
+#        return 200, dict({"ok": True}, **activity_day(self.store, day, CATALOGUE, extra, more))
+#
 #    def api_admin_status(self, body, uid):
 #        user, err = self.admin_target(uid)
 #        if err:
@@ -12520,6 +13761,95 @@ exit 0
 #                       " (%s)" % note if note else "", format(balance, ","))})
 #        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
 #        return 200, {"ok": True, "balance": balance,
+#                     "user": admin_user_view(self.store, user, self.relays)}
+#
+#    def api_admin_extend(self, body, uid):
+#        """Days added to the account's current end - compensation for an
+#        outage, a gift from a sales bot (#19). The allowance is not touched;
+#        a plan reserved for later starts after the new end. The name and the
+#        behaviour are the ones the requesters' bots already call."""
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        try:
+#            days = int(body.get("days"))
+#        except (TypeError, ValueError):
+#            days = 0
+#        if not 1 <= days <= 90:
+#            return 400, refused("bad_days", "days باید عددی از ۱ تا ۹۰ باشد")
+#        note = str(body.get("note") or "").strip()[:200]
+#        stamp = datetime.now(timezone.utc)
+#        end = parse_ts(user["expires_at"])
+#        revived = False
+#        if user["status"] == "expired" or (end and end <= stamp):
+#            if not body.get("revive"):
+#                return 409, refused("expired", "دورهٔ این حساب تمام شده؛ برای برگرداندنش "
+#                                               "\"revive\": true بفرستید")
+#            new_end, revived = stamp + timedelta(days=days), True
+#        elif not end:
+#            return 409, refused("no_end", "این حساب تاریخ پایان ندارد")
+#        else:
+#            new_end = end + timedelta(days=days)
+#        new_end_s = new_end.isoformat(timespec="seconds")
+#        reset = parse_ts(user["quota_reset_at"]) if user["quota_mode"] == "monthly" else None
+#        with self.store.lock:
+#            self.store.db.execute(
+#                "UPDATE users SET expires_at = ?, warned = warned & ?,"
+#                " quota_reset_at = COALESCE(?, quota_reset_at),"
+#                # A suspended account stays suspended; an expired one revived
+#                # is active again.
+#                " status = CASE WHEN ? AND status = 'expired' THEN 'active' ELSE status END"
+#                " WHERE id = ?",
+#                (new_end_s, ~WARNED_EXPIRING,
+#                 (reset + timedelta(days=days)).isoformat(timespec="seconds") if reset else None,
+#                 1 if revived else 0, user["id"]))
+#            self.store.db.commit()
+#        self.admin_log("user #%d +%d days%s" % (user["id"], days, " (revived)" if revived else ""))
+#        message = "%d روز به سرویس شما اضافه شد%s. پایان تازه: %s" % (
+#            days, " (%s)" % note if note else "", show_date(new_end_s, calendar_of(self.store)))
+#        emit(self.store, user, "plan.extended", {"days": days, "revived": revived,
+#                                                 "expires_at": new_end_s, "text": "🎁 " + message})
+#        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+#        return 200, {"ok": True, "days": days, "revived": revived, "expires_at": new_end_s,
+#                     "message": message, "user": admin_user_view(self.store, user, self.relays)}
+#
+#    def api_admin_quota(self, body, uid):
+#        """Gigabytes added to the account's current allowance - an extra data
+#        pack sold by a bot, with no new plan (#25). Days, plan and usage are not
+#        touched; an account over its allowance with some left again is active
+#        at once. The requesters' name and behaviour."""
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        try:
+#            gb = int(body.get("gb"))
+#        except (TypeError, ValueError):
+#            gb = 0
+#        if not 1 <= gb <= 1000:
+#            return 400, refused("bad_gb", "gb باید عددی از ۱ تا ۱۰۰۰ باشد")
+#        note = str(body.get("note") or "").strip()[:200]
+#        if not user["quota_bytes"]:
+#            return 409, refused("unlimited", "حجم این حساب نامحدود است")
+#        end = parse_ts(user["expires_at"])
+#        if user["status"] == "expired" or (end and end <= datetime.now(timezone.utc)):
+#            return 409, refused("expired", "دورهٔ این حساب تمام شده")
+#        quota = user["quota_bytes"] + gb * GB
+#        reactivated = user["status"] == "over_quota" and user["used_bytes"] < quota
+#        with self.store.lock:
+#            self.store.db.execute(
+#                # The warnings about the allowance are due again; a suspended
+#                # account stays suspended.
+#                "UPDATE users SET quota_bytes = ?, warned = warned & ?,"
+#                " status = CASE WHEN ? THEN 'active' ELSE status END WHERE id = ?",
+#                (quota, WARNED_EXPIRING, 1 if reactivated else 0, user["id"]))
+#            self.store.db.commit()
+#        self.admin_log("user #%d +%d GB%s" % (user["id"], gb, " (active again)" if reactivated else ""))
+#        message = "%d گیگابایت به حجم شما اضافه شد%s." % (gb, " (%s)" % note if note else "")
+#        emit(self.store, user, "plan.quota_added", {"gb": gb, "quota_bytes": quota,
+#                                                    "reactivated": reactivated, "text": "📦 " + message})
+#        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+#        return 200, {"ok": True, "gb": gb, "reactivated": reactivated, "quota_bytes": quota,
+#                     "used_bytes": user["used_bytes"], "message": message,
 #                     "user": admin_user_view(self.store, user, self.relays)}
 #
 #    def api_admin_tickets(self, body):
@@ -12649,9 +13979,15 @@ exit 0
 #         "admin_decide"),
 #        ("GET", re.compile(r"/api/v1/admin/users$"), "admin_users"),
 #        ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})$"), "admin_user"),
+#        # Online stats (lab branch, karimialireza36-cmd/doctor-dns).
+#        ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})/activity$"), "admin_activity_user"),
+#        ("GET", re.compile(r"/api/v1/admin/online$"), "admin_online"),
+#        ("GET", re.compile(r"/api/v1/admin/activity$"), "admin_activity"),
 #        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/status$"), "admin_status"),
 #        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/plan$"), "admin_plan"),
 #        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/wallet$"), "admin_wallet"),
+#        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/extend$"), "admin_extend"),
+#        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/quota$"), "admin_quota"),
 #        ("GET", re.compile(r"/api/v1/admin/tickets$"), "admin_tickets"),
 #        ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})$"), "admin_ticket"),
 #        ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})/messages/(\d{1,12})/image$"),
@@ -13804,7 +15140,7 @@ exit 0
 #    except ValueError:
 #        port = API_PORT
 #    direct = (CFG["PANEL_HOST"], port)
-#    ways = [direct] if (CFG.get("TUNNEL") or "off") != "backpack" \
+#    ways = [direct] if not tunnel_engine_on() \
 #        else [("127.0.0.1", API_TUNNEL_PORT), direct]
 #    # The standby, last: it answers only once it has taken the panel over,
 #    # with the same certificate, which is checked all the same.
@@ -14439,7 +15775,7 @@ exit 0
 #    config: it has to be restarted, and restarting it on every sync would be a
 #    DNS outage twice a minute.
 #    """
-#    self_ip = CFG.get("SELF_IP") or ""
+#    self_ip = answer_ip()
 #    body = ["# Domains added by the operator in the panel. Generated by",
 #            "# smartdns-sync from the panel's database - edit it there, not here."]
 #    body += ["address=/%s/%s" % (d, self_ip) for d in sorted(set(domains))]
@@ -14473,6 +15809,98 @@ exit 0
 #
 #
 #KNOWN_NAMES = {}
+#
+#
+#def profiles_in_use(profiles, assignment, doh=None):
+#    """The profiles some address of this relay is on, or some customer's DoH
+#    link - DoH knows its customer by the link, not by an address, so a
+#    template whose only customer uses DoH is still in use. A template whose
+#    only customers are off this relay costs a resolver for nobody's benefit."""
+#    on = set(assignment.values())
+#    on |= {str(t.get("profile")) for t in (doh or {}).values()
+#           if isinstance(t, dict) and t.get("profile")}
+#    return {key: spec for key, spec in profiles.items() if key in on}
+#
+#
+#def write_atomic(path, text):
+#    """`path` holds all of `text` or what it held before - never half."""
+#    tmp = path + ".tmp"
+#    with open(tmp, "w") as fh:
+#        fh.write(text)
+#    os.replace(tmp, path)
+#
+#
+#def apply_profile(key, spec, port, epic_pins, settings, names, restart):
+#    """One template's resolver: its config written whole or not at all, and the
+#    resolver restarted when that changed it."""
+#    body = ["# generated by smartdns-sync - do not edit",
+#            "port=%d" % port]
+#    body += settings
+#    # The operator's own domains, listed only for templates that route
+#    # them. They cannot be un-routed by rule the way a service can: both
+#    # rules would name the same host and dnsmasq prefers the address= one.
+#    # So absence is the mechanism, which is why this resolver reads
+#    # BASE_DIR rather than /etc/dnsmasq.d.
+#    # What this template routes, written here rather than inherited.
+#    # Everything not in this list simply has no rule in this resolver, so
+#    # it resolves normally and the client goes straight to it - which is
+#    # what an un-ticked service is supposed to mean.
+#    me = answer_ip()
+#    # The operator's blocks and forwards for this template. Every other
+#    # rule for a name they cover is left out below: see drop_overridden.
+#    blocked, forwards, taken = template_rules(spec)
+#    body += ["address=/%s/" % d for d in blocked]
+#    # The ready lists, by file. The hash is written too, so a new list is
+#    # a changed config and the resolver is restarted to read it.
+#    for name, sha in sorted((spec.get("lists") or {}).items()):
+#        path = ensure_list(name, sha)
+#        if path:
+#            body += ["# block list %s %s" % (name, sha[:16]), "conf-file=%s" % path]
+#    body += ["server=/%s/%s" % (d, v) for d in sorted(forwards) for v in forwards[d]]
+#    body += ["address=/%s/%s" % (d, me)
+#             for d in sorted(set(spec.get("routed") or []))
+#             if not is_overridden(d, taken)]
+#    body += ["address=/%s/%s" % (d, me)
+#             for d in sorted(set(spec.get("custom") or []))
+#             if not is_overridden(d, taken)]
+#    # The default template's stand-in: the main resolver's own rules, as
+#    # read from its files.
+#    body += drop_overridden(spec.get("raw") or [], taken)
+#    # Names whose parent this profile routes, that it must not route
+#    # itself - gosredirector.ea.com under a routed ea.com, say. Here the
+#    # subtraction does work: the profile's rule names a longer host than
+#    # the one hijacking the parent, so longest match prefers it.
+#    # "#" is dnsmasq's "the usual resolvers": whatever upstream.conf says.
+#    body += ["server=/%s/#" % d for d in spec.get("bypass", [])
+#             if not is_overridden(d, taken)]
+#    # Epic's pins, unless this template asked to route that backend. They
+#    # come last and are address= rules, so where they appear they win -
+#    # which is the point: a bypass sends the name to a public resolver,
+#    # while a pin sends it to an address checked to answer from here.
+#    if spec.get("pins", True):
+#        body += drop_overridden(epic_pins, taken)
+#    conf = os.path.join(PROFILE_DIR, "%s.conf" % key)
+#    text = "\n".join(body) + "\n"
+#    old = None
+#    if os.path.exists(conf):
+#        with open(conf) as fh:
+#            old = fh.read()
+#    changed = old != text
+#    if changed:
+#        write_atomic(conf, text)
+#    unit = "smartdns-dns@%s" % key
+#    active = sh("systemctl", "is-active", unit).stdout.strip() == "active"
+#    # `restart` is set when the shared /etc/dnsmasq.d changed underneath
+#    # us: these instances read it too, and dnsmasq only picks up config at
+#    # startup, so without this a new domain would reach the default plan
+#    # and silently miss everybody on a template.
+#    if changed or not active or restart:
+#        sh("systemctl", "restart", unit)
+#        why = (describe_change(old, text, me) if changed
+#               else "was not running" if not active
+#               else "shared config changed")
+#        print("%s on port %d restarted - %s"
+#              % (template_label(key, names), port, why), flush=True)
 #
 #
 #def apply_profiles(profiles, assignment, restart=False, names=None):
@@ -14509,77 +15937,15 @@ exit 0
 #
 #    wanted_units = set()
 #    for key, spec in sorted(profiles.items()):
-#        port = ports[key]
-#        body = ["# generated by smartdns-sync - do not edit",
-#                "port=%d" % port]
-#        body += settings
-#        # The operator's own domains, listed only for templates that route
-#        # them. They cannot be un-routed by rule the way a service can: both
-#        # rules would name the same host and dnsmasq prefers the address= one.
-#        # So absence is the mechanism, which is why this resolver reads
-#        # BASE_DIR rather than /etc/dnsmasq.d.
-#        # What this template routes, written here rather than inherited.
-#        # Everything not in this list simply has no rule in this resolver, so
-#        # it resolves normally and the client goes straight to it - which is
-#        # what an un-ticked service is supposed to mean.
-#        me = CFG.get("SELF_IP") or ""
-#        # The operator's blocks and forwards for this template. Every other
-#        # rule for a name they cover is left out below: see drop_overridden.
-#        blocked, forwards, taken = template_rules(spec)
-#        body += ["address=/%s/" % d for d in blocked]
-#        # The ready lists, by file. The hash is written too, so a new list is
-#        # a changed config and the resolver is restarted to read it.
-#        for name, sha in sorted((spec.get("lists") or {}).items()):
-#            path = ensure_list(name, sha)
-#            if path:
-#                body += ["# block list %s %s" % (name, sha[:16]), "conf-file=%s" % path]
-#        body += ["server=/%s/%s" % (d, v) for d in sorted(forwards) for v in forwards[d]]
-#        body += ["address=/%s/%s" % (d, me)
-#                 for d in sorted(set(spec.get("routed") or []))
-#                 if not is_overridden(d, taken)]
-#        body += ["address=/%s/%s" % (d, me)
-#                 for d in sorted(set(spec.get("custom") or []))
-#                 if not is_overridden(d, taken)]
-#        # The default template's stand-in: the main resolver's own rules, as
-#        # read from its files.
-#        body += drop_overridden(spec.get("raw") or [], taken)
-#        # Names whose parent this profile routes, that it must not route
-#        # itself - gosredirector.ea.com under a routed ea.com, say. Here the
-#        # subtraction does work: the profile's rule names a longer host than
-#        # the one hijacking the parent, so longest match prefers it.
-#        # "#" is dnsmasq's "the usual resolvers": whatever upstream.conf says.
-#        body += ["server=/%s/#" % d for d in spec.get("bypass", [])
-#                 if not is_overridden(d, taken)]
-#        # Epic's pins, unless this template asked to route that backend. They
-#        # come last and are address= rules, so where they appear they win -
-#        # which is the point: a bypass sends the name to a public resolver,
-#        # while a pin sends it to an address checked to answer from here.
-#        if spec.get("pins", True):
-#            body += drop_overridden(epic_pins, taken)
-#        conf = os.path.join(PROFILE_DIR, "%s.conf" % key)
-#        text = "\n".join(body) + "\n"
-#        old = None
-#        if os.path.exists(conf):
-#            with open(conf) as fh:
-#                old = fh.read()
-#        changed = old != text
-#        if changed:
-#            with open(conf, "w") as fh:
-#                fh.write(text)
-#        unit = "smartdns-dns@%s" % key
-#        wanted_units.add(unit)
-#        active = sh("systemctl", "is-active", unit).stdout.strip() == "active"
-#        # `restart` is set when the shared /etc/dnsmasq.d changed underneath
-#        # us: these instances read it too, and dnsmasq only picks up config at
-#        # startup, so without this a new domain would reach the default plan
-#        # and silently miss everybody on a template.
-#        if changed or not active or restart:
-#            sh("systemctl", "restart", unit)
-#            why = (describe_change(old, text, me) if changed
-#                   else "was not running" if not active
-#                   else "shared config changed")
-#            print("%s on port %d restarted - %s"
-#                  % (template_label(key, names), port, why), flush=True)
+#        # Counted before it is built: a profile whose config cannot be made
+#        # this time keeps the resolver and the file it has, and is not retired
+#        # below as one nobody is on.
+#        wanted_units.add("smartdns-dns@%s" % key)
+#        try:
+#            apply_profile(key, spec, ports[key], epic_pins, settings, names, restart)
+#        except Exception as e:
+#            log_exception("%s not rebuilt, its last good config stays: %s"
+#                          % (template_label(key, names), e))
 #
 #    # Stop resolvers for profiles nobody is on any more, and delete their
 #    # config, so a template an admin removed does not linger as a process.
@@ -14986,7 +16352,7 @@ exit 0
 #
 #
 ## The names the exit forwards on port 80: its server_name there, the same.
-#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$")
+#CONSOLE_HTTP = re.compile(r"^(.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
 #
 #
 #def check_host(host, address=None):
@@ -15199,7 +16565,7 @@ exit 0
 #        if sh("systemctl", "is-active", GATE_UNIT).stdout.strip() == "active":
 #            sh("systemctl", "stop", GATE_UNIT)
 #        return False
-#    text = gate_conf_text(names, upstream, (CFG or {}).get("SELF_IP") or "",
+#    text = gate_conf_text(names, upstream, answer_ip(),
 #                          PORTAL["open"])
 #    try:
 #        with open(GATE_CONF) as fh:
@@ -15257,7 +16623,7 @@ exit 0
 #        # own address, which is what "via relay" means.
 #        "qlog_uids": sorted(QLOG_WANT["uids"]),
 #        "qlog_ips": sorted(QLOG_WANT["ips"]),
-#        "self": [CFG.get("SELF_IP")] if (CFG or {}).get("SELF_IP") else [],
+#        "self": sorted({CFG.get("SELF_IP"), answer_ip()} - {None, ""}),
 #    }
 #    text = json.dumps(state, sort_keys=True)
 #    try:
@@ -15562,6 +16928,18 @@ exit 0
 #USAGE_PENDING = {}
 ## The same bytes by which exit carried them: {ip: {exit: [up, down]}}.
 #EXIT_PENDING = {}
+## How each connection ended, by the name it asked for (#33 - after the
+## reporter's online-stats branch, karimialireza36-cmd/doctor-dns):
+## {ip: {name: {verdict: [connections, bytes]}}}. "ok" carried; "sni_denied" a
+## name port 443 does not carry, sent to the closed port; "exit_failed" no exit
+## could be reached. The panel turns the names into services; they go no further.
+#VERDICT_PENDING = {}
+## The names kept per address before the rest go under one: a machine that
+## asks for names without end cannot grow this without end.
+#VERDICT_NAMES_MAX = 300
+## Where nginx sends a name it does not carry: $sni_dest in relay-nginx.conf.
+#DENIED_UPSTREAM = "127.0.0.1:9"
+#EXIT_FAILED_STATUS = ("502", "503")
 #
 #
 #def exit_of(upstream):
@@ -15596,6 +16974,36 @@ exit 0
 #        pair[1] += down
 #
 #
+#def split_status(parts):
+#    """A usage line's fields and how it ended: nginx's $status, last - which a
+#    line written before the field was added does not have (None then)."""
+#    last = parts[-1] if parts else ""
+#    if len(parts) >= 7 and len(last) == 3 and last.isdigit():
+#        return parts[:-1], last
+#    return parts, None
+#
+#
+#def verdict_of(upstream, status):
+#    """How a connection ended: ok, sni_denied or exit_failed - None where the
+#    line does not say."""
+#    if status is None:
+#        return None
+#    if DENIED_UPSTREAM in [u.strip().rstrip(",") for u in upstream.split()]:
+#        return "sni_denied"
+#    if status in EXIT_FAILED_STATUS:
+#        return "exit_failed"
+#    return "ok" if status == "200" else None
+#
+#
+#def count_verdict(ip, name, verdict, n):
+#    per = VERDICT_PENDING.setdefault(ip, {})
+#    if name not in per and len(per) >= VERDICT_NAMES_MAX:
+#        name = "_other"
+#    pair = per.setdefault(name, {}).setdefault(verdict, [0, 0])
+#    pair[0] += 1
+#    pair[1] += n
+#
+#
 #def take_usage():
 #    """What customers' connections asked for since last time: {ip: {name: bytes}}.
 #
@@ -15608,9 +17016,11 @@ exit 0
 #        try:
 #            with open(USAGE_TAKEN, encoding="utf-8", errors="replace") as fh:
 #                for line in fh:
-#                    parts = line.split()
+#                    parts, status = split_status(line.split())
+#                    upstream = ""
 #                    if len(parts) >= 6:
 #                        ip, port, name, sent, got = parts[:5]
+#                        upstream = " ".join(parts[5:])
 #                        count_exit(ip, parts[-1], sent, got)
 #                    elif len(parts) == 5:
 #                        ip, port, name, sent, got = parts
@@ -15627,6 +17037,9 @@ exit 0
 #                        continue
 #                    per = USAGE_PENDING.setdefault(ip, {})
 #                    per[name] = per.get(name, 0) + n
+#                    verdict = verdict_of(upstream, status)
+#                    if verdict:
+#                        count_verdict(ip, name, verdict, n)
 #        finally:
 #            try:
 #                os.remove(USAGE_TAKEN)
@@ -15648,6 +17061,153 @@ exit 0
 ## files are the installer's own, written the same way to the byte, so an
 ## installer run afterwards finds them as they should be and changes nothing.
 #TUNNEL_DIR = "/etc/smart-dns/tunnel"
+## The installer can run this relay's tunnel on C-Tunnel instead of BackPack:
+## the same service, its engine picked by this drop-in, its settings in
+## tunnel.env. The admin panel's tunnels are BackPack's, so one set there
+## takes the drop-in away.
+#TUNNEL_DROPIN = "/etc/systemd/system/smartdns-tunnel.service.d/engine.conf"
+#TUNNEL_ENV = TUNNEL_DIR + "/tunnel.env"
+## C-Tunnel's network methods: their settings, the script that brings their
+## interface up and down, and the nginx bridge that carries the local ports.
+#CTUNNEL_ENV = "/etc/smart-dns/ctunnel/tunnels/ddns.env"
+#CTUNNEL_KERNEL = "/usr/local/lib/smart-dns/ctunnel-kernel"
+#CTUNNEL_BRIDGE = "/etc/nginx/smartdns-ctunnel-bridge.conf"
+#CTUNNEL_BIN = "/usr/local/lib/smart-dns/ctunnel-engine"
+#CTUNNEL_HELPER = "/usr/local/lib/smart-dns/smartdns-ctunnel"
+#CTUNNEL_DIR = "/etc/smart-dns/ctunnel"
+## C-Tunnel's methods, as the installer has them (test-ctunnel holds the two
+## lists together): forwarding ports, then making a network of the two machines.
+#CTUNNEL_L4 = (
+#    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
+#    "quic-datagram")
+#CTUNNEL_IFACE = (
+#    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+#    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
+#    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4",
+#    "6to4-gre", "xgre", "xgre-ip", "ecmp-lanes", "wireguard", "xfrm-ipsec", "fou-gre",
+#    "gue-ipip", "bareudp", "eoip", "gretap", "vxlan", "geneve", "l2tpv3", "etherip")
+#
+#
+#def ctunnel_index(relay):
+#    """A C-Tunnel network method's index, which picks the pair of addresses
+#    its reverse carrier runs on: the same at both ends, from the relay's
+#    address, and never 1 - the installer's own tunnel has that."""
+#    return 2 + int(hashlib.sha256(("doctor-dns-ctunnel-index|%s" % relay).encode())
+#                   .hexdigest()[:4], 16) % 240
+#
+#
+#def ctunnel_helper(cmd, spec, exit_ip, *args):
+#    """Run the C-Tunnel helper for this relay's end of the tunnel."""
+#    env = dict(os.environ, ROLE="relay", RELAY_IP=CFG.get("SELF_IP") or "", EXIT_IP=exit_ip,
+#               TUNNEL_TRANSPORT=spec["transport"], TUNNEL_DIRECTION=spec["direction"],
+#               TUNNEL_PORT=str(spec["port"]), CTUNNEL_NAME="ddns",
+#               CTUNNEL_INDEX=str(ctunnel_index(CFG.get("SELF_IP") or "")))
+#    return subprocess.run([CTUNNEL_HELPER, cmd] + list(args), capture_output=True, text=True,
+#                          timeout=60, env=env)
+#
+#
+#def ctunnel_dropin_text(spec):
+#    """The tunnel service's engine, for C-Tunnel: its layer-4 engine, or a
+#    network method's interface brought up first and down after - with no
+#    engine at all for a kernel tunnel run direct. The installer's, to the line."""
+#    if spec["transport"] in CTUNNEL_L4:
+#        return ("# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\n"
+#                "Description=doctor dns tunnel between the relay and the exit (C-Tunnel)\n"
+#                "[Service]\nExecStart=\nExecStart=%s -config %s/tunnel.env\nLimitNOFILE=1048576\n"
+#                % (CTUNNEL_BIN, TUNNEL_DIR))
+#    userspace = ctunnel_helper_userspace(spec["transport"]) or spec["direction"] == "reverse"
+#    run = ("%s -config %s/tunnels/ddns.env" % (CTUNNEL_BIN, CTUNNEL_DIR)) if userspace \
+#        else "/bin/sleep infinity"
+#    return ("# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\n"
+#            "Description=doctor dns tunnel between the relay and the exit (C-Tunnel)\n"
+#            "[Service]\nEnvironment=CT_DIR=%s\nExecStartPre=\nExecStartPre=-/usr/sbin/nft -f %s\n"
+#            "ExecStartPre=%s up ddns\nExecStart=\nExecStart=%s\nExecStopPost=%s down ddns\n"
+#            "LimitNOFILE=1048576\n"
+#            % (CTUNNEL_DIR, TUNNEL_NFT, CTUNNEL_KERNEL, run, CTUNNEL_KERNEL))
+#
+#
+## Run by C-Tunnel's engine whichever way they go (the installer's list).
+#CTUNNEL_USERSPACE = (
+#    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+#    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
+#    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "eoip", "etherip")
+#
+#
+#def ctunnel_helper_userspace(method):
+#    return method in CTUNNEL_USERSPACE
+#
+#
+#def apply_ctunnel(spec, exit_ip):
+#    """This relay's end of a C-Tunnel tunnel the admin panel set, written
+#    through the helper the installer's own functions make. (changed, error)."""
+#    if not os.access(CTUNNEL_BIN, os.X_OK) or not os.access(CTUNNEL_HELPER, os.X_OK):
+#        return False, "C-Tunnel روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید"
+#    l4 = spec["transport"] in CTUNNEL_L4
+#    if not l4 and not os.access(CTUNNEL_KERNEL, os.X_OK):
+#        return False, "اسکریپت شبکهٔ C-Tunnel روی این رله نیست؛ نصب‌کننده را دوباره اجرا کنید"
+#    secret = CFG["SYNC_SECRET"]
+#    made = ctunnel_helper("l4" if l4 else "iface", spec, exit_ip, secret)
+#    if made.returncode != 0 or not made.stdout:
+#        return False, "تنظیمات C-Tunnel ساخته نشد: %s" % made.stderr.strip()[:150]
+#    os.makedirs(TUNNEL_DIR, mode=0o700, exist_ok=True)
+#    if l4:
+#        changed = write_if_changed(TUNNEL_ENV, made.stdout, 0o600)
+#        if os.path.exists(CTUNNEL_ENV):
+#            sh("env", "CT_DIR=" + CTUNNEL_DIR, CTUNNEL_KERNEL, "down", "ddns")
+#            os.unlink(CTUNNEL_ENV)
+#            changed = True
+#        if spec["transport"] == "quic-datagram":
+#            ident = os.path.join(TUNNEL_DIR, "transport-identity.pem")
+#            if changed or not os.path.exists(ident):
+#                ctunnel_helper("identity", spec, exit_ip, secret, ident)
+#    else:
+#        os.makedirs(os.path.join(CTUNNEL_DIR, "tunnels"), mode=0o700, exist_ok=True)
+#        changed = write_if_changed(CTUNNEL_ENV, made.stdout, 0o600)
+#        if os.path.exists(TUNNEL_ENV):
+#            os.unlink(TUNNEL_ENV)
+#            changed = True
+#    for path in (TUNNEL_TOML,):
+#        if os.path.exists(path):
+#            os.unlink(path)
+#            changed = True
+#    os.makedirs(os.path.dirname(TUNNEL_DROPIN), exist_ok=True)
+#    if write_if_changed(TUNNEL_DROPIN, ctunnel_dropin_text(spec)):
+#        sh("systemctl", "daemon-reload")
+#        changed = True
+#    # The local ports: carried across a network method's tunnel by nginx, or
+#    # listened on by a layer-4 method itself.
+#    bridge = ctunnel_helper("bridge", spec, exit_ip)
+#    if bridge.returncode == 0 and write_if_changed(CTUNNEL_BRIDGE, bridge.stdout):
+#        if sh("nginx", "-t").returncode == 0:
+#            sh("systemctl", "reload", "nginx")
+#        else:
+#            return changed, "nginx پل C-Tunnel را نپذیرفت"
+#    return changed, ""
+#
+#
+#def tunnel_engine_on():
+#    """Whether this relay has a tunnel to its exit, on either engine."""
+#    return (CFG.get("TUNNEL") or "off") in ("backpack", "ctunnel", "custom")
+#
+#
+#def drop_ctunnel():
+#    """Back to BackPack's engine for the tunnel service. True when C-Tunnel's
+#    drop-in was there to take away."""
+#    if not os.path.exists(TUNNEL_DROPIN):
+#        return False
+#    if os.path.exists(CTUNNEL_ENV):
+#        sh("systemctl", "stop", "smartdns-tunnel")
+#        sh("env", "CT_DIR=/etc/smart-dns/ctunnel", CTUNNEL_KERNEL, "down", "ddns")
+#        os.unlink(CTUNNEL_ENV)
+#    os.unlink(TUNNEL_DROPIN)
+#    if os.path.exists(TUNNEL_ENV):
+#        os.unlink(TUNNEL_ENV)
+#    # The bridge held the local ports BackPack is about to listen on.
+#    if "server {" in (read_text(CTUNNEL_BRIDGE) or ""):
+#        write_if_changed(CTUNNEL_BRIDGE, "# written by doctor dns: no C-Tunnel network method now\n")
+#        sh("systemctl", "reload", "nginx")
+#    sh("systemctl", "daemon-reload")
+#    return True
 #TUNNEL_TOML = TUNNEL_DIR + "/tunnel.toml"
 #TUNNEL_NFT = "/etc/nftables.d/40-smartdns-tunnel.conf"
 #TUNNEL_UNIT_FILE = "/etc/systemd/system/smartdns-tunnel.service"
@@ -15727,7 +17287,7 @@ exit 0
 #    return "".join(out)
 #
 #
-#def tunnel_nft_text(port, peer):
+#def tunnel_nft_text(port, peer, loopback_ports=()):
 #    return ("# written by doctor dns: the tunnel's port answers %(peer)s only\n"
 #            "table inet smartdns_tunnel\n"
 #            "delete table inet smartdns_tunnel\n"
@@ -15738,8 +17298,11 @@ exit 0
 #            "        udp dport %(port)s ip saddr != %(peer)s drop\n"
 #            "        meta nfproto ipv6 tcp dport %(port)s drop\n"
 #            "        meta nfproto ipv6 udp dport %(port)s drop\n"
+#            "%(lo)s"
 #            "    }\n"
-#            "}\n" % {"port": port, "peer": peer})
+#            "}\n" % {"port": port, "peer": peer, "lo": "".join(
+#                "        iif != \"lo\" %s dport { %s } drop\n" % (p, ", ".join(map(str, loopback_ports)))
+#                for p in ("tcp", "udp")) if loopback_ports else ""})
 #
 #
 #def tunnel_cert():
@@ -15888,6 +17451,23 @@ exit 0
 #        return None
 #    if not spec.get("on"):
 #        return {}
+#    if spec.get("engine") == "ctunnel":
+#        transport, direction = spec.get("transport"), spec.get("direction")
+#        if transport not in CTUNNEL_L4 + CTUNNEL_IFACE or direction not in ("reverse", "direct"):
+#            return None
+#        if transport in CTUNNEL_L4 and direction != "reverse":
+#            return None
+#        try:
+#            port = int(spec.get("port") or 0)
+#        except (TypeError, ValueError):
+#            return None
+#        needs = transport != "icmp" and (direction == "reverse" or transport in CTUNNEL_USERSPACE
+#                                         or transport in ("wireguard", "fou-gre", "gue-ipip",
+#                                                          "bareudp", "vxlan", "geneve"))
+#        if needs and not 1 <= port <= 65535:
+#            return None
+#        return {"engine": "ctunnel", "direction": direction, "transport": transport,
+#                "port": port if needs else 0}
 #    direction = spec.get("direction")
 #    transport = spec.get("transport")
 #    try:
@@ -15921,7 +17501,7 @@ exit 0
 #    r"^(\d{1,5})(?:-(\d{1,5}))?(?:=(?:((?:\d{1,3}\.){3}\d{1,3}):)?(\d{1,5}))?$")
 #CUSTOM_PORTS_MAX = 20
 ## The ports this relay serves on, or its tunnels' ends take.
-#CUSTOM_NEVER = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 1119, 4070, 3478, 18119,
+#CUSTOM_NEVER = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 1119, 4070, 10010, 11000, 3478, 18119,
 #                18443, 18080, 18843, 14070, 11119}
 ## The far end's own services, never a custom port's destination there (the
 ## admin panel checks the same): a custom port is open on this relay.
@@ -16028,6 +17608,256 @@ exit 0
 #            log(ERROR, "custom tunnel ports not gated: %s" % done.stderr.strip()[:200])
 #
 #
+## The names 443 carries on to the exit: those this relay's resolvers answer
+## with its own address, for the customers it has now. 443 used to carry any
+## name at all - a registered customer who put any site on the relay's address
+## in a hosts file, or a DNS rewriting app, had a free VPN through the exit.
+#SNI_MAP = "/etc/nginx/smartdns-sni-allow.map"
+#SNI_NAME_RE = re.compile(r"^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$")
+#
+#
+#def local_ipv4s():
+#    """The IPv4 addresses this machine holds."""
+#    out = sh("ip", "-4", "-o", "addr", "show").stdout or ""
+#    return set(re.findall(r"inet (\d{1,3}(?:\.\d{1,3}){3})/", out))
+#
+#
+#def answer_ip():
+#    """The address routed names are answered with, and customers are given as
+#    their DNS: the relay's own, or a spare one of this machine's the admin
+#    panel switched it to while the main one is filtered (#16)."""
+#    return (CFG or {}).get("ANSWER_IP") or (CFG or {}).get("SELF_IP") or ""
+#
+#
+## The installer's file of routed names, and the main resolver's other files,
+## where the answer address is written out.
+#ANSWER_FILES_GLOB = ("/etc/dnsmasq.d", "/etc/smartdns-base", "/etc/smartdns-profiles")
+#
+#
+#def apply_answer_ip(raw):
+#    """Switch the answers to the spare address the admin panel set, or back
+#    to the relay's own: dnsmasq listening there too, every file that answers
+#    with the old address answering with the new. True when it changed."""
+#    if raw is None:
+#        return False
+#    want = str(raw or "").strip()
+#    self_ip = CFG.get("SELF_IP") or ""
+#    if want and want != self_ip:
+#        if not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", want) or want not in local_ipv4s():
+#            log(WARN, "spare address %s is not on this machine - answers stay on %s"
+#                % (want, answer_ip()))
+#            return False
+#    else:
+#        want = ""
+#    old, new = answer_ip(), want or self_ip
+#    if old == new:
+#        return False
+#    for d in ANSWER_FILES_GLOB:
+#        try:
+#            names = sorted(os.listdir(d))
+#        except OSError:
+#            continue
+#        for f in names:
+#            if not f.endswith(".conf") or f == os.path.basename(QOS_DNS):
+#                continue
+#            path = os.path.join(d, f)
+#            text = read_text(path) or ""
+#            changed = re.sub(r"^(address=/[^\n]*/)%s$" % re.escape(old), r"\g<1>" + new, text,
+#                             flags=re.M)
+#            if f == "smart-dns.conf":
+#                # Listen there too: a customer's DNS goes to the address they
+#                # were given, and the old one keeps answering whoever has it.
+#                listen = sorted({"127.0.0.1", self_ip, new} - {""})
+#                changed = re.sub(r"^listen-address=.*$", "listen-address=" + ",".join(listen),
+#                                 changed, flags=re.M)
+#            if changed != text:
+#                write_if_changed(path, changed)
+#    set_sync_env({"ANSWER_IP": want})
+#    sh("systemctl", "restart", "dnsmasq")
+#    for unit in (sh("systemctl", "list-units", "--plain", "--no-legend", "smartdns-dns@*")
+#                 .stdout or "").split("\n"):
+#        if unit.strip():
+#            sh("systemctl", "restart", unit.split()[0])
+#    log(INFO, "answers now %s (%s)" % (new, "a spare address" if want else "the relay's own"))
+#    return True
+#
+#
+#QOS_NGINX = "/etc/nginx/smartdns-ea-qos.conf"
+#QOS_DNS = "/etc/dnsmasq.d/smartdns-ea-qos.conf"
+#QOS_NAME = "qoscoordinator.gameservices.ea.com"
+#QOS_PORTS = (10010, 11000)
+#
+#
+#def qos_texts(ip, exit_ip):
+#    """The relay's nginx forward and dnsmasq answer for EA's QoS coordinator."""
+#    if not ip:
+#        return ("# EA QoS coordinator forward - kept by smartdns-sync.\n",
+#                "# EA QoS coordinator - kept by smartdns-sync; off.\n")
+#    nginx = ["# EA QoS coordinator forward - kept by smartdns-sync (#10).", "server {"]
+#    nginx += ["    listen %s:%d;" % (ip, p) for p in QOS_PORTS]
+#    nginx += ["    proxy_connect_timeout 10s;", "    proxy_timeout 10m;",
+#              "    proxy_pass %s:$server_port;" % exit_ip, "}", ""]
+#    dns = ("# EA QoS coordinator - kept by smartdns-sync (#10): answered with the\n"
+#           "# address that forwards its ports to the exit.\naddress=/%s/%s\n" % (QOS_NAME, ip))
+#    return "\n".join(nginx), dns
+#
+#
+#def apply_qos_ip(raw):
+#    """Forward EA's QoS coordinator through the exit from the address the admin
+#    panel gave it (#10), or stop. An address not on this machine is refused
+#    and nothing changes; so is a relay whose nginx has no place for it."""
+#    if raw is None or not os.path.exists(QOS_NGINX):
+#        return False
+#    want = str(raw or "").strip()
+#    exit_ip = current_exit_ip()
+#    if want and (not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", want) or want not in local_ipv4s()):
+#        log(WARN, "EA QoS address %s is not on this machine - left as it was" % want)
+#        return False
+#    if want and not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", exit_ip or ""):
+#        log(WARN, "EA QoS forward not set: the exit's address is not known")
+#        return False
+#    nginx, dns = qos_texts(want, exit_ip)
+#    old_nginx = read_text(QOS_NGINX)
+#    old_dns = read_text(QOS_DNS) or ""
+#    if old_nginx == nginx and (old_dns == dns or (not want and not old_dns)):
+#        return False
+#    write_if_changed(QOS_NGINX, nginx)
+#    if sh("nginx", "-t").returncode != 0:
+#        write_if_changed(QOS_NGINX, old_nginx or "")
+#        log(ERROR, "nginx refused the EA QoS forward - left as it was")
+#        return False
+#    sh("systemctl", "reload", "nginx")
+#    if want or old_dns:
+#        write_if_changed(QOS_DNS, dns)
+#        sync_base_dir()
+#        sh("systemctl", "restart", "dnsmasq")
+#        for unit in (sh("systemctl", "list-units", "--plain", "--no-legend", "smartdns-dns@*")
+#                     .stdout or "").split("\n"):
+#            if unit.strip():
+#                sh("systemctl", "restart", unit.split()[0])
+#    log(INFO, "EA QoS coordinator %s" % ("forwarded from %s to %s" % (want, exit_ip) if want else "off"))
+#    return True
+#
+#
+#LOCAL_MAP = "/etc/nginx/smartdns-local-names.map"
+#LOCAL_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+#
+#
+#def clean_local_names(raw):
+#    """The admin panel's list of names that leave from this relay, checked."""
+#    out = []
+#    for name in raw if isinstance(raw, list) else []:
+#        name = str(name).strip().lower().rstrip(".")
+#        if LOCAL_NAME_RE.match(name) and name not in out:
+#            out.append(name)
+#    return out[:500]
+#
+#
+#def apply_local_names(raw):
+#    """Write the names that leave from this relay itself (#20) for nginx,
+#    checked by nginx first and put back if refused. A relay whose nginx has
+#    no place for them (an older nginx.conf) is left alone. True if changed."""
+#    if raw is None or not os.path.exists(LOCAL_MAP):
+#        return False
+#    names = clean_local_names(raw)
+#    text = ("# The names that leave from this relay itself - kept by smartdns-sync.\n"
+#            + "".join("%s 1;\n" % n for n in sorted(names)))
+#    old = read_text(LOCAL_MAP)
+#    if old == text:
+#        return False
+#    write_if_changed(LOCAL_MAP, text)
+#    if sh("nginx", "-t").returncode != 0:
+#        write_if_changed(LOCAL_MAP, old or "")
+#        log(ERROR, "nginx refused the names that leave from this relay - the old list is kept")
+#        return False
+#    sh("systemctl", "reload", "nginx")
+#    log(INFO, "%d name(s) leave from this relay itself" % len(names))
+#    return True
+#
+#
+#def sni_names_in(path, me):
+#    """The names a dnsmasq file answers with this relay's address."""
+#    out = set()
+#    for line in (read_text(path) or "").splitlines():
+#        line = line.strip()
+#        if not line.startswith("address=/"):
+#            continue
+#        parts = line[len("address="):].split("/")
+#        # address=/a/b/c/IP: the names between the slashes, the address last.
+#        if len(parts) < 3 or parts[-1] != me:
+#            continue
+#        for name in parts[1:-1]:
+#            name = name.strip().lower().rstrip(".")
+#            if name and SNI_NAME_RE.match(name):
+#                out.add(name)
+#    return out
+#
+#
+#def sni_allowed_names(want, assignment, profiles_ok, open_to_all):
+#    """Every name a resolver in use answers with this relay's address: the
+#    templates' own for the templates that have customers, and the main
+#    resolver's while anybody is answered by it - a customer on no template,
+#    or everybody while the relay is open. A template nobody is on lends it
+#    nothing (#31): its names would otherwise open 443 for everyone else."""
+#    me = answer_ip()
+#    names = set()
+#    used = {assignment[ip] for ip in want if ip in assignment}
+#    try:
+#        files = [f for f in os.listdir(PROFILE_DIR) if f.endswith(".conf")]
+#    except OSError:
+#        files = []
+#    for f in files:
+#        key = f[:-len(".conf")]
+#        if key == "gate":
+#            continue
+#        if not profiles_ok or key in used:
+#            names |= sni_names_in(os.path.join(PROFILE_DIR, f), me)
+#    # With nobody let in, the main resolver's list: nobody outside reaches 443
+#    # then anyway - the gate stops them - but the relay's own checks do (the
+#    # installer's, the admin panel's diagnosis), and an empty list failed them.
+#    if open_to_all or not profiles_ok or not want \
+#            or any(ip not in assignment for ip in want):
+#        try:
+#            main = sorted(os.listdir(DNSMASQ_D))
+#        except OSError:
+#            main = []
+#        for f in main:
+#            if f.endswith(".conf"):
+#                names |= sni_names_in(os.path.join(DNSMASQ_D, f), me)
+#    return names
+#
+#
+#def sni_map_text(names):
+#    return ("# The names 443 carries to the exit - written by smartdns-sync from the\n"
+#            "# resolvers in use. A name and everything under it.\n"
+#            + "".join(".%s 1;\n" % n for n in sorted(names)))
+#
+#
+#def apply_sni_allow(want, assignment, profiles_ok=True, open_to_all=False):
+#    """Write the list 443 lets through, checked by nginx first and put back
+#    when refused. Never emptied while somebody is let in and it had names:
+#    an empty list that is a mistake would cut every customer at once."""
+#    names = sni_allowed_names(want, assignment, profiles_ok, open_to_all)
+#    old = read_text(SNI_MAP)
+#    if not names and (want or open_to_all) and old and re.search(r"^\.\S+ 1;$", old, re.M):
+#        log(WARN, "no routed names found for 443 - the list is left as it was")
+#        return False
+#    new = sni_map_text(names)
+#    if old == new:
+#        return False
+#    write_if_changed(SNI_MAP, new)
+#    if sh("nginx", "-t").returncode != 0:
+#        if old is None:
+#            os.unlink(SNI_MAP)
+#        else:
+#            write_if_changed(SNI_MAP, old)
+#        log(ERROR, "nginx refused the list of names for 443 - the old one is kept")
+#        return False
+#    sh("systemctl", "reload", "nginx")
+#    log(INFO, "443 carries %d name(s) to the exit" % len(names))
+#    return True
+#
+#
 #def write_if_changed(path, text, mode=0o644):
 #    if read_text(path) == text:
 #        return False
@@ -16096,15 +17926,19 @@ exit 0
 #        TUNNEL_REPORT["state"] = {"on": False, "error": "آدرس سرور خارج معلوم نیست"}
 #        return
 #    error = ""
-#    if spec and not os.access(BACKPACK_BIN, os.X_OK):
+#    ctunnel = bool(spec) and spec.get("engine") == "ctunnel"
+#    if ctunnel:
+#        pass                        # checked by apply_ctunnel
+#    elif spec and not os.access(BACKPACK_BIN, os.X_OK):
 #        spec, error = {}, ("BackPack روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله "
 #                           "اجرا کنید")
 #    elif spec and not os.path.exists(TUNNEL_UNIT_FILE):
 #        spec, error = {}, "سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید"
 #    if not spec:
-#        if CFG.get("TUNNEL") == "backpack" or os.path.exists(TUNNEL_TOML):
+#        if tunnel_engine_on() or os.path.exists(TUNNEL_TOML) or os.path.exists(TUNNEL_DROPIN):
 #            sh("systemctl", "disable", "--now", "smartdns-tunnel")
-#            for path in (TUNNEL_TOML, TUNNEL_NFT):
+#            drop_ctunnel()
+#            for path in (TUNNEL_TOML, TUNNEL_NFT, TUNNEL_ENV):
 #                if os.path.exists(path):
 #                    os.unlink(path)
 #            nft("delete", "table", "inet", "smartdns_tunnel")
@@ -16112,21 +17946,33 @@ exit 0
 #        if not point_exit_nginx(exit_ip, False):
 #            error = error or "nginx راه مستقیم را نپذیرفت"
 #        set_sync_env({"TUNNEL": "off", "TUNNEL_TRANSPORT": "", "TUNNEL_DIRECTION": "",
-#                      "TUNNEL_PORT": "", "TUNNEL_PRESET": ""})
+#                      "TUNNEL_PORT": "", "TUNNEL_PRESET": "", "CTUNNEL_INDEX": ""})
 #        TUNNEL_REPORT["state"] = {"on": False, "error": error}
 #        return
-#    os.makedirs(TUNNEL_DIR, mode=0o700, exist_ok=True)
-#    changed = write_if_changed(TUNNEL_TOML, tunnel_toml_text(spec, exit_ip, CFG["SYNC_SECRET"]),
-#                               0o600)
-#    if spec["direction"] == "reverse":
+#    if ctunnel:
+#        changed, why = apply_ctunnel(spec, exit_ip)
+#        if why and not changed and not os.path.exists(TUNNEL_DROPIN):
+#            TUNNEL_REPORT["state"] = {"on": False, "error": why}
+#            return
+#        error = why
+#    else:
+#        os.makedirs(TUNNEL_DIR, mode=0o700, exist_ok=True)
+#        changed = write_if_changed(TUNNEL_TOML, tunnel_toml_text(spec, exit_ip, CFG["SYNC_SECRET"]),
+#                                   0o600)
+#        # A tunnel the installer put on C-Tunnel, now set from the admin
+#        # panel on BackPack: BackPack's again.
+#        changed = drop_ctunnel() or changed
+#    lo = ((18443, 18080, 18843, 14070, 11119)
+#          if ctunnel and spec["transport"] in CTUNNEL_L4 else ())
+#    if spec["direction"] == "reverse" and spec["port"]:
 #        os.makedirs(os.path.dirname(TUNNEL_NFT), exist_ok=True)
-#        if write_if_changed(TUNNEL_NFT, tunnel_nft_text(spec["port"], exit_ip)) or changed:
+#        if write_if_changed(TUNNEL_NFT, tunnel_nft_text(spec["port"], exit_ip, lo)) or changed:
 #            if nft("-f", TUNNEL_NFT).returncode != 0:
 #                error = "قاعدهٔ فایروال تونل بار نشد؛ درگاه %d به روی همه باز است" % spec["port"]
 #    elif os.path.exists(TUNNEL_NFT):
 #        os.unlink(TUNNEL_NFT)
 #        nft("delete", "table", "inet", "smartdns_tunnel")
-#    if changed or CFG.get("TUNNEL") != "backpack":
+#    if changed or CFG.get("TUNNEL") != ("ctunnel" if ctunnel else "backpack"):
 #        sh("systemctl", "enable", "smartdns-tunnel")
 #    running = sh("systemctl", "is-active", "smartdns-tunnel").returncode == 0
 #    if changed or not running:
@@ -16138,9 +17984,12 @@ exit 0
 #        error = error or "nginx راه تونل را نپذیرفت؛ رله مستقیم به سرور خارج می‌رود"
 #    if TUNNEL_DOWN["down"]:
 #        error = error or "تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به سرور خارج می‌رود"
-#    set_sync_env({"TUNNEL": "backpack", "TUNNEL_TRANSPORT": spec["transport"],
+#    set_sync_env({"TUNNEL": "ctunnel" if ctunnel else "backpack",
+#                  "TUNNEL_TRANSPORT": spec["transport"],
 #                  "TUNNEL_DIRECTION": spec["direction"], "TUNNEL_PORT": str(spec["port"]),
-#                  "TUNNEL_PRESET": spec.get("preset") or ""})
+#                  "TUNNEL_PRESET": spec.get("preset") or "",
+#                  # The installer, run again here, writes the same tunnel.
+#                  "CTUNNEL_INDEX": str(ctunnel_index(CFG.get("SELF_IP") or "")) if ctunnel else ""})
 #    TUNNEL_REPORT["state"] = {"on": True, "error": error, "running": running}
 #
 #
@@ -16364,7 +18213,7 @@ exit 0
 #        return
 #    main = current_exit_ip()
 #    order = EXIT_PLAN["order"] or ([main] if is_ipv4(main) else [])
-#    tunnel = (CFG.get("TUNNEL") or "off") == "backpack"
+#    tunnel = tunnel_engine_on()
 #    seen = {}
 #
 #    def check(ip):
@@ -16589,7 +18438,7 @@ exit 0
 #    changed = EXIT_PLAN["order"] != order[:8]
 #    EXIT_PLAN.update(main=main, order=order[:8],
 #                     capped={ip for ip in raw.get("capped") or [] if is_ipv4(ip)})
-#    if not point_exit_nginx(main, (CFG.get("TUNNEL") or "off") == "backpack"
+#    if not point_exit_nginx(main, tunnel_engine_on()
 #                            and not TUNNEL_DOWN["down"]):
 #        log(WARN, "nginx refused the way to the exits - kept the one it had")
 #    elif changed:
@@ -17386,6 +19235,8 @@ exit 0
 #    url = ("https://%s:%d/" % (CFG["PANEL_DOMAIN"], PANEL_TLS_PORT)
 #           if CFG.get("PANEL_DOMAIN") else "")
 #    payload = {"counters": counters, "host": host, "relay": CFG["SELF_IP"],
+#               # The address customers are given as their DNS now (#16).
+#               "dns_ip": answer_ip(),
 #               # Relay and exit both, so the panel offers it no exits or tunnels.
 #               "single": is_single(),
 #               "panel_url": url,
@@ -17410,6 +19261,10 @@ exit 0
 #        log(WARN, "usage not read: %s" % e)
 #    if services:
 #        payload["services"] = services
+#    if VERDICT_PENDING:
+#        payload["verdicts"] = {ip: {name: {v: list(pair) for v, pair in per.items()}
+#                                    for name, per in names.items()}
+#                               for ip, names in VERDICT_PENDING.items()}
 #    if EXIT_PENDING:
 #        payload["exit_usage"] = {ip: {to: list(pair) for to, pair in v.items()}
 #                                 for ip, v in EXIT_PENDING.items()}
@@ -17501,6 +19356,8 @@ exit 0
 #        USAGE_PENDING.clear()
 #    if "exit_usage" in payload:
 #        EXIT_PENDING.clear()
+#    if "verdicts" in payload:
+#        VERDICT_PENDING.clear()
 #    if "doh_stats" in payload:
 #        DOH_PENDING["doh"].clear()
 #        DOH_PENDING["dot"].clear()
@@ -17580,6 +19437,14 @@ exit 0
 #    except Exception as e:
 #        log_exception("customers' exits not applied: %s" % e)
 #    try:
+#        apply_answer_ip(answer.get("answer_ip"))
+#    except Exception as e:
+#        log_exception("spare address not applied: %s" % e)
+#    try:
+#        apply_qos_ip(answer.get("qos_ip"))
+#    except Exception as e:
+#        log_exception("EA QoS forward not applied: %s" % e)
+#    try:
 #        apply_tunnel(answer.get("tunnel"))
 #    except Exception as e:
 #        TUNNEL_REPORT["state"] = {"on": False, "error": str(e)[:300]}
@@ -17608,16 +19473,33 @@ exit 0
 #        new_upstream = False
 #        log_exception("resolvers not applied: %s" % e)
 #    try:
-#        custom = answer.get("extra_domains") or []
+#        apply_local_names(answer.get("local_names"))
+#    except Exception as e:
+#        log_exception("names that leave from here not applied: %s" % e)
+#    try:
+#        # The names that leave from here are answered with this relay, like
+#        # the operator's own: nginx then sends them on from here, not to the exit.
+#        custom = list(answer.get("extra_domains") or []) + [
+#            n for n in clean_local_names(answer.get("local_names"))
+#            if n not in (answer.get("extra_domains") or [])]
 #        changed = apply_custom_domains(custom)
 #        assignment = {a["ip"]: a.get("profile", "")
 #                      for a in allowed if a.get("profile")}
-#        profiles = dict(answer.get("profiles") or {})
+#        # No list of profiles is a broken answer, not "no templates": read as
+#        # one, it stopped every resolver at once.
+#        if not isinstance(answer.get("profiles"), dict):
+#            raise RuntimeError("the panel's answer has no profiles - the resolvers"
+#                               " are left as they are")
+#        profiles = dict(answer["profiles"])
 #        stand_in = default_profile(answer.get("default_rules"), custom)
-#        if stand_in:
+#        # Only while somebody is on the default template: with nobody there
+#        # its resolver was one more dnsmasq doing nothing, and its names
+#        # widened what 443 lets through (#37).
+#        if stand_in and any(ip not in assignment for ip in want):
 #            profiles[DEFAULT_PROFILE] = stand_in
 #            for ip in want:
 #                assignment.setdefault(ip, DEFAULT_PROFILE)
+#        profiles = profiles_in_use(profiles, assignment, answer.get("doh"))
 #        try:
 #            maybe_check_forwards(all_forwards(profiles))
 #        except Exception as e:
@@ -17625,12 +19507,17 @@ exit 0
 #        ports = apply_profiles(profiles, assignment,
 #                               restart=changed or new_upstream,
 #                               names=(answer.get("templates") or {}).get("names"))
+#        profiles_ok = True
 #    except Exception as e:
-#        ports = {}
+#        # What is running and written stays as it was: the DoH state below
+#        # is not rewritten from a pass that did not finish.
+#        ports = None
 #        assignment = {}
+#        profiles_ok = False
 #        log_exception("profiles failed: %s" % e)
 #    try:
-#        write_doh_state(answer.get("doh"), ports or {}, assignment, want)
+#        if ports is not None:
+#            write_doh_state(answer.get("doh"), ports, assignment, want)
 #    except Exception as e:
 #        log_exception("DoH state not written: %s" % e)
 #    try:
@@ -17663,6 +19550,11 @@ exit 0
 #        apply_custom_gate(want)
 #    except Exception as e:
 #        log_exception("custom tunnel ports not gated: %s" % e)
+#    try:
+#        apply_sni_allow(want, {ip: p for ip, p in assignment.items() if p in (ports or {})},
+#                        profiles_ok, not os.path.exists(ENFORCE_FILE))
+#    except Exception as e:
+#        log_exception("the names 443 carries not written: %s" % e)
 #    return len(want), len(want - have), len(have - want)
 #
 #
@@ -23832,6 +25724,23 @@ exit 0
 #            log(WARN, "standby's backup not made: %r" % e)
 #
 #
+#def local_names_card(p):
+#    """Names that leave from the relay itself, not from the exit (#20)."""
+#    row = STORE.one("SELECT value FROM settings WHERE key = 'local_names'")
+#    names = (row["value"] if row else "") or ""
+#    return ("<div class='card'><h2>خروج از خود رله (ایران)</h2>"
+#            "<form method='post' action='/%s/local-names'>"
+#            "<textarea name='names' dir='ltr' rows='5' style='width:100%%' "
+#            "placeholder='ps5.np.playstation.net&#10;rex-ps5-loginservice.prod.demonware.net'>%s</textarea>"
+#            "<button class='ghost'>ذخیره</button></form>"
+#            "<p class='muted'>نام‌هایی که نه مستقیم و نه از سرور خارج، بلکه از خود رلهٔ ایران "
+#            "(آی‌پی دیتاسنتر داخلی) باز شوند: رله با آی‌پی خودش جوابشان را می‌دهد و روی ۴۴۳ "
+#            "خودش به آدرس واقعی‌شان وصل می‌شود. برای وقتی بعضی اینترنت‌ها بخشی از آی‌پی‌های یک "
+#            "CDN را خفه می‌کنند ولی همان‌ها از دیتاسنترهای ایران سالم‌اند - مثل ایرانسل و "
+#            "آکامای برای کالاف و PSN. هر نام در یک خط؛ زیرنام‌هایش را هم می‌گیرد.</p></div>"
+#            % (p, html.escape(names)))
+#
+#
 #def backup_card(p):
 #    """The settings page's card for the backup the bot sends."""
 #    env = read_env(BOT_ENV)
@@ -23845,8 +25754,18 @@ exit 0
 #        last = {}
 #    out = ["<div class='card'><h2>بکاپ خودکار در تلگرام</h2>"]
 #    if not ready:
+#        # The password all the same: the standby server's card needs it too,
+#        # and without the bot there was no other place to set it (#29).
 #        out.append("<p class='muted'>اول ربات را در صفحهٔ «ربات» راه بیندازید و آی‌دی تلگرام "
-#                   "ادمین را تعیین کنید؛ بکاپ برای ادمین‌های ربات فرستاده می‌شود.</p></div>")
+#                   "ادمین را تعیین کنید؛ بکاپ برای ادمین‌های ربات فرستاده می‌شود.</p>"
+#                   "<form method='post' action='/%s/backup-auto'>"
+#                   "<label style='display:block'>رمز بکاپ: <input name='password' "
+#                   "type='password' autocomplete='new-password' dir='ltr' placeholder='%s'>"
+#                   "</label><button class='ghost'>ذخیرهٔ رمز</button></form>"
+#                   "<p class='muted'>همین رمز برای «سرور پشتیبان» هم لازم است؛ فایل‌های بکاپ "
+#                   "با آن رمزگذاری می‌شوند. جایی جدا نگهش دارید.</p></div>"
+#                   % (p, "رمز گذاشته شده؛ خالی بگذارید تا بماند" if backup_password()
+#                      else "دست‌کم ۸ نویسه"))
 #        return "".join(out)
 #    if last:
 #        out.append("<p>%s — %s</p>" % (
@@ -24925,19 +26844,164 @@ exit 0
 #RELAY_TUNNELS = "/etc/smart-dns/relay-tunnels"
 #TUNNEL_INSTANCE_UNIT = "/etc/systemd/system/smartdns-tunnel@.service"
 #BACKPACK_BIN = "/usr/local/lib/smart-dns/backpack"
+## C-Tunnel, the second engine a relay's tunnel can run on: its engine, its
+## interface script, the helper that writes its settings from the installer's
+## own functions, and where a network method's settings go.
+#CTUNNEL_BIN = "/usr/local/lib/smart-dns/ctunnel-engine"
+#CTUNNEL_KERNEL = "/usr/local/lib/smart-dns/ctunnel-kernel"
+#CTUNNEL_HELPER = "/usr/local/lib/smart-dns/smartdns-ctunnel"
+#CTUNNEL_DIR = "/etc/smart-dns/ctunnel"
+## Its methods, as the installer has them (test-ctunnel holds them together).
+#CTUNNEL_L4 = (
+#    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
+#    "quic-datagram")
+#CTUNNEL_IFACE = (
+#    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+#    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
+#    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4",
+#    "6to4-gre", "xgre", "xgre-ip", "ecmp-lanes", "wireguard", "xfrm-ipsec", "fou-gre",
+#    "gue-ipip", "bareudp", "eoip", "gretap", "vxlan", "geneve", "l2tpv3", "etherip")
+#CTUNNEL_USERSPACE = (
+#    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+#    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
+#    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "eoip", "etherip")
+#CTUNNEL_KERNEL_PORT = ("wireguard", "fou-gre", "gue-ipip", "bareudp", "vxlan", "geneve")
+#
+#
+#def ctunnel_needs_port(method, direction):
+#    """Whether this C-Tunnel method, this way, takes a port: every one in
+#    reverse but icmp; direct, the engine's own and a few kernel tunnels."""
+#    if method == "icmp":
+#        return False
+#    return direction == "reverse" or method in CTUNNEL_USERSPACE or method in CTUNNEL_KERNEL_PORT
+#
+#
+#def ctunnel_index(relay):
+#    """The index of a relay's C-Tunnel network method - the same at both ends
+#    (smartdns-sync makes it the same way), never 1, the installer's."""
+#    return 2 + int(hashlib.sha256(("doctor-dns-ctunnel-index|%s" % relay).encode())
+#                   .hexdigest()[:4], 16) % 240
+#
+#
+#def ctunnel_name(relay):
+#    """This exit's name for its C-Tunnel tunnel to one relay: short enough for
+#    C-Tunnel's names (10) and the interface's (ct-NAME, 15)."""
+#    return "r" + hashlib.sha256(relay.encode()).hexdigest()[:6]
+#
+#
+#def ctunnel_dropin(relay):
+#    return "/etc/systemd/system/smartdns-tunnel@%s.service.d/engine.conf" % relay
+#
+#
+#def ctunnel_helper(cmd, relay, spec, *args):
+#    env = dict(os.environ, ROLE="exit", RELAY_IP=relay, EXIT_IP=exit_address(),
+#               TUNNEL_TRANSPORT=spec["transport"], TUNNEL_DIRECTION=spec["direction"],
+#               TUNNEL_PORT=str(spec["port"]), CTUNNEL_NAME=ctunnel_name(relay),
+#               CTUNNEL_INDEX=str(ctunnel_index(relay)))
+#    return subprocess.run([CTUNNEL_HELPER, cmd] + list(args), capture_output=True, text=True,
+#                          timeout=60, env=env)
+#
+#
+#def ctunnel_down(relay):
+#    """A relay's C-Tunnel end gone from this exit: its interface, its
+#    settings and the drop-in that picked the engine. True if there was one."""
+#    name = ctunnel_name(relay)
+#    env_path = os.path.join(CTUNNEL_DIR, "tunnels", name + ".env")
+#    there = os.path.exists(ctunnel_dropin(relay))
+#    if os.path.exists(env_path):
+#        subprocess.run(["systemctl", "stop", "smartdns-tunnel@%s.service" % relay],
+#                       capture_output=True, timeout=60)
+#        subprocess.run(["env", "CT_DIR=" + CTUNNEL_DIR, CTUNNEL_KERNEL, "down", name],
+#                       capture_output=True, timeout=60)
+#        os.unlink(env_path)
+#        there = True
+#    if os.path.exists(ctunnel_dropin(relay)):
+#        shutil.rmtree(os.path.dirname(ctunnel_dropin(relay)), ignore_errors=True)
+#        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
+#    return there
+#
+#
+#def write_private(path, text):
+#    """Write a file owner-only when it changed. True if it did."""
+#    try:
+#        with open(path, encoding="utf-8") as fh:
+#            if fh.read() == text:
+#                return False
+#    except OSError:
+#        pass
+#    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+#        fh.write(text)
+#    os.chmod(path + ".tmp", 0o600)
+#    os.replace(path + ".tmp", path)
+#    return True
+#
+#
+#def apply_exit_ctunnel(ip, spec, where):
+#    """This exit's end of a relay's C-Tunnel tunnel: its settings through the
+#    helper, and the engine picked for that relay's tunnel service by a
+#    drop-in. (changed, error)."""
+#    l4 = spec["transport"] in CTUNNEL_L4
+#    if not os.access(CTUNNEL_BIN, os.X_OK) or not os.access(CTUNNEL_HELPER, os.X_OK) \
+#            or (not l4 and not os.access(CTUNNEL_KERNEL, os.X_OK)):
+#        return False, ("C-Tunnel روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار دیگر "
+#                       "روی همین سرور اجرا کنید")
+#    secret = read_env(PANEL_ENV).get("SYNC_SECRET") or ""
+#    if not secret:
+#        return False, "SYNC_SECRET در panel.env نیست"
+#    made = ctunnel_helper("l4" if l4 else "iface", ip, spec, secret)
+#    if made.returncode != 0 or not made.stdout:
+#        return False, "تنظیمات C-Tunnel ساخته نشد: %s" % made.stderr.strip()[:150]
+#    name = ctunnel_name(ip)
+#    os.makedirs(where, mode=0o700, exist_ok=True)
+#    if os.path.exists(os.path.join(where, "tunnel.toml")):
+#        os.unlink(os.path.join(where, "tunnel.toml"))
+#    if l4:
+#        if os.path.exists(os.path.join(CTUNNEL_DIR, "tunnels", name + ".env")):
+#            ctunnel_down(ip)
+#        changed = write_private(os.path.join(where, "tunnel.env"), made.stdout)
+#        run = "%s -config %s/tunnel.env" % (CTUNNEL_BIN, where)
+#        dropin = ("# written by the doctor dns admin panel: this tunnel runs on C-Tunnel\n"
+#                  "[Service]\nExecStart=\nExecStart=%s\nLimitNOFILE=1048576\n" % run)
+#    else:
+#        os.makedirs(os.path.join(CTUNNEL_DIR, "tunnels"), mode=0o700, exist_ok=True)
+#        changed = write_private(os.path.join(CTUNNEL_DIR, "tunnels", name + ".env"), made.stdout)
+#        if os.path.exists(os.path.join(where, "tunnel.env")):
+#            os.unlink(os.path.join(where, "tunnel.env"))
+#        engine = spec["transport"] in CTUNNEL_USERSPACE or spec["direction"] == "reverse"
+#        run = ("%s -config %s/tunnels/%s.env" % (CTUNNEL_BIN, CTUNNEL_DIR, name)) if engine \
+#            else "/bin/sleep infinity"
+#        dropin = ("# written by the doctor dns admin panel: this tunnel runs on C-Tunnel\n"
+#                  "[Service]\nEnvironment=CT_DIR=%s\nExecStartPre=%s up %s\nExecStart=\n"
+#                  "ExecStart=%s\nExecStopPost=%s down %s\nLimitNOFILE=1048576\n"
+#                  % (CTUNNEL_DIR, CTUNNEL_KERNEL, name, run, CTUNNEL_KERNEL, name))
+#    path = ctunnel_dropin(ip)
+#    os.makedirs(os.path.dirname(path), exist_ok=True)
+#    try:
+#        with open(path, encoding="utf-8") as fh:
+#            same = fh.read() == dropin
+#    except OSError:
+#        same = False
+#    if not same:
+#        with open(path, "w", encoding="utf-8") as fh:
+#            fh.write(dropin)
+#        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
+#        changed = True
+#    return changed, ""
 #TUNNEL_TRANSPORTS = {
 #    "reverse": ("stealth", "wss", "wssmux", "tcp", "tcpmux", "kcp", "pck", "quic", "ws",
 #                "wsmux", "xdi", "udp"),
 #    "direct": ("stealth", "wss", "tcp", "ws"),
 #    # BackPack's layer-3 direct tunnel: the relay dials, and the two machines
 #    # share a small network the ports ride on. Carriers, not transports.
-#    "l3": ("xdi", "pck", "sni", "udp", "quic"),
+#    # BackPack v2.0.0 removed its udp and quic carriers - a file that names
+#    # one is refused at start - so they are not offered any more.
+#    "l3": ("xdi", "pck", "sni"),
 #}
 ## What a direction can carry, said when something else is picked.
 #TRANSPORT_LIMIT = {
 #    "reverse": "این ترنسپورت در حالت معکوس نیست",
 #    "direct": "مستقیم قدیمی فقط stealth، wss، tcp و ws را دارد",
-#    "l3": "حالت مستقیم فقط xdi، pck، sni، udp و quic را دارد",
+#    "l3": "حالت مستقیم فقط xdi، pck و sni را دارد (udp و quic از BackPack 2.0.0 حذف شده‌اند)",
 #}
 ## Direct is BackPack's direct as its own menu makes it now - the layer-3 one,
 ## "l3" in the settings. The older direct engine ("direct") is not offered
@@ -24987,10 +27051,14 @@ exit 0
 #def installer_tunnel():
 #    """The installer's tunnel, to the first relay: its settings, or None."""
 #    env = read_env(PANEL_ENV)
-#    if env.get("TUNNEL") != "backpack":
+#    # BackPack, or C-Tunnel - a second engine the installer can set up for
+#    # this same tunnel (reverse only); the admin panel's own tunnels are
+#    # BackPack's.
+#    if env.get("TUNNEL") not in ("backpack", "ctunnel", "custom"):
 #        return None
 #    return {"transport": env.get("TUNNEL_TRANSPORT") or "", "port": env.get("TUNNEL_PORT") or "",
-#            "direction": env.get("TUNNEL_DIRECTION") or "", "relay": (relay_list() or [""])[0]}
+#            "direction": env.get("TUNNEL_DIRECTION") or "", "relay": (relay_list() or [""])[0],
+#            "engine": env.get("TUNNEL")}
 #
 #
 #def relay_tunnel(ip, to=None):
@@ -25424,6 +27492,7 @@ exit 0
 #    where = os.path.join(RELAY_TUNNELS, ip)
 #    nft_path, table = tunnel_nft_path(ip), tunnel_nft_table(ip)
 #    if not spec:
+#        ctunnel_down(ip)
 #        if os.path.isdir(where) or os.path.exists(nft_path):
 #            subprocess.run(["systemctl", "disable", "--now", unit], capture_output=True, timeout=60)
 #            shutil.rmtree(where, ignore_errors=True)
@@ -25433,26 +27502,29 @@ exit 0
 #                           timeout=30)
 #            log(INFO, "tunnel to relay %s taken down" % ip)
 #        return ""
-#    if not os.access(BACKPACK_BIN, os.X_OK) or not os.path.exists(TUNNEL_INSTANCE_UNIT):
-#        return ("BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار "
-#                "دیگر روی همین سرور اجرا کنید")
-#    secret = read_env(PANEL_ENV).get("SYNC_SECRET") or ""
-#    if not secret:
-#        return "SYNC_SECRET در panel.env نیست"
-#    os.makedirs(where, mode=0o700, exist_ok=True)
-#    path = os.path.join(where, "tunnel.toml")
-#    text = exit_tunnel_toml(ip, spec, secret, where)
-#    try:
-#        with open(path, encoding="utf-8") as fh:
-#            changed = fh.read() != text
-#    except OSError:
-#        changed = True
-#    if changed:
-#        with open(path + ".tmp", "w", encoding="utf-8") as fh:
-#            fh.write(text)
-#        os.chmod(path + ".tmp", 0o600)
-#        os.replace(path + ".tmp", path)
-#    if spec["direction"] != "reverse":
+#    if spec.get("engine") == "ctunnel":
+#        if not os.path.exists(TUNNEL_INSTANCE_UNIT):
+#            return "سرویس تونل روی این سرور نیست؛ نصب‌کنندهٔ نسخهٔ تازه را دوباره اجرا کنید"
+#        changed, why = apply_exit_ctunnel(ip, spec, where)
+#        if why:
+#            return why
+#    else:
+#        if not os.access(BACKPACK_BIN, os.X_OK) or not os.path.exists(TUNNEL_INSTANCE_UNIT):
+#            return ("BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار "
+#                    "دیگر روی همین سرور اجرا کنید")
+#        secret = read_env(PANEL_ENV).get("SYNC_SECRET") or ""
+#        if not secret:
+#            return "SYNC_SECRET در panel.env نیست"
+#        os.makedirs(where, mode=0o700, exist_ok=True)
+#        # Back to BackPack from C-Tunnel: its engine and its interface away.
+#        changed = ctunnel_down(ip)
+#        for left in ("tunnel.env", "transport-identity.pem"):
+#            if os.path.exists(os.path.join(where, left)):
+#                os.unlink(os.path.join(where, left))
+#        path = os.path.join(where, "tunnel.toml")
+#        text = exit_tunnel_toml(ip, spec, secret, where)
+#        changed = write_private(path, text) or changed
+#    if spec["direction"] != "reverse" and spec["port"]:
 #        # This end listens: its port answers that relay and nobody else.
 #        port = spec["port"]
 #        rules = ("# written by the doctor dns admin panel: the tunnel's port answers %s only\n"
@@ -25520,6 +27592,9 @@ exit 0
 #    main = to == here
 #    label = ("<b dir='ltr'>%s</b>: " % html.escape(to)) if node_list() else ""
 #    mine = installer_tunnel()
+#    if main and mine and ip == mine["relay"] and mine.get("engine") == "custom":
+#        return ("<div>%s<span class='muted'>تونل دلخواه خود ادمین — از نصب‌کننده؛ با "
+#                "<code>--tunnel</code> عوض می‌شود</span></div>" % label)
 #    if main and mine and ip == mine["relay"]:
 #        return ("<div>%s<span class='muted'>BackPack، %s، %s، درگاه %s — از نصب‌کننده؛ با "
 #                "<code>--tunnel</code> عوض می‌شود</span></div>"
@@ -25540,7 +27615,13 @@ exit 0
 #            row = STORE.one("SELECT value FROM settings WHERE key = ?",
 #                            ("node_tunnel_state:%s:%s" % (to, ip),))
 #            there = bool(row and row["value"] == "1")
-#        summary = "%s، %s، درگاه %d" % (spec["transport"],
+#        if spec.get("engine") == "ctunnel":
+#            summary = "C-Tunnel، %s، %s%s" % (
+#                spec["transport"], "معکوس" if spec["direction"] == "reverse" else "مستقیم",
+#                "، درگاه %d" % spec["port"] if spec["port"] else "")
+#        else:
+#            summary = ""
+#        summary = summary or "%s، %s، درگاه %d" % (spec["transport"],
 #                                         DIRECTION_WORDS.get(spec["direction"], ""),
 #                                         spec["port"]) + (
 #            "، " + spec["preset"] if spec.get("preset") else "")
@@ -25584,6 +27665,7 @@ exit 0
 #        "<label style='display:block'><input type='radio' name='on' value='0'%s> خاموش — رله "
 #        "مستقیم به سرور خارج وصل شود</label>"
 #        "<label style='display:block'><input type='radio' name='on' value='1'%s> تونل BackPack</label>"
+#        "%s"
 #        "<label style='display:block'>کدام سر وصل شود: <select name='direction'>"
 #        "<option value='reverse'%s>معکوس — سرور خارج به رله وصل می‌شود</option>"
 #        "%s%s</select></label>"
@@ -25596,13 +27678,14 @@ exit 0
 #        "در حالت معکوس throughput فقط روی kcp است. با عوض کردن پروفایل، تونل یک بار "
 #        "ری‌استارت می‌شود.</p>"
 #        "<p class='muted'>مستقیم همان Direct منوی خود BackPack است: رله به سرور خارج وصل "
-#        "می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck، sni، udp و quic را "
+#        "می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck و sni را "
 #        "دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی "
 #        "رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش "
 #        "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>%s"
 #        "<button class='ghost'>ذخیرهٔ تونل</button></form>%s</details>"
 #        % (label, summary, p, ip, html.escape(to), "" if spec else " checked",
-#           " checked" if spec else "",
+#           " checked" if spec and spec.get("engine") != "ctunnel" else "",
+#           ctunnel_fields(spec) if main else "",
 #           " selected" if direction == "reverse" else "",
 #           "<option value='l3'%s>مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو "
 #           "سرور</option>" % (" selected" if direction == "l3" else ""),
@@ -25610,6 +27693,32 @@ exit 0
 #           "<option value='direct' selected>مستقیم قدیمی — دیگر انتخاب نمی‌شود</option>"
 #           if direction == "direct" else "", options,
 #           spec.get("port") or 8444, presets, custom_fields(spec), TUNNEL_PICK))
+#
+#def ctunnel_fields(spec):
+#    """The tunnel form's C-Tunnel choice: its method and which end starts it.
+#    The fields under it (port) are shared with BackPack's."""
+#    ct = spec.get("engine") == "ctunnel"
+#    cur = spec.get("transport") if ct else "faketcp"
+#    groups = (("پورت‌ها — بدون شبکه", CTUNNEL_L4), ("شبکهٔ دو سرور", CTUNNEL_IFACE))
+#    options = "".join(
+#        "<optgroup label='%s'>%s</optgroup>" % (g, "".join(
+#            "<option value='%s'%s>%s</option>" % (m, " selected" if m == cur else "", m)
+#            for m in ms))
+#        for g, ms in groups)
+#    d = spec.get("direction") if ct else "reverse"
+#    return (
+#        "<label style='display:block'><input type='radio' name='on' value='ct'%s> تونل C-Tunnel"
+#        "</label><div style='margin:0 22px 6px'>"
+#        "<label style='display:block'>روش C-Tunnel: <select name='ct_method'>%s</select></label>"
+#        "<label style='display:block'>کدام سر شروع کند: <select name='ct_direction'>"
+#        "<option value='reverse'%s>معکوس — سرور خارج به رله وصل می‌شود</option>"
+#        "<option value='direct'%s>مستقیم — رله وصل می‌شود، یا تونل کرنل در دو سر</option>"
+#        "</select></label>"
+#        "<p class='muted'>روش‌های «پورت‌ها» فقط معکوس‌اند. icmp و تونل‌های کرنلی که مستقیم "
+#        "می‌روند درگاه نمی‌خواهند؛ درگاه پایین برای بقیه است.</p></div>"
+#        % (" checked" if ct else "", options, " selected" if d == "reverse" else "",
+#           " selected" if d == "direct" else ""))
+#
 #
 #def preset_problem(direction, transport, preset):
 #    """Why this tunnel cannot have this preset, or "" when it can."""
@@ -28038,6 +30147,56 @@ exit 0
 #    return "".join(out)
 #
 #
+#def valid_ipv4(text):
+#    try:
+#        ipaddress.IPv4Address(text)
+#        return True
+#    except ValueError:
+#        return False
+#
+#
+#def spare_cell(p, ip):
+#    """The relays card's spare address for one relay (#16): another address
+#    of that machine to answer with - and give customers as their DNS - while
+#    its own is filtered, and back with an empty box."""
+#    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_answer_ip:" + ip,))
+#    want = (row["value"] if row else "") or ""
+#    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_dns:" + ip,))
+#    now_dns = (row["value"] if row else "") or ip
+#    if want and now_dns == want:
+#        state = "<span class='ok'>مشتری‌ها روی %s</span>" % html.escape(want)
+#    elif want:
+#        state = "<span class='warn'>رله هنوز نگرفته است</span>"
+#    else:
+#        state = "<span class='muted'>خاموش — آی‌پی خود رله</span>"
+#    return ("<details><summary>%s</summary><form method='post' action='/%s/relay-spare' "
+#            "style='margin-top:8px'><input type='hidden' name='ip' value='%s'>"
+#            "<input name='spare' value='%s' dir='ltr' style='width:130px' placeholder='آی‌پی دیگر همین سرور'>"
+#            "<button class='ghost'>ذخیره</button></form><p class='muted'>یک آی‌پی دیگرِ همان "
+#            "سرور رله، برای وقتی آی‌پی اصلی فیلتر شده: DNS روی آن هم جواب می‌دهد، دامنه‌ها با "
+#            "آن جواب داده می‌شوند و در پنل و ربات به مشتری‌ها به‌عنوان آدرس DNS نشان داده "
+#            "می‌شود. خالی بگذارید تا به آی‌پی خود رله برگردد.</p></details>"
+#            % (state, p, ip, html.escape(want)))
+#
+#
+#def qos_cell(p, ip):
+#    """The relays card's EA FC address for one relay (#10)."""
+#    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_qos_ip:" + ip,))
+#    want = (row["value"] if row else "") or ""
+#    state = ("<span class='ok'>روی %s</span>" % html.escape(want) if want
+#             else "<span class='muted'>خاموش</span>")
+#    return ("<details><summary>%s</summary><form method='post' action='/%s/relay-qos' "
+#            "style='margin-top:8px'><input type='hidden' name='ip' value='%s'>"
+#            "<input name='qos' value='%s' dir='ltr' style='width:130px' placeholder='%s'>"
+#            "<button class='ghost'>ذخیره</button></form><p class='muted'>برای Ultimate Team "
+#            "در EA FC: رله نام qoscoordinator.gameservices.ea.com را با این آی‌پی جواب می‌دهد و "
+#            "پورت‌های TCP 10010 و 11000 آن را از سرور خارج می‌فرستد. آی‌پی خود رله یا یک آی‌پی "
+#            "دیگرِ همان سرور. پورت‌های 10010 و 11000 را در فایروال سرور خارج (مثلاً Security "
+#            "Group) برای رله باز کنید؛ این دو پورت از تونل نمی‌روند و مسیر مستقیم رله به خارج "
+#            "باید باز باشد. خالی بگذارید تا خاموش شود.</p></details>"
+#            % (state, p, ip, html.escape(want), ip))
+#
+#
 #def relays_card(p):
 #    """The node page's card for the relays this exit serves - the single
 #    servers have their own."""
@@ -28045,8 +30204,8 @@ exit 0
 #    exits = bool(node_list())
 #    out = ["<div class='card'><h2>رله‌ها (%d)</h2>" % len(ips)]
 #    if ips:
-#        out.append("<table><tr><th>رله</th><th>آخرین گزارش</th>%s<th>تونل</th><th></th></tr>"
-#                   % ("<th>سرور خارج</th>" if exits else ""))
+#        out.append("<table><tr><th>رله</th><th>آخرین گزارش</th>%s<th>تونل</th><th>آی‌پی یدکی</th>"
+#                   "<th>EA FC</th><th></th></tr>" % ("<th>سرور خارج</th>" if exits else ""))
 #        for ip in ips:
 #            state = seen_cell(ip)
 #            remove = ("" if len(relay_list()) < 2 else
@@ -28055,9 +30214,9 @@ exit 0
 #                      "قطع می‌شوند. ادامه؟')\"><input type='hidden' name='ip' value='%s'>"
 #                      "<button class='danger'>برداشتن</button></form>" % (p, ip))
 #            out.append("<tr><td dir='ltr'><code>%s</code></td><td>%s</td>%s<td>%s</td>"
-#                       "<td>%s</td></tr>" % (
+#                       "<td>%s</td><td>%s</td><td>%s</td></tr>" % (
 #                           ip, state, "<td>%s</td>" % exit_cell(p, ip) if exits else "",
-#                           tunnel_cell(p, ip), remove))
+#                           tunnel_cell(p, ip), spare_cell(p, ip), qos_cell(p, ip), remove))
 #        out.append("</table>")
 #        if len(ips) > 1:
 #            out.append("<p class='muted'>کدام رله‌ها به هر مشتری به‌عنوان DNS اول و دوم نشان "
@@ -31712,7 +33871,7 @@ exit 0
 #
 #
 ## The names the exit forwards on port 80: its server_name there, the same.
-#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$")
+#CONSOLE_HTTP = re.compile(r"^(.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
 #
 #
 #def check_host(host, address=None):
@@ -32495,12 +34654,12 @@ exit 0
 #    "broadcast-send": "bot", "api-key-new": "bot", "api-key-revoke": "bot",
 #    "api-webhook-save": "bot", "api-webhook-test": "bot",
 #    "node-add": "nodes", "node-del": "nodes", "relay-add": "nodes", "relay-del": "nodes",
-#    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "cap-save": "nodes",
+#    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "relay-spare": "nodes", "relay-qos": "nodes", "cap-save": "nodes",
 #    "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
 #    "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
 #    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs",
-#    "me-password": ANYONE, "view-as-stop": ANYONE}
+#    "local-names": "settings", "me-password": ANYONE, "view-as-stop": ANYONE}
 ## Everything else - the owner's password, the panel's address, backups and
 ## restoring them, the standby, upgrading from GitHub, the admins - is the
 ## owner's alone.
@@ -35754,6 +37913,7 @@ exit 0
 #            "تأیید می‌خواهد. بکاپی که ربات فرستاده (<code>.enc</code>) با رمز بکاپش "
 #            "باز می‌شود.</p>%s</div>" % (p, p, sealing_note(p)))
 #        out.append(backup_card(p))
+#        out.append(local_names_card(p))
 #        out.append(github_card(p))
 #        out.append(public_dns_card(p))
 #        if one_server():
@@ -37122,9 +39282,18 @@ exit 0
 #                if domain == r["domain"] or domain.endswith("." + r["domain"]):
 #                    return self.redirect("domains?m=!%s برای همهٔ قالب‌ها مسدود است (%s)"
 #                                         % (domain, r["domain"]))
+#            ids = [r["id"] for r in STORE.q("SELECT id FROM templates ORDER BY id")]
+#            picked = sorted({int(x) for x in params.get("t") or [] if x.isdigit()} & set(ids))
+#            # A form that carries the choice (scoped) and ticks nothing is a
+#            # mistake to point out; one that does not carry it - an older
+#            # page, a script - keeps the old meaning, every template.
+#            if one("scoped") and not picked:
+#                return self.redirect("domains?m=!یک قالب را تیک بزنید")
 #            STORE.run("INSERT INTO dns_forwards (domain, servers, note, added_at)"
 #                      " VALUES (?, ?, ?, ?)",
 #                      (domain, " ".join(servers), one("note") or None, now()))
+#            if one("scoped") and picked != ids:
+#                set_scope("dns_forwards", domain, False, picked)
 #            also = [svc["label"] for svc in catalogue_now() if svc["key"] != "custom"
 #                    and any(d == domain or d.endswith("." + domain)
 #                            for g in svc["groups"] for d in g["domains"])]
@@ -37191,6 +39360,23 @@ exit 0
 #        if rest == "restore":
 #            return self.take_upload()
 #
+#        if rest == "local-names":
+#            names = []
+#            for n in re.split(r"[\s,،]+", one("names").lower()):
+#                n = n.strip().rstrip(".")
+#                if not n:
+#                    continue
+#                if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", n):
+#                    return self.redirect("settings?m=!«%s» نام دامنه نیست" % n)
+#                if n not in names:
+#                    names.append(n)
+#            if len(names) > 500:
+#                return self.redirect("settings?m=!حداکثر ۵۰۰ نام")
+#            put_setting("local_names", "\n".join(names))
+#            return self.redirect("settings?m=%s" % (
+#                "%d نام از خود رله خارج می‌شود؛ رله‌ها تا یک دقیقه دیگر می‌گیرند" % len(names)
+#                if names else "فهرست خروج از رله خالی شد"))
+#
 #        if rest == "backup-auto":
 #            days = one("days").strip()
 #            password = one("password")
@@ -37208,6 +39394,9 @@ exit 0
 #                    fh.write(password + "\n")
 #                os.chmod(BACKUP_PASS_FILE + ".tmp", 0o600)
 #                os.replace(BACKUP_PASS_FILE + ".tmp", BACKUP_PASS_FILE)
+#            if password and not one("on") and not one("days"):
+#                # The card without the bot: the password alone (#29).
+#                return self.redirect("settings?m=رمز بکاپ ذخیره شد")
 #            STORE.run("INSERT INTO settings (key, value) VALUES ('backup_every_days', ?)"
 #                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 #                      (days if one("on") else "",))
@@ -37599,6 +39788,34 @@ exit 0
 #                          ("relay_exit:" + ip, to))
 #            return self.redirect("nodes?m=رلهٔ %s تا یک دقیقه دیگر از %s می‌رود" % (ip, to))
 #
+#        if rest == "relay-qos":
+#            ip = one("ip").strip()
+#            if ip not in relay_list():
+#                return self.redirect("nodes?m=!این رله در فهرست نیست")
+#            qos = one("qos").strip()
+#            if qos and not valid_ipv4(qos):
+#                return self.redirect("nodes?m=!آی‌پی EA FC باید یک IPv4 همان سرور رله باشد")
+#            STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+#                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+#                      ("relay_qos_ip:" + ip, qos))
+#            return self.redirect("nodes?m=%s" % (
+#                "EA FC روی رلهٔ %s با %s؛ تا یک دقیقه دیگر" % (ip, qos) if qos
+#                else "EA FC روی رلهٔ %s خاموش شد" % ip))
+#
+#        if rest == "relay-spare":
+#            ip = one("ip").strip()
+#            if ip not in relay_list():
+#                return self.redirect("nodes?m=!این رله در فهرست نیست")
+#            spare = one("spare").strip()
+#            if spare and (not valid_ipv4(spare) or spare == ip):
+#                return self.redirect("nodes?m=!آی‌پی یدکی باید یک IPv4 دیگرِ همان سرور باشد")
+#            STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+#                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+#                      ("relay_answer_ip:" + ip, spare))
+#            return self.redirect("nodes?m=%s" % (
+#                "آی‌پی یدکی رلهٔ %s ذخیره شد؛ رله تا یک دقیقه دیگر با %s جواب می‌دهد" % (ip, spare)
+#                if spare else "رلهٔ %s به آی‌پی خودش برگشت" % ip))
+#
 #        if rest == "relay-tunnel":
 #            ip = one("ip").strip()
 #            if ip not in relay_list():
@@ -37610,6 +39827,35 @@ exit 0
 #            if mine and ip == mine["relay"]:
 #                return self.redirect("nodes?m=!تونل این رله مال نصب‌کننده است؛ با --tunnel "
 #                                     "عوضش کنید")
+#            if one("on") == "ct":
+#                method, direction = one("ct_method"), one("ct_direction")
+#                if method not in CTUNNEL_L4 + CTUNNEL_IFACE:
+#                    return self.redirect("nodes?m=!روش C-Tunnel را از فهرست انتخاب کنید")
+#                if direction not in ("reverse", "direct"):
+#                    return self.redirect("nodes?m=!جهت تونل را انتخاب کنید")
+#                if method in CTUNNEL_L4 and direction != "reverse":
+#                    return self.redirect("nodes?m=!روش‌های «پورت‌ها»ی C-Tunnel فقط معکوس‌اند")
+#                port = 0
+#                if ctunnel_needs_port(method, direction):
+#                    try:
+#                        port = int(one("port").strip())
+#                    except ValueError:
+#                        return self.redirect("nodes?m=!درگاه را عددی بنویسید")
+#                    why = tunnel_port_problem(port, ip, "reverse" if direction == "reverse"
+#                                              else "direct")
+#                    if why:
+#                        return self.redirect("nodes?m=!%s" % why)
+#                spec = {"engine": "ctunnel", "transport": method, "direction": direction,
+#                        "port": port, "exit": exit_address()}
+#                STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+#                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+#                          ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
+#                STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel_state:" + ip,))
+#                why = apply_exit_tunnel(ip)
+#                if why:
+#                    return self.redirect("nodes?m=!%s" % why)
+#                return self.redirect("nodes?m=تونل C-Tunnel رلهٔ %s ذخیره شد؛ رله تا یک دقیقه "
+#                                     "دیگر سر خودش را برپا می‌کند" % ip)
 #            if one("on") != "1":
 #                STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel:" + ip,))
 #                apply_exit_tunnel(ip)
@@ -38355,7 +40601,12 @@ exit 0
 #           "<input name='domain' placeholder='example.com' style='min-width:200px'>"
 #           "<input name='servers' placeholder='1.1.1.1' dir='ltr' style='min-width:160px'>"
 #           "<input name='note' placeholder='یادداشت (اختیاری)'>"
-#           "<button>افزودن</button></form>" % p]
+#           "<input type='hidden' name='scoped' value='1'>%s"
+#           "<button>افزودن</button></form>"
+#           % (p, "".join(
+#               "<label style='display:inline'><input type='checkbox' name='t' value='%d' checked>"
+#               " %s</label> " % (r["id"], html.escape(r["name"]))
+#               for r in STORE.q("SELECT id, name FROM templates ORDER BY id")))]
 #    if rows:
 #        out.append("<table><tr><th>دامنه</th><th>DNS</th><th>قالب‌ها</th>%s<th>یادداشت</th>"
 #                   "<th></th></tr>"
@@ -38388,8 +40639,9 @@ exit 0
 #               "می‌برد، دیگر از رله نمی‌رود و جواب همین DNS به مشتری داده می‌شود. چند DNS را با "
 #               "فاصله بنویسید؛ پورت غیر ۵۳ با #، مثل <code dir='ltr'>10.0.0.2#5353</code>. "
 #               "ستون هر رله می‌گوید آن DNS از خود رله جواب می‌دهد یا نه (هر ده دقیقه). "
-#               "دامنهٔ مسدود بر این مقدم است. هر دامنهٔ تازه برای همهٔ قالب‌هاست؛ در صفحهٔ "
-#               "هر قالب می‌شود تیکش را برداشت.</p></div>")
+#               "دامنهٔ مسدود بر این مقدم است. هنگام افزودن قالب‌ها را انتخاب کنید؛ اگر همه "
+#               "تیک باشند، قالب‌های بعدی هم شامل می‌شوند. در صفحهٔ هر قالب هم می‌شود "
+#               "تیکش را برداشت.</p></div>")
 #    return "".join(out)
 #
 #
@@ -38621,10 +40873,11 @@ exit 0
 #        18119) die "port 18119 is the exit's own route to Battle.net" ;;
 #        1119) die "port 1119 carries Battle.net's launcher" ;;
 #        4070) die "port 4070 carries Spotify's access point" ;;
+#        10010|11000) die "port $new carries EA's QoS coordinator" ;;
 #        22) die "port 22 is ssh" ;;
 #    esac
 #    old="$(get ADMIN_PORT)"
-#    if [ "$new" != "$old" ] && ss -tlnH "sport = :$new" 2>/dev/null | grep -q .; then
+#    if [ "$new" != "$old" ] && ss -tlnH "sport = :$new" 2>/dev/null | grep . >/dev/null; then
 #        die "something else is already listening on $new"
 #    fi
 #    set_key ADMIN_PORT "$new"
@@ -39995,7 +42248,8 @@ exit 0
 ## --tunnel on the exit and then on the relay.
 ##
 ## The tunnel itself is BackPack, the work of Amin Mohammadi:
-## github.com/AminMGMT/BackPack (AGPL-3.0).
+## github.com/AminMGMT/BackPack (AGPL-3.0) - or, when the installer set it up
+## so, C-Tunnel by CIAUB: github.com/CIAUB/C-Tunnel (AGPL-3.0).
 #set -uo pipefail
 #
 ## Where this machine's config lives. A variable only so a test can point it
@@ -40022,18 +42276,38 @@ exit 0
 #    printf '%s=%s\n' "$1" "$2" >> "$tmp"
 #    cat "$tmp" > "$env"; rm -f "$tmp"
 #}
-## Set up by the installer, whether on or off at the moment.
-#configured() { [ -f "$ETC/tunnel/tunnel.toml" ] && [ -n "$(get TUNNEL_TRANSPORT)" ]; }
+## Set up by the installer, whether on or off at the moment - on BackPack
+## (tunnel.toml) or on C-Tunnel (tunnel.env, the service's engine.conf drop-in).
+#configured() { { [ -f "$ETC/tunnel/tunnel.toml" ] || [ -f "$ETC/tunnel/tunnel.env" ] \
+#                 || [ -f "$ETC/ctunnel/tunnels/ddns.env" ]; } && [ -n "$(get TUNNEL_TRANSPORT)" ]; }
+#engine() { if [ -f "$ETC/tunnel/tunnel.env" ] || [ -f "$ETC/ctunnel/tunnels/ddns.env" ]; then echo ctunnel; else echo backpack; fi; }
+#engine_name() { if [ "$(engine)" = ctunnel ]; then echo C-Tunnel; else echo BackPack; fi; }
 #
 #show() {
+#    if [ "$(get TUNNEL)" = custom ]; then
+#        # The operator's own tunnel: nothing of ours runs - say what it must
+#        # carry, and whether it does.
+#        echo "tunnel     your own - it carries these TCP ports from the relay to the exit:"
+#        echo "           relay 127.0.0.1:$LOCAL_HTTPS -> exit 127.0.0.1:443   (the sites)"
+#        echo "           relay 127.0.0.1:18843 -> exit 127.0.0.1:8443  (the sync)"
+#        echo "           relay 127.0.0.1:18080 -> exit 127.0.0.1:80, 14070 -> 4070, 11119 -> 1119"
+#        if [ "$role" = relay ]; then
+#            local code
+#            code="$(curl -s -o /dev/null -m 8 --connect-to "github.com:443:127.0.0.1:$LOCAL_HTTPS" \
+#                    -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
+#            if [ "$code" = 200 ]; then echo "traffic    through your tunnel"
+#            else echo "traffic    straight to the exit - your tunnel is not carrying anything"; fi
+#        fi
+#        return 0
+#    fi
 #    if ! configured; then
 #        echo "no tunnel is set up on this $role - the relay reaches the exit directly."
 #        echo "to set one up:  sudo bash doctor-dns.sh --tunnel   (on the exit first, then the relay)"
 #        return 0
 #    fi
 #    local port; port="$(get TUNNEL_PORT)"
-#    printf 'tunnel     BackPack, %s, %s, port %s\n' "$(get TUNNEL_TRANSPORT)" "$(get TUNNEL_DIRECTION)" "$port"
-#    printf 'setting    %s\n' "$([ "$(get TUNNEL)" = backpack ] && echo on || echo off)"
+#    printf 'tunnel     %s, %s, %s, port %s\n' "$(engine_name)" "$(get TUNNEL_TRANSPORT)" "$(get TUNNEL_DIRECTION)" "$port"
+#    printf 'setting    %s\n' "$([ "$(get TUNNEL)" = "$(engine)" ] && echo on || echo off)"
 #    printf 'service    %s\n' "$(systemctl is-active $UNIT 2>/dev/null || true)"
 #    if [ "$role" = relay ]; then
 #        # Straight at the tunnel's own end: through nginx the fallback would
@@ -40067,7 +42341,7 @@ exit 0
 #    ;;
 #on)
 #    if ! configured; then show; exit 1; fi
-#    set_key TUNNEL backpack
+#    set_key TUNNEL "$(engine)"
 #    systemctl enable --now "$UNIT" >/dev/null 2>&1 || true
 #    sleep 4
 #    show
@@ -40076,6 +42350,206 @@ exit 0
 #    ;;
 #esac
 #__END_SMARTDNS_TUNNEL__
+
+#__BEGIN_SMARTDNS_CTUNNEL__
+##!/bin/bash
+## smartdns-ctunnel - C-Tunnel's settings for one end of a relay's tunnel, for
+## the admin panel (the exit's end) and smartdns-sync (the relay's end) when
+## the admin panel sets the tunnel. The functions below are the installer's
+## own, copied by tools/build-ctunnel-helper.py and held to them by
+## tools/test-ctunnel.py, so a tunnel is written the same way however it is
+## set. C-Tunnel is the work of CIAUB: github.com/CIAUB/C-Tunnel (AGPL-3.0).
+##
+##   smartdns-ctunnel kind METHOD             l4 or iface; exit 1 if unknown
+##   smartdns-ctunnel needs-port METHOD DIR   exit 0 when it takes a port
+##   smartdns-ctunnel userspace METHOD        exit 0 when the engine runs it
+##   smartdns-ctunnel l4 SECRET               a layer-4 method's settings
+##   smartdns-ctunnel iface SECRET            a network method's settings
+##   smartdns-ctunnel identity SECRET FILE    quic-datagram's listener identity
+##   smartdns-ctunnel bridge                  the relay's nginx bridge
+##
+## Read from the environment: ROLE (relay or exit), RELAY_IP, EXIT_IP,
+## TUNNEL_TRANSPORT, TUNNEL_DIRECTION, TUNNEL_PORT, CTUNNEL_NAME, CTUNNEL_INDEX.
+#set -euo pipefail
+#CTUNNEL_NAME="${CTUNNEL_NAME:-ddns}"
+#TUNNEL=ctunnel
+#
+#TUNNEL_LOCAL_HTTPS=18443
+#TUNNEL_LOCAL_HTTP=18080
+#TUNNEL_LOCAL_API=18843
+#TUNNEL_LOCAL_SPOTIFY=14070
+#TUNNEL_LOCAL_BLIZZARD=11119
+#CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws pck udpmux udp game-kcp quic-datagram"
+#CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls gre ipip 6to4 6to4-gre xgre xgre-ip ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp eoip gretap vxlan geneve l2tpv3 etherip"
+#CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE"
+#CTUNNEL_USERSPACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
+#CTUNNEL_KERNEL_PORT="wireguard fou-gre gue-ipip bareudp vxlan geneve"
+#
+#l3_block() {
+#    local h n o3 o4
+#    h="$(printf 'doctor-dns-l3:%s' "$1" | sha256sum | cut -c1-4)"
+#    n=$((16#$h % 16384)); o3=$((n / 64)); o4=$(((n % 64) * 4))
+#    L3_RELAY="10.10.$o3.$((o4 + 1))"; L3_EXIT="10.10.$o3.$((o4 + 2))"; L3_IFACE="ddl$h"
+#}
+#
+#tunnel_token() { printf 'doctor-dns-tunnel:%s' "$1" | sha256sum | cut -c1-48; }
+#
+#ctunnel_transport_ok() { case " $CTUNNEL_TRANSPORTS " in *" $1 "*) return 0 ;; esac; return 1; }
+#
+#ctunnel_l4() { case " $CTUNNEL_L4 " in *" $1 "*) return 0 ;; esac; return 1; }
+#
+#ctunnel_userspace() { case " $CTUNNEL_USERSPACE " in *" $1 "*) return 0 ;; esac; return 1; }
+#
+#ctunnel_kernel_port() { case " $CTUNNEL_KERNEL_PORT " in *" $1 "*) return 0 ;; esac; return 1; }
+#
+#ctunnel_needs_port() {
+#    [ "$1" = icmp ] && return 1
+#    [ "$2" = reverse ] && return 0
+#    ctunnel_userspace "$1" || ctunnel_kernel_port "$1"
+#}
+#
+#ctunnel_env() {
+#    local role peer
+#    if [ "$ROLE" = relay ]; then role=iran; peer="$EXIT_IP"; else role=kharej; peer="$RELAY_IP"; fi
+#    printf '# written by doctor dns: the installer\n'
+#    printf 'NAME=doctor-dns\nDEV=ddns0\nKIND=%s\nROLE=%s\nREVERSE=1\n' "$TUNNEL_TRANSPORT" "$role"
+#    printf 'REMOTE_IP=%s\nPORT=%s\nSECRET=%s\n' "$peer" "$TUNNEL_PORT" "$(tunnel_token "$1")"
+#    if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then
+#        printf 'STREAM_TLS=1\nSTREAM_PIN=%s\nQUIC_CONGESTION=bbr\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
+#    fi
+#    printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
+#           "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
+#}
+#
+#ctunnel_iface_env() {
+#    local secret="$1" role me peer tl tr peerrole wg kin kout
+#    l3_block "$RELAY_IP"
+#    if [ "$ROLE" = relay ]; then role=iran; peerrole=kharej; me="${LISTEN_IP:-$RELAY_IP}"; peer="$EXIT_IP"; tl="$L3_RELAY"; tr="$L3_EXIT"
+#    else role=kharej; peerrole=iran; me="${LISTEN_IP:-$EXIT_IP}"; peer="$RELAY_IP"; tl="$L3_EXIT"; tr="$L3_RELAY"; fi
+#    secret="$(printf 'doctor-dns-ctunnel:%s' "$secret" | sha256sum | cut -c1-64)"
+#    printf '# written by doctor dns: the installer\n'
+#    printf 'NAME="%s"\nINDEX="%s"\nDEV="ct-%s"\nROLE="%s"\nKIND="%s"\n' "$CTUNNEL_NAME" "${CTUNNEL_INDEX:-1}" "$CTUNNEL_NAME" "$role" "$TUNNEL_TRANSPORT"
+#    case "$TUNNEL_TRANSPORT" in 6to4|6to4-gre)
+#        if [ "$role" = iran ]; then printf 'CARRIER_LOCAL6="fd77:1::1"\nCARRIER_REMOTE6="fd77:1::2"\n'
+#        else printf 'CARRIER_LOCAL6="fd77:1::2"\nCARRIER_REMOTE6="fd77:1::1"\n'; fi ;;
+#    esac
+#    printf 'LOCAL_IP="%s"\nREMOTE_IP="%s"\nTUN_LOCAL4="%s"\nTUN_REMOTE4="%s"\n' "$me" "$peer" "$tl" "$tr"
+#    printf 'PORT="%s"\nMTU="1280"\nSECRET="%s"\n' "${TUNNEL_PORT:-0}" "$secret"
+#    case "$TUNNEL_TRANSPORT" in
+#        xgre|xgre-ip|ecmp-lanes) printf 'LANES="4"\nGRE_KEY="16"\n' ;;
+#        *) printf 'LANES="1"\nGRE_KEY="0"\n' ;;
+#    esac
+#    case "$TUNNEL_TRANSPORT" in vxlan|geneve) printf 'VNI="%s"\n' "$((1000 + 16#${secret:0:6} % 16000000))" ;; esac
+#    case "$TUNNEL_TRANSPORT" in eoip|l2tpv3) printf 'TUNNEL_ID="101"\n' ;; esac
+#    case "$TUNNEL_TRANSPORT" in
+#        faketcp|icmp|stealth-tcp|stealth-ws|wg-stealth|rudp-fec|quic-v1|stun-turn|gtp-u|esp-udp|srtp-direct|dnscrypt-udp|ntp-direct|openvpn-dco|game-udp|game-fec|game-dup|game-dtls)
+#            printf 'PADDING="16"\n' ;;
+#    esac
+#    if [ "$TUNNEL_DIRECTION" = reverse ]; then printf 'REVERSE="1"\n'; else printf 'REVERSE="0"\n'; fi
+#    printf 'PROFILE="eco"\n'
+#    if [ "$TUNNEL_TRANSPORT" = wireguard ]; then
+#        read -r wg _ <<<"$(ctunnel_wg_keys "$secret|$role")"
+#        printf 'WG_PRIVATE="%s"\nWG_PEER_PUBLIC="%s"\n' "$wg" "$(ctunnel_wg_keys "$secret|$peerrole" | cut -d' ' -f2)"
+#    fi
+#    if [ "$TUNNEL_TRANSPORT" = xfrm-ipsec ]; then
+#        kout="$(printf 'ipsec|%s|%s' "$secret" "$role" | sha256sum | cut -c1-64)"
+#        kin="$(printf 'ipsec|%s|%s' "$secret" "$peerrole" | sha256sum | cut -c1-64)"
+#        printf 'IPSEC_SPI_OUT="0x%08x"\nIPSEC_KEY_OUT="0x%s%s"\n' "$(( (16#${kout:0:8} | 0x1000) & 0xffffffff ))" "$kout" "${kout:0:8}"
+#        printf 'IPSEC_SPI_IN="0x%08x"\nIPSEC_KEY_IN="0x%s%s"\n' "$(( (16#${kin:0:8} | 0x1000) & 0xffffffff ))" "$kin" "${kin:0:8}"
+#    fi
+#}
+#
+#ctunnel_wg_keys() {
+#    python3 - "$1" <<'PY'
+#import base64, hashlib, sys
+#P = 2**255 - 19
+#def x25519(k, u):
+#    k = bytearray(k); k[0] &= 248; k[31] &= 127; k[31] |= 64
+#    k = int.from_bytes(k, "little"); x1, x2, z2, x3, z3, swap = u, 1, 0, u, 1, 0
+#    for t in reversed(range(255)):
+#        b = (k >> t) & 1; swap ^= b
+#        if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+#        swap = b
+#        a, aa = x2 + z2, (x2 + z2) ** 2; c, bb = x2 - z2, (x2 - z2) ** 2; e = aa - bb
+#        d, cc = x3 + z3, x3 - z3; da, cb = d * c, cc * a
+#        x3, z3 = (da + cb) ** 2 % P, x1 * (da - cb) ** 2 % P
+#        x2, z2 = aa * bb % P, e * (aa + 121665 * e) % P
+#    if swap: x2, x3, z2, z3 = x3, x2, z3, z2
+#    return (x2 * pow(z2, P - 2, P) % P).to_bytes(32, "little")
+#k = hashlib.sha256(("doctor-dns-ctunnel-wg|" + sys.argv[1]).encode()).digest()
+#print(base64.b64encode(k).decode(), base64.b64encode(x25519(k, 9)).decode())
+#PY
+#}
+#
+#ctunnel_quic_key() {
+#    python3 - "$1" "$2" <<'PY'
+#import base64, hashlib, sys
+#p = 2**256 - 2**224 + 2**192 + 2**96 - 1
+#n = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+#G = (0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
+#     0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5)
+#def add(P, Q):
+#    if P is None: return Q
+#    if Q is None: return P
+#    if P[0] == Q[0] and (P[1] + Q[1]) % p == 0: return None
+#    if P == Q: l = (3 * P[0] * P[0] - 3) * pow(2 * P[1], p - 2, p) % p   # a = -3
+#    else: l = (Q[1] - P[1]) * pow(Q[0] - P[0], p - 2, p) % p
+#    x = (l * l - P[0] - Q[0]) % p
+#    return (x, (l * (P[0] - x) - P[1]) % p)
+#def mul(k, P):
+#    R = None
+#    while k:
+#        if k & 1: R = add(R, P)
+#        P = add(P, P); k >>= 1
+#    return R
+#d = int.from_bytes(hashlib.sha256(("doctor-dns-ctunnel-quic|" + sys.argv[1]).encode()).digest(), "big") % (n - 1) + 1
+#X, Y = mul(d, G)
+#point = b"\x04" + X.to_bytes(32, "big") + Y.to_bytes(32, "big")
+#spki = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200") + point
+#if sys.argv[2] == "pin":
+#    print(hashlib.sha256(spki).hexdigest())
+#else:
+#    der = (bytes.fromhex("30770201010420") + d.to_bytes(32, "big")
+#           + bytes.fromhex("a00a06082a8648ce3d030107a144034200") + point)
+#    b = base64.b64encode(der).decode()
+#    print("-----BEGIN EC PRIVATE KEY-----\n" + "\n".join(b[i:i + 64] for i in range(0, len(b), 64))
+#          + "\n-----END EC PRIVATE KEY-----")
+#PY
+#}
+#
+#ctunnel_bridge_text() {
+#    local line
+#    printf '# written by doctor dns: C-Tunnel network methods carry the local ports here\n'
+#    if [ "${TUNNEL:-}" = ctunnel ] && ! ctunnel_l4 "${TUNNEL_TRANSPORT:-}"; then
+#        l3_block "$RELAY_IP"
+#        for line in "$TUNNEL_LOCAL_HTTPS 443" "$TUNNEL_LOCAL_HTTP 80" "$TUNNEL_LOCAL_API 8443" \
+#                    "$TUNNEL_LOCAL_SPOTIFY 4070" "$TUNNEL_LOCAL_BLIZZARD 1119"; do
+#            set -- $line
+#            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 10s;\n    proxy_timeout 10m;\n    proxy_pass %s:%s;\n}\n' \
+#                   "$1" "$L3_EXIT" "$2"
+#        done
+#    fi
+#}
+#
+#case "${1:-}" in
+#    kind)
+#        ctunnel_transport_ok "$2" || exit 1
+#        if ctunnel_l4 "$2"; then echo l4; else echo iface; fi ;;
+#    needs-port) ctunnel_needs_port "$2" "$3" ;;
+#    userspace) ctunnel_userspace "$2" ;;
+#    l4) ctunnel_env "$2" ;;
+#    iface) ctunnel_iface_env "$2" ;;
+#    identity)
+#        tmp="$(mktemp -d)"
+#        ctunnel_quic_key "$(tunnel_token "$2")" pem > "$tmp/k.pem"
+#        openssl req -x509 -new -key "$tmp/k.pem" -subj /CN=localhost -days 3650 \
+#            -addext "subjectAltName=DNS:localhost" -out "$tmp/c.pem" >/dev/null 2>&1
+#        cat "$tmp/c.pem" "$tmp/k.pem" > "$tmp/id.pem"
+#        install -m 600 "$tmp/id.pem" "$3"; rm -rf "$tmp" ;;
+#    bridge) ctunnel_bridge_text ;;
+#    *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+#esac
+#__END_SMARTDNS_CTUNNEL__
 
 #__BEGIN_SMARTDNS_MENU__
 ##!/bin/bash
@@ -40371,7 +42845,7 @@ exit 0
 ## nginx's workers: nobody, as this installer's nginx.conf leaves them, or
 ## www-data, as Debian's own would.
 #NGINX_UIDS="33, 65534"
-#PROXIED="80, 443, 1119, 4070"
+#PROXIED="80, 443, 1119, 4070, 10010, 11000"
 #PRIVATE="0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16"
 #
 ## Variables only so a test can point them somewhere else; nothing else sets them.
@@ -43270,6 +45744,7 @@ exit 0
 #electronicarts.com
 #element14.com
 #embark.games
+#embark.net
 #en25.com
 #endfield.hypergryph.com
 #enlisted.net
@@ -43281,6 +45756,7 @@ exit 0
 #epicgames.dev
 #epicgames.net
 #epicgames.statuspage.io
+#es-dis.net
 #es.io
 #escapefromtarkov.com
 #eslint.org
@@ -43428,6 +45904,7 @@ exit 0
 #jungle.net
 #justpaste.it
 #jwplayer.com
+#k1-api.wbagora.com
 #k8s.io
 #kaggle.com
 #kaggle.net
@@ -43516,6 +45993,9 @@ exit 0
 #nvidiagrid.net
 #oaistatic.com
 #oaiusercontent.com
+#objectstore-cloud-prod-rex.egcp.demonware.net
+#objectstore-publishers-cod.prod.demonware.net
+#objectstore-publishers-rex.prod.demonware.net
 #offworldindustries.com
 #ollama.com
 #oncehuman.game
@@ -43572,6 +46052,7 @@ exit 0
 #popcap.com
 #postman.com
 #proandroiddev.com
+#prod-network-api.wbagora.com
 #ps5cel.np.dl.playstation.net
 #pscdn.co
 #psn.dl.playstation.net
@@ -43602,6 +46083,7 @@ exit 0
 #replit.com
 #researchgate.net
 #respawn.com
+#rex-gvs.prod.demonware.net
 #rgpub.io
 #riotcdn.net
 #riotgames.co.kr
@@ -43744,6 +46226,7 @@ exit 0
 #unsplash.com
 #uplay.com
 #upwork.com
+#user-consent.prod.demonware.net
 #vagrantup.com
 #valorant.com
 #valorantesports.com
@@ -44035,11 +46518,15 @@ exit 0
 #            "diablo4.com",
 #            "hearthstone.com",
 #            "infinityward.com",
+#            "objectstore-cloud-prod-rex.egcp.demonware.net",
+#            "objectstore-publishers-cod.prod.demonware.net",
 #            "overwatch2.com",
 #            "playoverwatch.com",
 #            "ravensoftware.com",
+#            "rex-gvs.prod.demonware.net",
 #            "sledgehammergames.com",
 #            "treyarch.com",
+#            "user-consent.prod.demonware.net",
 #            "worldofwarcraft.com"
 #          ]
 #        },
@@ -44054,6 +46541,13 @@ exit 0
 #            "llnw.blizzard.com"
 #          ],
 #          "section": "downloads"
+#        },
+#        {
+#          "key": "cod-https",
+#          "label": "Call of Duty — object storage",
+#          "domains": [
+#            "objectstore-publishers-rex.prod.demonware.net"
+#          ]
 #        }
 #      ],
 #      "section": "games"
@@ -44434,6 +46928,8 @@ exit 0
 #          "label": "THE FINALS",
 #          "domains": [
 #            "embark.games",
+#            "embark.net",
+#            "es-dis.net",
 #            "thefinals.com"
 #          ]
 #        },
@@ -44831,8 +47327,10 @@ exit 0
 #          "key": "wbgames",
 #          "label": "Warner — Mortal Kombat & MultiVersus",
 #          "domains": [
+#            "k1-api.wbagora.com",
 #            "mortalkombat.com",
 #            "multiversus.com",
+#            "prod-network-api.wbagora.com",
 #            "wbgames.com"
 #          ]
 #        },
@@ -45786,6 +48284,19 @@ exit 0
 #          ]
 #        },
 #        {
+#          "key": "wtm",
+#          "label": "War Thunder Mobile — game gateways",
+#          "opt_in": true,
+#          "locked": true,
+#          "note": "این گیت‌وی‌ها روی پورت‌های ۸۴۴۳ و ۷۸۵۳ هستند و رله فقط ۸۰ و ۴۴۳ را می‌برد؛ همیشه مستقیم می‌روند",
+#          "domains": [
+#            "mgate-wtm-01.warthunder.com",
+#            "mgate-wtm-02.warthunder.com",
+#            "mgate-wtm-03.warthunder.com",
+#            "mgate-wtm-fallback-01.warthunder.com"
+#          ]
+#        },
+#        {
 #          "key": "psn-stun",
 #          "label": "PlayStation — STUN",
 #          "opt_in": true,
@@ -45855,6 +48366,29 @@ exit 0
 #          "note": "روشن کردنش ورود استیم را کند می‌کند — کلاینت روی پورت‌های ۲۷۰۱۸ تا ۲۷۰۲۴ به این اسم وصل می‌شود و رله فقط ۸۰ و ۴۴۳ را می‌برد، پس منتظر می‌ماند و بعد به لیست آی‌پی‌ها برمی‌گردد. فروشگاه و انجمن استیم همچنان از سرور رد می‌شوند",
 #          "domains": [
 #            "steamserver.net"
+#          ]
+#        },
+#        {
+#          "key": "rockstar",
+#          "label": "GTA Online — ورود Rockstar",
+#          "opt_in": true,
+#          "locked": true,
+#          "note": "روشن کردنش ورود GTA Online را خراب می‌کند — Rockstar ورود از آی‌پی دیگری غیر از بازی را رد می‌کند",
+#          "domains": [
+#            "cloud.rockstargames.com",
+#            "prod-locator-cloud.rockstargames.com",
+#            "ros.rockstargames.com"
+#          ]
+#        },
+#        {
+#          "key": "enlisted",
+#          "label": "Enlisted — سرورهای ورود",
+#          "opt_in": true,
+#          "locked": true,
+#          "note": "روشن کردنش ورود Enlisted را خراب می‌کند — این‌ها روی ۴۴۳ نیستند",
+#          "domains": [
+#            "mgate-jupiter-01.enlisted.net",
+#            "mgate-jupiter-02.enlisted.net"
 #          ]
 #        }
 #      ],
@@ -46153,7 +48687,8 @@ exit 0
 #      "kind": "game",
 #      "needs": [
 #        "blizzard/main",
-#        "blizzard/download"
+#        "blizzard/download",
+#        "blizzard/cod-https"
 #      ]
 #    },
 #    {
@@ -47767,11 +50302,13 @@ exit 0
 #". با موجودی کیف پول، پلن را از بخش «خرید یا تمدید» بدون رسید و فوری بخرید.": ". With your wallet balance, buy a plan instantly and with no receipt from “Buy or renew”.",
 #". جدول هر بار که صفحه را باز کنید تازه می‌شود؛ تا یک دقیقه طول می‌کشد اسم تازه برسد.": ". The table refreshes every time you open the page; a new name takes up to a minute to arrive.",
 #". رله‌ها ظرف یک دقیقه خودشان امتحان و اعمال می‌کنند": ". The relays try it and apply it themselves within a minute",
-#". ستون هر رله می‌گوید آن DNS از خود رله جواب می‌دهد یا نه (هر ده دقیقه). دامنهٔ مسدود بر این مقدم است. هر دامنهٔ تازه برای همهٔ قالب‌هاست؛ در صفحهٔ هر قالب می‌شود تیکش را برداشت.": ". Each relay’s column says whether that DNS answers from the relay itself (every ten minutes). A blocked domain wins over this. Every new domain is for all templates; on each template’s page you can untick it.",
+#". ستون هر رله می‌گوید آن DNS از خود رله جواب می‌دهد یا نه (هر ده دقیقه). دامنهٔ مسدود بر این مقدم است. هنگام افزودن قالب‌ها را انتخاب کنید؛ اگر همه تیک باشند، قالب‌های بعدی هم شامل می‌شوند. در صفحهٔ هر قالب هم می‌شود تیکش را برداشت.": ". Each relay’s column says whether that DNS answers from the relay itself (every ten minutes). A blocked domain wins over this. Pick the templates when you add one; with all of them ticked, templates made later are included too. On each template’s page you can untick it as well.",
 #". هر دو مال همین سرویس‌اند و یکسان جواب می‌دهند؛ اگر یکی در دسترس نبود، دستگاه سراغ دیگری می‌رود. DNS دیگری کنارشان نگذارید — سرویس گاهی کار می‌کند و گاهی نه.": ". Both belong to this service and answer the same; if one is unreachable, the device uses the other. Do not put another DNS next to them — the service would work sometimes and sometimes not.",
+#". پایان تازه:": ". New end:",
 #". پورت ۸۴۴۵ را اگر فایروال سرور یا دیتاسنتر دارد باز کنید.": ". Open port 8445 if the server or data center has a firewall.",
 #". یک بار، با یک کلیک، بدون رسید.": ". Once, with one click, no receipt.",
 #"50000 یا -50000": "50000 or -50000",
+#": true بفرستید": ": true",
 #": این نوع تونل این پروفایل را ندارد": ": this kind of tunnel does not have this preset",
 #"API ربات": "Bot API",
 #"API همگام‌سازی": "sync API",
@@ -47780,6 +50317,8 @@ exit 0
 #"BackPack روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "BackPack is not installed on this relay; run the installer on the relay once more",
 #"BackPack یا سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر اجرا کنید": "BackPack or the tunnel service is not on this relay; run the installer once more",
 #"BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار دیگر روی همین سرور اجرا کنید": "BackPack or the tunnel service is not installed on this server; run the new version’s installer on this server once more",
+#"C-Tunnel روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "C-Tunnel is not installed on this relay; run the installer on it once more",
+#"C-Tunnel روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار دیگر روی همین سرور اجرا کنید": "C-Tunnel is not installed on this server; run the new installer on it once more",
 #"CSS مشترک": "Shared CSS",
 #"Cloudflare — بدون بدافزار": "Cloudflare — no malware",
 #"Cloudflare — خانواده": "Cloudflare — family",
@@ -47808,11 +50347,14 @@ exit 0
 #"DoT (اندروید ← DNS خصوصی)": "DoT (Android → Private DNS)",
 #"DoT (اندروید ← DNS خصوصی):": "DoT (Android → Private DNS):",
 #"EA FC (فیفا)": "EA Sports FC",
+#"EA FC روی رلهٔ": "EA FC on relay",
 #"EA — سرورهای بازی": "EA — game servers",
 #"English / فارسی": "English / فارسی",
+#"Enlisted — سرورهای ورود": "Enlisted — login servers",
 #"Epic Games — بک‌اند بازی": "Epic Games — game back end",
 #"GB — بی‌سقف": "GB — no cap",
 #"GOG و itch.io": "GOG / itch.io",
+#"GTA Online — ورود Rockstar": "GTA Online — Rockstar sign-in",
 #"Google Ads و AdMob": "Google Ads and AdMob",
 #"HTML شما همان‌طور که نوشته‌اید نشان داده می‌شود (اسکریپت هم اجرا می‌شود)؛ فقط کدی بگذارید که به آن اعتماد دارید. می‌توانید یک صفحهٔ کامل با": "Your HTML is shown as you wrote it (scripts run too); only put code you trust. You can write a whole page with",
 #"Idempotency-Key حداکثر ۱۰۰ نویسه": "Idempotency-Key at most 100 characters",
@@ -47844,11 +50386,15 @@ exit 0
 #"XVideos و XNXX": "XVideos and XNXX",
 #"aggressive — بیشترین حافظه و سرعت": "aggressive - the most memory and speed",
 #"balance — کم‌مصرف، برای سرور کوچک": "balance - light, for a small server",
+#"day باید به شکل YYYY-MM-DD (روز تهران) باشد": "day must look like YYYY-MM-DD (a Tehran day)",
+#"days باید عددی از ۱ تا ۹۰ باشد": "days must be a number from 1 to 90",
 #"dnsmasq نپذیرفت؛ همان قبلی ماند": "dnsmasq refused it; the previous one stayed",
+#"gb باید عددی از ۱ تا ۱۰۰۰ باشد": "gb must be a number from 1 to 1000",
 #"nginx راه تونل را نپذیرفت؛ رله مستقیم به سرور خارج می‌رود": "nginx refused the tunnel path; the relay goes straight to the exit server",
 #"nginx راه مستقیم را نپذیرفت": "nginx refused the direct path",
 #"nginx نپذیرفت": "nginx refused it",
 #"nginx نپذیرفت؛ چیزی عوض نشد:": "nginx refused it; nothing changed:",
+#"nginx پل C-Tunnel را نپذیرفت": "nginx refused the C-Tunnel bridge",
 #"nginx — سرور خارج": "nginx — exit server",
 #"nginx.conf خوانده نشد:": "nginx.conf could not be read:",
 #"openvpn روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "openvpn is not installed on this relay; run the installer on the relay once more",
@@ -47889,6 +50435,7 @@ exit 0
 #"» فعال شد تا": "” active until",
 #"» فعال شد.": "” has started.",
 #"» لغو شود؟ پولش خودکار برنمی‌گردد.": "”? Its money does not come back by itself.",
+#"» نام دامنه نیست": "» is not a domain name",
 #"» پیدا نشد.": "”.",
 #"، آدرس ربات را برای دکمهٔ «اتصال به تلگرام» پنل مشتری می‌گذارد، و ربات را روشن می‌کند.": ", puts the bot’s address behind the customer panel’s “Connect Telegram” button, and turns the bot on.",
 #"، آپلود": ", upload",
@@ -47896,10 +50443,12 @@ exit 0
 #"، از هر رله و از همان راهی که ترافیک مشتری می‌رود. اگر از سرور خارج نشود، آن سرویس آن سرور را قبول نمی‌کند و از دست ما کاری برنمی‌آید؛ اگر از سرور خارج بشود و از مسیر مشتری نه، مشکل از راه ایران تا خارج است. فقط ۴۴۳ آزموده می‌شود؛ بازی‌هایی که روی پورت‌های دیگر یا UDP بازی می‌کنند این‌جا نیستند.": ", from each relay and along the same path customer traffic takes. If it fails from the exit server, that service does not accept that server and there is nothing we can do; if it works from the exit server but not along the customer’s path, the problem is on the way from Iran to abroad. Only 443 is tested; games that play on other ports or UDP are not here.",
 #"، با کد": ", with code",
 #"، بعد بقیه یکی‌یکی": ", then the rest one by one",
+#"، حساب و فروشگاه": ", account and store",
 #"، در انتظار پلن": ", waiting for a plan",
 #"، درگاه": ", port",
 #"؛ www. هم:": "; www. too:",
 #"؛ این صفحه خودش تازه می‌شود": "; this page refreshes itself",
+#"؛ تا یک دقیقه دیگر": "; within a minute",
 #"؛ تا یک دقیقه دیگر روی همهٔ سرورها": "; on every server within a minute",
 #"؛ تونل روشن نشد:": "; the tunnel was not turned on:",
 #"؛ جزو": "; it was part of",
@@ -47992,6 +50541,7 @@ exit 0
 #"آیکون:": "Icon:",
 #"آی‌پی": "IP",
 #"آی‌پی DNS را بنویسید": "Write the DNS server IP",
+#"آی‌پی EA FC باید یک IPv4 همان سرور رله باشد": "the EA FC address must be an IPv4 address of the same relay server",
 #"آی‌پی ایرانی رله": "Relay’s Iranian IP",
 #"آی‌پی ایرانی مشتری": "Customer’s Iranian IP",
 #"آی‌پی اینترنت شما با آنچه ثبت شده فرق دارد. این دکمه آی‌پی فعلی را جایگزین می‌کند.": "Your internet IP is different from the registered one. This button replaces it with your current IP.",
@@ -48002,6 +50552,7 @@ exit 0
 #"آی‌پی خانگی معمولاً ثابت نیست. اگر مودم را ریست کردید و سرویس قطع شد، دوباره به همین صفحه بیایید و ثبت کنید.": "A home IP is usually not fixed. If you reset your router and the service stops, come back to this page and register again.",
 #"آی‌پی خود سرور، توکن، نقش و آدرس پنل هم خودکارند. همین‌ها برای سرور خارجِ تازه هم به کار می‌رود.": "The server's own IP, the token, its role and the panel's address are automatic too. The same apply to a new server abroad.",
 #"آی‌پی درستی نیست": "is not a valid IP",
+#"آی‌پی دیگر همین سرور": "another address of this server",
 #"آی‌پی رله": "the relay's IP",
 #"آی‌پی سرور ایران را بدهید؛ پنل بقیه را می‌سازد: رله را به سرور خارج وصل می‌کند، تونل را روشن می‌کند و برای هر سرور یک دستور یک‌خطی می‌دهد.": "Give the Iran server's IP and the panel does the rest: it connects the relay to the server abroad, turns the tunnel on and gives each server a one-line command.",
 #"آی‌پی سرور تازه": "New server's IP",
@@ -48014,6 +50565,9 @@ exit 0
 #"آی‌پی نامعتبر": "Invalid IP",
 #"آی‌پی نامعتبر است؛ آی‌پی عمومی اینترنت مشتری لازم است": "Invalid IP; the customer’s public internet IP is needed",
 #"آی‌پی هم‌زمان. هر دستگاه اضافه": "IPs at once. Each extra device is",
+#"آی‌پی یدکی": "spare address",
+#"آی‌پی یدکی باید یک IPv4 دیگرِ همان سرور باشد": "the spare address must be another IPv4 address of the same server",
+#"آی‌پی یدکی رلهٔ": "spare address of relay",
 #"آی‌پی:": "IP:",
 #"آی‌پی‌ها": "IPs",
 #"آی‌پی‌های ثبت‌شده": "Registered IPs",
@@ -48090,6 +50644,7 @@ exit 0
 #"اسم گروه را بنویسید": "Write the group’s name",
 #"اسمتان چیست؟": "What is your name?",
 #"اسمی که مشتری بالای صفحه‌ها می‌بیند، و لوگو": "The name customers see atop the pages, and a logo",
+#"اسکریپت شبکهٔ C-Tunnel روی این رله نیست؛ نصب‌کننده را دوباره اجرا کنید": "C-Tunnel's network script is not on this relay; run the installer again",
 #"اسکواد": "Squad",
 #"اسکواد باسترز": "Squad Busters",
 #"اسکیپ فرام تارکوف": "Escape from Tarkov",
@@ -48176,6 +50731,7 @@ exit 0
 #"این تیکت مال مشتری‌های شما نیست": "This ticket is not from your customers",
 #"این تیکت پیدا نشد": "Ticket not found",
 #"این حساب به تلگرام وصل نیست": "This account is not linked to Telegram",
+#"این حساب تاریخ پایان ندارد": "this account has no end date",
 #"این حساب رمز ندارد؛ با پشتیبانی تماس بگیرید": "This account has no password; contact support",
 #"این حساب فقط با تلگرام کار می‌کند و جدا کردنش یعنی دیگر کسی واردش نمی‌شود": "This account only works through Telegram, and unlinking it means nobody can get into it any more",
 #"این حساب فقط با تلگرام کار می‌کند؛ جدا کردنش یعنی دیگر کسی واردش نمی‌شود": "This account only works through Telegram; unlinking it means nobody can get into it any more",
@@ -48271,6 +50827,7 @@ exit 0
 #"این کلید پیدا نشد یا قبلاً باطل شده": "Key not found, or already revoked",
 #"این گروه و همهٔ": "Delete this group and all",
 #"این گروه کسی با تلگرام ندارد": "Nobody in this group has Telegram",
+#"این گیت‌وی‌ها روی پورت‌های ۸۴۴۳ و ۷۸۵۳ هستند و رله فقط ۸۰ و ۴۴۳ را می‌برد؛ همیشه مستقیم می‌روند": "these gateways are on ports 8443 and 7853 and the relay only carries 80 and 443, so they always go direct",
 #"اینترنت آزاد، بدون فیلترشکن": "Open internet, no VPN",
 #"اینسرجنسی": "Insurgency",
 #"این‌ها برای مشتری‌های قالب‌های انتخاب‌شده بالا نمی‌آیند: DNS جواب «چنین اسمی نیست» می‌دهد، با همهٔ زیردامنه‌ها. دامنه‌ای که خود سرویس از رله می‌برد هم بسته می‌شود. تا یک دقیقه بعد روی رله‌ها اعمال می‌شود؛ دستگاهی که جواب قبلی را نگه داشته ممکن است چند دقیقه دیرتر ببیند. فقط جلوی DNS ما را می‌گیرد: کسی که DNS دیگری بگذارد یا مستقیم با آی‌پی وصل شود از این رد می‌شود. هر دامنهٔ تازه برای همهٔ قالب‌هاست؛ در صفحهٔ هر قالب می‌شود تیکش را برداشت.": "These do not load for customers of the templates picked above: the DNS answers “no such name”, with all subdomains. A domain the service routes through the relay is closed too. It is applied on the relays within a minute; a device holding the old answer may see it a few minutes later. It only stops our DNS: someone who sets another DNS or connects straight by IP gets past it. Every new domain is for all templates; on each template’s page you can untick it.",
@@ -48331,6 +50888,7 @@ exit 0
 #"براول استارز": "Brawl Stars",
 #"براول‌هالا": "Brawlhalla",
 #"برای": "for",
+#"برای Ultimate Team در EA FC: رله نام qoscoordinator.gameservices.ea.com را با این آی‌پی جواب می‌دهد و پورت‌های TCP 10010 و 11000 آن را از سرور خارج می‌فرستد. آی‌پی خود رله یا یک آی‌پی دیگرِ همان سرور. پورت‌های 10010 و 11000 را در فایروال سرور خارج (مثلاً Security Group) برای رله باز کنید؛ این دو پورت از تونل نمی‌روند و مسیر مستقیم رله به خارج باید باز باشد. خالی بگذارید تا خاموش شود.": "For Ultimate Team in EA FC: the relay answers qoscoordinator.gameservices.ea.com with this address and sends its TCP ports 10010 and 11000 out through the exit. The relay's own address or another address of the same server. Open 10010 and 11000 for the relay in the exit's firewall (a Security Group, say); these two ports do not go through the tunnel, so the relay's direct path to the exit must be open. Leave it empty to turn it off.",
 #"برای «": "for “",
 #"برای آماده کردن پشتیبان، اول در «تنظیمات» رمز بکاپ بگذارید؛ بکاپی که پشتیبان نگه می‌دارد با همان رمز باز می‌شود.": "To get a standby ready, first set a backup password in “Settings”; the backup the standby keeps opens with that password.",
 #"برای آیفون دکمهٔ «دریافت پروفایل آیفون📱» را بزنید. آدرس DoH مخصوص حساب شماست؛ آن را به کسی ندهید.": "For an iPhone, press “Get iPhone profile📱”. The DoH address is your account’s own; do not give it to anyone.",
@@ -48403,6 +50961,7 @@ exit 0
 #"بنویسید یا فقط تکه‌ای از بدنه را؛ CSS در هر دو حالت در head گذاشته می‌شود. هر قالبی که خالی بماند، صفحهٔ خود پنل نشان داده می‌شود. ورود، ثبت‌نام و حساب مشتری همان صفحه‌های پنل‌اند.": "or just a piece of the body; either way the CSS goes in the head. A template left empty shows the panel's own page. Sign-in, sign-up and the customer's account stay the panel's pages.",
 #"به": "to",
 #"به آدرسی داخلی اشاره می‌کند (مثل 127.0.0.1) — اسم خراب است": "points at an internal address (like 127.0.0.1) — the name is broken",
+#"به آی‌پی خودش برگشت": "is back on its own address",
 #"به اینترنت آزاد می‌رسد": "to the open internet",
 #"به تفکیک سرویس — ۳۰ روز اخیر": "By service — last 30 days",
 #"به تفکیک وضعیت": "by status",
@@ -48527,6 +51086,7 @@ exit 0
 #"تمدید گواهی HTTPS — سرور خارج": "HTTPS certificate renewal — exit server",
 #"تنظیم تونل از پنل خوانا نبود": "The tunnel setting from the panel could not be read",
 #"تنظیمات": "Settings",
+#"تنظیمات C-Tunnel ساخته نشد:": "C-Tunnel's settings were not made:",
 #"تنظیمات OpenVPN ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "OpenVPN settings saved; the relays apply them within a minute",
 #"تنظیمات ذخیره شد ولی ربات روشن نشد؛ پیام‌های پایین صفحه را ببینید": "Settings saved but the bot did not start; see the messages below",
 #"تنظیمات ربات": "Bot settings",
@@ -48566,10 +51126,13 @@ exit 0
 #"تونل": "Tunnel",
 #"تونل BackPack": "BackPack tunnel",
 #"تونل BackPack بین دو سرور (پیشنهادی)": "BackPack tunnel between the two (recommended)",
+#"تونل C-Tunnel": "C-Tunnel tunnel",
+#"تونل C-Tunnel رلهٔ": "the C-Tunnel tunnel of relay",
 #"تونل این رله مال نصب‌کننده است؛ با --tunnel عوضش کنید": "This relay’s tunnel belongs to the installer; change it with --tunnel",
 #"تونل به": "the tunnel to",
 #"تونل خطا دارد": "The tunnel has an error",
 #"تونل دلخواه به": "the custom tunnel to",
+#"تونل دلخواه خود ادمین — از نصب‌کننده؛ با": "the admin's own tunnel — from the installer; changed with",
 #"تونل دلخواه رلهٔ": "the custom tunnel of relay",
 #"تونل دلخواه — درگاه‌های خودتان را هم از همین تونل رد کنید": "Custom tunnel - carry your own ports through this tunnel too",
 #"تونل رلهٔ": "Tunnel of relay",
@@ -48642,14 +51205,16 @@ exit 0
 #"جواب تیکت #": "Reply to ticket #",
 #"جواب داده شد": "Answered",
 #"جواب فرستاده شد": "Reply sent",
+#"جواب می‌دهد": "",
 #"جواب نداد": "Did not answer",
 #"جوابی از رله‌ها نیامد. رله‌ها باید روی نسخهٔ تازه باشند.": "No answer from the relays. The relays must be on the new version.",
 #"جوابی نیامد": "No answer",
 #"حال هر سرور، افزودن سرور تازه و تنظیم رله‌ها و تونل‌ها": "Each server's health, adding servers, relays and tunnels",
 #"حالا اگر رمز پنل را فراموش کنید، کد بازیابی همین‌جا می‌آید.": "Now if you forget your panel password, the recovery code will come here.",
-#"حالت مستقیم فقط xdi، pck، sni، udp و quic را دارد": "Direct has xdi, pck, sni, udp and quic only",
+#"حالت مستقیم فقط xdi، pck و sni را دارد (udp و quic از BackPack 2.0.0 حذف شده‌اند)": "direct has only xdi, pck and sni (udp and quic were removed in BackPack 2.0.0)",
 #"حجم": "Traffic",
 #"حجم (گیگ)": "Quota (GB)",
+#"حجم این حساب نامحدود است": "this account's allowance is unlimited",
 #"حجم تمام شده": "Out of data",
 #"حجم تمام شده ⛔": "Quota used up ⛔",
 #"حجم را به گیگ بنویسید، یا تیک «نامحدود» را بزنید": "Write the quota in GB, or tick “Unlimited”",
@@ -48664,6 +51229,7 @@ exit 0
 #"حداکثر آی‌پی تازه در ۲۴ ساعت": "Most new IPs in 24 hours",
 #"حداکثر آی‌پی تازه عدد مثبت است؛ خالی یعنی بی‌نهایت": "The most new IPs is a positive number; empty means unlimited",
 #"حداکثر چهار DNS برای هر دامنه": "At most four DNS servers per domain",
+#"حداکثر ۵۰۰ نام": "500 names at most",
 #"حدود": "About",
 #"حذف": "Delete",
 #"حذف این پروفایل": "Delete this profile",
@@ -48711,11 +51277,13 @@ exit 0
 #"خاموش": "Off",
 #"خاموش است. اگر مشتری مشکلی دارد، از او بخواهید در پنل خودش «گزارش DNS برای پشتیبانی» را روشن کند و همان سرویس را دوباره باز کند؛ بعد این‌جا دیده می‌شود. زنده دیدن در همان لحظه:": "is off. If a customer has a problem, ask them to turn on “DNS report for support” in their own panel and open that same service again; it then shows here. Watching live, right now:",
 #"خاموش است: فقط آی‌پی‌هایی که مشتری‌ها ثبت کرده‌اند سرویس می‌گیرند.": "Off: only the IPs customers registered get the service.",
+#"خاموش شد": "turned off",
 #"خاموش شد؛ تا یک دقیقه دیگر مستقیم وصل می‌شود": "turned off; it connects directly within a minute",
 #"خاموش شد؛ رله تا یک دقیقه دیگر مستقیم وصل می‌شود": "turned off; the relay connects directly within a minute",
 #"خاموش کردن": "Turn off",
 #"خاموش کردن DNS عمومی": "Turn public DNS off",
 #"خاموش کردن و پاک کردن": "Turn off and clear",
+#"خاموش — آی‌پی خود رله": "off — the relay's own address",
 #"خاموش — ایموجی معمولی": "Off - ordinary emoji",
 #"خاموش — رله مستقیم به سرور خارج وصل شود": "Off — the relay connects straight to the exit server",
 #"خاموش — مستقیم": "Off — direct",
@@ -48727,6 +51295,7 @@ exit 0
 #"خبرها به": "Messages to",
 #"خروج": "Sign out",
 #"خروج از حساب": "Sign out",
+#"خروج از خود رله (ایران)": "Leaving from the relay itself (Iran)",
 #"خروج از راه سرور خارج": "Going out through the server abroad",
 #"خروج کار می‌کند": "Going out works",
 #"خروجی": "exit",
@@ -48917,6 +51486,8 @@ exit 0
 #"دوره تمام شده": "Expired",
 #"دوره تمام شده ⛔": "Period ended ⛔",
 #"دورهٔ": "period",
+#"دورهٔ این حساب تمام شده": "this account's term has ended",
+#"دورهٔ این حساب تمام شده؛ برای برگرداندنش": "this account's term has ended; to bring it back send",
 #"دورهٔ سرویس شما": "Your service period",
 #"دورهٔ سرویس شما تمام شد. برای ادامه، پلن را تمدید کنید.": "Your service period has ended. To continue, renew your plan.",
 #"دورهٔ شما تمام شد": "Your period has ended",
@@ -48939,6 +51510,8 @@ exit 0
 #"ذخیره شد؛ بدون محدودیت زمانی": "Saved; no time limit",
 #"ذخیره شد؛ تا ۳۰ ثانیه دیگر روی رله‌ها اعمال می‌شود": "Saved; applied on the relays within 30 seconds",
 #"ذخیره شد؛ حساب فعال شد": "Saved; account activated",
+#"ذخیره شد؛ رله تا یک دقیقه دیگر با": "saved; within a minute the relay answers with",
+#"ذخیره شد؛ رله تا یک دقیقه دیگر سر خودش را برپا می‌کند": "saved; the relay sets up its end within a minute",
 #"ذخیره شد؛ رله تا یک دقیقه دیگر سر خودش را برپا می‌کند — وضعیتش همین‌جاست": "Saved; the relay sets up its end within a minute — its status is right here",
 #"ذخیره شد؛ رله تا یکی دو دقیقه دیگر گواهی": "Saved; within a minute or two the relay gets the certificate",
 #"ذخیره شد؛ رله و نود تا یک دقیقه دیگر تونل را از سمت خودشان راه می‌اندازند؛ وضعیتش را همین‌جا ببینید": "Saved; the relay and the node start their ends of the tunnel within a minute; watch its state here",
@@ -49061,6 +51634,7 @@ exit 0
 #"رمز باید دست‌کم ۸ نویسه باشد": "The password must be at least 8 characters",
 #"رمز بکاپ تعیین نشده": "No backup password set",
 #"رمز بکاپ دست‌کم ۸ نویسه باشد": "The backup password must be at least 8 characters",
+#"رمز بکاپ ذخیره شد": "backup password saved",
 #"رمز بکاپ را می‌پرسد.": "It asks for the backup password.",
 #"رمز بکاپ:": "Backup password:",
 #"رمز تازه": "New password",
@@ -49096,6 +51670,7 @@ exit 0
 #"روز": "days",
 #"روز ·": "days ·",
 #"روز بعد پاک می‌شوند؛ متن می‌ماند.": "days later; the text stays.",
+#"روز به سرویس شما اضافه شد": "days were added to your service",
 #"روز دیگر": "days",
 #"روز دیگر منقضی می‌شود و هنوز تمدید نشده؛ لاگ «تمدید گواهی» را ببینید.": "days and has not been renewed; see the “certificate renewal” log.",
 #"روز قبل": "days before",
@@ -49114,6 +51689,8 @@ exit 0
 #"روزهای باقی‌مانده": "Days left",
 #"روزهای حذف خودکار": "The days before deleting",
 #"روزی که این سرور از دست رفت": "The day this server is lost",
+#"روش C-Tunnel را از فهرست انتخاب کنید": "pick a C-Tunnel method from the list",
+#"روش C-Tunnel:": "C-Tunnel method:",
 #"روشن": "On",
 #"روشن / تیره": "Light / dark",
 #"روشن از": "Up for",
@@ -49129,12 +51706,16 @@ exit 0
 #"روشن کردنش بازی‌های EA را از سرور جدا می‌کند — این‌ها روی ۴۴۳ نیستند": "turning it on cuts EA games off from their servers — these are not on 443",
 #"روشن کردنش تشخیص NAT کنسول را خراب می‌کند": "turning it on breaks the console’s NAT detection",
 #"روشن کردنش صدا را قطع می‌کند — این‌ها روی UDP کار می‌کنند و رله فقط ۸۰ و ۴۴۳ را می‌برد. اسم discord.media همان چیزی است که کلاینت با آن فاصلهٔ هر منطقهٔ صوتی را می‌سنجد؛ رد کردنش باعث می‌شود همیشه منطقهٔ اشتباه انتخاب شود": "turning it on cuts voice — these work over UDP and the relay only carries 80 and 443. discord.media is the name the client measures each voice region’s distance with; routing it makes it always pick the wrong region",
+#"روشن کردنش ورود Enlisted را خراب می‌کند — این‌ها روی ۴۴۳ نیستند": "turning it on breaks Enlisted sign-in — these are not on 443",
+#"روشن کردنش ورود GTA Online را خراب می‌کند — Rockstar ورود از آی‌پی دیگری غیر از بازی را رد می‌کند": "turning it on breaks GTA Online sign-in — Rockstar refuses a sign-in from another address than the game's",
 #"روشن کردنش ورود استیم را کند می‌کند — کلاینت روی پورت‌های ۲۷۰۱۸ تا ۲۷۰۲۴ به این اسم وصل می‌شود و رله فقط ۸۰ و ۴۴۳ را می‌برد، پس منتظر می‌ماند و بعد به لیست آی‌پی‌ها برمی‌گردد. فروشگاه و انجمن استیم همچنان از سرور رد می‌شوند": "turning it on slows down Steam sign-in — the client connects to this name on ports 27018 to 27024 and the relay only carries 80 and 443, so it waits and then falls back to the IP list. The Steam store and community still go through the server",
 #"روشن کردنش چت و دوستان لیگ و والورانت را قطع می‌کند — این‌ها روی ۵۲۲۲ و ۵۲۲۳ و ۲۰۹۹ هستند و رله فقط ۸۰ و ۴۴۳ را می‌برد. اگر روزی این پورت‌ها روی رله باز شوند، این گروه می‌تواند روشن شود": "turning it on cuts League and Valorant chat and friends — these are on 5222, 5223 and 2099 and the relay only carries 80 and 443. If those ports are ever opened on the relay, this group can be turned on",
 #"روشن کردنش چیزی را می‌شکند": "turning it on breaks something",
 #"روشن کردنش کالاف و وارزون را از سرور جدا می‌کند — این‌ها روی ۴۴۳ نیستند": "turning it on cuts CoD and Warzone off from their servers — these are not on 443",
 #"روشن — ایموجی‌های متحرک در پیام‌ها و روی دکمه‌ها": "On - animated emoji in messages and on buttons",
 #"روشن: کسی که پلنش تمام شده، آی‌پی‌اش ثبت نیست یا عوض شده، هر سایتی باز کند پنل مشتری برایش باز می‌شود. خاموش: اینترنتش از راه رله فقط کار نمی‌کند و صفحه‌ای خودش باز نمی‌شود؛ اگر خودش آدرس پنل مشتری را باز کند، هنوز وارد می‌شود. برای همهٔ سرورها، تا یک دقیقه دیگر.": "On: someone whose plan ended, whose IP is not registered or has changed, gets the customer panel whatever site they open. Off: their internet simply does not work through the relay and no page opens by itself; if they open the customer panel's address themselves, they still get in. For every server, within a minute.",
+#"روش‌های «پورت‌ها» فقط معکوس‌اند. icmp و تونل‌های کرنلی که مستقیم می‌روند درگاه نمی‌خواهند؛ درگاه پایین برای بقیه است.": "The “ports” methods are reverse only. icmp and kernel tunnels run direct take no port; the port below is for the rest.",
+#"روش‌های «پورت‌ها»ی C-Tunnel فقط معکوس‌اند": "C-Tunnel's “ports” methods are reverse only",
 #"روی": "on",
 #"روی UDP — در آزمایش ما وصل نشد": "Over UDP — did not connect in our test",
 #"روی UDP، برای مسیری که بسته گم می‌کند": "Over UDP, for a path that loses packets",
@@ -49249,6 +51830,7 @@ exit 0
 #"سرویس تا تمدید کار نمی‌کند.": "The service does not work until renewed.",
 #"سرویس تا شارژ مجدد قطع است.": "The service is cut off until topped up again.",
 #"سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "The tunnel service is not on this relay; run the installer on the relay once more",
+#"سرویس تونل روی این سرور نیست؛ نصب‌کنندهٔ نسخهٔ تازه را دوباره اجرا کنید": "the tunnel service is not on this server; run the new installer again",
 #"سرویس را برای اینترنت دیگری می‌خواهید؟ مثلاً الان با موبایل آمده‌اید ولی سرویس را برای اینترنت خانه لازم دارید. آی‌پی آن اینترنت را اینجا بنویسید؛ از صفحهٔ مودم یا یک سایت «آی‌پی من چیست» روی همان اینترنت پیدایش می‌کنید.": "Want the service for another internet connection? For example you came in on mobile data but need the service for your home internet. Write that connection’s IP here; you find it on the router’s page or a “what is my IP” site on that same connection.",
 #"سرویس روی رله کار نمی‌کند": "The service does not work on the relay",
 #"سرویس روی سرور خارج کار نمی‌کند": "The service does not work on the exit server",
@@ -49285,6 +51867,7 @@ exit 0
 #"شارژ کیف پول فعلاً بسته است": "Wallet top-ups are closed for now",
 #"شارژ کیف پول فعلاً بسته است.": "Wallet top-ups are closed for now.",
 #"شبکه": "Network",
+#"شبکهٔ دو سرور": "a network of the two servers",
 #"شبیه یک سایت HTTPS معمولی": "Looks like an ordinary HTTPS site",
 #"شدوگان": "Shadowgun",
 #"شروع": "Start",
@@ -49430,6 +52013,7 @@ exit 0
 #"فقط مشتری‌های شما این‌ها را می‌بینند. خالی بگذارید تا توضیح مالک پنل (خاکستری) نشان داده شود.": "Only your customers see these. Leave one empty to show the panel owner’s note (in grey).",
 #"فقط هشدار": "Alert only",
 #"فقط همین یک بار": "Only this once",
+#"فهرست خروج از رله خالی شد": "the list of names leaving from the relay is empty now",
 #"فهرست کامل": "Full list",
 #"فور آنر": "For Honor",
 #"فورتنایت": "Fortnite",
@@ -49540,10 +52124,11 @@ exit 0
 #"مستقیم قدیمی دیگر انتخاب نمی‌شود؛ معکوس یا مستقیم را انتخاب کنید": "The old direct is not offered any more; pick reverse or direct",
 #"مستقیم قدیمی فقط stealth، wss، tcp و ws را دارد": "The old direct has stealth, wss, tcp and ws only",
 #"مستقیم قدیمی — دیگر انتخاب نمی‌شود": "Old direct - not offered any more",
-#"مستقیم همان Direct منوی خود BackPack است: رله به سرور خارج وصل می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck، sni، udp و quic را دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.": "Direct is BackPack's own menu's Direct: the relay dials the exit, the two servers get a small network of their own, and it has xdi, pck, sni, udp and quic only; xdi needs no port opened, only ping both ways. In reverse this port is opened on the relay, and in direct on the exit; if a firewall is in front of it, open it. While the tunnel carries nothing, the relay goes straight to the exit.",
+#"مستقیم همان Direct منوی خود BackPack است: رله به سرور خارج وصل می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck و sni را دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.": "Direct is BackPack's own menu's Direct: the relay dials the exit, the two servers get a small network of their own, and it has xdi, pck and sni only; xdi needs no port opened, only ping both ways. In reverse this port is opened on the relay, and in direct on the exit; if a firewall is in front of it, open it. While the tunnel carries nothing, the relay goes straight to the exit.",
 #"مستقیم کار می‌کند؛ فقط برای مشتری‌های اپراتوری روشن کنید که بازی رویش باز نمی‌شود — آپدیت‌های بازی هم از سرورها رد می‌شود": "works directly; only turn it on for customers of an operator the game does not open on — game updates go through the servers too",
 #"مستقیم — رله به سرور خارج وصل می‌شود": "Direct - the relay connects to the server abroad",
 #"مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو سرور": "Direct - the relay dials the exit, over a network of the two servers' own",
+#"مستقیم — رله وصل می‌شود، یا تونل کرنل در دو سر": "direct — the relay dials, or a kernel tunnel at both ends",
 #"مسدود": "Blocked",
 #"مسدود شد": "blocked",
 #"مسدود کردن": "Block",
@@ -49572,6 +52157,7 @@ exit 0
 #"مشتری و همهٔ پلن‌ها، قالب‌ها و رباتش": "customers and all their plans, templates and bot",
 #"مشتری کد را موقع خرید (در پنل خودش یا ربات) وارد می‌کند و قیمت تخفیف‌خورده را می‌بیند؛ همان مبلغ را واریز می‌کند یا از کیف پول می‌پردازد. هر استفاده فقط وقتی شمرده می‌شود که خرید تأیید شود. پورسانت دعوت هم از مبلغی حساب می‌شود که واقعاً پرداخت شده.": "The customer enters the code when buying (in their panel or the bot) and sees the discounted price; they pay that or pay from the wallet. A use is counted only when the purchase is approved. Referral commission is also worked out from what was actually paid.",
 #"مشتری‌اش قطع می‌شود، چیزی از او فروخته نمی‌شود و رباتش خاموش می‌شود. با «فعال کردن» همه‌چیز برمی‌گردد.": "of their customers is cut, nothing of theirs is sold and their bot is turned off. “Enable” brings everything back.",
+#"مشتری‌ها روی": "customers on",
 #"مشتری‌ها، حجم و مدتشان، و آی‌پی‌های ثبت‌شده": "Customers, their quota and days, and registered IPs",
 #"مشتری‌های خودم": "My own customers",
 #"مشتری‌های فعال": "Active customers",
@@ -49653,6 +52239,7 @@ exit 0
 #"نام (برای خودتان، مثلاً «ربات فروش»)": "Name (for yourself, e.g. “Sales bot”)",
 #"نام DNS امن (DoH و DoT)": "Secure DNS name (DoH and DoT)",
 #"نام DoT": "DoT name",
+#"نام از خود رله خارج می‌شود؛ رله‌ها تا یک دقیقه دیگر می‌گیرند": "name(s) leave from the relay itself; the relays take it within a minute",
 #"نام حداکثر ۴۰ نویسه": "The name is 40 characters at most",
 #"نام دلخواه": "A name of your own",
 #"نام سرویس": "Service name",
@@ -49677,6 +52264,7 @@ exit 0
 #"نامحدود": "Unlimited",
 #"نامعلوم": "Unknown",
 #"نامی که الان به مشتری‌ها داده می‌شود:": "The name customers are given now:",
+#"نام‌هایی که نه مستقیم و نه از سرور خارج، بلکه از خود رلهٔ ایران (آی‌پی دیتاسنتر داخلی) باز شوند: رله با آی‌پی خودش جوابشان را می‌دهد و روی ۴۴۳ خودش به آدرس واقعی‌شان وصل می‌شود. برای وقتی بعضی اینترنت‌ها بخشی از آی‌پی‌های یک CDN را خفه می‌کنند ولی همان‌ها از دیتاسنترهای ایران سالم‌اند - مثل ایرانسل و آکامای برای کالاف و PSN. هر نام در یک خط؛ زیرنام‌هایش را هم می‌گیرد.": "Names opened neither directly nor through the exit, but from the Iran relay itself (a datacentre address in Iran): the relay answers them with its own address and on 443 connects to their real address itself. For when some lines choke on part of a CDN's addresses while the same ones answer fine from datacentres in Iran - like Irancell and Akamai for Call of Duty and PSN. One name a line; it covers the names under it.",
 #"نتیجه": "Result",
 #"ندارد": "none",
 #"نرسید": "Did not arrive",
@@ -49802,6 +52390,7 @@ exit 0
 #"همین الان": "Just now",
 #"همین حالا بفرست": "Send now",
 #"همین حالا:": "Right now:",
+#"همین رمز برای «سرور پشتیبان» هم لازم است؛ فایل‌های بکاپ با آن رمزگذاری می‌شوند. جایی جدا نگهش دارید.": "The standby server needs this same password; backup files are encrypted with it. Keep it somewhere safe.",
 #"همین سرور پنل —": "This panel's server -",
 #"همین سرویس، ولی رمزگذاری‌شده. مثل DNS معمولی، فقط روی اینترنتی کار می‌کند که آی‌پی‌اش را ثبت کرده‌اید. این آدرس مخصوص حساب شماست و به رله می‌گوید قالب شما کدام است.": "The same service, encrypted. Like plain DNS, it works only on the internet connection whose IP you registered. This address is your account’s own and tells the relay which template is yours.",
 #"همین سرویس، ولی رمزگذاری‌شده. مثل DNS معمولی، فقط روی اینترنتی کار می‌کند که آی‌پی‌اش را ثبت کرده‌اید. هر سرور آدرس‌های خودش را دارد؛ اگر یکی فیلتر شد، سراغ دیگری بروید. آدرس‌های DoH مخصوص حساب شماست.": "The same service, encrypted. Like plain DNS, it works only on the internet connection whose IP you registered. Each server has its own addresses; if one is filtered, use another. The DoH addresses are your account’s own.",
@@ -50008,6 +52597,7 @@ exit 0
 #"پورت را که عوض کنید، پنل روی پورت تازه بالا می‌آید — ولی اگر سرور فایروال یا security group دارد (روی AWS، Hetzner و مانندش) باید پورت تازه را": "When you change the port, the panel comes up on the new port — but if the server has a firewall or security group (on AWS, Hetzner and the like) you must open the new port",
 #"پورت وایرگارد عددی از ۱ تا ۶۵۵۳۵ است": "The WireGuard port is a number from 1 to 65535",
 #"پورت ۸۵۳. برای Private DNS اندروید، و برنامه‌ها و مودم‌هایی که DoT دارند؛ بعضی‌ها آن را به شکل": "Port 853. For Android’s Private DNS, and apps and routers that have DoT; some want it in the form",
+#"پورت‌ها — بدون شبکه": "ports — no network",
 #"پورت‌های رله (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳، ۴۰۷۰، ۱۱۱۹، ۵۲۹۹ تا ۵۹۹۹، ۲۰۰۰۰ تا ۲۰۹۹۹ و پورت‌های تونل) را نمی‌شود گرفت. UDP و TCP می‌توانند یک عدد باشند. پورت و آدرس در پروفایل‌های ساخته‌شده هم هست: بعد از عوض کردنشان، مشتری‌ها باید فایل را دوباره بگیرند. پروفایل‌ها را مشتری خودش از پنل یا ربات می‌گیرد، یا شما از «کاربران ← 📱 دستگاه‌ها».": "The relay's own ports (53, 80, 443, 853, 8443, 4070, 1119, 5299 to 5999, 20000 to 20999 and the tunnel ports) cannot be used. UDP and TCP may share a number. The port and address are written into profiles already made: after changing them, customers must fetch their files again. Customers get their profiles themselves from the panel or the bot, or you make them under Users → 📱 Devices.",
 #"پورسانت دعوت": "Invitation commission",
 #"پورسانت گرفته (تومان)": "Commission earned (Toman)",
@@ -50104,6 +52694,7 @@ exit 0
 #"کد نرسید؟": "No code?",
 #"کد ۳ تا ۳۲ حرف انگلیسی یا عدد است (و - _)": "A code is 3 to 32 English letters or digits (and - _)",
 #"کدام رله‌ها به هر مشتری به‌عنوان DNS اول و دوم نشان داده شوند، از ستون «DNS» صفحهٔ کاربران.": "Which relays each customer is shown as DNS 1 and DNS 2 is set in the “DNS” column of the users page.",
+#"کدام سر شروع کند:": "which end starts it:",
 #"کدام سر وصل شود:": "Which end connects:",
 #"کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند": "Which services open from the server abroad and through each relay",
 #"کدام کاربرها؟": "Which customers?",
@@ -50183,6 +52774,7 @@ exit 0
 #"گیگ": "GB",
 #"گیگ در ماه": "GB a month",
 #"گیگابایت": "GB",
+#"گیگابایت به حجم شما اضافه شد": "GB were added to your allowance",
 #"گیگابایت، ۰=نامحدود": "GB, 0 = unlimited",
 #"یا آی‌پی دلخواه": "or a custom IP",
 #"یا آی‌پی را همین‌جا بفرستید.": "Or send the IP here.",
@@ -50193,6 +52785,7 @@ exit 0
 #"یادداشت نسخه": "release notes",
 #"یوبی‌سافت کانکت": "Ubisoft Connect",
 #"یورو تراک": "Euro Truck Simulator",
+#"یک آی‌پی دیگرِ همان سرور رله، برای وقتی آی‌پی اصلی فیلتر شده: DNS روی آن هم جواب می‌دهد، دامنه‌ها با آن جواب داده می‌شوند و در پنل و ربات به مشتری‌ها به‌عنوان آدرس DNS نشان داده می‌شود. خالی بگذارید تا به آی‌پی خود رله برگردد.": "Another address of the same relay server, for when its main one is filtered: DNS answers on it too, names are answered with it, and the panel and the bot give it to customers as their DNS address. Leave it empty to go back to the relay's own address.",
 #"یک ادمین این نام کاربری را دارد": "An admin has this username",
 #"یک استثنا: گروه‌هایی که «پیش‌فرض خاموش» علامت خورده‌اند، حتی در این قالب هم مسیریابی نمی‌شوند. برای روشن کردنشان یک قالب تازه بسازید و آنجا تیکشان بزنید.": "One exception: groups marked “off by default” are not routed even in this template. To turn them on, make a new template and tick them there.",
 #"یک بار": "Once",
@@ -50207,6 +52800,7 @@ exit 0
 #"یک سرور خارج که هم ورودی است هم خروجی": "One server abroad, entry and exit both",
 #"یک فایل sqlite با همهٔ کاربران، آی‌پی‌ها، قالب‌ها، تراکنش‌ها و تنظیمات. آمار سلامت سرورها داخلش نیست — حجم زیادی است و ارزشی در بازگردانی ندارد.": "An sqlite file with all users, IPs, templates, transactions and settings. The servers’ health stats are not in it — they are large and not worth restoring.",
 #"یک فایل، رمزگذاری‌شده با همین رمز: دیتابیس، کلید عکس‌ها، و آنچه برای بالا آوردن همین پنل روی سرور دیگری لازم است. رمز را جایی جدا نگه دارید؛ بدون آن فایل باز نمی‌شود و این‌جا هم نشان داده نمی‌شود. برای بازگردانی، فایل را با همین رمز در کارت «نسخهٔ پشتیبان» بفرستید؛ یا روی هر سیستمی با openssl:": "One file, encrypted with this password: the database, the picture key, and what is needed to bring this panel up on another server. Keep the password somewhere separate; without it the file does not open, and it is not shown here either. To restore, upload the file with this password in the “Backup” card; or on any system with openssl:",
+#"یک قالب را تیک بزنید": "Tick at least one template",
 #"یک نام برای کلید بنویسید": "Write a name for the key",
 #"یک نام بنویسید، نه آی‌پی": "Write a name, not an IP",
 #"یک نام کاربری انگلیسی برای ورود به پنل وب انتخاب کنید (حروف انگلیسی و عدد، مثلاً ali_gamer):": "Choose an English username for signing in to the web panel (English letters and numbers, e.g. ali_gamer):",

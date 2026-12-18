@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""The custom tunnel: the operator's own tool carries the relay's traffic.
+
+The installer offers it as the fourth answer on the exit, installs nothing
+for it, and lists the ports the tool must carry - each a TCP port on the
+relay's loopback reaching the same service on the exit's. The relay learns
+it from the pairing token, sends nginx to those ports first, keeps them to
+itself, and never fails the run for a tunnel not set up yet. The panel, the
+admin panel and the relay's sync leave it as the installer's.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.join(HERE, "..")
+LOGIC = open(os.path.join(HERE, "installer-logic.sh"), encoding="utf-8").read()
+fails = []
+
+
+def check(label, cond, detail=""):
+    print(("  ok   " if cond else "  FAIL ") + label +
+          ((" - " + str(detail)[:600]) if detail and not cond else ""))
+    if not cond:
+        fails.append(label)
+
+
+def read(*p):
+    return open(os.path.join(ROOT, *p), encoding="utf-8").read()
+
+
+def load(path, mod):
+    spec = importlib.util.spec_from_loader(
+        mod, importlib.machinery.SourceFileLoader(mod, os.path.join(ROOT, path)))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def function(name):
+    m = re.search(r"^%s\(\) \{\n.*?^\}\n" % re.escape(name), LOGIC, re.S | re.M) or \
+        re.search(r"^%s\(\) \{[^\n]*\}\n" % re.escape(name), LOGIC, re.M)
+    return m.group(0) if m else ""
+
+
+BASH = shutil.which("bash")
+
+
+def posix(path):
+    path = os.path.abspath(path)
+    if len(path) > 1 and path[1] == ":":
+        path = "/" + path[0].lower() + path[2:]
+    return path.replace("\\", "/")
+
+
+tmp = tempfile.mkdtemp()
+variables = "\n".join(re.findall(r"^(?:TUNNEL_LOCAL_\w+|CTUNNEL_\w+)=.*$", LOGIC, re.M))
+names = ["tunnel_on", "tunnel_engine", "custom_tunnel_ports", "ctunnel_transport_ok", "ctunnel_l4",
+         "ctunnel_userspace", "ctunnel_kernel_port", "ctunnel_needs_port", "tunnel_transport_ok",
+         "tunnel_preset_ok", "tunnel_port_problem", "parse_tunnel_spec", "ask_ctunnel", "ask_tunnel"]
+bodies = [function(n) for n in names]
+check("the functions are in the installer", all(bodies), [n for n, b in zip(names, bodies) if not b])
+HARNESS = os.path.join(tmp, "h.sh")
+with open(HARNESS, "w", newline="\n", encoding="utf-8") as fh:
+    fh.write('set -u\nB=""; N=""\ninfo() { :; }\nwarn() { :; }\ndie() { echo "DIE $*"; exit 1; }\n')
+    fh.write(variables + "\n" + "\n".join(bodies) + '\neval "$1"\n')
+
+
+def sh(code, answers=None):
+    r = subprocess.run([BASH, posix(HARNESS), code], capture_output=True, timeout=60,
+                       input=answers.encode() if answers is not None else None)
+    return r.stdout.decode("utf-8", "replace").replace("\r\n", "\n").strip()
+
+
+print("on the exit")
+menu = sh("ask_tunnel; echo; echo \"TUNNEL=$TUNNEL\"", "4\n")
+check("the fourth answer is a custom tunnel", "4) custom tunnel" in menu and menu.endswith("TUNNEL=custom"),
+      menu[-300:])
+check("and it lists every port the tool must carry, all TCP",
+      all(("127.0.0.1:%s" % lp) in menu and ("127.0.0.1:%s " % rp) in menu
+          for lp, rp in (("18443", 443), ("18843", 8443), ("18080", 80), ("14070", 4070), ("11119", 1119)))
+      and len([l for l in menu.splitlines() if "->" in l]) == 5
+      and all(" TCP " in l for l in menu.splitlines() if "->" in l) and "nothing on UDP" in menu, menu)
+check("nothing of BackPack's or C-Tunnel's is asked after it",
+      "Which end" not in menu and "Transport" not in menu and "method" not in menu)
+check("the pairing token says custom, and the relay reads it",
+      'TUNNEL_SPEC="custom"' in LOGIC
+      and sh('parse_tunnel_spec custom && echo "$TUNNEL"') == "custom")
+check("TUNNEL=custom works unattended too", 'custom|own) TUNNEL=custom' in LOGIC)
+
+print("on the relay")
+check("nginx goes to the local ports first, as for a tunnel of ours",
+      sh('TUNNEL=custom; tunnel_on && echo y') == "y"
+      and "if tunnel_on; then\n                printf 'upstream to_exit_%s {" in function("exit_upstreams"))
+check("but no engine is run for it", sh('TUNNEL=custom; tunnel_engine || echo none') == "none")
+apply = function("apply_tunnel")
+check("the five local ports answer the relay itself only",
+      'if [ "${TUNNEL:-off}" = custom ]; then' in apply
+      and 'iif != "lo" tcp dport { %s } drop' in apply
+      and 'lp="$TUNNEL_LOCAL_HTTPS, $TUNNEL_LOCAL_HTTP, $TUNNEL_LOCAL_API' in apply)
+check("a tunnel not set up yet is a warning, never a failed run",
+      'warn "your tunnel is not carrying anything yet' in LOGIC
+      and 'if tunnel_engine; then\n    check "the tunnel service is running"' in LOGIC)
+check("the summary lists the ports again", 'elif [ "${TUNNEL:-off}" = custom ]; then\n    custom_tunnel_ports' in LOGIC)
+
+print("the rest of doctor dns")
+sync = load("templates/smartdns-sync", "sync")
+sync.log = lambda *a, **k: None
+sync.CFG = {"TUNNEL": "custom"}
+check("the relay's sync tries the tunnel's port for the panel too", sync.tunnel_engine_on())
+panel = load("templates/smartdns-panel", "panel")
+panel.print = lambda *a, **k: None
+store = panel.Store(os.path.join(tmp, "p.db"))
+check("the panel leaves the installer's custom tunnel alone",
+      panel.relay_tunnel(store, "198.51.100.1", ["198.51.100.1"], "custom") is None)
+admin = read("templates", "smartdns-admin")
+check("the admin panel shows it as the installer's own",
+      'env.get("TUNNEL") not in ("backpack", "ctunnel", "custom")' in admin
+      and "تونل دلخواه خود ادمین — از نصب‌کننده" in admin)
+tun = read("templates", "smartdns-tunnel")
+check("smartdns-tunnel status lists the ports and says whether they carry",
+      'if [ "$(get TUNNEL)" = custom ]; then' in tun and "through your tunnel" in tun)
+
+print()
+if fails:
+    print("%d FAILED" % len(fails))
+    sys.exit(1)
+print("all passed")

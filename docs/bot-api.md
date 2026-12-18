@@ -356,6 +356,8 @@ curl -s -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
 | `password.reset_code` | مشتری در پنل وب «بازیابی رمز» زد | `code` (شش رقم)، `minutes` |
 | `wallet.referral` | کسی که با لینک این مشتری آمده بود خرید کرد و پورسانتش به کیف پول رفت | `amount`، `balance` |
 | `wallet.changed` | ادمین دستی موجودی را عوض کرد | `amount` (منفی یعنی کم شد)، `balance` |
+| `plan.extended` | ادمین روز به پایان اشتراک اضافه کرد | `days`، `revived`، `expires_at` |
+| `plan.quota_added` | ادمین حجم به حساب اضافه کرد | `gb`، `quota_bytes`، `reactivated` |
 | `broadcast` | ادمین «پیام همگانی» فرستاد؛ برای هر گیرنده یک خبر | `broadcast_id`، `text` (ممکن است خالی باشد)، و اگر عکس یا فیلم دارد `media`: فهرست نوع‌ها به ترتیب، مثل `["photo", "video"]` |
 | `ping` | دکمهٔ «ارسال آزمایشی» | — (`telegram_id` خالی است) |
 
@@ -396,6 +398,11 @@ def from_panel(secret, header, body):      # body: bytes، همان‌طور ک�
 | `POST /admin/users/{id}/status` | `{"status": "suspended"}` یا `{"status": "active"}` |
 | `POST /admin/users/{id}/plan` | `{"plan_id": 1}` — دادن پلن بدون رسید (مثلاً پرداخت نقدی) |
 | `POST /admin/users/{id}/wallet` | `{"amount": "50000", "note": "هدیه"}` — اضافه کردن به کیف پول؛ `"-50000"` کم می‌کند. کمتر از صفر نمی‌شود (`409` با `wallet_short`). به مشتری خبر `wallet.changed` می‌رود |
+| `POST /admin/users/{id}/extend` | `{"days": 3, "note": "جبران قطعی"}` — روز به **پایان فعلی** اضافه می‌شود (۱ تا ۹۰)؛ حجم دست نمی‌خورد و پلن رزرو بعد از پایان تازه شروع می‌شود. حساب تمام‌شده فقط با `"revive": true` برمی‌گردد (از همین حالا)، وگرنه `409` با `expired`؛ حساب بی تاریخ پایان `409` با `no_end`. مسدود، مسدود می‌ماند. جواب: `days`، `revived`، `expires_at`، `message`، `user`. خبر `plan.extended` |
+| `POST /admin/users/{id}/quota` | `{"gb": 10, "note": "بستهٔ حجم اضافه"}` — گیگ‌ها به **حجم فعلی** اضافه می‌شوند (۱ تا ۱۰۰۰)؛ روز، پلن و مصرف دست نمی‌خورند. حسابی که حجمش تمام شده و دوباره حجم دارد همان لحظه فعال می‌شود. نامحدود `409` با `unlimited`، تمام‌شده `409` با `expired`. مسدود، مسدود می‌ماند. جواب: `gb`، `reactivated`، `quota_bytes`، `used_bytes`، `message`، `user`. خبر `plan.quota_added` |
+| `GET /admin/online` | آمار آنلاین (#33): `count`، `users` (هر کدام `id`، `telegram_id`، `label`، `last_seen`، `server`؛ آنلاین = همان آزمون `last_seen` سه دقیقه)، و `peaks` امروز و دیروز (`peak` بیشترین هم‌زمان در یک خانهٔ پنج‌دقیقه‌ای، `at` ساعت تهران) |
+| `GET /admin/activity?day=YYYY-MM-DD` | یک روز تهران (پیش‌فرض امروز): `active_users`، `top_users` (بیشترین دقیقهٔ آنلاین، بیست تا، با `sessions`، `first`، `last`)، `peak`، و `games_ok`، `games_denied`، `games_failed` (هر بازی با همان کلیدها و `kind` بخش کاربر: `conns`، `users` یک بار برای هر مشتری، `bytes`). روز نادرست `400` با `bad_day` |
+| `GET /admin/users/{id}/activity` | یک مشتری: `online`، `last_seen`، `server`؛ `setup` (`ips`، `dns_seen_at`، `game_ok_at`، و از کامیت شکست: `failed_at` آخرین باری که خروجی در دسترس نبود)؛ `days` هفت روز از امروز (`minutes`، `sessions`، `first`، `last`، `bytes`)؛ `games` هفت روز به ازای هر بازی (شاخهٔ `game-names`: کلید `game:<key>` برای بازی، `platform:<key>` برای بخش مشترک لانچر یا کنسول، و `service/group` برای بقیه؛ `kind` یکی از `game`، `platform`، `group`؛ نام در `label`). نام‌ها هر بار از فهرست زنده ساخته می‌شوند: `services.json`، `games.json` و گروه‌های خود ادمین در پنل؛ دامنه‌های فهرست که نام بازی دارند (`callofduty.com`) آن بازی‌اند و بقیهٔ گروه مشترک مال لانچر است: `ok`، `sni_denied` (نام بیرون فهرست 443)، `exit_failed` (خروجی در دسترس نبود)، `bytes`، `last_at` (آخرین اتصال، هر حکمی)، `failed_at` (آخرین `exit_failed` همان بازی؛ بی شکست `null`). نام سایتی که مشتری خواست ذخیره نمی‌شود، فقط نام خود فهرست (`service/group|domain`)؛ نگه‌داری: حکم‌ها ۳۰ روز، روزها ۹۰ روز. نشست تازه پس از ۱۰ دقیقه بی‌آنلاین |
 | `GET /admin/tickets?status=open` | تیکت‌ها؛ `open` (پیش‌فرض)، `answered`، `closed`، `all` |
 | `GET /admin/tickets/{id}` | یک تیکت با پیام‌ها و صاحبش |
 | `GET /admin/tickets/{id}/messages/{message_id}/image` | عکس یک پیام تیکت: `{"content_type", "data"}` (base64) |

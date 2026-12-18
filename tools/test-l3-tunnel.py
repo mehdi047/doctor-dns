@@ -92,7 +92,7 @@ def function(name, text=LOGIC):
 if BASH:
     variables = "\n".join(re.findall(
         r"^(?:TUNNEL_(?:LOCAL_HTTPS|LOCAL_HTTP|LOCAL_API|LOCAL_SPOTIFY|LOCAL_BLIZZARD"
-        r"|REVERSE_TRANSPORTS|DIRECT_TRANSPORTS|L3_TRANSPORTS))=.*$", LOGIC, re.M))
+        r"|REVERSE_TRANSPORTS|DIRECT_TRANSPORTS|L3_TRANSPORTS|L3_REMOVED))=.*$", LOGIC, re.M))
     harness = os.path.join(tmp, "h.sh")
     with open(harness, "w", newline="\n", encoding="utf-8") as fh:
         fh.write('set -u\nB=""; N=""\ninfo() { :; }\nwarn() { :; }\ndie() { echo "DIE $*"; exit 1; }\n')
@@ -125,8 +125,9 @@ if BASH:
              "2\n2\n2\n8477\n")
     check("  asked for as direct, the second choice, xdi among its carriers", got == "l3 xdi 8477", got)
     menu = sh("ask_tunnel", "2\n2\n\n\n")
-    check("  its five carriers, and only those",
-          all(re.search(r"\) %s " % t, menu) for t in ("pck", "xdi", "sni", "quic", "udp"))
+    check("  its three carriers, and only those - udp and quic left BackPack in v2.0.0",
+          all(re.search(r"\) %s " % t, menu) for t in ("pck", "xdi", "sni"))
+          and not re.search(r"\) (quic|udp) ", menu)
           and not re.search(r"\) (stealth|wss|kcp|tcp) ", menu), menu[-400:])
     env = ('TUNNEL_DIRECTION=l3; TUNNEL_TRANSPORT=xdi; TUNNEL_PORT=8477; RELAY_IP=%s; EXIT_IP=%s; '
            % (RELAY, EXIT))
@@ -178,8 +179,8 @@ check("nginx's list: every relay, and each one's tunnel address",
 check("the sync API", 'not in getattr(self, "l3_relays", ())' in panel_src
       and "API.l3_relays = frozenset(l3_relay(r) for r in API.relays)" in panel_src)
 check("the exit's port answers the relay alone, as for direct",
-      'if spec["direction"] != "reverse":' in admin_src
-      and '[ "$TUNNEL_DIRECTION" != reverse ]; }; then' in LOGIC)
+      'if spec["direction"] != "reverse" and spec["port"]:' in admin_src
+      and '[ "$TUNNEL_DIRECTION" != reverse ]; }; }; then' in LOGIC)
 
 print("a relay's tunnel to a node")
 NODE = "192.0.2.80"
@@ -273,7 +274,8 @@ check("offered for the main exit and the nodes alike",
       and 'if direction == "l3":\n        return "nodes?m=!' not in admin_src)
 check("what each direction can carry is said when something else is picked",
       set(admin.TRANSPORT_LIMIT) == set(admin.TUNNEL_TRANSPORTS) == {"reverse", "direct", "l3"}
-      and admin.TUNNEL_TRANSPORTS["l3"] == sync.TUNNEL_TRANSPORTS["l3"]
+      and admin.TUNNEL_TRANSPORTS["l3"] == ("xdi", "pck", "sni")
+      and set(sync.TUNNEL_TRANSPORTS["l3"]) - set(admin.TUNNEL_TRANSPORTS["l3"]) == {"udp", "quic"}
       and "sni" in admin.TRANSPORT_WORDS)
 
 shutil.rmtree(tmp, ignore_errors=True)

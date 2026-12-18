@@ -820,6 +820,9 @@ reach the service from.
 - [NPNTEI](https://github.com/NPNTEI) — `@NPNTEI`: version 0.11.0 - the new admin and
   customer panels, Quick DNS, joining with a link, OpenVPN, custom tunnel ports,
   the site and subscription pages, and the bot's admin panel and invoices
+- [Aryan](https://github.com/AlsoAryan) — `@AlsoAryan`: version 0.11.1 - Call of Duty's
+  texture streaming, War Thunder Mobile, DNS forwards for chosen templates, and
+  sturdier template resolvers
 
 ## Credits
 
@@ -828,6 +831,13 @@ reach the service from.
   between the relay and the exit. It is his work, released under the AGPL-3.0:
   this project only downloads his own unmodified releases, checks them against
   a pinned hash, and runs them. Thank you, Amin.
+- **[C-Tunnel](https://github.com/CIAUB/C-Tunnel)**, by **CIAUB**, is the second engine the
+  installer can put on that same tunnel (reverse, its layer-4 methods). Released under the
+  AGPL-3.0: this project only downloads its unmodified engine binary, checks it against a
+  pinned hash, and runs it.
+
+  Based on C-Tunnel by CIAUB
+  https://github.com/CIAUB/C-Tunnel
 - **[Vazirmatn](https://github.com/rastikerdar/vazirmatn)**, by **Saber Rastikerdar**,
   is the font of both panels. It is released under the SIL Open Font License 1.1
   and travels inside the installer with its licence. With thanks to him and the

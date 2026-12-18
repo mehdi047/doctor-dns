@@ -230,11 +230,15 @@
             "diablo4.com",
             "hearthstone.com",
             "infinityward.com",
+            "objectstore-cloud-prod-rex.egcp.demonware.net",
+            "objectstore-publishers-cod.prod.demonware.net",
             "overwatch2.com",
             "playoverwatch.com",
             "ravensoftware.com",
+            "rex-gvs.prod.demonware.net",
             "sledgehammergames.com",
             "treyarch.com",
+            "user-consent.prod.demonware.net",
             "worldofwarcraft.com"
           ]
         },
@@ -249,6 +253,13 @@
             "llnw.blizzard.com"
           ],
           "section": "downloads"
+        },
+        {
+          "key": "cod-https",
+          "label": "Call of Duty — object storage",
+          "domains": [
+            "objectstore-publishers-rex.prod.demonware.net"
+          ]
         }
       ],
       "section": "games"
@@ -629,6 +640,8 @@
           "label": "THE FINALS",
           "domains": [
             "embark.games",
+            "embark.net",
+            "es-dis.net",
             "thefinals.com"
           ]
         },
@@ -1026,8 +1039,10 @@
           "key": "wbgames",
           "label": "Warner — Mortal Kombat & MultiVersus",
           "domains": [
+            "k1-api.wbagora.com",
             "mortalkombat.com",
             "multiversus.com",
+            "prod-network-api.wbagora.com",
             "wbgames.com"
           ]
         },
@@ -1981,6 +1996,19 @@
           ]
         },
         {
+          "key": "wtm",
+          "label": "War Thunder Mobile — game gateways",
+          "opt_in": true,
+          "locked": true,
+          "note": "این گیت‌وی‌ها روی پورت‌های ۸۴۴۳ و ۷۸۵۳ هستند و رله فقط ۸۰ و ۴۴۳ را می‌برد؛ همیشه مستقیم می‌روند",
+          "domains": [
+            "mgate-wtm-01.warthunder.com",
+            "mgate-wtm-02.warthunder.com",
+            "mgate-wtm-03.warthunder.com",
+            "mgate-wtm-fallback-01.warthunder.com"
+          ]
+        },
+        {
           "key": "psn-stun",
           "label": "PlayStation — STUN",
           "opt_in": true,
@@ -2050,6 +2078,29 @@
           "note": "روشن کردنش ورود استیم را کند می‌کند — کلاینت روی پورت‌های ۲۷۰۱۸ تا ۲۷۰۲۴ به این اسم وصل می‌شود و رله فقط ۸۰ و ۴۴۳ را می‌برد، پس منتظر می‌ماند و بعد به لیست آی‌پی‌ها برمی‌گردد. فروشگاه و انجمن استیم همچنان از سرور رد می‌شوند",
           "domains": [
             "steamserver.net"
+          ]
+        },
+        {
+          "key": "rockstar",
+          "label": "GTA Online — ورود Rockstar",
+          "opt_in": true,
+          "locked": true,
+          "note": "روشن کردنش ورود GTA Online را خراب می‌کند — Rockstar ورود از آی‌پی دیگری غیر از بازی را رد می‌کند",
+          "domains": [
+            "cloud.rockstargames.com",
+            "prod-locator-cloud.rockstargames.com",
+            "ros.rockstargames.com"
+          ]
+        },
+        {
+          "key": "enlisted",
+          "label": "Enlisted — سرورهای ورود",
+          "opt_in": true,
+          "locked": true,
+          "note": "روشن کردنش ورود Enlisted را خراب می‌کند — این‌ها روی ۴۴۳ نیستند",
+          "domains": [
+            "mgate-jupiter-01.enlisted.net",
+            "mgate-jupiter-02.enlisted.net"
           ]
         }
       ],

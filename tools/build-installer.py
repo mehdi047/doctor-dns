@@ -64,6 +64,7 @@ PAYLOADS = [
     ("TUNNEL_SERVICE", "templates/smartdns-tunnel.service"),
     ("TUNNEL_INSTANCE", "templates/smartdns-tunnel@.service"),
     ("SMARTDNS_TUNNEL", "templates/smartdns-tunnel"),
+    ("SMARTDNS_CTUNNEL", "templates/smartdns-ctunnel"),
     ("SMARTDNS_MENU", "templates/smartdns-menu"),
     ("SMARTDNS_API_GUARD", "templates/smartdns-api-guard"),
     ("EPIC_PIN", "templates/epic-pin"),

@@ -88,20 +88,23 @@ if BASH:
           "single begin" not in exit_conf and "/run/smartdns-usage" not in exit_conf
           and "8453" not in exit_conf and "listen 853" not in exit_conf)
     check("and lets only its relays and the tunnel in, from the file the admin panel keeps",
-          exit_conf.count("include /etc/nginx/smartdns-relays.conf;") == 4 and exit_conf.count("deny all;") == 4)
+          exit_conf.count("include /etc/nginx/smartdns-relays.conf;") == 5 and exit_conf.count("deny all;") == 5)
     check("and passes 443 on to $upstream", "proxy_pass $upstream;" in exit_conf)
-    solo = render(SINGLE="1", RELAY_IP="203.0.113.2")
+    solo = render(SINGLE="1", RELAY_IP="203.0.113.2", HTTPS_TARGET="$sni_upstream")
     check("a single machine's nginx lets in anybody the gate lets through",
           not re.search(r"^\s*(allow|deny) ", solo, re.M) and "smartdns-relays" not in solo)
     check("keeps the usage log a relay keeps", "access_log /run/smartdns-usage usage" in solo)
     check("and without a certificate, no DoH", "8453" not in solo and "listen 853" not in solo
-          and "proxy_pass $upstream;" in solo)
+          and "proxy_pass $sni_upstream;" in solo)
+    check("and lets only the routed names on, from the list smartdns-sync keeps",
+          "include /etc/nginx/smartdns-sni-allow.map;" in solo and "1       $upstream;" in solo
+          and "default 127.0.0.1:9;" in solo)
     doh = render(SINGLE="1", RELAY_IP="203.0.113.2", NO_DOH="", DOH_ON="1",
                  DOH_HOST="solo.example.com", HTTPS_TARGET="$https_target",
                  DOH_CERT="/etc/letsencrypt/live/solo.example.com/fullchain.pem",
                  DOH_KEY="/etc/letsencrypt/live/solo.example.com/privkey.pem")
     check("with one, its own name on 443 goes to the DoH server and the rest on",
-          "include /etc/nginx/smartdns-doh-names.map;" in doh and "default       $upstream;" in doh
+          "include /etc/nginx/smartdns-doh-names.map;" in doh and "default       $sni_upstream;" in doh
           and "proxy_pass $https_target;" in doh)
     check("DoT on 853 and the DoH server on loopback, with the certificate",
           "listen 853 ssl;" in doh and "listen 127.0.0.1:8453 ssl http2;" in doh
@@ -143,7 +146,7 @@ check("an upgrade knows it by having both files",
 check("behind NAT, dnsmasq and coturn listen on the private address, and coturn hands out the public",
       'grep -qw "inet $RELAY_IP"' in LOGIC
       and 'LISTEN_IP="$local_ip"; TURN_EXTERNAL="$RELAY_IP/$local_ip"' in LOGIC
-      and "listen-address=127.0.0.1,%s\\n\\n' \"$LISTEN_IP\"" in LOGIC)
+      and "listen-address=127.0.0.1,%s\\n\\n' \"$listen\"" in LOGIC and 'listen="$LISTEN_IP"' in LOGIC)
 turn = open(os.path.join(ROOT, "templates", "turnserver.conf"), encoding="utf-8").read()
 check("which the coturn config takes from the installer - the public address when it is on the machine",
       "listening-ip=__LISTEN_IP__" in turn and "external-ip=__TURN_EXTERNAL__" in turn

@@ -1,4 +1,4 @@
-# A release for every version tag: push v0.11.0 and GitHub makes the
+# A release for every version tag: push v0.11.1 and GitHub makes the
 # release, with doctor-dns.sh and its checksum as downloads - which is what
 # the README's install line fetches, and what the download count counts.
 name: release

@@ -139,7 +139,7 @@ save() {
     fi
 }
 
-registered() { dump | cut -d"$SEP" -f1 | grep -qxF "$1"; }
+registered() { dump | cut -d"$SEP" -f1 | grep -xF "$1" >/dev/null; }
 
 case "${1:-}" in
 
@@ -292,7 +292,14 @@ enforce)
 add rule inet smartdns gate iif "lo" accept
 
 add rule inet smartdns gate ip saddr != @allowed udp dport 53 drop
-add rule inet smartdns gate ip saddr != @allowed tcp dport { 53, 80, 443, 853, 1119, 4070 } drop
+add rule inet smartdns gate ip saddr != @allowed tcp dport { 53, 80, 443, 853, 1119, 4070, 10010, 11000 } drop
+
+# The templates' own resolvers, one per template on 5300-5999. Customers reach
+# them only through the redirect from 53, so they arrive here already let in;
+# asked on those ports directly, they used to answer anybody - the whole lock
+# walked round, and an open resolver for anyone to amplify with. 5299, the
+# resolver for addresses not let in, stays open: that is its job.
+add rule inet smartdns gate ip saddr != @allowed meta l4proto { tcp, udp } th dport 5300-5999 drop
 RULES
         # Emptying the chain and filling it again go to nft as one file, which
         # it applies as one transaction: both or neither. Flushed first by a
@@ -333,7 +340,7 @@ RULES
         printf '%sopen%s - nothing is being blocked\n' "$Y" "$N"
         ;;
     status)
-        if nft list chain $TABLE gate 2>/dev/null | grep -q drop; then
+        if nft list chain $TABLE gate 2>/dev/null | grep drop >/dev/null; then
             printf 'enforcing - %s address(es) allowed\n' "$(dump | grep -c .)"
         else
             printf 'open - counting only, nothing is blocked\n'
