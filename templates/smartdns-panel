@@ -7047,6 +7047,9 @@ class API(http.server.BaseHTTPRequestHandler):
                 log_exception("DoH tokens not built: %r" % e)
             return self.reply(200, {"allowed": allowed, "profiles": profiles,
                                     "extra_domains": extra, "doh": doh,
+                                    # Names that leave from the relay itself (#20).
+                                    "local_names": [n for n in (self.store.setting("local_names")
+                                                                or "").split() if n],
                                     # Closed for everybody; the relay takes
                                     # them out of every rule that routes them.
                                     # The default template's blocks and

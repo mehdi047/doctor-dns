@@ -857,6 +857,23 @@ def backup_loop():
             log(WARN, "standby's backup not made: %r" % e)
 
 
+def local_names_card(p):
+    """Names that leave from the relay itself, not from the exit (#20)."""
+    row = STORE.one("SELECT value FROM settings WHERE key = 'local_names'")
+    names = (row["value"] if row else "") or ""
+    return ("<div class='card'><h2>خروج از خود رله (ایران)</h2>"
+            "<form method='post' action='/%s/local-names'>"
+            "<textarea name='names' dir='ltr' rows='5' style='width:100%%' "
+            "placeholder='ps5.np.playstation.net&#10;rex-ps5-loginservice.prod.demonware.net'>%s</textarea>"
+            "<button class='ghost'>ذخیره</button></form>"
+            "<p class='muted'>نام‌هایی که نه مستقیم و نه از سرور خارج، بلکه از خود رلهٔ ایران "
+            "(آی‌پی دیتاسنتر داخلی) باز شوند: رله با آی‌پی خودش جوابشان را می‌دهد و روی ۴۴۳ "
+            "خودش به آدرس واقعی‌شان وصل می‌شود. برای وقتی بعضی اینترنت‌ها بخشی از آی‌پی‌های یک "
+            "CDN را خفه می‌کنند ولی همان‌ها از دیتاسنترهای ایران سالم‌اند - مثل ایرانسل و "
+            "آکامای برای کالاف و PSN. هر نام در یک خط؛ زیرنام‌هایش را هم می‌گیرد.</p></div>"
+            % (p, html.escape(names)))
+
+
 def backup_card(p):
     """The settings page's card for the backup the bot sends."""
     env = read_env(BOT_ENV)
@@ -9757,7 +9774,7 @@ ACTION_SECTION = {
     "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
     "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
     "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs",
-    "me-password": ANYONE, "view-as-stop": ANYONE}
+    "local-names": "settings", "me-password": ANYONE, "view-as-stop": ANYONE}
 # Everything else - the owner's password, the panel's address, backups and
 # restoring them, the standby, upgrading from GitHub, the admins - is the
 # owner's alone.
@@ -13011,6 +13028,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
             "تأیید می‌خواهد. بکاپی که ربات فرستاده (<code>.enc</code>) با رمز بکاپش "
             "باز می‌شود.</p>%s</div>" % (p, p, sealing_note(p)))
         out.append(backup_card(p))
+        out.append(local_names_card(p))
         out.append(github_card(p))
         out.append(public_dns_card(p))
         if one_server():
@@ -14447,6 +14465,23 @@ class Admin(http.server.BaseHTTPRequestHandler):
 
         if rest == "restore":
             return self.take_upload()
+
+        if rest == "local-names":
+            names = []
+            for n in re.split(r"[\s,،]+", one("names").lower()):
+                n = n.strip().rstrip(".")
+                if not n:
+                    continue
+                if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", n):
+                    return self.redirect("settings?m=!«%s» نام دامنه نیست" % n)
+                if n not in names:
+                    names.append(n)
+            if len(names) > 500:
+                return self.redirect("settings?m=!حداکثر ۵۰۰ نام")
+            put_setting("local_names", "\n".join(names))
+            return self.redirect("settings?m=%s" % (
+                "%d نام از خود رله خارج می‌شود؛ رله‌ها تا یک دقیقه دیگر می‌گیرند" % len(names)
+                if names else "فهرست خروج از رله خالی شد"))
 
         if rest == "backup-auto":
             days = one("days").strip()

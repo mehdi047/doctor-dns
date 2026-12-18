@@ -196,6 +196,34 @@ src_sync = read("templates/smartdns-sync")
 check("the stand-in is made only while somebody gets the default template",
       "if stand_in and any(ip not in assignment for ip in want):" in src_sync)
 
+print("#20 names that leave from the relay itself")
+check("clean names only, each once",
+      sync.clean_local_names(["PS5.np.playstation.net.", "bad name", "ps5.np.playstation.net", 7])
+      == ["ps5.np.playstation.net"])
+sync.LOCAL_MAP = os.path.join(tmp, "local.map")
+open(sync.LOCAL_MAP, "w").write("# empty\n")
+calls = []
+sync.sh = lambda *a: calls.append(a) or R()
+check("written for nginx, checked, nginx reloaded",
+      sync.apply_local_names(["ps5.np.playstation.net"])
+      and "ps5.np.playstation.net 1;" in open(sync.LOCAL_MAP).read()
+      and ("nginx", "-t") in calls and ("systemctl", "reload", "nginx") in calls)
+sync.sh = lambda *a: R(1 if a == ("nginx", "-t") else 0)
+before = open(sync.LOCAL_MAP).read()
+check("a list nginx refuses is put back",
+      not sync.apply_local_names(["other.example.com"]) and open(sync.LOCAL_MAP).read() == before)
+relay = read("templates/relay-nginx.conf")
+check("on 443 a listed name goes to its own address from here, resolved by public resolvers",
+      "include /etc/nginx/smartdns-local-names.map;" in relay
+      and "1       $ssl_preread_server_name:443;" in relay and "resolver 1.1.1.1 9.9.9.9" in relay
+      and "default       $sni_out;" in relay and "proxy_pass $sni_out;" in relay)
+ssrc = read("templates/smartdns-sync")
+check("and the names are answered with the relay, as the operator's own",
+      "clean_local_names(answer.get(\"local_names\"))" in ssrc)
+check("the panel sends the admin's list; the admin panel edits it",
+      '"local_names": [n for n in' in read("templates/smartdns-panel")
+      and "local_names_card(p)" in read("templates/smartdns-admin"))
+
 print()
 if fails:
     print("%d FAILED" % len(fails))

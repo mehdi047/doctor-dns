@@ -2648,6 +2648,13 @@ if [ "$ROLE" = relay ]; then exit_upstreams; ctunnel_bridge; fi
 # route; until its first sync, or while it has no names, the whole routed
 # list. Kept as it is otherwise - it is smartdns-sync's from then on.
 SNI_MAP=/etc/nginx/smartdns-sni-allow.map
+# The names that leave from the relay itself (#20) - smartdns-sync's from the
+# admin panel's list; empty until it says.
+if [ "$ROLE" = relay ] && [ ! -f /etc/nginx/smartdns-local-names.map ]; then
+    note_file /etc/nginx/smartdns-local-names.map
+    printf '# The names that leave from this relay itself - kept by smartdns-sync.\n' \
+        > /etc/nginx/smartdns-local-names.map
+fi
 if is_relay && ! grep -q ' 1;$' "$SNI_MAP" 2>/dev/null; then
     note_file "$SNI_MAP"
     {
@@ -4401,6 +4408,24 @@ exit 0
 #        1       ${to_exit}_https;
 #        default 127.0.0.1:9;
 #    }
+#    # Names that leave from this relay itself, not from the exit (#20): some
+#    # lines inside Iran choke on part of a CDN's addresses (Irancell and
+#    # Akamai, for one), while the same addresses answer from a datacentre in
+#    # Iran. Answered with this relay's address, and on 443 sent straight on to
+#    # the name's own address - resolved by public resolvers, never by this
+#    # relay, which would answer with itself. Kept by smartdns-sync from the
+#    # admin panel's list.
+#    resolver 1.1.1.1 9.9.9.9 ipv6=off valid=60s;
+#    resolver_timeout 5s;
+#    map $ssl_preread_server_name $local_name {
+#        hostnames;
+#        include /etc/nginx/smartdns-local-names.map;
+#        default 0;
+#    }
+#    map $local_name $sni_out {
+#        1       $ssl_preread_server_name:443;
+#        default $sni_dest;
+#    }
 #
 #    # doh begin
 #    # Port 443 carries two things: every routed name a customer opens, which
@@ -4412,7 +4437,7 @@ exit 0
 #        # The DoH names this machine answers - its own, and any the admin
 #        # panel set - kept by the installer and smartdns-sync.
 #        include /etc/nginx/smartdns-doh-names.map;
-#        default       $sni_dest;
+#        default       $sni_out;
 #    }
 #    server {
 #        listen 443;
@@ -4471,7 +4496,7 @@ exit 0
 #        ssl_preread on;
 #        proxy_connect_timeout 10s;
 #        proxy_timeout 10m;
-#        proxy_pass $sni_dest;
+#        proxy_pass $sni_out;
 #    }
 #    # nodoh end
 #
@@ -12636,6 +12661,9 @@ exit 0
 #                log_exception("DoH tokens not built: %r" % e)
 #            return self.reply(200, {"allowed": allowed, "profiles": profiles,
 #                                    "extra_domains": extra, "doh": doh,
+#                                    # Names that leave from the relay itself (#20).
+#                                    "local_names": [n for n in (self.store.setting("local_names")
+#                                                                or "").split() if n],
 #                                    # Closed for everybody; the relay takes
 #                                    # them out of every rule that routes them.
 #                                    # The default template's blocks and
@@ -17572,6 +17600,42 @@ exit 0
 #    return True
 #
 #
+#LOCAL_MAP = "/etc/nginx/smartdns-local-names.map"
+#LOCAL_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+#
+#
+#def clean_local_names(raw):
+#    """The admin panel's list of names that leave from this relay, checked."""
+#    out = []
+#    for name in raw if isinstance(raw, list) else []:
+#        name = str(name).strip().lower().rstrip(".")
+#        if LOCAL_NAME_RE.match(name) and name not in out:
+#            out.append(name)
+#    return out[:500]
+#
+#
+#def apply_local_names(raw):
+#    """Write the names that leave from this relay itself (#20) for nginx,
+#    checked by nginx first and put back if refused. A relay whose nginx has
+#    no place for them (an older nginx.conf) is left alone. True if changed."""
+#    if raw is None or not os.path.exists(LOCAL_MAP):
+#        return False
+#    names = clean_local_names(raw)
+#    text = ("# The names that leave from this relay itself - kept by smartdns-sync.\n"
+#            + "".join("%s 1;\n" % n for n in sorted(names)))
+#    old = read_text(LOCAL_MAP)
+#    if old == text:
+#        return False
+#    write_if_changed(LOCAL_MAP, text)
+#    if sh("nginx", "-t").returncode != 0:
+#        write_if_changed(LOCAL_MAP, old or "")
+#        log(ERROR, "nginx refused the names that leave from this relay - the old list is kept")
+#        return False
+#    sh("systemctl", "reload", "nginx")
+#    log(INFO, "%d name(s) leave from this relay itself" % len(names))
+#    return True
+#
+#
 #def sni_names_in(path, me):
 #    """The names a dnsmasq file answers with this relay's address."""
 #    out = set()
@@ -19266,7 +19330,15 @@ exit 0
 #        new_upstream = False
 #        log_exception("resolvers not applied: %s" % e)
 #    try:
-#        custom = answer.get("extra_domains") or []
+#        apply_local_names(answer.get("local_names"))
+#    except Exception as e:
+#        log_exception("names that leave from here not applied: %s" % e)
+#    try:
+#        # The names that leave from here are answered with this relay, like
+#        # the operator's own: nginx then sends them on from here, not to the exit.
+#        custom = list(answer.get("extra_domains") or []) + [
+#            n for n in clean_local_names(answer.get("local_names"))
+#            if n not in (answer.get("extra_domains") or [])]
 #        changed = apply_custom_domains(custom)
 #        assignment = {a["ip"]: a.get("profile", "")
 #                      for a in allowed if a.get("profile")}
@@ -25498,6 +25570,23 @@ exit 0
 #            refresh_standby()
 #        except Exception as e:
 #            log(WARN, "standby's backup not made: %r" % e)
+#
+#
+#def local_names_card(p):
+#    """Names that leave from the relay itself, not from the exit (#20)."""
+#    row = STORE.one("SELECT value FROM settings WHERE key = 'local_names'")
+#    names = (row["value"] if row else "") or ""
+#    return ("<div class='card'><h2>خروج از خود رله (ایران)</h2>"
+#            "<form method='post' action='/%s/local-names'>"
+#            "<textarea name='names' dir='ltr' rows='5' style='width:100%%' "
+#            "placeholder='ps5.np.playstation.net&#10;rex-ps5-loginservice.prod.demonware.net'>%s</textarea>"
+#            "<button class='ghost'>ذخیره</button></form>"
+#            "<p class='muted'>نام‌هایی که نه مستقیم و نه از سرور خارج، بلکه از خود رلهٔ ایران "
+#            "(آی‌پی دیتاسنتر داخلی) باز شوند: رله با آی‌پی خودش جوابشان را می‌دهد و روی ۴۴۳ "
+#            "خودش به آدرس واقعی‌شان وصل می‌شود. برای وقتی بعضی اینترنت‌ها بخشی از آی‌پی‌های یک "
+#            "CDN را خفه می‌کنند ولی همان‌ها از دیتاسنترهای ایران سالم‌اند - مثل ایرانسل و "
+#            "آکامای برای کالاف و PSN. هر نام در یک خط؛ زیرنام‌هایش را هم می‌گیرد.</p></div>"
+#            % (p, html.escape(names)))
 #
 #
 #def backup_card(p):
@@ -34400,7 +34489,7 @@ exit 0
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
 #    "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
 #    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs",
-#    "me-password": ANYONE, "view-as-stop": ANYONE}
+#    "local-names": "settings", "me-password": ANYONE, "view-as-stop": ANYONE}
 ## Everything else - the owner's password, the panel's address, backups and
 ## restoring them, the standby, upgrading from GitHub, the admins - is the
 ## owner's alone.
@@ -37654,6 +37743,7 @@ exit 0
 #            "تأیید می‌خواهد. بکاپی که ربات فرستاده (<code>.enc</code>) با رمز بکاپش "
 #            "باز می‌شود.</p>%s</div>" % (p, p, sealing_note(p)))
 #        out.append(backup_card(p))
+#        out.append(local_names_card(p))
 #        out.append(github_card(p))
 #        out.append(public_dns_card(p))
 #        if one_server():
@@ -39090,6 +39180,23 @@ exit 0
 #
 #        if rest == "restore":
 #            return self.take_upload()
+#
+#        if rest == "local-names":
+#            names = []
+#            for n in re.split(r"[\s,،]+", one("names").lower()):
+#                n = n.strip().rstrip(".")
+#                if not n:
+#                    continue
+#                if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", n):
+#                    return self.redirect("settings?m=!«%s» نام دامنه نیست" % n)
+#                if n not in names:
+#                    names.append(n)
+#            if len(names) > 500:
+#                return self.redirect("settings?m=!حداکثر ۵۰۰ نام")
+#            put_setting("local_names", "\n".join(names))
+#            return self.redirect("settings?m=%s" % (
+#                "%d نام از خود رله خارج می‌شود؛ رله‌ها تا یک دقیقه دیگر می‌گیرند" % len(names)
+#                if names else "فهرست خروج از رله خالی شد"))
 #
 #        if rest == "backup-auto":
 #            days = one("days").strip()
@@ -50105,6 +50212,7 @@ exit 0
 #"» فعال شد تا": "” active until",
 #"» فعال شد.": "” has started.",
 #"» لغو شود؟ پولش خودکار برنمی‌گردد.": "”? Its money does not come back by itself.",
+#"» نام دامنه نیست": "» is not a domain name",
 #"» پیدا نشد.": "”.",
 #"، آدرس ربات را برای دکمهٔ «اتصال به تلگرام» پنل مشتری می‌گذارد، و ربات را روشن می‌کند.": ", puts the bot’s address behind the customer panel’s “Connect Telegram” button, and turns the bot on.",
 #"، آپلود": ", upload",
@@ -50894,6 +51002,7 @@ exit 0
 #"حداکثر آی‌پی تازه در ۲۴ ساعت": "Most new IPs in 24 hours",
 #"حداکثر آی‌پی تازه عدد مثبت است؛ خالی یعنی بی‌نهایت": "The most new IPs is a positive number; empty means unlimited",
 #"حداکثر چهار DNS برای هر دامنه": "At most four DNS servers per domain",
+#"حداکثر ۵۰۰ نام": "500 names at most",
 #"حدود": "About",
 #"حذف": "Delete",
 #"حذف این پروفایل": "Delete this profile",
@@ -50958,6 +51067,7 @@ exit 0
 #"خبرها به": "Messages to",
 #"خروج": "Sign out",
 #"خروج از حساب": "Sign out",
+#"خروج از خود رله (ایران)": "Leaving from the relay itself (Iran)",
 #"خروج از راه سرور خارج": "Going out through the server abroad",
 #"خروج کار می‌کند": "Going out works",
 #"خروجی": "exit",
@@ -51675,6 +51785,7 @@ exit 0
 #"فقط مشتری‌های شما این‌ها را می‌بینند. خالی بگذارید تا توضیح مالک پنل (خاکستری) نشان داده شود.": "Only your customers see these. Leave one empty to show the panel owner’s note (in grey).",
 #"فقط هشدار": "Alert only",
 #"فقط همین یک بار": "Only this once",
+#"فهرست خروج از رله خالی شد": "the list of names leaving from the relay is empty now",
 #"فهرست کامل": "Full list",
 #"فور آنر": "For Honor",
 #"فورتنایت": "Fortnite",
@@ -51900,6 +52011,7 @@ exit 0
 #"نام (برای خودتان، مثلاً «ربات فروش»)": "Name (for yourself, e.g. “Sales bot”)",
 #"نام DNS امن (DoH و DoT)": "Secure DNS name (DoH and DoT)",
 #"نام DoT": "DoT name",
+#"نام از خود رله خارج می‌شود؛ رله‌ها تا یک دقیقه دیگر می‌گیرند": "name(s) leave from the relay itself; the relays take it within a minute",
 #"نام حداکثر ۴۰ نویسه": "The name is 40 characters at most",
 #"نام دلخواه": "A name of your own",
 #"نام سرویس": "Service name",
@@ -51924,6 +52036,7 @@ exit 0
 #"نامحدود": "Unlimited",
 #"نامعلوم": "Unknown",
 #"نامی که الان به مشتری‌ها داده می‌شود:": "The name customers are given now:",
+#"نام‌هایی که نه مستقیم و نه از سرور خارج، بلکه از خود رلهٔ ایران (آی‌پی دیتاسنتر داخلی) باز شوند: رله با آی‌پی خودش جوابشان را می‌دهد و روی ۴۴۳ خودش به آدرس واقعی‌شان وصل می‌شود. برای وقتی بعضی اینترنت‌ها بخشی از آی‌پی‌های یک CDN را خفه می‌کنند ولی همان‌ها از دیتاسنترهای ایران سالم‌اند - مثل ایرانسل و آکامای برای کالاف و PSN. هر نام در یک خط؛ زیرنام‌هایش را هم می‌گیرد.": "Names opened neither directly nor through the exit, but from the Iran relay itself (a datacentre address in Iran): the relay answers them with its own address and on 443 connects to their real address itself. For when some lines choke on part of a CDN's addresses while the same ones answer fine from datacentres in Iran - like Irancell and Akamai for Call of Duty and PSN. One name a line; it covers the names under it.",
 #"نتیجه": "Result",
 #"ندارد": "none",
 #"نرسید": "Did not arrive",

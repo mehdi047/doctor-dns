@@ -2705,6 +2705,42 @@ def apply_answer_ip(raw):
     return True
 
 
+LOCAL_MAP = "/etc/nginx/smartdns-local-names.map"
+LOCAL_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+
+
+def clean_local_names(raw):
+    """The admin panel's list of names that leave from this relay, checked."""
+    out = []
+    for name in raw if isinstance(raw, list) else []:
+        name = str(name).strip().lower().rstrip(".")
+        if LOCAL_NAME_RE.match(name) and name not in out:
+            out.append(name)
+    return out[:500]
+
+
+def apply_local_names(raw):
+    """Write the names that leave from this relay itself (#20) for nginx,
+    checked by nginx first and put back if refused. A relay whose nginx has
+    no place for them (an older nginx.conf) is left alone. True if changed."""
+    if raw is None or not os.path.exists(LOCAL_MAP):
+        return False
+    names = clean_local_names(raw)
+    text = ("# The names that leave from this relay itself - kept by smartdns-sync.\n"
+            + "".join("%s 1;\n" % n for n in sorted(names)))
+    old = read_text(LOCAL_MAP)
+    if old == text:
+        return False
+    write_if_changed(LOCAL_MAP, text)
+    if sh("nginx", "-t").returncode != 0:
+        write_if_changed(LOCAL_MAP, old or "")
+        log(ERROR, "nginx refused the names that leave from this relay - the old list is kept")
+        return False
+    sh("systemctl", "reload", "nginx")
+    log(INFO, "%d name(s) leave from this relay itself" % len(names))
+    return True
+
+
 def sni_names_in(path, me):
     """The names a dnsmasq file answers with this relay's address."""
     out = set()
@@ -4399,7 +4435,15 @@ def sync_once():
         new_upstream = False
         log_exception("resolvers not applied: %s" % e)
     try:
-        custom = answer.get("extra_domains") or []
+        apply_local_names(answer.get("local_names"))
+    except Exception as e:
+        log_exception("names that leave from here not applied: %s" % e)
+    try:
+        # The names that leave from here are answered with this relay, like
+        # the operator's own: nginx then sends them on from here, not to the exit.
+        custom = list(answer.get("extra_domains") or []) + [
+            n for n in clean_local_names(answer.get("local_names"))
+            if n not in (answer.get("extra_domains") or [])]
         changed = apply_custom_domains(custom)
         assignment = {a["ip"]: a.get("profile", "")
                       for a in allowed if a.get("profile")}

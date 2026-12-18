@@ -2648,6 +2648,13 @@ if [ "$ROLE" = relay ]; then exit_upstreams; ctunnel_bridge; fi
 # route; until its first sync, or while it has no names, the whole routed
 # list. Kept as it is otherwise - it is smartdns-sync's from then on.
 SNI_MAP=/etc/nginx/smartdns-sni-allow.map
+# The names that leave from the relay itself (#20) - smartdns-sync's from the
+# admin panel's list; empty until it says.
+if [ "$ROLE" = relay ] && [ ! -f /etc/nginx/smartdns-local-names.map ]; then
+    note_file /etc/nginx/smartdns-local-names.map
+    printf '# The names that leave from this relay itself - kept by smartdns-sync.\n' \
+        > /etc/nginx/smartdns-local-names.map
+fi
 if is_relay && ! grep -q ' 1;$' "$SNI_MAP" 2>/dev/null; then
     note_file "$SNI_MAP"
     {
