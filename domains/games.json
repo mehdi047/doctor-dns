@@ -252,7 +252,8 @@
       "kind": "game",
       "needs": [
         "blizzard/main",
-        "blizzard/download"
+        "blizzard/download",
+        "blizzard/cod-https"
       ]
     },
     {

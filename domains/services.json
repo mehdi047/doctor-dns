@@ -249,6 +249,13 @@
             "llnw.blizzard.com"
           ],
           "section": "downloads"
+        },
+        {
+          "key": "cod-https",
+          "label": "Call of Duty — object storage",
+          "domains": [
+            "objectstore-publishers-rex.prod.demonware.net"
+          ]
         }
       ],
       "section": "games"
@@ -1978,6 +1985,19 @@
           "note": "روشن کردنش کالاف و وارزون را از سرور جدا می‌کند — این‌ها روی ۴۴۳ نیستند",
           "domains": [
             "demonware.net"
+          ]
+        },
+        {
+          "key": "wtm",
+          "label": "War Thunder Mobile — game gateways",
+          "opt_in": true,
+          "locked": true,
+          "note": "این گیت‌وی‌ها روی پورت‌های ۸۴۴۳ و ۷۸۵۳ هستند و رله فقط ۸۰ و ۴۴۳ را می‌برد؛ همیشه مستقیم می‌روند",
+          "domains": [
+            "mgate-wtm-01.warthunder.com",
+            "mgate-wtm-02.warthunder.com",
+            "mgate-wtm-03.warthunder.com",
+            "mgate-wtm-fallback-01.warthunder.com"
           ]
         },
         {

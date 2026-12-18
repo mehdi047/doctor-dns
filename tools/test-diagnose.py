@@ -164,8 +164,8 @@ check("but 80 is asked of the consoles' download hosts only - the only ones the 
       sync.check_host("helldivers2.com")[0] == "fail")
 exit_conf = read("templates/exit-nginx.conf")
 check("  the same names as the exit's server on 80",
-      "server_name ~^.*\\.(playstation\\.(net|com)|xboxlive\\.com|gamepass\\.com)$;" in exit_conf
-      and sync.CONSOLE_HTTP.pattern == r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$")
+      "server_name ~^(.*\\.(playstation\\.(net|com)|xboxlive\\.com|gamepass\\.com)|cdn\\.callofduty\\.com)$;" in exit_conf
+      and sync.CONSOLE_HTTP.pattern == r"^(.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)|cdn\.callofduty\.com)$")
 answers[("tls", "filtered.example")] = ["fail", "certificate", 50]
 sync.tls_probe, sync.http_probe = real_tls, real_http
 

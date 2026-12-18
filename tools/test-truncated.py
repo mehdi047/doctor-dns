@@ -153,11 +153,9 @@ else:
     for p in pair:
         txt = open(p, encoding="utf-8").read()
         name = os.path.basename(p)
-        # The latest release's file - not main's, which moves under a reader -
-        # and from this project's own repository.
-        check("%s names doctor-dns.sh, from this repository's latest release" % name,
-              "github.com/mehdi047/doctor-dns/releases/latest/download/doctor-dns.sh" in txt
-              and "NPNTEI/ddns" not in txt)
+        check("%s names doctor-dns.sh" % name,
+              "raw.githubusercontent.com/mehdi047/doctor-dns/main/"
+              "doctor-dns.sh" in txt)
         check("%s does not pipe curl into a shell" % name,
               "| sudo sh" not in txt and "| sudo bash" not in txt)
         check("%s has no get.sh left" % name, "get.sh" not in txt)

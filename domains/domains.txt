@@ -481,6 +481,7 @@ nvidia.com
 nvidiagrid.net
 oaistatic.com
 oaiusercontent.com
+objectstore-publishers-rex.prod.demonware.net
 offworldindustries.com
 ollama.com
 oncehuman.game

@@ -3,15 +3,15 @@
 <p align="center"><img src="docs/banner.svg" alt="doctor dns" width="100%"></p>
 
 <p align="center">
-  <a href="https://github.com/mehdi047/doctor-dns/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/mehdi047/doctor-dns?logo=github&label=release&color=0fb87d"></a>
-  <a href="https://github.com/mehdi047/doctor-dns/releases"><img alt="downloads" src="https://img.shields.io/github/downloads/mehdi047/doctor-dns/total?logo=github&label=downloads&color=2ff5a8"></a>
-  <a href="https://github.com/mehdi047/doctor-dns/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/mehdi047/doctor-dns?logo=github&label=stars&color=8b5cf6"></a>
-  <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/mehdi047/doctor-dns?label=license&color=555"></a>
+  <a href="https://github.com/NPNTEI/ddns/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/NPNTEI/ddns?logo=github&label=release&color=0fb87d"></a>
+  <a href="https://github.com/NPNTEI/ddns/releases"><img alt="downloads" src="https://img.shields.io/github/downloads/NPNTEI/ddns/total?logo=github&label=downloads&color=2ff5a8"></a>
+  <a href="https://github.com/NPNTEI/ddns/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/NPNTEI/ddns?logo=github&label=stars&color=8b5cf6"></a>
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/NPNTEI/ddns?label=license&color=555"></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white">
   <img alt="Debian / Ubuntu" src="https://img.shields.io/badge/Debian%20%2F%20Ubuntu-22.04%2B-E95420?logo=ubuntu&logoColor=white">
 </p>
 
-<p align="center"><a href="#install">Install</a> · <a href="#what-it-looks-like">Screenshots</a> · <a href="README.fa.md">فارسی</a> · <a href="https://github.com/mehdi047/doctor-dns/issues">Issues</a> · <a href="https://github.com/mehdi047/doctor-dns/releases">Releases</a></p>
+<p align="center"><a href="#install">Install</a> · <a href="#what-it-looks-like">Screenshots</a> · <a href="README.fa.md">فارسی</a> · <a href="https://github.com/NPNTEI/ddns/issues">Issues</a> · <a href="https://github.com/NPNTEI/ddns/releases">Releases</a></p>
 
 # doctor dns
 
@@ -30,15 +30,15 @@ in one install script with no dependencies beyond what Debian ships.
 On a fresh Ubuntu or Debian server, as root:
 
 ```sh
-curl -fsSLO https://github.com/mehdi047/doctor-dns/releases/latest/download/doctor-dns.sh && sudo bash doctor-dns.sh
+curl -fsSLO https://github.com/NPNTEI/ddns/releases/latest/download/doctor-dns.sh && sudo bash doctor-dns.sh
 ```
 
 Install the **exit** (the server abroad) first: it brings up the admin panel.
 Then add the server in Iran from the panel's **Quick DNS** page, which gives a
 one-line command for it - nothing else is asked there. Every release is on the
-[releases page](https://github.com/mehdi047/doctor-dns/releases); if GitHub is slow
+[releases page](https://github.com/NPNTEI/ddns/releases); if GitHub is slow
 from where you are, the same file is at
-`https://cdn.jsdelivr.net/gh/mehdi047/doctor-dns@main/doctor-dns.sh`.
+`https://cdn.jsdelivr.net/gh/NPNTEI/ddns@main/doctor-dns.sh`.
 [More on installing](#install-in-detail) - single servers, nodes, upgrades,
 ports.
 
@@ -46,7 +46,7 @@ ports.
 
 They are worth more than anything else right now. If something breaks, or a
 service you expected to work does not,
-[open an issue](https://github.com/mehdi047/doctor-dns/issues) — say which
+[open an issue](https://github.com/NPNTEI/ddns/issues) — say which
 side it was, what you ran, and what happened. A report of one console failing
 one download is a genuinely useful thing; most of what is in here was learnt
 exactly that way.
@@ -152,7 +152,7 @@ One script, run once on each machine. It asks which side it is on and the
 address of the other.
 
 ```sh
-curl -fsSLO https://github.com/mehdi047/doctor-dns/releases/latest/download/doctor-dns.sh && sudo bash doctor-dns.sh
+curl -fsSLO https://github.com/NPNTEI/ddns/releases/latest/download/doctor-dns.sh && sudo bash doctor-dns.sh
 ```
 
 It downloads rather than pipes on purpose. Every config this installs is
@@ -641,7 +641,7 @@ sudo smartdns del example.com
 What this cannot fix: names a service looks up itself without asking DNS -
 some mobile games do, and nothing shows in `smartdns-watch` for them - traffic
 that is neither HTTPS nor plain HTTP, and names that are `filtered in Iran`.
-When a set of names works, [open an issue](https://github.com/mehdi047/doctor-dns/issues)
+When a set of names works, [open an issue](https://github.com/NPNTEI/ddns/issues)
 with them, so they can go in the default list.
 
 **`smartdns-acl`** — who may use the relay, and what they have used. The panel

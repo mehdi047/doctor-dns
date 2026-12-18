@@ -3,15 +3,15 @@
 <p align="center"><img src="docs/banner.svg" alt="doctor dns" width="100%"></p>
 
 <p align="center">
-  <a href="https://github.com/mehdi047/doctor-dns/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/mehdi047/doctor-dns?logo=github&label=release&color=0fb87d"></a>
-  <a href="https://github.com/mehdi047/doctor-dns/releases"><img alt="downloads" src="https://img.shields.io/github/downloads/mehdi047/doctor-dns/total?logo=github&label=downloads&color=2ff5a8"></a>
-  <a href="https://github.com/mehdi047/doctor-dns/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/mehdi047/doctor-dns?logo=github&label=stars&color=8b5cf6"></a>
-  <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/mehdi047/doctor-dns?label=license&color=555"></a>
+  <a href="https://github.com/NPNTEI/ddns/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/NPNTEI/ddns?logo=github&label=release&color=0fb87d"></a>
+  <a href="https://github.com/NPNTEI/ddns/releases"><img alt="downloads" src="https://img.shields.io/github/downloads/NPNTEI/ddns/total?logo=github&label=downloads&color=2ff5a8"></a>
+  <a href="https://github.com/NPNTEI/ddns/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/NPNTEI/ddns?logo=github&label=stars&color=8b5cf6"></a>
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/NPNTEI/ddns?label=license&color=555"></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white">
   <img alt="Debian / Ubuntu" src="https://img.shields.io/badge/Debian%20%2F%20Ubuntu-22.04%2B-E95420?logo=ubuntu&logoColor=white">
 </p>
 
-<p align="center"><a href="#نصب">نصب</a> · <a href="#چه-شکلیه">تصویرها</a> · <a href="README.md">English</a> · <a href="https://github.com/mehdi047/doctor-dns/issues">گزارش مشکل</a> · <a href="https://github.com/mehdi047/doctor-dns/releases">نسخه‌ها</a></p>
+<p align="center"><a href="#نصب">نصب</a> · <a href="#چه-شکلیه">تصویرها</a> · <a href="README.md">English</a> · <a href="https://github.com/NPNTEI/ddns/issues">گزارش مشکل</a> · <a href="https://github.com/NPNTEI/ddns/releases">نسخه‌ها</a></p>
 
 # doctor dns
 
@@ -26,14 +26,14 @@
 روی یه سرور تازهٔ Ubuntu یا Debian، با root:
 
 ```sh
-curl -fsSLO https://github.com/mehdi047/doctor-dns/releases/latest/download/doctor-dns.sh && sudo bash doctor-dns.sh
+curl -fsSLO https://github.com/NPNTEI/ddns/releases/latest/download/doctor-dns.sh && sudo bash doctor-dns.sh
 ```
 
-اول **سرور خارج** رو نصب کنید؛ پنل مدیریت روی همون بالا میاد. بعد سرور ایران رو از صفحهٔ **ساخت سریع** پنل اضافه کنید که یه دستور یک‌خطی بهتون میده و روی سرور ایران دیگه چیزی نمی‌پرسه. همهٔ نسخه‌ها توی [صفحهٔ ریلیزها](https://github.com/mehdi047/doctor-dns/releases) هست؛ اگه گیت‌هاب از جایی که هستید کنده، همین فایل از `https://cdn.jsdelivr.net/gh/mehdi047/doctor-dns@main/doctor-dns.sh` هم میاد. [جزئیات نصب](#نصب--جزئیات): تک‌سرور، نود، اپگرید، پورت‌ها.
+اول **سرور خارج** رو نصب کنید؛ پنل مدیریت روی همون بالا میاد. بعد سرور ایران رو از صفحهٔ **ساخت سریع** پنل اضافه کنید که یه دستور یک‌خطی بهتون میده و روی سرور ایران دیگه چیزی نمی‌پرسه. همهٔ نسخه‌ها توی [صفحهٔ ریلیزها](https://github.com/NPNTEI/ddns/releases) هست؛ اگه گیت‌هاب از جایی که هستید کنده، همین فایل از `https://cdn.jsdelivr.net/gh/NPNTEI/ddns@main/doctor-dns.sh` هم میاد. [جزئیات نصب](#نصب--جزئیات): تک‌سرور، نود، اپگرید، پورت‌ها.
 
 > **نسخه آلفا:** با گزارش باگ هاتون کمک کنید این پروژه رو ببریم جلو
 
-الان این گزارش‌ها از هر چیزی بیشتر ارزش دارن اگه چیزی خراب شد یا سرویسی که انتظار داشتید کار نکرد تو گیت‌هاب [یه ایشو باز کنید](https://github.com/mehdi047/doctor-dns/issues) بگید کدوم سمت سرور بوده چی ران کردید و چه اتفاقی افتاده گزارش اینکه یه کنسول نتونسته یه دانلود رو تموم کنه واقعا به درد بخوره بیشتر چیزایی که اینجا هست دقیقا همینجوری یاد گرفته شده
+الان این گزارش‌ها از هر چیزی بیشتر ارزش دارن اگه چیزی خراب شد یا سرویسی که انتظار داشتید کار نکرد تو گیت‌هاب [یه ایشو باز کنید](https://github.com/NPNTEI/ddns/issues) بگید کدوم سمت سرور بوده چی ران کردید و چه اتفاقی افتاده گزارش اینکه یه کنسول نتونسته یه دانلود رو تموم کنه واقعا به درد بخوره بیشتر چیزایی که اینجا هست دقیقا همینجوری یاد گرفته شده
 
 ---
 
@@ -124,7 +124,7 @@ curl -fsSLO https://github.com/mehdi047/doctor-dns/releases/latest/download/doct
 یه اسکریپت که یک بار روی هر ماشین ران میشه خودش میپرسه این ماشین کدوم سمته و آدرس اون یکی سرور چیه
 
 ```sh
-curl -fsSLO https://github.com/mehdi047/doctor-dns/releases/latest/download/doctor-dns.sh && sudo bash doctor-dns.sh
+curl -fsSLO https://github.com/NPNTEI/ddns/releases/latest/download/doctor-dns.sh && sudo bash doctor-dns.sh
 ```
 
 این اسکریپت عمدا دانلود میشه و پایپ نمیشه چون هر کانفیگی که نصب میکنه داخل خود اسکریپت زیر خط exit 0 ذخیره شده پس باید بتونه فایل خودشو بخونه سوال هم میپرسه که پایپ نمیتونه جواب بده دانلود کردن باعث میشه یه کپی داشته باشید که بتونید بخونید دوباره ران کنید یا باهاش آنینستال کنید اگه فایل کامل دانلود نشه اسکریپت اصلا ران نمیشه
@@ -388,7 +388,7 @@ sudo smartdns add example.com
 sudo smartdns del example.com
 ```
 
-کاری که از این راه نمی‌شود کرد: اسم‌هایی که سرویس خودش پیدا می‌کند و از DNS نمی‌پرسد - بعضی بازی‌های موبایل این‌طورند و در `smartdns-watch` هیچ چیزی از آن‌ها دیده نمی‌شود - ترافیکی که نه HTTPS است نه HTTP ساده، و اسم‌هایی که `filtered in Iran` هستند. وقتی مجموعه‌ای از اسم‌ها جواب داد، [یک issue باز کنید](https://github.com/mehdi047/doctor-dns/issues) و بنویسیدشان تا به لیست پیش‌فرض اضافه شوند.
+کاری که از این راه نمی‌شود کرد: اسم‌هایی که سرویس خودش پیدا می‌کند و از DNS نمی‌پرسد - بعضی بازی‌های موبایل این‌طورند و در `smartdns-watch` هیچ چیزی از آن‌ها دیده نمی‌شود - ترافیکی که نه HTTPS است نه HTTP ساده، و اسم‌هایی که `filtered in Iran` هستند. وقتی مجموعه‌ای از اسم‌ها جواب داد، [یک issue باز کنید](https://github.com/NPNTEI/ddns/issues) و بنویسیدشان تا به لیست پیش‌فرض اضافه شوند.
 
 **`smartdns-acl`** — چه کسی اجازهٔ استفاده از رله را دارد و چقدر مصرف کرده. پنل به‌جای دست‌زدن مستقیم به nftables همین را صدا می‌زند، تا قانونِ اینکه چه چیزی مجاز است یک جا بیشتر نباشد.
 

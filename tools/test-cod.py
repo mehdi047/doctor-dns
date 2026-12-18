@@ -4,8 +4,11 @@
 What has to hold: Demonware - Call of Duty's network layer, whose lobby and
 STUN are not on 443 - resolves directly, on the main resolver and in every
 template, never routed: routed, MW III and Warzone stop at "Networking failed
-to start" (HUENEME - NEGEV). And `smartdns bypass` on a name that is routed
-itself says it cannot work, rather than claiming it did.
+to start" (HUENEME - NEGEV). The one exception is its HTTPS object store, which
+is on 443 and carries Warzone's texture streaming: a longer rule, so it is
+routed while the login service next to it stays direct. cdn.callofduty.com is
+plain HTTP, carried on port 80 by the exit. And `smartdns bypass` on a name
+that is routed itself says it cannot work, rather than claiming it did.
 """
 import json
 import os
@@ -36,13 +39,16 @@ def read(rel):
 print("Demonware")
 check("the main resolver asks for it directly",
       "server=/demonware.net/#" in read("common/bypass.conf").splitlines())
+OBJECT_STORE = "objectstore-publishers-rex.prod.demonware.net"
+LOGIN = "rex-steam-loginservice.prod.demonware.net"
 listed = [l.strip() for l in read("domains/domains.txt").splitlines()]
-check("it is not on the shared routed list, nor any name under it",
-      not [l for l in listed if l == "demonware.net" or l.endswith(".demonware.net")])
+under = lambda d: d == "demonware.net" or d.endswith(".demonware.net")
+check("the shared routed list holds the object store and no other Demonware name",
+      [l for l in listed if under(l)] == [OBJECT_STORE])
 services = json.loads(read("domains/services.json"))["services"]
 routed = [d for s in services if s["key"] != "bypass" for g in s["groups"] for d in g["domains"]
-          if d == "demonware.net" or d.endswith(".demonware.net")]
-check("nor in any service a template can route", not routed, routed)
+          if under(d)]
+check("nor does any service a template can route", routed == [OBJECT_STORE], routed)
 group = next(g for s in services if s["key"] == "bypass" for g in s["groups"]
              if g["key"] == "demonware")
 check("every template bypasses it, the group being locked",
@@ -50,6 +56,39 @@ check("every template bypasses it, the group being locked",
 cod = next(g for s in services for g in s["groups"] if "callofduty.com" in g["domains"])
 check("while Call of Duty's sites and accounts stay routed",
       "activision.com" in cod["domains"] and "callofduty.com" in cod["domains"])
+https = next(g for s in services if s["key"] == "blizzard" for g in s["groups"]
+             if g["key"] == "cod-https")
+check("the object store is its own group, routed by default and not locked",
+      https["domains"] == [OBJECT_STORE] and not https.get("opt_in") and not https.get("locked"))
+cod_game = next(g for g in json.loads(read("domains/games.json"))["games"] if g["key"] == "cod")
+check("and ticking Call of Duty ticks it", "blizzard/cod-https" in cod_game["needs"])
+
+
+def answered_by(name, rules):
+    """What dnsmasq does with `name`: the longest rule that covers it wins."""
+    best = None
+    for rule in rules:
+        kind, _, rest = rule.partition("=/")
+        domain, _, target = rest.partition("/")
+        if name == domain or name.endswith("." + domain):
+            if best is None or len(domain) > len(best[0]):
+                best = (domain, "direct" if target == "#" else "relay")
+    return best and best[1]
+
+
+rules = ["address=/%s/203.0.113.1" % d for d in listed] + [
+    l.strip() for l in read("common/bypass.conf").splitlines() if l.startswith("server=/")]
+check("the object store goes through the relay", answered_by(OBJECT_STORE, rules) == "relay")
+check("the login service and the rest of Demonware stay direct",
+      answered_by(LOGIN, rules) == "direct"
+      and answered_by("lsg.prod.demonware.net", rules) == "direct")
+
+print("the relay and the exit")
+stream = read("templates/relay-nginx.conf")
+stream = stream[stream.index("\nstream {"):]
+check("the relay's stream maps take long names", "map_hash_bucket_size 512;" in stream.split("log_format")[0])
+check("cdn.callofduty.com is carried on 80 by the exit",
+      "cdn\\.callofduty\\.com" in read("templates/exit-nginx.conf").split("listen 80;")[1].split("}")[0])
 
 print("smartdns bypass")
 cli = read("templates/smartdns")

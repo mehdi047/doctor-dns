@@ -8737,7 +8737,7 @@ def http_probe(host, address=None, timeout=6.0):
 
 
 # The names the exit forwards on port 80: its server_name there, the same.
-CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$")
+CONSOLE_HTTP = re.compile(r"^(.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)|cdn\.callofduty\.com)$")
 
 
 def check_host(host, address=None):
@@ -14147,9 +14147,18 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 if domain == r["domain"] or domain.endswith("." + r["domain"]):
                     return self.redirect("domains?m=!%s برای همهٔ قالب‌ها مسدود است (%s)"
                                          % (domain, r["domain"]))
+            ids = [r["id"] for r in STORE.q("SELECT id FROM templates ORDER BY id")]
+            picked = sorted({int(x) for x in params.get("t") or [] if x.isdigit()} & set(ids))
+            # A form that carries the choice (scoped) and ticks nothing is a
+            # mistake to point out; one that does not carry it - an older
+            # page, a script - keeps the old meaning, every template.
+            if one("scoped") and not picked:
+                return self.redirect("domains?m=!یک قالب را تیک بزنید")
             STORE.run("INSERT INTO dns_forwards (domain, servers, note, added_at)"
                       " VALUES (?, ?, ?, ?)",
                       (domain, " ".join(servers), one("note") or None, now()))
+            if one("scoped") and picked != ids:
+                set_scope("dns_forwards", domain, False, picked)
             also = [svc["label"] for svc in catalogue_now() if svc["key"] != "custom"
                     and any(d == domain or d.endswith("." + domain)
                             for g in svc["groups"] for d in g["domains"])]
@@ -15380,7 +15389,12 @@ def forwards_card(p):
            "<input name='domain' placeholder='example.com' style='min-width:200px'>"
            "<input name='servers' placeholder='1.1.1.1' dir='ltr' style='min-width:160px'>"
            "<input name='note' placeholder='یادداشت (اختیاری)'>"
-           "<button>افزودن</button></form>" % p]
+           "<input type='hidden' name='scoped' value='1'>%s"
+           "<button>افزودن</button></form>"
+           % (p, "".join(
+               "<label style='display:inline'><input type='checkbox' name='t' value='%d' checked>"
+               " %s</label> " % (r["id"], html.escape(r["name"]))
+               for r in STORE.q("SELECT id, name FROM templates ORDER BY id")))]
     if rows:
         out.append("<table><tr><th>دامنه</th><th>DNS</th><th>قالب‌ها</th>%s<th>یادداشت</th>"
                    "<th></th></tr>"
@@ -15413,8 +15427,9 @@ def forwards_card(p):
                "می‌برد، دیگر از رله نمی‌رود و جواب همین DNS به مشتری داده می‌شود. چند DNS را با "
                "فاصله بنویسید؛ پورت غیر ۵۳ با #، مثل <code dir='ltr'>10.0.0.2#5353</code>. "
                "ستون هر رله می‌گوید آن DNS از خود رله جواب می‌دهد یا نه (هر ده دقیقه). "
-               "دامنهٔ مسدود بر این مقدم است. هر دامنهٔ تازه برای همهٔ قالب‌هاست؛ در صفحهٔ "
-               "هر قالب می‌شود تیکش را برداشت.</p></div>")
+               "دامنهٔ مسدود بر این مقدم است. هنگام افزودن قالب‌ها را انتخاب کنید؛ اگر همه "
+               "تیک باشند، قالب‌های بعدی هم شامل می‌شوند. در صفحهٔ هر قالب هم می‌شود "
+               "تیکش را برداشت.</p></div>")
     return "".join(out)
 
 
