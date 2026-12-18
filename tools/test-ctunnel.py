@@ -375,7 +375,7 @@ check("the panel leaves the installer's C-Tunnel alone - read as none, the relay
       and panel.relay_tunnel(pstore, "198.51.100.1", ["198.51.100.1"], "off") == {"on": False})
 admin_src = read("templates", "smartdns-admin")
 check("the admin panel knows the installer's tunnel on either engine",
-      'env.get("TUNNEL") not in ("backpack", "ctunnel")' in admin_src)
+      'env.get("TUNNEL") not in ("backpack", "ctunnel", "custom")' in admin_src)
 tun = read("templates", "smartdns-tunnel")
 check("smartdns-tunnel reads it, says which engine, and turns it back on as it was",
       '[ -f "$ETC/tunnel/tunnel.env" ]' in tun and "C-Tunnel" in tun

@@ -2163,7 +2163,7 @@ def apply_ctunnel(spec, exit_ip):
 
 def tunnel_engine_on():
     """Whether this relay has a tunnel to its exit, on either engine."""
-    return (CFG.get("TUNNEL") or "off") in ("backpack", "ctunnel")
+    return (CFG.get("TUNNEL") or "off") in ("backpack", "ctunnel", "custom")
 
 
 def drop_ctunnel():

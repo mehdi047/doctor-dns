@@ -6073,7 +6073,7 @@ def relay_tunnel(store, relay, relays, installer_tunnel):
     stays the installer's - and for a machine that is not one of our relays."""
     # The installer's tunnel on either engine: BackPack, or C-Tunnel. Read as
     # "none", a C-Tunnel tunnel was switched off by the relay's next sync.
-    if relay not in relays or (installer_tunnel in ("backpack", "ctunnel") and relay == relays[0]) \
+    if relay not in relays or (installer_tunnel in ("backpack", "ctunnel", "custom") and relay == relays[0]) \
             or store.setting("single:" + relay) == "1":
         return None
     try:

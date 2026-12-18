@@ -2160,7 +2160,7 @@ def installer_tunnel():
     # BackPack, or C-Tunnel - a second engine the installer can set up for
     # this same tunnel (reverse only); the admin panel's own tunnels are
     # BackPack's.
-    if env.get("TUNNEL") not in ("backpack", "ctunnel"):
+    if env.get("TUNNEL") not in ("backpack", "ctunnel", "custom"):
         return None
     return {"transport": env.get("TUNNEL_TRANSPORT") or "", "port": env.get("TUNNEL_PORT") or "",
             "direction": env.get("TUNNEL_DIRECTION") or "", "relay": (relay_list() or [""])[0],
@@ -2698,6 +2698,9 @@ def tunnel_block(p, ip, to):
     main = to == here
     label = ("<b dir='ltr'>%s</b>: " % html.escape(to)) if node_list() else ""
     mine = installer_tunnel()
+    if main and mine and ip == mine["relay"] and mine.get("engine") == "custom":
+        return ("<div>%s<span class='muted'>تونل دلخواه خود ادمین — از نصب‌کننده؛ با "
+                "<code>--tunnel</code> عوض می‌شود</span></div>" % label)
     if main and mine and ip == mine["relay"]:
         return ("<div>%s<span class='muted'>BackPack، %s، %s، درگاه %s — از نصب‌کننده؛ با "
                 "<code>--tunnel</code> عوض می‌شود</span></div>"

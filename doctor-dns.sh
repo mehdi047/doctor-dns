@@ -480,7 +480,31 @@ CTUNNEL_NAME=ddns
 CTUNNEL_BRIDGE=/etc/nginx/smartdns-ctunnel-bridge.conf
 # The tunnel service runs one engine or the other: a drop-in picks C-Tunnel's.
 TUNNEL_DROPIN=/etc/systemd/system/smartdns-tunnel.service.d/engine.conf
-tunnel_on() { [ "${TUNNEL:-off}" = backpack ] || [ "${TUNNEL:-off}" = ctunnel ]; }
+# A tunnel between the relay and the exit, carried by BackPack, by C-Tunnel,
+# or by the operator's own tool (custom): nginx goes to the local ports first.
+tunnel_on() { case "${TUNNEL:-off}" in backpack|ctunnel|custom) return 0 ;; esac; return 1; }
+# One this installer runs, in the tunnel service.
+tunnel_engine() { [ "${TUNNEL:-off}" = backpack ] || [ "${TUNNEL:-off}" = ctunnel ]; }
+
+# The ports a custom tunnel has to carry, for the operator to set up in their
+# own tool: each a TCP port on the relay's loopback, reaching the same
+# service on the exit's loopback.
+custom_tunnel_ports() {
+    printf '\n  %sYour own tunnel - carry these ports from the relay to the exit:%s\n\n' "$B" "$N"
+    printf '    on the relay (listen)      on the exit (deliver to)   protocol\n'
+    printf '    127.0.0.1:%-5s       ->   127.0.0.1:443              TCP   the sites, HTTPS - needed\n' "$TUNNEL_LOCAL_HTTPS"
+    printf '    127.0.0.1:%-5s       ->   127.0.0.1:8443             TCP   the sync with the panel - needed\n' "$TUNNEL_LOCAL_API"
+    printf '    127.0.0.1:%-5s       ->   127.0.0.1:80               TCP   plain HTTP, console downloads\n' "$TUNNEL_LOCAL_HTTP"
+    printf '    127.0.0.1:%-5s       ->   127.0.0.1:4070             TCP   Spotify\n' "$TUNNEL_LOCAL_SPOTIFY"
+    printf '    127.0.0.1:%-5s       ->   127.0.0.1:1119             TCP   Battle.net\n\n' "$TUNNEL_LOCAL_BLIZZARD"
+    printf '  TCP only - nothing on UDP. Have your tunnel listen on the relay and hand\n'
+    printf '  each connection to 127.0.0.1 on the exit: the exit'"'"'s services let in its\n'
+    printf '  own loopback and the relay'"'"'s address, nobody else. On the relay these five\n'
+    printf '  ports answer the relay itself only, whatever address they listen on.\n'
+    printf '  Until a port answers, nginx goes straight to the exit for it, as with no\n'
+    printf '  tunnel. The tunnel'"'"'s own port between the two machines is yours to pick\n'
+    printf '  and to open in their firewalls.\n'
+}
 ctunnel_transport_ok() { case " $CTUNNEL_TRANSPORTS " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_l4() { case " $CTUNNEL_L4 " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_userspace() { case " $CTUNNEL_USERSPACE " in *" $1 "*) return 0 ;; esac; return 1; }
@@ -649,6 +673,11 @@ tunnel_port_problem() {
 # pairing token so the two ends are never set up differently.
 parse_tunnel_spec() {
     local s="$1" d
+    # custom: the operator carries the ports with a tool of their own.
+    if [ "$s" = custom ]; then
+        TUNNEL=custom; TUNNEL_TRANSPORT=""; TUNNEL_DIRECTION=""; TUNNEL_PORT=""; TUNNEL_PRESET=""
+        return 0
+    fi
     # ct-tcpmux-8444-r: C-Tunnel, reverse, on that method and port.
     case "$s" in ct-*-*-r|ct-*-*-d)
         d="${s##*-}"; s="${s#ct-}"; s="${s%-*}"
@@ -792,9 +821,12 @@ ask_tunnel() {
     local d1=1 d2=1 d3=1
     [ "${CUR_TUNNEL:-}" = backpack ] && d1=2
     [ "${CUR_TUNNEL:-}" = ctunnel ] && d1=3
+    [ "${CUR_TUNNEL:-}" = custom ] && d1=4
     [ "${CUR_DIRECTION:-}" = l3 ] && d2=2
     printf '\n%sBetween the relay and this exit%s\n\n' "$B" "$N"
-    if [ "${CUR_TUNNEL:-}" = ctunnel ]; then
+    if [ "${CUR_TUNNEL:-}" = custom ]; then
+        printf '  now: your own tunnel\n\n'
+    elif [ "${CUR_TUNNEL:-}" = ctunnel ]; then
         printf '  now: C-Tunnel, %s, reverse, port %s\n\n' "${CUR_TRANSPORT:-?}" "${CUR_PORT:-?}"
     elif [ "${CUR_TUNNEL:-}" = backpack ]; then
         case "${CUR_DIRECTION:-}" in l3) t=direct ;; direct) t="the old direct" ;; *) t="${CUR_DIRECTION:-?}" ;; esac
@@ -804,10 +836,13 @@ ask_tunnel() {
     fi
     printf '  1) direct TCP        as it has always been - nothing extra installed\n'
     printf '  2) BackPack tunnel   hides the names of the sites from filtering on the way\n'
-    printf '  3) C-Tunnel          another tunnel engine, the same idea - this exit dials the relay\n\n'
+    printf '  3) C-Tunnel          another tunnel engine, the same idea - this exit dials the relay\n'
+    printf '  4) custom tunnel     your own tool - nothing installed; the ports it must carry are listed\n\n'
     read -r -p "  choice [$d1]: " a
     case "${a:-$d1}" in 1) TUNNEL=off; return 0 ;; 2) TUNNEL=backpack ;; 3) TUNNEL=ctunnel ;;
-        *) die "answer 1, 2 or 3" ;; esac
+        4) TUNNEL=custom; TUNNEL_TRANSPORT=""; TUNNEL_DIRECTION=""; TUNNEL_PORT=""; TUNNEL_PRESET=""
+           custom_tunnel_ports; return 0 ;;
+        *) die "answer 1, 2, 3 or 4" ;; esac
     if [ "$TUNNEL" = ctunnel ]; then ask_ctunnel; return 0; fi
     # Direct is BackPack's direct as its own menu makes it now - the layer-3
     # one, l3 here. The older direct engine is not offered any more; a
@@ -1314,7 +1349,7 @@ apply_tunnel() {
         install_payload TUNNEL_INSTANCE /etc/systemd/system/smartdns-tunnel@.service || true
         systemctl daemon-reload
     fi
-    if ! tunnel_on; then
+    if ! tunnel_engine; then
         ctunnel_iface_down
         if [ -f "$TUNNEL_DROPIN" ]; then rm -f "$TUNNEL_DROPIN"; systemctl daemon-reload; fi
         if systemctl is-enabled --quiet smartdns-tunnel.service 2>/dev/null \
@@ -1326,6 +1361,22 @@ apply_tunnel() {
         rm -f "$TUNNEL_NFT"
         rm -rf "$TUNNEL_DIR"
         nft delete table inet smartdns_tunnel >/dev/null 2>&1 || true
+        if [ "${TUNNEL:-off}" = custom ]; then
+            step "Tunnel: your own"
+            if [ "$ROLE" = relay ]; then
+                # Whatever address the operator's tool listens on, the five
+                # local ports answer this machine only - never a back door
+                # past the gate to the exit.
+                mkdir -p /etc/nftables.d
+                note_file "$TUNNEL_NFT"
+                lp="$TUNNEL_LOCAL_HTTPS, $TUNNEL_LOCAL_HTTP, $TUNNEL_LOCAL_API, $TUNNEL_LOCAL_SPOTIFY, $TUNNEL_LOCAL_BLIZZARD"
+                printf '# written by doctor dns: a custom tunnel'"'"'s local ports answer this machine only\ntable inet smartdns_tunnel\ndelete table inet smartdns_tunnel\ntable inet smartdns_tunnel {\n    chain input {\n        type filter hook input priority -5 ; policy accept ;\n        iif != "lo" tcp dport { %s } drop\n        iif != "lo" udp dport { %s } drop\n    }\n}\n' \
+                       "$lp" "$lp" > "$TUNNEL_NFT"
+                nft -f "$TUNNEL_NFT" 2>/dev/null && info "ports $lp answer this machine only" \
+                    || warn "could not load the rule that keeps the tunnel's local ports to this machine"
+            fi
+            custom_tunnel_ports
+        fi
         return 0
     fi
     if [ "$TUNNEL" = ctunnel ]; then
@@ -1485,7 +1536,7 @@ case "${1:-}" in
         printf '  DELETE_DB=1    on --uninstall, delete the database too, without asking\n'
         printf '  PURGE_PACKAGES=1  on --uninstall, remove nginx, dnsmasq, coturn and certbot\n'
         printf '                 too, with their config, without asking\n'
-        printf '  TUNNEL=backpack|ctunnel|off  TUNNEL_TRANSPORT=stealth  TUNNEL_DIRECTION=reverse|l3\n'
+        printf '  TUNNEL=backpack|ctunnel|custom|off  TUNNEL_TRANSPORT=stealth  TUNNEL_DIRECTION=reverse|l3\n'
         printf '                 (l3 is BackPack'"'"'s direct, as its menu makes it now)\n'
         printf '  TUNNEL_PORT=8444     the tunnel between relay and exit, asked on the exit\n'
         printf '  TUNNEL_PRESET=turbo  balance|turbo|aggressive|throughput - BackPack'"'"'s, or none\n'
@@ -2283,7 +2334,8 @@ case "${TUNNEL:-off}" in
     off|no|direct|"") TUNNEL=off ;;
     backpack|on|yes) TUNNEL=backpack ;;
     ctunnel|c-tunnel) TUNNEL=ctunnel ;;
-    *) die "TUNNEL must be backpack, ctunnel or off" ;;
+    custom|own) TUNNEL=custom; TUNNEL_TRANSPORT=""; TUNNEL_DIRECTION=""; TUNNEL_PORT=""; TUNNEL_PRESET="" ;;
+    *) die "TUNNEL must be backpack, ctunnel, custom or off" ;;
 esac
 if [ "$TUNNEL" = ctunnel ]; then
     TUNNEL_PRESET=""
@@ -2328,8 +2380,11 @@ if [ "$TUNNEL" = backpack ]; then
 fi
 [ "$TUNNEL" = backpack ] && TUNNEL_SPEC="bp-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")${TUNNEL_PRESET:+-$TUNNEL_PRESET}"
 [ "$TUNNEL" = ctunnel ] && TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")"
+[ "$TUNNEL" = custom ] && TUNNEL_SPEC="custom"
 [ "$TUNNEL" = backpack ] || TUNNEL_PRESET=""
-if [ "$TUNNEL" = ctunnel ]; then
+if [ "$TUNNEL" = custom ]; then
+    TUNNEL_OUT="your own tunnel - it carries the ports listed below"
+elif [ "$TUNNEL" = ctunnel ]; then
     if [ "$TUNNEL_PORT" = 0 ]; then TUNNEL_OUT="C-Tunnel, $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, no port"
     else TUNNEL_OUT="C-Tunnel, $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, port $TUNNEL_PORT"; fi
 elif [ "$TUNNEL" = backpack ]; then
@@ -3510,7 +3565,14 @@ if [ "$ROLE" = node ]; then
     check "the panel's API answers this node" \
           "$(curl -sk -o /dev/null -m 20 --resolve "sync.example.com:8443:${PANEL_IP}" -w '%{http_code}' "https://sync.example.com:8443/" 2>/dev/null || true)" "501"
 fi
-if tunnel_on; then
+if [ "${TUNNEL:-off}" = custom ] && [ "$ROLE" = relay ]; then
+    # Not a failure when it is not up yet: the operator sets it up after.
+    tun="$(curl -s -o /dev/null -m 8 --connect-to "github.com:443:127.0.0.1:$TUNNEL_LOCAL_HTTPS" \
+           -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
+    if [ "$tun" = 200 ]; then info "your tunnel carries the sites - 127.0.0.1:$TUNNEL_LOCAL_HTTPS answers"
+    else warn "your tunnel is not carrying anything yet - until it does, nginx goes straight to the exit"; fi
+fi
+if tunnel_engine; then
     check "the tunnel service is running" "$(systemctl is-active smartdns-tunnel.service)" active
     if [ "$ROLE" = relay ]; then
         # Straight at the tunnel's own end, so that the fallback in nginx
@@ -3640,11 +3702,14 @@ elif [ -n "$ADMIN_USER_OUT" ]; then
 ' "$B" "$N" "$ADMIN_USER_OUT"
 fi
 
-if tunnel_on; then
+if tunnel_engine; then
     printf '    %sTunnel%s - %s. The relay'"'"'s nginx goes through it, and
     straight to the exit only while it is down. Its log is in smartdns-logs.
 
 ' "$B" "$N" "$TUNNEL_OUT"
+elif [ "${TUNNEL:-off}" = custom ]; then
+    custom_tunnel_ports
+    printf '\n'
 fi
 
 if [ -n "$SYNC_TOKEN_OUT" ]; then
@@ -11586,7 +11651,7 @@ exit 0
 #    stays the installer's - and for a machine that is not one of our relays."""
 #    # The installer's tunnel on either engine: BackPack, or C-Tunnel. Read as
 #    # "none", a C-Tunnel tunnel was switched off by the relay's next sync.
-#    if relay not in relays or (installer_tunnel in ("backpack", "ctunnel") and relay == relays[0]) \
+#    if relay not in relays or (installer_tunnel in ("backpack", "ctunnel", "custom") and relay == relays[0]) \
 #            or store.setting("single:" + relay) == "1":
 #        return None
 #    try:
@@ -16400,7 +16465,7 @@ exit 0
 #
 #def tunnel_engine_on():
 #    """Whether this relay has a tunnel to its exit, on either engine."""
-#    return (CFG.get("TUNNEL") or "off") in ("backpack", "ctunnel")
+#    return (CFG.get("TUNNEL") or "off") in ("backpack", "ctunnel", "custom")
 #
 #
 #def drop_ctunnel():
@@ -26045,7 +26110,7 @@ exit 0
 #    # BackPack, or C-Tunnel - a second engine the installer can set up for
 #    # this same tunnel (reverse only); the admin panel's own tunnels are
 #    # BackPack's.
-#    if env.get("TUNNEL") not in ("backpack", "ctunnel"):
+#    if env.get("TUNNEL") not in ("backpack", "ctunnel", "custom"):
 #        return None
 #    return {"transport": env.get("TUNNEL_TRANSPORT") or "", "port": env.get("TUNNEL_PORT") or "",
 #            "direction": env.get("TUNNEL_DIRECTION") or "", "relay": (relay_list() or [""])[0],
@@ -26583,6 +26648,9 @@ exit 0
 #    main = to == here
 #    label = ("<b dir='ltr'>%s</b>: " % html.escape(to)) if node_list() else ""
 #    mine = installer_tunnel()
+#    if main and mine and ip == mine["relay"] and mine.get("engine") == "custom":
+#        return ("<div>%s<span class='muted'>تونل دلخواه خود ادمین — از نصب‌کننده؛ با "
+#                "<code>--tunnel</code> عوض می‌شود</span></div>" % label)
 #    if main and mine and ip == mine["relay"]:
 #        return ("<div>%s<span class='muted'>BackPack، %s، %s، درگاه %s — از نصب‌کننده؛ با "
 #                "<code>--tunnel</code> عوض می‌شود</span></div>"
@@ -41157,6 +41225,22 @@ exit 0
 #engine_name() { if [ "$(engine)" = ctunnel ]; then echo C-Tunnel; else echo BackPack; fi; }
 #
 #show() {
+#    if [ "$(get TUNNEL)" = custom ]; then
+#        # The operator's own tunnel: nothing of ours runs - say what it must
+#        # carry, and whether it does.
+#        echo "tunnel     your own - it carries these TCP ports from the relay to the exit:"
+#        echo "           relay 127.0.0.1:$LOCAL_HTTPS -> exit 127.0.0.1:443   (the sites)"
+#        echo "           relay 127.0.0.1:18843 -> exit 127.0.0.1:8443  (the sync)"
+#        echo "           relay 127.0.0.1:18080 -> exit 127.0.0.1:80, 14070 -> 4070, 11119 -> 1119"
+#        if [ "$role" = relay ]; then
+#            local code
+#            code="$(curl -s -o /dev/null -m 8 --connect-to "github.com:443:127.0.0.1:$LOCAL_HTTPS" \
+#                    -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
+#            if [ "$code" = 200 ]; then echo "traffic    through your tunnel"
+#            else echo "traffic    straight to the exit - your tunnel is not carrying anything"; fi
+#        fi
+#        return 0
+#    fi
 #    if ! configured; then
 #        echo "no tunnel is set up on this $role - the relay reaches the exit directly."
 #        echo "to set one up:  sudo bash doctor-dns.sh --tunnel   (on the exit first, then the relay)"
@@ -49949,6 +50033,7 @@ exit 0
 #"تونل به": "the tunnel to",
 #"تونل خطا دارد": "The tunnel has an error",
 #"تونل دلخواه به": "the custom tunnel to",
+#"تونل دلخواه خود ادمین — از نصب‌کننده؛ با": "the admin's own tunnel — from the installer; changed with",
 #"تونل دلخواه رلهٔ": "the custom tunnel of relay",
 #"تونل دلخواه — درگاه‌های خودتان را هم از همین تونل رد کنید": "Custom tunnel - carry your own ports through this tunnel too",
 #"تونل رلهٔ": "Tunnel of relay",

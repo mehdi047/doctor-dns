@@ -47,6 +47,22 @@ engine() { if [ -f "$ETC/tunnel/tunnel.env" ] || [ -f "$ETC/ctunnel/tunnels/ddns
 engine_name() { if [ "$(engine)" = ctunnel ]; then echo C-Tunnel; else echo BackPack; fi; }
 
 show() {
+    if [ "$(get TUNNEL)" = custom ]; then
+        # The operator's own tunnel: nothing of ours runs - say what it must
+        # carry, and whether it does.
+        echo "tunnel     your own - it carries these TCP ports from the relay to the exit:"
+        echo "           relay 127.0.0.1:$LOCAL_HTTPS -> exit 127.0.0.1:443   (the sites)"
+        echo "           relay 127.0.0.1:18843 -> exit 127.0.0.1:8443  (the sync)"
+        echo "           relay 127.0.0.1:18080 -> exit 127.0.0.1:80, 14070 -> 4070, 11119 -> 1119"
+        if [ "$role" = relay ]; then
+            local code
+            code="$(curl -s -o /dev/null -m 8 --connect-to "github.com:443:127.0.0.1:$LOCAL_HTTPS" \
+                    -w '%{http_code}' https://github.com/ 2>/dev/null || true)"
+            if [ "$code" = 200 ]; then echo "traffic    through your tunnel"
+            else echo "traffic    straight to the exit - your tunnel is not carrying anything"; fi
+        fi
+        return 0
+    fi
     if ! configured; then
         echo "no tunnel is set up on this $role - the relay reaches the exit directly."
         echo "to set one up:  sudo bash doctor-dns.sh --tunnel   (on the exit first, then the relay)"
