@@ -11249,7 +11249,9 @@ exit 0
 #    """What the admin panel set for this relay's tunnel, for its sync: None
 #    for the first relay while the exit's installer tunnels to it - that one
 #    stays the installer's - and for a machine that is not one of our relays."""
-#    if relay not in relays or (installer_tunnel == "backpack" and relay == relays[0]) \
+#    # The installer's tunnel on either engine: BackPack, or C-Tunnel. Read as
+#    # "none", a C-Tunnel tunnel was switched off by the relay's next sync.
+#    if relay not in relays or (installer_tunnel in ("backpack", "ctunnel") and relay == relays[0]) \
 #            or store.setting("single:" + relay) == "1":
 #        return None
 #    try:

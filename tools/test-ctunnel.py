@@ -161,6 +161,13 @@ sync.sh = lambda *a: calls.append(a) or type("R", (), {"returncode": 0, "stdout"
 check("a tunnel set from the admin panel puts the service back on BackPack",
       sync.drop_ctunnel() and not os.path.exists(sync.TUNNEL_DROPIN)
       and not os.path.exists(sync.TUNNEL_ENV) and ("systemctl", "daemon-reload") in calls)
+panel = load("templates/smartdns-panel", "panel")
+panel.print = lambda *a, **k: None
+pstore = panel.Store(os.path.join(tempfile.mkdtemp(), "panel.db"))
+check("the panel leaves the installer's C-Tunnel alone - read as none, the relay's sync switched it off",
+      panel.relay_tunnel(pstore, "198.51.100.1", ["198.51.100.1"], "ctunnel") is None
+      and panel.relay_tunnel(pstore, "198.51.100.1", ["198.51.100.1"], "backpack") is None
+      and panel.relay_tunnel(pstore, "198.51.100.1", ["198.51.100.1"], "off") == {"on": False})
 admin_src = read("templates", "smartdns-admin")
 check("the admin panel knows the installer's tunnel on either engine",
       'env.get("TUNNEL") not in ("backpack", "ctunnel")' in admin_src)
