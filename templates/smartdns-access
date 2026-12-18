@@ -107,7 +107,7 @@ port)
         22) die "port 22 is ssh" ;;
     esac
     old="$(get ADMIN_PORT)"
-    if [ "$new" != "$old" ] && ss -tlnH "sport = :$new" 2>/dev/null | grep -q .; then
+    if [ "$new" != "$old" ] && ss -tlnH "sport = :$new" 2>/dev/null | grep . >/dev/null; then
         die "something else is already listening on $new"
     fi
     set_key ADMIN_PORT "$new"

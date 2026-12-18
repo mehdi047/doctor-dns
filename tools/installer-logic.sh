@@ -220,6 +220,8 @@ print("; ".join(dict.fromkeys(why)))
 doh_paths() {
     DOH_ON=""; NO_DOH=1; DOH_HOST=""; DOH_CERT=""; DOH_KEY=""
     HTTPS_TARGET='$upstream'
+    # A single machine's 443 lets only routed names on (exit-nginx.conf).
+    if [ "$ROLE" = single ]; then HTTPS_TARGET='$sni_upstream'; fi
     is_relay && [ -n "${PANEL_DOMAIN:-}" ] || return 0
     if [ -n "${PANEL_CERT:-}" ]; then
         DOH_CERT="$PANEL_CERT"; DOH_KEY="${PANEL_KEY:-}"
@@ -432,9 +434,17 @@ enable_service() {
 # fetched from his own releases when asked for and checked against the hashes
 # pinned here - never copied into this project, and never a version nobody here
 # has tried.
-BACKPACK_VERSION="v1.8.5"
-BACKPACK_SHA_amd64="e80c4da9bdcece9e7a82305e572fdfde9a395a68a985fdd835c1af8ff248b395"
-BACKPACK_SHA_arm64="9d9eaa951f8bd3f7b786be94916517c4ec900af0eeaac893b89d03d9867643f4"
+BACKPACK_VERSION="v2.0.0"
+BACKPACK_SHA_amd64="6e38749a1d749cbf11eb293457ddc94142a96659350acf6047fc7ef44a6115d3"
+BACKPACK_SHA_arm64="7f709943079b257856349ddbb370cdd1b386ea7059e11584d9ae1fcab40616fe"
+# v2.0.0 removed the old [direct] stream tunnel and the udp and quic carriers
+# of the direct (l3) one - a file that still names one is refused at start, by
+# both ends. A machine with such a tunnel stays on v1.8.5 until it is asked
+# again with --tunnel; see backpack_pick.
+BACKPACK_LEGACY_VERSION="v1.8.5"
+BACKPACK_LEGACY_SHA_amd64="e80c4da9bdcece9e7a82305e572fdfde9a395a68a985fdd835c1af8ff248b395"
+BACKPACK_LEGACY_SHA_arm64="9d9eaa951f8bd3f7b786be94916517c4ec900af0eeaac893b89d03d9867643f4"
+TUNNEL_L3_REMOVED="udp quic"
 BACKPACK_BIN=/usr/local/lib/smart-dns/backpack
 TUNNEL_DIR=/etc/smart-dns/tunnel
 TUNNEL_NFT=/etc/nftables.d/40-smartdns-tunnel.conf
@@ -652,6 +662,11 @@ ask_tunnel() {
     printf '\n  Transport:\n\n'
     while IFS='|' read -r t note; do
         tunnel_transport_ok "$TUNNEL_DIRECTION" "$t" || continue
+        # Gone from BackPack v2.0.0's direct tunnel: still read from a token
+        # or a machine that has them, never offered for a new one.
+        if [ "$TUNNEL_DIRECTION" = l3 ]; then
+            case " $TUNNEL_L3_REMOVED " in *" $t "*) continue ;; esac
+        fi
         i=$((i + 1)); list="$list $t"
         [ "$t" = "${CUR_TRANSPORT:-}" ] && d3=$i
         printf '  %2d) %-8s %s\n' "$i" "$t" "$note"
@@ -718,8 +733,40 @@ PRESETS
 
 # Fetch the pinned BackPack, or take it from BACKPACK_TARBALL. Refuses anything
 # whose hash does not match. Returns non-zero, having said why, on failure.
+backpack_legacy_needed() {
+    # This run's tunnel, then every tunnel file already on this machine: the
+    # installer's, each relay's to a node, the exit's to each relay.
+    local f
+    [ "${TUNNEL:-}" = backpack ] && [ "${TUNNEL_DIRECTION:-}" = direct ] && return 0
+    if [ "${TUNNEL:-}" = backpack ] && [ "${TUNNEL_DIRECTION:-}" = l3 ]; then
+        case " $TUNNEL_L3_REMOVED " in *" ${TUNNEL_TRANSPORT:-} "*) return 0 ;; esac
+    fi
+    for f in "$TUNNEL_DIR/tunnel.toml" /etc/smart-dns/relay-tunnels/*/tunnel.toml; do
+        [ -f "$f" ] || continue
+        grep -q '^\[direct\]' "$f" && return 0
+        if grep -q '^\[l3\]' "$f" && grep -Eq '^carrier = "(udp|quic)"' "$f"; then return 0; fi
+    done
+    return 1
+}
+
+# Which BackPack this machine gets: v2.0.0, unless a tunnel here still uses
+# what v2.0.0 removed - then v1.8.5, which runs it, and the way out is said.
+backpack_pick() {
+    if backpack_legacy_needed; then
+        BACKPACK_VERSION="$BACKPACK_LEGACY_VERSION"
+        BACKPACK_SHA_amd64="$BACKPACK_LEGACY_SHA_amd64"
+        BACKPACK_SHA_arm64="$BACKPACK_LEGACY_SHA_arm64"
+        warn "a tunnel here uses the old direct engine or the udp/quic direct carrier,"
+        warn "which BackPack v2.0.0 removed - this machine stays on $BACKPACK_LEGACY_VERSION."
+        warn "To move to v2.0.0, pick another transport on both ends: on the exit"
+        warn "    sudo bash doctor-dns.sh --tunnel"
+        warn "then on the relay, or on the relay's tunnel card in the admin panel."
+    fi
+}
+
 install_backpack() {
     local arch sha tmp
+    backpack_pick
     case "$(uname -m)" in
         x86_64|amd64) arch=amd64 ;;
         aarch64|arm64) arch=arm64 ;;
@@ -2048,6 +2095,20 @@ elif [ "$TUNNEL" != backpack ] && [ "$ROLE" != single ]; then
     BACKPACK_QUIET=1 install_backpack || true
 fi
 if [ "$ROLE" = relay ]; then exit_upstreams; fi
+# The names 443 lets on to the exit, which nginx.conf includes on a relay and
+# a single machine. smartdns-sync keeps it to the names the resolvers in use
+# route; until its first sync, the whole routed list. Kept as it is on a
+# re-run - it is smartdns-sync's from then on.
+SNI_MAP=/etc/nginx/smartdns-sni-allow.map
+if is_relay && [ ! -s "$SNI_MAP" ]; then
+    note_file "$SNI_MAP"
+    {
+        printf '# The names 443 carries to the exit - kept by smartdns-sync.\n'
+        payload DOMAINS | tr 'A-Z' 'a-z' | grep -E '^[a-z0-9_.-]+$' | sort -u \
+            | sed 's/^\(.*\)$/.\1 1;/'
+    } > "$SNI_MAP"
+    chmod 644 "$SNI_MAP"
+fi
 # DNS over HTTPS and TLS, on a relay that has a name and a certificate for
 # it. On a first install the certificate comes later in this run, so this is
 # decided again once it is there - see relay_doh.

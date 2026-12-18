@@ -1375,7 +1375,7 @@ def http_probe(host, address=None, timeout=6.0):
 
 
 # The names the exit forwards on port 80: its server_name there, the same.
-CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$")
+CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)$")
 
 
 def check_host(host, address=None):
@@ -2415,6 +2415,93 @@ def apply_custom_gate(allowed):
         done = nft("-f", CUSTOM_NFT)
         if done.returncode:
             log(ERROR, "custom tunnel ports not gated: %s" % done.stderr.strip()[:200])
+
+
+# The names 443 carries on to the exit: those this relay's resolvers answer
+# with its own address, for the customers it has now. 443 used to carry any
+# name at all - a registered customer who put any site on the relay's address
+# in a hosts file, or a DNS rewriting app, had a free VPN through the exit.
+SNI_MAP = "/etc/nginx/smartdns-sni-allow.map"
+SNI_NAME_RE = re.compile(r"^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$")
+
+
+def sni_names_in(path, me):
+    """The names a dnsmasq file answers with this relay's address."""
+    out = set()
+    for line in (read_text(path) or "").splitlines():
+        line = line.strip()
+        if not line.startswith("address=/"):
+            continue
+        parts = line[len("address="):].split("/")
+        # address=/a/b/c/IP: the names between the slashes, the address last.
+        if len(parts) < 3 or parts[-1] != me:
+            continue
+        for name in parts[1:-1]:
+            name = name.strip().lower().rstrip(".")
+            if name and SNI_NAME_RE.match(name):
+                out.add(name)
+    return out
+
+
+def sni_allowed_names(want, assignment, profiles_ok, open_to_all):
+    """Every name a resolver in use answers with this relay's address: the
+    templates' own for the templates that have customers, and the main
+    resolver's while anybody is answered by it - a customer on no template,
+    or everybody while the relay is open. A template nobody is on lends it
+    nothing (#31): its names would otherwise open 443 for everyone else."""
+    me = CFG.get("SELF_IP") or ""
+    names = set()
+    used = {assignment[ip] for ip in want if ip in assignment}
+    try:
+        files = [f for f in os.listdir(PROFILE_DIR) if f.endswith(".conf")]
+    except OSError:
+        files = []
+    for f in files:
+        key = f[:-len(".conf")]
+        if key == "gate":
+            continue
+        if not profiles_ok or key in used:
+            names |= sni_names_in(os.path.join(PROFILE_DIR, f), me)
+    if open_to_all or not profiles_ok or any(ip not in assignment for ip in want):
+        try:
+            main = sorted(os.listdir(DNSMASQ_D))
+        except OSError:
+            main = []
+        for f in main:
+            if f.endswith(".conf"):
+                names |= sni_names_in(os.path.join(DNSMASQ_D, f), me)
+    return names
+
+
+def sni_map_text(names):
+    return ("# The names 443 carries to the exit - written by smartdns-sync from the\n"
+            "# resolvers in use. A name and everything under it.\n"
+            + "".join(".%s 1;\n" % n for n in sorted(names)))
+
+
+def apply_sni_allow(want, assignment, profiles_ok=True, open_to_all=False):
+    """Write the list 443 lets through, checked by nginx first and put back
+    when refused. Never emptied while somebody is let in and it had names:
+    an empty list that is a mistake would cut every customer at once."""
+    names = sni_allowed_names(want, assignment, profiles_ok, open_to_all)
+    old = read_text(SNI_MAP)
+    if not names and (want or open_to_all) and old and re.search(r"^\.\S+ 1;$", old, re.M):
+        log(WARN, "no routed names found for 443 - the list is left as it was")
+        return False
+    new = sni_map_text(names)
+    if old == new:
+        return False
+    write_if_changed(SNI_MAP, new)
+    if sh("nginx", "-t").returncode != 0:
+        if old is None:
+            os.unlink(SNI_MAP)
+        else:
+            write_if_changed(SNI_MAP, old)
+        log(ERROR, "nginx refused the list of names for 443 - the old one is kept")
+        return False
+    sh("systemctl", "reload", "nginx")
+    log(INFO, "443 carries %d name(s) to the exit" % len(names))
+    return True
 
 
 def write_if_changed(path, text, mode=0o644):
@@ -4014,9 +4101,11 @@ def sync_once():
         ports = apply_profiles(profiles, assignment,
                                restart=changed or new_upstream,
                                names=(answer.get("templates") or {}).get("names"))
+        profiles_ok = True
     except Exception as e:
         ports = {}
         assignment = {}
+        profiles_ok = False
         log_exception("profiles failed: %s" % e)
     try:
         write_doh_state(answer.get("doh"), ports or {}, assignment, want)
@@ -4052,6 +4141,11 @@ def sync_once():
         apply_custom_gate(want)
     except Exception as e:
         log_exception("custom tunnel ports not gated: %s" % e)
+    try:
+        apply_sni_allow(want, {ip: p for ip, p in assignment.items() if p in (ports or {})},
+                        profiles_ok, not os.path.exists(ENFORCE_FILE))
+    except Exception as e:
+        log_exception("the names 443 carries not written: %s" % e)
     return len(want), len(want - have), len(have - want)
 
 

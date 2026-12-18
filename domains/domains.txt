@@ -235,6 +235,7 @@ elderscrollsonline.com
 electronicarts.com
 element14.com
 embark.games
+embark.net
 en25.com
 endfield.hypergryph.com
 enlisted.net
@@ -246,6 +247,7 @@ epicgames.com
 epicgames.dev
 epicgames.net
 epicgames.statuspage.io
+es-dis.net
 es.io
 escapefromtarkov.com
 eslint.org
@@ -393,6 +395,7 @@ jtvnw.net
 jungle.net
 justpaste.it
 jwplayer.com
+k1-api.wbagora.com
 k8s.io
 kaggle.com
 kaggle.net
@@ -481,6 +484,8 @@ nvidia.com
 nvidiagrid.net
 oaistatic.com
 oaiusercontent.com
+objectstore-cloud-prod-rex.egcp.demonware.net
+objectstore-publishers-cod.prod.demonware.net
 offworldindustries.com
 ollama.com
 oncehuman.game
@@ -537,6 +542,7 @@ polymer-project.org
 popcap.com
 postman.com
 proandroiddev.com
+prod-network-api.wbagora.com
 ps5cel.np.dl.playstation.net
 pscdn.co
 psn.dl.playstation.net
@@ -567,6 +573,7 @@ render.com
 replit.com
 researchgate.net
 respawn.com
+rex-gvs.prod.demonware.net
 rgpub.io
 riotcdn.net
 riotgames.co.kr
@@ -709,6 +716,7 @@ unrealengine.dev
 unsplash.com
 uplay.com
 upwork.com
+user-consent.prod.demonware.net
 vagrantup.com
 valorant.com
 valorantesports.com

@@ -1956,13 +1956,15 @@ TUNNEL_TRANSPORTS = {
     "direct": ("stealth", "wss", "tcp", "ws"),
     # BackPack's layer-3 direct tunnel: the relay dials, and the two machines
     # share a small network the ports ride on. Carriers, not transports.
-    "l3": ("xdi", "pck", "sni", "udp", "quic"),
+    # BackPack v2.0.0 removed its udp and quic carriers - a file that names
+    # one is refused at start - so they are not offered any more.
+    "l3": ("xdi", "pck", "sni"),
 }
 # What a direction can carry, said when something else is picked.
 TRANSPORT_LIMIT = {
     "reverse": "این ترنسپورت در حالت معکوس نیست",
     "direct": "مستقیم قدیمی فقط stealth، wss، tcp و ws را دارد",
-    "l3": "حالت مستقیم فقط xdi، pck، sni، udp و quic را دارد",
+    "l3": "حالت مستقیم فقط xdi، pck و sni را دارد (udp و quic از BackPack 2.0.0 حذف شده‌اند)",
 }
 # Direct is BackPack's direct as its own menu makes it now - the layer-3 one,
 # "l3" in the settings. The older direct engine ("direct") is not offered
@@ -2621,7 +2623,7 @@ def tunnel_block(p, ip, to):
         "در حالت معکوس throughput فقط روی kcp است. با عوض کردن پروفایل، تونل یک بار "
         "ری‌استارت می‌شود.</p>"
         "<p class='muted'>مستقیم همان Direct منوی خود BackPack است: رله به سرور خارج وصل "
-        "می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck، sni، udp و quic را "
+        "می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck و sni را "
         "دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی "
         "رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش "
         "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>%s"
@@ -8737,7 +8739,7 @@ def http_probe(host, address=None, timeout=6.0):
 
 
 # The names the exit forwards on port 80: its server_name there, the same.
-CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$")
+CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)$")
 
 
 def check_host(host, address=None):

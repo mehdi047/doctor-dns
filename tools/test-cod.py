@@ -37,12 +37,16 @@ print("Demonware")
 check("the main resolver asks for it directly",
       "server=/demonware.net/#" in read("common/bypass.conf").splitlines())
 listed = [l.strip() for l in read("domains/domains.txt").splitlines()]
-check("it is not on the shared routed list, nor any name under it",
-      not [l for l in listed if l == "demonware.net" or l.endswith(".demonware.net")])
+COD_HTTPS = {"user-consent.prod.demonware.net", "objectstore-publishers-cod.prod.demonware.net",
+        "objectstore-cloud-prod-rex.egcp.demonware.net", "rex-gvs.prod.demonware.net"}
+# Four Demonware names are plain HTTPS on 443 and answer Iran with 403 (#17):
+# those four are routed, as longer matches than the bypass; nothing else is.
+check("only its four HTTPS names are on the shared routed list",
+      {l for l in listed if l == "demonware.net" or l.endswith(".demonware.net")} == COD_HTTPS)
 services = json.loads(read("domains/services.json"))["services"]
 routed = [d for s in services if s["key"] != "bypass" for g in s["groups"] for d in g["domains"]
           if d == "demonware.net" or d.endswith(".demonware.net")]
-check("nor in any service a template can route", not routed, routed)
+check("nor more of it in any service a template can route", set(routed) == COD_HTTPS, routed)
 group = next(g for s in services if s["key"] == "bypass" for g in s["groups"]
              if g["key"] == "demonware")
 check("every template bypasses it, the group being locked",

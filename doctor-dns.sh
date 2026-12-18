@@ -220,6 +220,8 @@ print("; ".join(dict.fromkeys(why)))
 doh_paths() {
     DOH_ON=""; NO_DOH=1; DOH_HOST=""; DOH_CERT=""; DOH_KEY=""
     HTTPS_TARGET='$upstream'
+    # A single machine's 443 lets only routed names on (exit-nginx.conf).
+    if [ "$ROLE" = single ]; then HTTPS_TARGET='$sni_upstream'; fi
     is_relay && [ -n "${PANEL_DOMAIN:-}" ] || return 0
     if [ -n "${PANEL_CERT:-}" ]; then
         DOH_CERT="$PANEL_CERT"; DOH_KEY="${PANEL_KEY:-}"
@@ -432,9 +434,17 @@ enable_service() {
 # fetched from his own releases when asked for and checked against the hashes
 # pinned here - never copied into this project, and never a version nobody here
 # has tried.
-BACKPACK_VERSION="v1.8.5"
-BACKPACK_SHA_amd64="e80c4da9bdcece9e7a82305e572fdfde9a395a68a985fdd835c1af8ff248b395"
-BACKPACK_SHA_arm64="9d9eaa951f8bd3f7b786be94916517c4ec900af0eeaac893b89d03d9867643f4"
+BACKPACK_VERSION="v2.0.0"
+BACKPACK_SHA_amd64="6e38749a1d749cbf11eb293457ddc94142a96659350acf6047fc7ef44a6115d3"
+BACKPACK_SHA_arm64="7f709943079b257856349ddbb370cdd1b386ea7059e11584d9ae1fcab40616fe"
+# v2.0.0 removed the old [direct] stream tunnel and the udp and quic carriers
+# of the direct (l3) one - a file that still names one is refused at start, by
+# both ends. A machine with such a tunnel stays on v1.8.5 until it is asked
+# again with --tunnel; see backpack_pick.
+BACKPACK_LEGACY_VERSION="v1.8.5"
+BACKPACK_LEGACY_SHA_amd64="e80c4da9bdcece9e7a82305e572fdfde9a395a68a985fdd835c1af8ff248b395"
+BACKPACK_LEGACY_SHA_arm64="9d9eaa951f8bd3f7b786be94916517c4ec900af0eeaac893b89d03d9867643f4"
+TUNNEL_L3_REMOVED="udp quic"
 BACKPACK_BIN=/usr/local/lib/smart-dns/backpack
 TUNNEL_DIR=/etc/smart-dns/tunnel
 TUNNEL_NFT=/etc/nftables.d/40-smartdns-tunnel.conf
@@ -652,6 +662,11 @@ ask_tunnel() {
     printf '\n  Transport:\n\n'
     while IFS='|' read -r t note; do
         tunnel_transport_ok "$TUNNEL_DIRECTION" "$t" || continue
+        # Gone from BackPack v2.0.0's direct tunnel: still read from a token
+        # or a machine that has them, never offered for a new one.
+        if [ "$TUNNEL_DIRECTION" = l3 ]; then
+            case " $TUNNEL_L3_REMOVED " in *" $t "*) continue ;; esac
+        fi
         i=$((i + 1)); list="$list $t"
         [ "$t" = "${CUR_TRANSPORT:-}" ] && d3=$i
         printf '  %2d) %-8s %s\n' "$i" "$t" "$note"
@@ -718,8 +733,40 @@ PRESETS
 
 # Fetch the pinned BackPack, or take it from BACKPACK_TARBALL. Refuses anything
 # whose hash does not match. Returns non-zero, having said why, on failure.
+backpack_legacy_needed() {
+    # This run's tunnel, then every tunnel file already on this machine: the
+    # installer's, each relay's to a node, the exit's to each relay.
+    local f
+    [ "${TUNNEL:-}" = backpack ] && [ "${TUNNEL_DIRECTION:-}" = direct ] && return 0
+    if [ "${TUNNEL:-}" = backpack ] && [ "${TUNNEL_DIRECTION:-}" = l3 ]; then
+        case " $TUNNEL_L3_REMOVED " in *" ${TUNNEL_TRANSPORT:-} "*) return 0 ;; esac
+    fi
+    for f in "$TUNNEL_DIR/tunnel.toml" /etc/smart-dns/relay-tunnels/*/tunnel.toml; do
+        [ -f "$f" ] || continue
+        grep -q '^\[direct\]' "$f" && return 0
+        if grep -q '^\[l3\]' "$f" && grep -Eq '^carrier = "(udp|quic)"' "$f"; then return 0; fi
+    done
+    return 1
+}
+
+# Which BackPack this machine gets: v2.0.0, unless a tunnel here still uses
+# what v2.0.0 removed - then v1.8.5, which runs it, and the way out is said.
+backpack_pick() {
+    if backpack_legacy_needed; then
+        BACKPACK_VERSION="$BACKPACK_LEGACY_VERSION"
+        BACKPACK_SHA_amd64="$BACKPACK_LEGACY_SHA_amd64"
+        BACKPACK_SHA_arm64="$BACKPACK_LEGACY_SHA_arm64"
+        warn "a tunnel here uses the old direct engine or the udp/quic direct carrier,"
+        warn "which BackPack v2.0.0 removed - this machine stays on $BACKPACK_LEGACY_VERSION."
+        warn "To move to v2.0.0, pick another transport on both ends: on the exit"
+        warn "    sudo bash doctor-dns.sh --tunnel"
+        warn "then on the relay, or on the relay's tunnel card in the admin panel."
+    fi
+}
+
 install_backpack() {
     local arch sha tmp
+    backpack_pick
     case "$(uname -m)" in
         x86_64|amd64) arch=amd64 ;;
         aarch64|arm64) arch=arm64 ;;
@@ -2048,6 +2095,20 @@ elif [ "$TUNNEL" != backpack ] && [ "$ROLE" != single ]; then
     BACKPACK_QUIET=1 install_backpack || true
 fi
 if [ "$ROLE" = relay ]; then exit_upstreams; fi
+# The names 443 lets on to the exit, which nginx.conf includes on a relay and
+# a single machine. smartdns-sync keeps it to the names the resolvers in use
+# route; until its first sync, the whole routed list. Kept as it is on a
+# re-run - it is smartdns-sync's from then on.
+SNI_MAP=/etc/nginx/smartdns-sni-allow.map
+if is_relay && [ ! -s "$SNI_MAP" ]; then
+    note_file "$SNI_MAP"
+    {
+        printf '# The names 443 carries to the exit - kept by smartdns-sync.\n'
+        payload DOMAINS | tr 'A-Z' 'a-z' | grep -E '^[a-z0-9_.-]+$' | sort -u \
+            | sed 's/^\(.*\)$/.\1 1;/'
+    } > "$SNI_MAP"
+    chmod 644 "$SNI_MAP"
+fi
 # DNS over HTTPS and TLS, on a relay that has a name and a certificate for
 # it. On a first install the certificate comes later in this run, so this is
 # decided again once it is there - see relay_doh.
@@ -3265,6 +3326,16 @@ exit 0
 #server=/edea.live.use1a.on.epicgames.com/#
 #server=/core.windows.net/#
 #
+## Logins that refuse an address other than the game's own: Rockstar sees the
+## exit's address on its sign-in while the console plays from Iran, and stops
+## GTA Online with 0x50060190; Enlisted's login servers are on TCP 7853 and
+## 8443, which the relay does not carry. Both answer an Iranian address.
+#server=/ros.rockstargames.com/#
+#server=/cloud.rockstargames.com/#
+#server=/prod-locator-cloud.rockstargames.com/#
+#server=/mgate-jupiter-01.enlisted.net/#
+#server=/mgate-jupiter-02.enlisted.net/#
+#
 ## Voice, and two control channels, none of which the relay can carry.
 ##
 ##   discord.media   Discord voice and video: WebRTC over UDP, and the name the
@@ -3422,13 +3493,17 @@ exit 0
 #    # Xbox it was a download that never started at all, with the console
 #    # re-resolving assets1.xboxlive.com dozens of times a minute.
 #    #
-#    # Forward these over HTTP instead of redirecting. Scoped to the console
+#    # Forward these over HTTP instead of redirecting. Call of Duty's texture
+#    # streaming (cod-assets.cdn.callofduty.com) and the Xbox, PC and Battle.net
+#    # game updates (dl.delivery.mp.microsoft.com, *.blizzard.com) are plain
+#    # HTTP too, and their downloaders do not follow a redirect either: skins
+#    # stayed blank and Warzone stopped at "Applying Update". Scoped to these
 #    # domains deliberately: the relay's port 80 is open to the internet, and a
 #    # forward proxy that accepted any Host would be an open proxy.
 #    server {
 #        listen 80;
 #        listen [::]:80;
-#        server_name ~^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$;
+#        server_name ~^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)$;
 #        # The relays this exit serves, one allow line each: written by the
 #        # installer and rewritten by the admin panel when a relay is added
 #        # or taken off - so a second relay no longer means re-running the
@@ -3500,6 +3575,11 @@ exit 0
 #}
 #
 #stream {
+#    # Room for the list of names 443 lets on (smartdns-sni-allow.map) on a
+#    # single machine. Set before any map: the first map fixes the sizes.
+#    map_hash_max_size 16384;
+#    map_hash_bucket_size 256;
+#
 #    # single begin
 #    # One line per connection, for the customer's usage by service - the same
 #    # as a relay keeps, and read and deleted the same way by smartdns-sync.
@@ -3537,6 +3617,18 @@ exit 0
 #    }
 #
 #    # single begin
+#    # A single machine is its own relay: customers reach this 443 straight,
+#    # so, as on a relay, only the names its resolvers route go on - kept by
+#    # smartdns-sync - and any other name is shut at once.
+#    map $ssl_preread_server_name $sni_routed {
+#        hostnames;
+#        include /etc/nginx/smartdns-sni-allow.map;
+#        default 0;
+#    }
+#    map $sni_routed $sni_upstream {
+#        1       $upstream;
+#        default 127.0.0.1:9;
+#    }
 #    # doh begin
 #    # A single machine answers DNS over HTTPS on its own name, like a relay;
 #    # every other name goes on as below.
@@ -3544,7 +3636,7 @@ exit 0
 #        # The DoH names this machine answers - its own, and any the admin
 #        # panel set - kept by the installer and smartdns-sync.
 #        include /etc/nginx/smartdns-doh-names.map;
-#        default       $upstream;
+#        default       $sni_upstream;
 #    }
 #    # DNS over TLS, as on a relay: TLS ends here and the stream goes to
 #    # smartdns-doh with a PROXY line saying who connected. 8853 is the same
@@ -3682,6 +3774,11 @@ exit 0
 #}
 #
 #stream {
+#    # Room for the list of names 443 lets on (smartdns-sni-allow.map), several
+#    # hundred of them. Set before any map: the first map fixes the sizes.
+#    map_hash_max_size 16384;
+#    map_hash_bucket_size 256;
+#
 #    # One line per connection, for the customer's "used by service" chart:
 #    # who, which port, which name they asked for, and how much went each way.
 #    # smartdns-sync reads it every half minute, adds it up by service and
@@ -3709,18 +3806,31 @@ exit 0
 #        default to_exit;
 #    }
 #
+#    # Only the names this relay routes go on to the exit: the ones its
+#    # resolvers answer with this relay's address, kept by smartdns-sync. Any
+#    # other name - set by hand in a hosts file, say - is shut at once. 443
+#    # used to carry every name, which made the relay a VPN for anybody let in.
+#    map $ssl_preread_server_name $sni_routed {
+#        hostnames;
+#        include /etc/nginx/smartdns-sni-allow.map;
+#        default 0;
+#    }
+#    map $sni_routed $sni_dest {
+#        1       ${to_exit}_https;
+#        default 127.0.0.1:9;
+#    }
+#
 #    # doh begin
-#    # Port 443 carries two things: everything a customer opens, which goes on
-#    # to the exit untouched, and DNS over HTTPS to this relay's own name, which
-#    # does not. nginx reads the name the client asked for - it decrypts nothing
-#    # to do it - and sends the relay's own name to the DoH server further down.
-#    # Every other name goes exactly where it always went, and a client that
-#    # sends no name at all goes to the exit, as before.
+#    # Port 443 carries two things: every routed name a customer opens, which
+#    # goes on to the exit untouched, and DNS over HTTPS to this relay's own
+#    # name, which does not. nginx reads the name the client asked for - it
+#    # decrypts nothing to do it - and sends the relay's own name to the DoH
+#    # server further down, a routed one to the exit, and anything else nowhere.
 #    map $ssl_preread_server_name $https_target {
 #        # The DoH names this machine answers - its own, and any the admin
 #        # panel set - kept by the installer and smartdns-sync.
 #        include /etc/nginx/smartdns-doh-names.map;
-#        default       ${to_exit}_https;
+#        default       $sni_dest;
 #    }
 #    server {
 #        listen 443;
@@ -3774,11 +3884,12 @@ exit 0
 #    # nodoh begin
 #    server {
 #        listen 443;
-#        # Only to read the name for the usage chart; nothing is decrypted.
+#        # To read the name - which names go on, and the usage chart; nothing
+#        # is decrypted.
 #        ssl_preread on;
 #        proxy_connect_timeout 10s;
 #        proxy_timeout 10m;
-#        proxy_pass ${to_exit}_https;
+#        proxy_pass $sni_dest;
 #    }
 #    # nodoh end
 #
@@ -4303,7 +4414,7 @@ exit 0
 #    fi
 #}
 #
-#registered() { dump | cut -d"$SEP" -f1 | grep -qxF "$1"; }
+#registered() { dump | cut -d"$SEP" -f1 | grep -xF "$1" >/dev/null; }
 #
 #case "${1:-}" in
 #
@@ -4457,6 +4568,13 @@ exit 0
 #
 #add rule inet smartdns gate ip saddr != @allowed udp dport 53 drop
 #add rule inet smartdns gate ip saddr != @allowed tcp dport { 53, 80, 443, 853, 1119, 4070 } drop
+#
+## The templates' own resolvers, one per template on 5300-5999. Customers reach
+## them only through the redirect from 53, so they arrive here already let in;
+## asked on those ports directly, they used to answer anybody - the whole lock
+## walked round, and an open resolver for anyone to amplify with. 5299, the
+## resolver for addresses not let in, stays open: that is its job.
+#add rule inet smartdns gate ip saddr != @allowed meta l4proto { tcp, udp } th dport 5300-5999 drop
 #RULES
 #        # Emptying the chain and filling it again go to nft as one file, which
 #        # it applies as one transaction: both or neither. Flushed first by a
@@ -4497,7 +4615,7 @@ exit 0
 #        printf '%sopen%s - nothing is being blocked\n' "$Y" "$N"
 #        ;;
 #    status)
-#        if nft list chain $TABLE gate 2>/dev/null | grep -q drop; then
+#        if nft list chain $TABLE gate 2>/dev/null | grep drop >/dev/null; then
 #            printf 'enforcing - %s address(es) allowed\n' "$(dump | grep -c .)"
 #        else
 #            printf 'open - counting only, nothing is blocked\n'
@@ -14986,7 +15104,7 @@ exit 0
 #
 #
 ## The names the exit forwards on port 80: its server_name there, the same.
-#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$")
+#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)$")
 #
 #
 #def check_host(host, address=None):
@@ -16026,6 +16144,93 @@ exit 0
 #        done = nft("-f", CUSTOM_NFT)
 #        if done.returncode:
 #            log(ERROR, "custom tunnel ports not gated: %s" % done.stderr.strip()[:200])
+#
+#
+## The names 443 carries on to the exit: those this relay's resolvers answer
+## with its own address, for the customers it has now. 443 used to carry any
+## name at all - a registered customer who put any site on the relay's address
+## in a hosts file, or a DNS rewriting app, had a free VPN through the exit.
+#SNI_MAP = "/etc/nginx/smartdns-sni-allow.map"
+#SNI_NAME_RE = re.compile(r"^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$")
+#
+#
+#def sni_names_in(path, me):
+#    """The names a dnsmasq file answers with this relay's address."""
+#    out = set()
+#    for line in (read_text(path) or "").splitlines():
+#        line = line.strip()
+#        if not line.startswith("address=/"):
+#            continue
+#        parts = line[len("address="):].split("/")
+#        # address=/a/b/c/IP: the names between the slashes, the address last.
+#        if len(parts) < 3 or parts[-1] != me:
+#            continue
+#        for name in parts[1:-1]:
+#            name = name.strip().lower().rstrip(".")
+#            if name and SNI_NAME_RE.match(name):
+#                out.add(name)
+#    return out
+#
+#
+#def sni_allowed_names(want, assignment, profiles_ok, open_to_all):
+#    """Every name a resolver in use answers with this relay's address: the
+#    templates' own for the templates that have customers, and the main
+#    resolver's while anybody is answered by it - a customer on no template,
+#    or everybody while the relay is open. A template nobody is on lends it
+#    nothing (#31): its names would otherwise open 443 for everyone else."""
+#    me = CFG.get("SELF_IP") or ""
+#    names = set()
+#    used = {assignment[ip] for ip in want if ip in assignment}
+#    try:
+#        files = [f for f in os.listdir(PROFILE_DIR) if f.endswith(".conf")]
+#    except OSError:
+#        files = []
+#    for f in files:
+#        key = f[:-len(".conf")]
+#        if key == "gate":
+#            continue
+#        if not profiles_ok or key in used:
+#            names |= sni_names_in(os.path.join(PROFILE_DIR, f), me)
+#    if open_to_all or not profiles_ok or any(ip not in assignment for ip in want):
+#        try:
+#            main = sorted(os.listdir(DNSMASQ_D))
+#        except OSError:
+#            main = []
+#        for f in main:
+#            if f.endswith(".conf"):
+#                names |= sni_names_in(os.path.join(DNSMASQ_D, f), me)
+#    return names
+#
+#
+#def sni_map_text(names):
+#    return ("# The names 443 carries to the exit - written by smartdns-sync from the\n"
+#            "# resolvers in use. A name and everything under it.\n"
+#            + "".join(".%s 1;\n" % n for n in sorted(names)))
+#
+#
+#def apply_sni_allow(want, assignment, profiles_ok=True, open_to_all=False):
+#    """Write the list 443 lets through, checked by nginx first and put back
+#    when refused. Never emptied while somebody is let in and it had names:
+#    an empty list that is a mistake would cut every customer at once."""
+#    names = sni_allowed_names(want, assignment, profiles_ok, open_to_all)
+#    old = read_text(SNI_MAP)
+#    if not names and (want or open_to_all) and old and re.search(r"^\.\S+ 1;$", old, re.M):
+#        log(WARN, "no routed names found for 443 - the list is left as it was")
+#        return False
+#    new = sni_map_text(names)
+#    if old == new:
+#        return False
+#    write_if_changed(SNI_MAP, new)
+#    if sh("nginx", "-t").returncode != 0:
+#        if old is None:
+#            os.unlink(SNI_MAP)
+#        else:
+#            write_if_changed(SNI_MAP, old)
+#        log(ERROR, "nginx refused the list of names for 443 - the old one is kept")
+#        return False
+#    sh("systemctl", "reload", "nginx")
+#    log(INFO, "443 carries %d name(s) to the exit" % len(names))
+#    return True
 #
 #
 #def write_if_changed(path, text, mode=0o644):
@@ -17625,9 +17830,11 @@ exit 0
 #        ports = apply_profiles(profiles, assignment,
 #                               restart=changed or new_upstream,
 #                               names=(answer.get("templates") or {}).get("names"))
+#        profiles_ok = True
 #    except Exception as e:
 #        ports = {}
 #        assignment = {}
+#        profiles_ok = False
 #        log_exception("profiles failed: %s" % e)
 #    try:
 #        write_doh_state(answer.get("doh"), ports or {}, assignment, want)
@@ -17663,6 +17870,11 @@ exit 0
 #        apply_custom_gate(want)
 #    except Exception as e:
 #        log_exception("custom tunnel ports not gated: %s" % e)
+#    try:
+#        apply_sni_allow(want, {ip: p for ip, p in assignment.items() if p in (ports or {})},
+#                        profiles_ok, not os.path.exists(ENFORCE_FILE))
+#    except Exception as e:
+#        log_exception("the names 443 carries not written: %s" % e)
 #    return len(want), len(want - have), len(have - want)
 #
 #
@@ -24931,13 +25143,15 @@ exit 0
 #    "direct": ("stealth", "wss", "tcp", "ws"),
 #    # BackPack's layer-3 direct tunnel: the relay dials, and the two machines
 #    # share a small network the ports ride on. Carriers, not transports.
-#    "l3": ("xdi", "pck", "sni", "udp", "quic"),
+#    # BackPack v2.0.0 removed its udp and quic carriers - a file that names
+#    # one is refused at start - so they are not offered any more.
+#    "l3": ("xdi", "pck", "sni"),
 #}
 ## What a direction can carry, said when something else is picked.
 #TRANSPORT_LIMIT = {
 #    "reverse": "این ترنسپورت در حالت معکوس نیست",
 #    "direct": "مستقیم قدیمی فقط stealth، wss، tcp و ws را دارد",
-#    "l3": "حالت مستقیم فقط xdi، pck، sni، udp و quic را دارد",
+#    "l3": "حالت مستقیم فقط xdi، pck و sni را دارد (udp و quic از BackPack 2.0.0 حذف شده‌اند)",
 #}
 ## Direct is BackPack's direct as its own menu makes it now - the layer-3 one,
 ## "l3" in the settings. The older direct engine ("direct") is not offered
@@ -25596,7 +25810,7 @@ exit 0
 #        "در حالت معکوس throughput فقط روی kcp است. با عوض کردن پروفایل، تونل یک بار "
 #        "ری‌استارت می‌شود.</p>"
 #        "<p class='muted'>مستقیم همان Direct منوی خود BackPack است: رله به سرور خارج وصل "
-#        "می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck، sni، udp و quic را "
+#        "می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck و sni را "
 #        "دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی "
 #        "رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش "
 #        "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>%s"
@@ -31712,7 +31926,7 @@ exit 0
 #
 #
 ## The names the exit forwards on port 80: its server_name there, the same.
-#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com)$")
+#CONSOLE_HTTP = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)$")
 #
 #
 #def check_host(host, address=None):
@@ -38624,7 +38838,7 @@ exit 0
 #        22) die "port 22 is ssh" ;;
 #    esac
 #    old="$(get ADMIN_PORT)"
-#    if [ "$new" != "$old" ] && ss -tlnH "sport = :$new" 2>/dev/null | grep -q .; then
+#    if [ "$new" != "$old" ] && ss -tlnH "sport = :$new" 2>/dev/null | grep . >/dev/null; then
 #        die "something else is already listening on $new"
 #    fi
 #    set_key ADMIN_PORT "$new"
@@ -43270,6 +43484,7 @@ exit 0
 #electronicarts.com
 #element14.com
 #embark.games
+#embark.net
 #en25.com
 #endfield.hypergryph.com
 #enlisted.net
@@ -43281,6 +43496,7 @@ exit 0
 #epicgames.dev
 #epicgames.net
 #epicgames.statuspage.io
+#es-dis.net
 #es.io
 #escapefromtarkov.com
 #eslint.org
@@ -43428,6 +43644,7 @@ exit 0
 #jungle.net
 #justpaste.it
 #jwplayer.com
+#k1-api.wbagora.com
 #k8s.io
 #kaggle.com
 #kaggle.net
@@ -43516,6 +43733,8 @@ exit 0
 #nvidiagrid.net
 #oaistatic.com
 #oaiusercontent.com
+#objectstore-cloud-prod-rex.egcp.demonware.net
+#objectstore-publishers-cod.prod.demonware.net
 #offworldindustries.com
 #ollama.com
 #oncehuman.game
@@ -43572,6 +43791,7 @@ exit 0
 #popcap.com
 #postman.com
 #proandroiddev.com
+#prod-network-api.wbagora.com
 #ps5cel.np.dl.playstation.net
 #pscdn.co
 #psn.dl.playstation.net
@@ -43602,6 +43822,7 @@ exit 0
 #replit.com
 #researchgate.net
 #respawn.com
+#rex-gvs.prod.demonware.net
 #rgpub.io
 #riotcdn.net
 #riotgames.co.kr
@@ -43744,6 +43965,7 @@ exit 0
 #unsplash.com
 #uplay.com
 #upwork.com
+#user-consent.prod.demonware.net
 #vagrantup.com
 #valorant.com
 #valorantesports.com
@@ -44035,11 +44257,15 @@ exit 0
 #            "diablo4.com",
 #            "hearthstone.com",
 #            "infinityward.com",
+#            "objectstore-cloud-prod-rex.egcp.demonware.net",
+#            "objectstore-publishers-cod.prod.demonware.net",
 #            "overwatch2.com",
 #            "playoverwatch.com",
 #            "ravensoftware.com",
+#            "rex-gvs.prod.demonware.net",
 #            "sledgehammergames.com",
 #            "treyarch.com",
+#            "user-consent.prod.demonware.net",
 #            "worldofwarcraft.com"
 #          ]
 #        },
@@ -44434,6 +44660,8 @@ exit 0
 #          "label": "THE FINALS",
 #          "domains": [
 #            "embark.games",
+#            "embark.net",
+#            "es-dis.net",
 #            "thefinals.com"
 #          ]
 #        },
@@ -44831,8 +45059,10 @@ exit 0
 #          "key": "wbgames",
 #          "label": "Warner — Mortal Kombat & MultiVersus",
 #          "domains": [
+#            "k1-api.wbagora.com",
 #            "mortalkombat.com",
 #            "multiversus.com",
+#            "prod-network-api.wbagora.com",
 #            "wbgames.com"
 #          ]
 #        },
@@ -45855,6 +46085,29 @@ exit 0
 #          "note": "روشن کردنش ورود استیم را کند می‌کند — کلاینت روی پورت‌های ۲۷۰۱۸ تا ۲۷۰۲۴ به این اسم وصل می‌شود و رله فقط ۸۰ و ۴۴۳ را می‌برد، پس منتظر می‌ماند و بعد به لیست آی‌پی‌ها برمی‌گردد. فروشگاه و انجمن استیم همچنان از سرور رد می‌شوند",
 #          "domains": [
 #            "steamserver.net"
+#          ]
+#        },
+#        {
+#          "key": "rockstar",
+#          "label": "GTA Online — ورود Rockstar",
+#          "opt_in": true,
+#          "locked": true,
+#          "note": "روشن کردنش ورود GTA Online را خراب می‌کند — Rockstar ورود از آی‌پی دیگری غیر از بازی را رد می‌کند",
+#          "domains": [
+#            "cloud.rockstargames.com",
+#            "prod-locator-cloud.rockstargames.com",
+#            "ros.rockstargames.com"
+#          ]
+#        },
+#        {
+#          "key": "enlisted",
+#          "label": "Enlisted — سرورهای ورود",
+#          "opt_in": true,
+#          "locked": true,
+#          "note": "روشن کردنش ورود Enlisted را خراب می‌کند — این‌ها روی ۴۴۳ نیستند",
+#          "domains": [
+#            "mgate-jupiter-01.enlisted.net",
+#            "mgate-jupiter-02.enlisted.net"
 #          ]
 #        }
 #      ],
@@ -47810,9 +48063,11 @@ exit 0
 #"EA FC (فیفا)": "EA Sports FC",
 #"EA — سرورهای بازی": "EA — game servers",
 #"English / فارسی": "English / فارسی",
+#"Enlisted — سرورهای ورود": "Enlisted — login servers",
 #"Epic Games — بک‌اند بازی": "Epic Games — game back end",
 #"GB — بی‌سقف": "GB — no cap",
 #"GOG و itch.io": "GOG / itch.io",
+#"GTA Online — ورود Rockstar": "GTA Online — Rockstar sign-in",
 #"Google Ads و AdMob": "Google Ads and AdMob",
 #"HTML شما همان‌طور که نوشته‌اید نشان داده می‌شود (اسکریپت هم اجرا می‌شود)؛ فقط کدی بگذارید که به آن اعتماد دارید. می‌توانید یک صفحهٔ کامل با": "Your HTML is shown as you wrote it (scripts run too); only put code you trust. You can write a whole page with",
 #"Idempotency-Key حداکثر ۱۰۰ نویسه": "Idempotency-Key at most 100 characters",
@@ -48647,7 +48902,7 @@ exit 0
 #"جوابی نیامد": "No answer",
 #"حال هر سرور، افزودن سرور تازه و تنظیم رله‌ها و تونل‌ها": "Each server's health, adding servers, relays and tunnels",
 #"حالا اگر رمز پنل را فراموش کنید، کد بازیابی همین‌جا می‌آید.": "Now if you forget your panel password, the recovery code will come here.",
-#"حالت مستقیم فقط xdi، pck، sni، udp و quic را دارد": "Direct has xdi, pck, sni, udp and quic only",
+#"حالت مستقیم فقط xdi، pck و sni را دارد (udp و quic از BackPack 2.0.0 حذف شده‌اند)": "direct has only xdi, pck and sni (udp and quic were removed in BackPack 2.0.0)",
 #"حجم": "Traffic",
 #"حجم (گیگ)": "Quota (GB)",
 #"حجم تمام شده": "Out of data",
@@ -49129,6 +49384,8 @@ exit 0
 #"روشن کردنش بازی‌های EA را از سرور جدا می‌کند — این‌ها روی ۴۴۳ نیستند": "turning it on cuts EA games off from their servers — these are not on 443",
 #"روشن کردنش تشخیص NAT کنسول را خراب می‌کند": "turning it on breaks the console’s NAT detection",
 #"روشن کردنش صدا را قطع می‌کند — این‌ها روی UDP کار می‌کنند و رله فقط ۸۰ و ۴۴۳ را می‌برد. اسم discord.media همان چیزی است که کلاینت با آن فاصلهٔ هر منطقهٔ صوتی را می‌سنجد؛ رد کردنش باعث می‌شود همیشه منطقهٔ اشتباه انتخاب شود": "turning it on cuts voice — these work over UDP and the relay only carries 80 and 443. discord.media is the name the client measures each voice region’s distance with; routing it makes it always pick the wrong region",
+#"روشن کردنش ورود Enlisted را خراب می‌کند — این‌ها روی ۴۴۳ نیستند": "turning it on breaks Enlisted sign-in — these are not on 443",
+#"روشن کردنش ورود GTA Online را خراب می‌کند — Rockstar ورود از آی‌پی دیگری غیر از بازی را رد می‌کند": "turning it on breaks GTA Online sign-in — Rockstar refuses a sign-in from another address than the game's",
 #"روشن کردنش ورود استیم را کند می‌کند — کلاینت روی پورت‌های ۲۷۰۱۸ تا ۲۷۰۲۴ به این اسم وصل می‌شود و رله فقط ۸۰ و ۴۴۳ را می‌برد، پس منتظر می‌ماند و بعد به لیست آی‌پی‌ها برمی‌گردد. فروشگاه و انجمن استیم همچنان از سرور رد می‌شوند": "turning it on slows down Steam sign-in — the client connects to this name on ports 27018 to 27024 and the relay only carries 80 and 443, so it waits and then falls back to the IP list. The Steam store and community still go through the server",
 #"روشن کردنش چت و دوستان لیگ و والورانت را قطع می‌کند — این‌ها روی ۵۲۲۲ و ۵۲۲۳ و ۲۰۹۹ هستند و رله فقط ۸۰ و ۴۴۳ را می‌برد. اگر روزی این پورت‌ها روی رله باز شوند، این گروه می‌تواند روشن شود": "turning it on cuts League and Valorant chat and friends — these are on 5222, 5223 and 2099 and the relay only carries 80 and 443. If those ports are ever opened on the relay, this group can be turned on",
 #"روشن کردنش چیزی را می‌شکند": "turning it on breaks something",
@@ -49540,7 +49797,7 @@ exit 0
 #"مستقیم قدیمی دیگر انتخاب نمی‌شود؛ معکوس یا مستقیم را انتخاب کنید": "The old direct is not offered any more; pick reverse or direct",
 #"مستقیم قدیمی فقط stealth، wss، tcp و ws را دارد": "The old direct has stealth, wss, tcp and ws only",
 #"مستقیم قدیمی — دیگر انتخاب نمی‌شود": "Old direct - not offered any more",
-#"مستقیم همان Direct منوی خود BackPack است: رله به سرور خارج وصل می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck، sni، udp و quic را دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.": "Direct is BackPack's own menu's Direct: the relay dials the exit, the two servers get a small network of their own, and it has xdi, pck, sni, udp and quic only; xdi needs no port opened, only ping both ways. In reverse this port is opened on the relay, and in direct on the exit; if a firewall is in front of it, open it. While the tunnel carries nothing, the relay goes straight to the exit.",
+#"مستقیم همان Direct منوی خود BackPack است: رله به سرور خارج وصل می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck و sni را دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.": "Direct is BackPack's own menu's Direct: the relay dials the exit, the two servers get a small network of their own, and it has xdi, pck and sni only; xdi needs no port opened, only ping both ways. In reverse this port is opened on the relay, and in direct on the exit; if a firewall is in front of it, open it. While the tunnel carries nothing, the relay goes straight to the exit.",
 #"مستقیم کار می‌کند؛ فقط برای مشتری‌های اپراتوری روشن کنید که بازی رویش باز نمی‌شود — آپدیت‌های بازی هم از سرورها رد می‌شود": "works directly; only turn it on for customers of an operator the game does not open on — game updates go through the servers too",
 #"مستقیم — رله به سرور خارج وصل می‌شود": "Direct - the relay connects to the server abroad",
 #"مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو سرور": "Direct - the relay dials the exit, over a network of the two servers' own",

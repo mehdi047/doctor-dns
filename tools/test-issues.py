@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Issues reported on GitHub, each held to its fix.
+
+#26  The templates' resolvers (5300-5999) answer registered addresses only.
+#18  `smartdns-acl enforce status` cannot say "open" because of pipefail.
+#30  443 carries on only the names the relay routes, never any name at all;
+#31  and a template nobody is on lends 443 none of its names.
+#35  The exit forwards Call of Duty's texture streaming over plain HTTP;
+#38  and the Xbox, PC and Battle.net game updates.
+#17  Call of Duty's four HTTPS Demonware names are routed, nothing else of it.
+#21  THE FINALS' login names are routed.
+#24  GTA Online's Rockstar login names go direct.
+#36  Enlisted's login servers go direct.
+#39  Mortal Kombat 1's two API names are routed, not the match servers.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import tempfile
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.join(HERE, "..")
+fails = []
+
+
+def check(label, cond, detail=""):
+    print(("  ok   " if cond else "  FAIL ") + label +
+          ((" - " + str(detail)[:500]) if detail and not cond else ""))
+    if not cond:
+        fails.append(label)
+
+
+def read(path):
+    with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def load(path, mod):
+    spec = importlib.util.spec_from_loader(
+        mod, importlib.machinery.SourceFileLoader(mod, os.path.join(ROOT, path)))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+sync = load("templates/smartdns-sync", "sync")
+sync.log = sync.log_exception = lambda *a, **k: None
+
+print("#26 the templates' resolvers")
+acl = read("templates/smartdns-acl")
+rules = acl.split("<<'RULES'", 1)[1].split("RULES", 1)[0]
+check("5300-5999 is shut to addresses not let in, TCP and UDP",
+      "add rule inet smartdns gate ip saddr != @allowed meta l4proto { tcp, udp } th dport 5300-5999 drop"
+      in rules)
+check("5299, the resolver for those addresses, is not", "5299" not in rules.split("th dport")[-1])
+
+print("#18 enforce status under pipefail")
+check("no pipe into grep -q is left in smartdns-acl",
+      not re.search(r"\|\s*grep -q", acl), re.findall(r".*\|\s*grep -q.*", acl))
+
+print("#30 / #31 the names 443 carries")
+tmp = tempfile.mkdtemp()
+me = "198.51.100.1"
+sync.CFG = {"SELF_IP": me}
+sync.PROFILE_DIR = os.path.join(tmp, "profiles")
+sync.DNSMASQ_D = os.path.join(tmp, "dnsmasq.d")
+os.makedirs(sync.PROFILE_DIR)
+os.makedirs(sync.DNSMASQ_D)
+
+
+def put(path, lines):
+    with open(path, "w", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+put(os.path.join(sync.DNSMASQ_D, "smart-dns.conf"),
+    ["address=/google.com/youtube.com/%s" % me, "address=/blocked.example/",
+     "address=/elsewhere.example/203.0.113.9", "server=/np.playstation.net/#"])
+put(os.path.join(sync.PROFILE_DIR, "2.conf"), ["address=/playstation.net/%s" % me])
+put(os.path.join(sync.PROFILE_DIR, "3.conf"), ["address=/netflix.com/%s" % me])
+put(os.path.join(sync.PROFILE_DIR, "gate.conf"), ["address=/#/%s" % me])
+names = sync.sni_allowed_names({"203.0.113.5"}, {"203.0.113.5": "2"}, True, False)
+check("a customer's template: its names", names == {"playstation.net"}, names)
+check("a template nobody is on lends none (#31)", "netflix.com" not in names)
+check("the gate's catch-all is never a name", "#" not in names)
+names = sync.sni_allowed_names({"203.0.113.5", "203.0.113.6"}, {"203.0.113.5": "2"}, True, False)
+check("a customer on the main resolver: its names too, only those it answers with the relay",
+      names == {"playstation.net", "google.com", "youtube.com"}, names)
+check("the relay open to everybody: the main resolver's names",
+      {"google.com", "youtube.com"} <= sync.sni_allowed_names(set(), {}, True, True))
+check("templates that failed to be made: every template's, so nobody is cut",
+      {"playstation.net", "netflix.com"} <= sync.sni_allowed_names({"203.0.113.5"}, {}, False, False))
+text = sync.sni_map_text({"google.com"})
+check("each name and everything under it", ".google.com 1;" in text)
+
+sync.SNI_MAP = os.path.join(tmp, "sni.map")
+calls = []
+
+
+class R:
+    def __init__(self, rc=0):
+        self.returncode, self.stdout, self.stderr = rc, "", ""
+
+
+sync.sh = lambda *a: calls.append(a) or R()
+sync.apply_sni_allow({"203.0.113.5"}, {"203.0.113.5": "2"})
+check("written, checked by nginx and nginx reloaded",
+      ".playstation.net 1;" in open(sync.SNI_MAP).read()
+      and ("nginx", "-t") in calls and ("systemctl", "reload", "nginx") in calls, calls)
+before = open(sync.SNI_MAP).read()
+os.remove(os.path.join(sync.PROFILE_DIR, "2.conf"))
+sync.apply_sni_allow({"203.0.113.5"}, {"203.0.113.5": "2"})
+check("never emptied while somebody is let in", open(sync.SNI_MAP).read() == before)
+put(os.path.join(sync.PROFILE_DIR, "2.conf"), ["address=/xbox.com/%s" % me])
+sync.sh = lambda *a: R(1 if a == ("nginx", "-t") else 0)
+sync.apply_sni_allow({"203.0.113.5"}, {"203.0.113.5": "2"})
+check("a list nginx refuses is put back", open(sync.SNI_MAP).read() == before)
+
+relay = read("templates/relay-nginx.conf")
+check("the relay's 443 sends a name not on the list nowhere",
+      "include /etc/nginx/smartdns-sni-allow.map;" in relay and "default 127.0.0.1:9;" in relay
+      and "default       ${to_exit}_https;" not in relay)
+solo = read("templates/exit-nginx.conf")
+check("so does a single machine's", "include /etc/nginx/smartdns-sni-allow.map;" in solo
+      and "default       $sni_upstream;" in solo)
+inst = read("tools/installer-logic.sh")
+check("the installer seeds the list before nginx reads it",
+      inst.index("SNI_MAP=/etc/nginx/smartdns-sni-allow.map")
+      < inst.index("install_payload RELAY_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1"))
+
+print("#35 / #38 the exit's port 80")
+pat = re.compile(r"^.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|"
+                 r"delivery\.mp\.microsoft\.com|blizzard\.com)$")
+for host in ("cod-assets.cdn.callofduty.com", "dl.delivery.mp.microsoft.com", "level3.blizzard.com"):
+    check("%s is forwarded, not redirected" % host, pat.match(host) and sync.CONSOLE_HTTP.match(host))
+check("an unrelated host still is not", not sync.CONSOLE_HTTP.match("www.example.com"))
+check("the exit's nginx has the same names", pat.pattern.replace("^", "~^", 1) in solo.replace("\\\\", "\\"))
+
+print("#17 #21 #24 #36 #39 the lists")
+listed = set(read("domains/domains.txt").split())
+services = json.loads(read("domains/services.json"))["services"]
+svc = {s["key"]: {g["key"]: g for g in s["groups"]} for s in services}
+bypass = read("common/bypass.conf").splitlines()
+check("#21 THE FINALS' login names are routed",
+      {"embark.net", "es-dis.net"} <= listed
+      and {"embark.net", "es-dis.net"} <= set(svc["shooters"]["thefinals"]["domains"]))
+check("#39 Mortal Kombat 1's two API names are routed, not wbagora.com itself",
+      {"k1-api.wbagora.com", "prod-network-api.wbagora.com"} <= listed
+      and "wbagora.com" not in listed)
+check("#17 the four Demonware names are routed",
+      {"user-consent.prod.demonware.net", "rex-gvs.prod.demonware.net"} <= listed)
+for name in ("ros.rockstargames.com", "cloud.rockstargames.com", "prod-locator-cloud.rockstargames.com",
+             "mgate-jupiter-01.enlisted.net", "mgate-jupiter-02.enlisted.net"):
+    check("#24/#36 %s goes direct" % name, "server=/%s/#" % name in bypass)
+check("  and the two are locked groups an operator can see",
+      svc["bypass"]["rockstar"].get("locked") and svc["bypass"]["enlisted"].get("locked"))
+
+print("BackPack v2.0.0")
+check("the installer pins v2.0.0, with the hashes its release published",
+      'BACKPACK_VERSION="v2.0.0"' in inst
+      and "6e38749a1d749cbf11eb293457ddc94142a96659350acf6047fc7ef44a6115d3" in inst
+      and "7f709943079b257856349ddbb370cdd1b386ea7059e11584d9ae1fcab40616fe" in inst)
+check("a machine whose tunnel v2.0.0 removed keeps v1.8.5, and is told the way out",
+      'BACKPACK_LEGACY_VERSION="v1.8.5"' in inst and "backpack_pick" in inst
+      and "grep -q '^\\[direct\\]'" in inst and 'carrier = "(udp|quic)"' in inst)
+admin = load("templates/smartdns-admin", "admin")
+check("the admin panel offers no carrier v2.0.0 removed",
+      admin.TUNNEL_TRANSPORTS["l3"] == ("xdi", "pck", "sni"))
+
+print()
+if fails:
+    print("%d FAILED" % len(fails))
+    sys.exit(1)
+print("all passed")
