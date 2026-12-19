@@ -6706,6 +6706,7 @@ ICON_PATHS.update({
                 "1.7 0 0 0-1.5 1z'/>",
     "list": "<path d='M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01'/>",
     "activity": "<path d='M22 12h-4l-3 9L9 3l-3 9H2'/>",
+    "chart": "<path d='M3 3v18h18'/><path d='M7 15v3M12 10v8M17 6v12'/>",
     "user-cog": "<circle cx='9' cy='7' r='4'/><path d='M3 21v-2a4 4 0 0 1 4-4h4'/>"
                 "<circle cx='18' cy='17' r='3'/><path d='M18 12.5v1.5M18 20v1.5M22.5 17H21M15 17h-1.5'/>",
     "user": "<circle cx='12' cy='8' r='4'/><path d='M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1'/>",
@@ -6718,7 +6719,7 @@ NAV_ICONS = {"": "home", "users": "users", "receipts": "receipt", "tickets": "ti
              "bot": "bot", "api": "code", "nodes": "server", "quick": "sparkles",
              "site": "image",
              "wireguard": "shield", "openvpn": "lock",
-             "settings": "settings", "logs": "list", "diagnose": "activity",
+             "settings": "settings", "logs": "list", "diagnose": "activity", "stats": "chart",
              "admins": "user-cog", "me": "user"}
 
 
@@ -7598,6 +7599,254 @@ def devices_card(p):
         "(روی آی‌پی‌اش) دستی هم می‌توانید عوض کنید. سقف آی‌پی تازه فقط برای خود مشتری است؛ "
         "آی‌پی‌هایی که شما ثبت می‌کنید شمرده نمی‌شوند.</p></div>"
         % (p, html.escape(price, quote=True), html.escape(limit, quote=True), MAX_DEVICES))
+
+
+# ---------------------------------------------------------------- stats
+# The "stats and reports" page. Who was online and when, which games were
+# carried and which refused or failed, money by plan, who used the most -
+# the panel's own code counts the online time and names the games, loaded
+# from beside this program, so the page and the bot's API never disagree.
+PANEL_BIN = "/usr/local/bin/smartdns-panel"
+PANEL_MOD = [None]
+
+
+def panel_mod():
+    """The panel's code, loaded once - for its online and game counting."""
+    if PANEL_MOD[0] is None:
+        import importlib.machinery
+        import importlib.util
+        spec = importlib.util.spec_from_loader(
+            "smartdns_panel_code", importlib.machinery.SourceFileLoader(
+                "smartdns_panel_code", PANEL_BIN))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        PANEL_MOD[0] = mod
+    PANEL_MOD[0].GAMES[:] = GAMES
+    return PANEL_MOD[0]
+
+
+def tehran_day(ago=0):
+    return (datetime.now(TEHRAN) - timedelta(days=ago)).strftime("%Y-%m-%d")
+
+
+def stats_bars(rows, unit=""):
+    """[(label, value)] as a row of bars, the tallest full height."""
+    top = max([v for _, v in rows] or [0]) or 1
+    return ("<div class='sbars'>%s</div>" % "".join(
+        "<div title='%s: %s%s'><i style='height:%d%%'></i><small>%s</small></div>"
+        % (html.escape(lab), v, unit, max(2, int(100.0 * v / top)) if v else 0,
+           html.escape(lab)) for lab, v in rows))
+
+
+STATS_CSS = ("<style>.sbars{display:flex;align-items:flex-end;gap:3px;height:140px;"
+             "margin:10px 0 4px;direction:ltr}.sbars>div{flex:1;display:flex;flex-direction:column;"
+             "justify-content:flex-end;height:100%;text-align:center;min-width:0}"
+             ".sbars i{display:block;background:var(--accent,#3b82f6);border-radius:4px 4px 0 0;"
+             "min-height:0}.sbars small{font-size:10px;color:var(--muted,#888);white-space:nowrap;"
+             "overflow:hidden}.stiles{display:grid;grid-template-columns:repeat(auto-fit,"
+             "minmax(140px,1fr));gap:10px}.stiles>div{border:1px solid var(--line,#ddd);"
+             "border-radius:12px;padding:10px 12px}.stiles b{display:block;font-size:20px}"
+             "</style>")
+
+
+def stats_online_hours(day):
+    """Customers online in each Tehran hour of a day, from the five-minute
+    marks the relays leave (kept two days)."""
+    got = {r["h"]: r["n"] for r in STORE.q(
+        "SELECT substr(bucket, 12, 2) h, count(DISTINCT user_id) n FROM online_5m"
+        " WHERE bucket BETWEEN ? AND ? GROUP BY h", (day + "T00:00", day + "T23:59"))}
+    return [("%02d" % h, got.get("%02d" % h, 0)) for h in range(24)]
+
+
+def stats_revenue(days=30):
+    """Plans sold in the last days, by plan - by card or from the wallet."""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    return STORE.q(
+        "SELECT p.name name, count(*) n, SUM(t.amount) total FROM transactions t"
+        " JOIN plans p ON p.id = t.plan_id"
+        " WHERE t.status = 'approved' AND t.kind IN ('card', 'wallet')"
+        " AND COALESCE(t.decided_at, t.created_at) >= ?"
+        " GROUP BY p.id ORDER BY total DESC", (since,))
+
+
+def stats_received(days=30):
+    """Money actually paid in: approved receipts - a plan, a wallet top-up or
+    a device bought by card. What is spent from the wallet was counted when
+    it was topped up."""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    return STORE.one(
+        "SELECT COALESCE(SUM(amount), 0) s FROM transactions WHERE status = 'approved'"
+        " AND (kind IN ('card', 'topup') OR (kind = 'device' AND receipt_type IS NOT NULL))"
+        " AND COALESCE(decided_at, created_at) >= ?",
+        (since,))["s"]
+
+
+def stats_top_users(days=30, limit=10):
+    since = tehran_day(days - 1)
+    return STORE.q(
+        "SELECT u.*, SUM(g.up + g.down) b FROM usage g JOIN users u ON u.id = g.user_id"
+        " WHERE g.grain = '1d' AND g.bucket >= ? GROUP BY u.id ORDER BY b DESC LIMIT ?",
+        (since, limit))
+
+
+def stats_daily_active(days=14):
+    got = {r["day"]: r["n"] for r in STORE.q(
+        "SELECT day, count(*) n FROM online_daily WHERE day >= ? GROUP BY day",
+        (tehran_day(days - 1),))}
+    return [(tehran_day(a)[5:], got.get(tehran_day(a), 0)) for a in range(days - 1, -1, -1)]
+
+
+def stats_expiring(days=3):
+    now_t = datetime.now(timezone.utc)
+    return STORE.one(
+        "SELECT count(*) n FROM users WHERE status IN ('active', 'over_quota')"
+        " AND expires_at IS NOT NULL AND expires_at > ? AND expires_at <= ?",
+        (now_t.isoformat(timespec="seconds"),
+         (now_t + timedelta(days=days)).isoformat(timespec="seconds")))["n"]
+
+
+def games_table(rows, empty):
+    if not rows:
+        return "<p class='muted'>%s</p>" % empty
+    return ("<table><tr><th>بازی / سرویس</th><th>اتصال</th><th>مشتری</th><th>حجم</th></tr>%s</table>"
+            % "".join("<tr><td>%s</td><td>%d</td><td>%d</td><td dir='ltr'>%s</td></tr>"
+                      % (html.escape(g["label"]), g["conns"], g["users"], human(g["bytes"]))
+                      for g in rows))
+
+
+def stats_page(path):
+    """The whole page; ?day= picks the day the games and the top online are
+    counted for, ?u= shows one customer's activity instead."""
+    p = CFG["ADMIN_PATH"]
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+    uid = (q.get("u") or [""])[0]
+    if uid.isdigit():
+        return user_activity_card(p, int(uid))
+    day = (q.get("day") or [""])[0]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
+        day = tehran_day()
+    out = [STATS_CSS]
+    try:
+        mod = panel_mod()
+        mod.build_online(STORE)
+        peaks = mod.online_peaks(STORE, datetime.now(timezone.utc))
+        act = mod.activity_day(STORE, day, CATALOGUE)
+    except Exception as e:
+        log(ERROR, "stats: the panel's counting failed: %r" % e)
+        mod, peaks, act = None, None, None
+    online = len(online_rows())
+    money = stats_revenue()
+    tiles = [("آنلاین الان", online),
+             ("اوج امروز", "%d <small>%s</small>" % (peaks["today"]["peak"], peaks["today"]["at"] or "")
+              if peaks else "-"),
+             ("اوج دیروز", peaks["yesterday"]["peak"] if peaks else "-"),
+             ("فعال در این روز", act["active_users"] if act else "-"),
+             ("نزدیک به پایان (۳ روز)", "<a href='/%s/users?expiring=3'>%d</a>" % (p, stats_expiring())),
+             ("پرداختی ۳۰ روز", "%s <small>تومان</small>" % format(stats_received(), ","))]
+    out.append("<div class='card'><h2>خلاصه</h2><div class='stiles'>%s</div></div>" % "".join(
+        "<div><small class='muted'>%s</small><b>%s</b></div>" % (k, v) for k, v in tiles))
+    out.append("<div class='card'><h2>آنلاین در هر ساعت — %s</h2>%s"
+               "<p class='muted'>تعداد مشتری‌هایی که در هر ساعت (به وقت تهران) وصل بودند.</p></div>"
+               % (show_date(day), stats_bars(stats_online_hours(day))))
+    out.append("<div class='card'><h2>مشتری فعال در هر روز</h2>%s</div>"
+               % stats_bars(stats_daily_active()))
+    days = "".join("<option value='%s'%s>%s</option>" % (d, " selected" if d == day else "", show_date(d))
+                   for d in (tehran_day(a) for a in range(14)))
+    out.append("<div class='card'><h2>بازی‌ها و سرویس‌ها</h2>"
+               "<form method='get' action='/%s/stats'><label>روز <select name='day'"
+               " onchange='this.form.submit()'>%s</select></label></form>" % (p, days))
+    if act:
+        out.append("<h3>✅ رد شده از رله</h3>" + games_table(act["games_ok"], "چیزی ثبت نشده"))
+        out.append("<h3>⛔ رد شد (در قالب مشتری نبود)</h3>"
+                   + games_table(act["games_denied"], "چیزی رد نشده"))
+        out.append("<h3>⚠️ به سرور خارج نرسید</h3>"
+                   + games_table(act["games_failed"], "خطایی نبوده"))
+    else:
+        out.append("<p class='muted'>شمارش بازی‌ها الان در دسترس نیست.</p>")
+    out.append("</div>")
+    if act and act["top_users"]:
+        out.append("<div class='card'><h2>بیشترین زمان آنلاین — %s</h2><table><tr><th>مشتری</th>"
+                   "<th>دقیقه</th><th>دفعه</th><th>از</th><th>تا</th></tr>%s</table></div>"
+                   % (show_date(day), "".join(
+                       "<tr><td><a href='/%s/stats?u=%d'>%s</a></td><td>%d</td><td>%d</td>"
+                       "<td>%s</td><td>%s</td></tr>"
+                       % (p, r["id"], html.escape(r["label"]), r["minutes"], r["sessions"],
+                          r["first"] or "", r["last"] or "") for r in act["top_users"][:10])))
+    top = stats_top_users()
+    out.append("<div class='card'><h2>۱۰ مشتری پرمصرف — ۳۰ روز</h2>%s</div>" % (
+        "<table><tr><th>مشتری</th><th>مصرف</th></tr>%s</table>" % "".join(
+            "<tr><td><a href='/%s/stats?u=%d'>%s</a></td><td dir='ltr'>%s</td></tr>"
+            % (p, r["id"], html.escape(user_label(r)), human(r["b"] or 0)) for r in top)
+        if top else "<p class='muted'>هنوز مصرفی ثبت نشده.</p>"))
+    out.append("<div class='card'><h2>فروش هر پلن — ۳۰ روز</h2>%s</div>" % (
+        "<table><tr><th>پلن</th><th>تعداد</th><th>مبلغ (تومان)</th></tr>%s</table>" % "".join(
+            "<tr><td>%s</td><td>%d</td><td>%s</td></tr>"
+            % (html.escape(r["name"]), r["n"], format(r["total"] or 0, ",")) for r in money)
+        if money else "<p class='muted'>در این ۳۰ روز فروشی نبوده.</p>"))
+    return "".join(out)
+
+
+def stats_home_card(p):
+    """On the home page: money paid in, who is about to run out, and the way
+    to the whole stats page."""
+    soon = stats_expiring()
+    return ("<div class='card'><h2>آمار</h2><div class='stiles'>"
+            "<div><small class='muted'>پرداختی ۳۰ روز</small><b>%s <small>تومان</small></b></div>"
+            "<div><small class='muted'>نزدیک به پایان (۳ روز)</small><b><a href='/%s/users?expiring=3'>%d</a></b></div>"
+            "</div><p><a href='/%s/stats'>📈 آمار و گزارش کامل</a></p></div>"
+            % (format(stats_received(), ","), p, soon, p)) + STATS_CSS
+
+
+def user_label(r):
+    return (r["first_name"] or r["username"] or r["phone"]
+            or ("تلگرام %s" % r["telegram_id"] if r["telegram_id"] else "#%d" % r["id"]))
+
+
+ACT_VERDICT = {"ok": "✅", "sni_denied": "⛔", "exit_failed": "⚠️"}
+
+
+def user_activity_card(p, uid):
+    """One customer: online now or when last, how far setup got, the last
+    seven days, and each game's results."""
+    user = STORE.one("SELECT * FROM users WHERE id = ?", (uid,))
+    if not user:
+        return "<div class='card'><p class='muted'>کاربر پیدا نشد.</p></div>"
+    try:
+        view = panel_mod().activity_view(STORE, user, CATALOGUE)
+    except Exception as e:
+        log(ERROR, "stats: activity failed: %r" % e)
+        return "<div class='card'><p class='muted'>فعالیت الان در دسترس نیست.</p></div>"
+    setup = view["setup"]
+    out = [STATS_CSS, "<div class='card'><h2>فعالیت %s</h2>" % html.escape(user_label(user)),
+           "<p><a href='/%s/stats'>← آمار کل</a> · <a href='/%s/usage?u=%d'>نمودار مصرف</a></p>"
+           % (p, p, uid)]
+    rows = [("الان", "<span class='ok'>آنلاین</span>" if view["online"] else
+             "آفلاین — آخرین بار %s" % (show_date(view["last_seen"], True) if view["last_seen"] else "هرگز")),
+            ("سرور", html.escape(view["server"] or "-")),
+            ("آی‌پی ثبت‌شده", setup["ips"]),
+            ("آخرین DNS رسیده", show_date(setup["dns_seen_at"], True) if setup["dns_seen_at"] else "هنوز نه"),
+            ("آخرین بازی موفق", show_date(setup["game_ok_at"], True) if setup["game_ok_at"] else "هنوز نه"),
+            ("آخرین خطای رسیدن به خارج", show_date(setup["failed_at"], True) if setup["failed_at"] else "-")]
+    out.append("<table>%s</table>" % "".join("<tr><th>%s</th><td>%s</td></tr>" % r for r in rows))
+    out.append("<h3>هفت روز اخیر (دقیقهٔ آنلاین)</h3>")
+    out.append(stats_bars([(d["day"][5:], d["minutes"]) for d in reversed(view["days"])]))
+    out.append("<table><tr><th>روز</th><th>دقیقه</th><th>دفعه</th><th>از</th><th>تا</th><th>مصرف</th></tr>%s</table>"
+               % "".join("<tr><td>%s</td><td>%d</td><td>%d</td><td>%s</td><td>%s</td><td dir='ltr'>%s</td></tr>"
+                         % (show_date(d["day"]), d["minutes"], d["sessions"], d["first"] or "",
+                            d["last"] or "", human(d["bytes"])) for d in view["days"]))
+    out.append("<h3>بازی‌ها و سرویس‌ها — ۷ روز</h3>")
+    if view["games"]:
+        out.append("<table><tr><th>بازی / سرویس</th><th>✅ موفق</th><th>⛔ رد</th><th>⚠️ خطا</th>"
+                   "<th>حجم</th><th>آخرین</th></tr>%s</table>" % "".join(
+                       "<tr><td>%s</td><td>%d</td><td>%d</td><td>%d</td><td dir='ltr'>%s</td><td>%s</td></tr>"
+                       % (html.escape(g["label"]), g.get("ok", 0), g.get("sni_denied", 0),
+                          g.get("exit_failed", 0), human(g["bytes"]),
+                          show_date(g["last_at"], True) if g["last_at"] else "")
+                       for g in view["games"][:30]))
+    else:
+        out.append("<p class='muted'>در این هفت روز چیزی دیده نشده.</p>")
+    out.append("</div>")
+    return "".join(out)
 
 
 IP_HISTORY_DAYS = 90
@@ -10004,7 +10253,7 @@ ADMIN_SECTIONS = (("users", "کاربران"), ("receipts", "رسیدها و ک�
                   ("tickets", "تیکت‌ها"), ("plans", "پلن‌ها و پرداخت"),
                   ("templates", "قالب‌ها و دامنه‌ها"), ("bot", "ربات و API"),
                   ("nodes", "نود و سرورها"), ("settings", "تنظیمات"),
-                  ("logs", "لاگ و عیب‌یابی"))
+                  ("logs", "لاگ و عیب‌یابی"), ("stats", "آمار و گزارش"))
 PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
                 "users-rows": "users", "wg": "users", "wireguard": "settings",
                 "ovpn": "users", "openvpn": "settings",
@@ -10012,7 +10261,7 @@ PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
                 "plans": "plans", "pay": "plans", "tickets": "tickets",
                 "templates": "templates", "domains": "templates", "bot": "bot", "api": "bot",
                 "nodes": "nodes", "quick": "nodes", "server": "nodes", "settings": "settings", "logs": "logs",
-                "diagnose": "logs", "admins": OWNER, "restore": OWNER}
+                "diagnose": "logs", "stats": "stats", "admins": OWNER, "restore": OWNER}
 ACTION_SECTION = {
     "user-save": "users", "user-status": "users", "user-template": "users",
     "user-plan": "users", "user-reset": "users", "user-delete": "users",
@@ -10883,7 +11132,7 @@ def page(title, body, cfg, active="", msg=None, msg_kind="good"):
     # The sections in groups, each under a small heading; a group this admin
     # may see none of is left out, heading and all.
     groups = (
-        ("اصلی", (("", "خانه"), ("users", "کاربران"), ("receipts", "رسیدها"),
+        ("اصلی", (("", "خانه"), ("users", "کاربران"), ("stats", "آمار"), ("receipts", "رسیدها"),
                   ("tickets", "تیکت‌ها (%d)" % waiting if waiting else "تیکت‌ها"))),
         ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
                   ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
@@ -10951,6 +11200,7 @@ PAGE_SUBTITLES = {
     "wireguard": "کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن",
     "openvpn": "پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن",
     "diagnose": "کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند",
+    "stats": "آنلاین‌ها، بازی‌ها، فروش و پرمصرف‌ها",
     "bot": "ربات تلگرام، پیام همگانی و تنظیمات آن",
     "api": "کلیدهای API و وب‌هوک‌ها",
     "settings": "تنظیمات کلی پنل و DNS",
@@ -12034,6 +12284,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                  "restore": ("بازگردانی", self.restore_page),
                  "logs": ("لاگ", self.logs),
                  "diagnose": ("عیب‌یابی", diagnose_page),
+                 "stats": ("آمار و گزارش", lambda: stats_page(self.path)),
                  "nodes": ("نود", nodes_page),
                  "quick": ("ساخت سریع", quick_page),
                  "site": ("سایت و ساب", lambda: site_admin_page(CFG["ADMIN_PATH"])),
@@ -12107,6 +12358,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
             # everybody's.
             return (seller_card(CFG["ADMIN_PATH"], s) + "".join(out)
                     + total_usage_card(CFG["ADMIN_PATH"], s["id"], "مصرف مشتری‌های من"))
+        if may("stats"):
+            out.append(stats_home_card(CFG["ADMIN_PATH"]))
         if me() is not None and not may("nodes"):
             return "".join(out)
         out.append(sellers_summary_card(CFG["ADMIN_PATH"]))
@@ -12401,8 +12654,10 @@ class Admin(http.server.BaseHTTPRequestHandler):
                    *[html.escape(x) for x in joined_and_seen(r).split(" · ", 1)
                      + ([""] if " · " not in joined_and_seen(r) else [])],
                    html.escape(r["ip"] or "-"), operator_label(r["ip"]) + devices_cell(p, r),
-                   "<a href='/%s/usage?u=%d' title='نمودار مصرف'>%s</a>"
-                   % (p, r["id"], human(r["used_bytes"])),
+                   "<a href='/%s/usage?u=%d' title='نمودار مصرف'>%s</a>%s"
+                   % (p, r["id"], human(r["used_bytes"]),
+                      " <a href='/%s/stats?u=%d' title='فعالیت و بازی‌ها'>📈</a>" % (p, r["id"])
+                      if may("stats") else ""),
                    "<a href='/%s/wallet?u=%d' title='کیف پول و دعوت'>%s</a>"
                    % (p, r["id"], format(r["wallet"] or 0, ",")),
                    r["id"], p, r["id"], r["id"], r["id"], quota_gb,

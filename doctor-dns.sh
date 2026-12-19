@@ -31736,6 +31736,7 @@ exit 0
 #                "1.7 0 0 0-1.5 1z'/>",
 #    "list": "<path d='M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01'/>",
 #    "activity": "<path d='M22 12h-4l-3 9L9 3l-3 9H2'/>",
+#    "chart": "<path d='M3 3v18h18'/><path d='M7 15v3M12 10v8M17 6v12'/>",
 #    "user-cog": "<circle cx='9' cy='7' r='4'/><path d='M3 21v-2a4 4 0 0 1 4-4h4'/>"
 #                "<circle cx='18' cy='17' r='3'/><path d='M18 12.5v1.5M18 20v1.5M22.5 17H21M15 17h-1.5'/>",
 #    "user": "<circle cx='12' cy='8' r='4'/><path d='M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1'/>",
@@ -31748,7 +31749,7 @@ exit 0
 #             "bot": "bot", "api": "code", "nodes": "server", "quick": "sparkles",
 #             "site": "image",
 #             "wireguard": "shield", "openvpn": "lock",
-#             "settings": "settings", "logs": "list", "diagnose": "activity",
+#             "settings": "settings", "logs": "list", "diagnose": "activity", "stats": "chart",
 #             "admins": "user-cog", "me": "user"}
 #
 #
@@ -32628,6 +32629,254 @@ exit 0
 #        "(روی آی‌پی‌اش) دستی هم می‌توانید عوض کنید. سقف آی‌پی تازه فقط برای خود مشتری است؛ "
 #        "آی‌پی‌هایی که شما ثبت می‌کنید شمرده نمی‌شوند.</p></div>"
 #        % (p, html.escape(price, quote=True), html.escape(limit, quote=True), MAX_DEVICES))
+#
+#
+## ---------------------------------------------------------------- stats
+## The "stats and reports" page. Who was online and when, which games were
+## carried and which refused or failed, money by plan, who used the most -
+## the panel's own code counts the online time and names the games, loaded
+## from beside this program, so the page and the bot's API never disagree.
+#PANEL_BIN = "/usr/local/bin/smartdns-panel"
+#PANEL_MOD = [None]
+#
+#
+#def panel_mod():
+#    """The panel's code, loaded once - for its online and game counting."""
+#    if PANEL_MOD[0] is None:
+#        import importlib.machinery
+#        import importlib.util
+#        spec = importlib.util.spec_from_loader(
+#            "smartdns_panel_code", importlib.machinery.SourceFileLoader(
+#                "smartdns_panel_code", PANEL_BIN))
+#        mod = importlib.util.module_from_spec(spec)
+#        spec.loader.exec_module(mod)
+#        PANEL_MOD[0] = mod
+#    PANEL_MOD[0].GAMES[:] = GAMES
+#    return PANEL_MOD[0]
+#
+#
+#def tehran_day(ago=0):
+#    return (datetime.now(TEHRAN) - timedelta(days=ago)).strftime("%Y-%m-%d")
+#
+#
+#def stats_bars(rows, unit=""):
+#    """[(label, value)] as a row of bars, the tallest full height."""
+#    top = max([v for _, v in rows] or [0]) or 1
+#    return ("<div class='sbars'>%s</div>" % "".join(
+#        "<div title='%s: %s%s'><i style='height:%d%%'></i><small>%s</small></div>"
+#        % (html.escape(lab), v, unit, max(2, int(100.0 * v / top)) if v else 0,
+#           html.escape(lab)) for lab, v in rows))
+#
+#
+#STATS_CSS = ("<style>.sbars{display:flex;align-items:flex-end;gap:3px;height:140px;"
+#             "margin:10px 0 4px;direction:ltr}.sbars>div{flex:1;display:flex;flex-direction:column;"
+#             "justify-content:flex-end;height:100%;text-align:center;min-width:0}"
+#             ".sbars i{display:block;background:var(--accent,#3b82f6);border-radius:4px 4px 0 0;"
+#             "min-height:0}.sbars small{font-size:10px;color:var(--muted,#888);white-space:nowrap;"
+#             "overflow:hidden}.stiles{display:grid;grid-template-columns:repeat(auto-fit,"
+#             "minmax(140px,1fr));gap:10px}.stiles>div{border:1px solid var(--line,#ddd);"
+#             "border-radius:12px;padding:10px 12px}.stiles b{display:block;font-size:20px}"
+#             "</style>")
+#
+#
+#def stats_online_hours(day):
+#    """Customers online in each Tehran hour of a day, from the five-minute
+#    marks the relays leave (kept two days)."""
+#    got = {r["h"]: r["n"] for r in STORE.q(
+#        "SELECT substr(bucket, 12, 2) h, count(DISTINCT user_id) n FROM online_5m"
+#        " WHERE bucket BETWEEN ? AND ? GROUP BY h", (day + "T00:00", day + "T23:59"))}
+#    return [("%02d" % h, got.get("%02d" % h, 0)) for h in range(24)]
+#
+#
+#def stats_revenue(days=30):
+#    """Plans sold in the last days, by plan - by card or from the wallet."""
+#    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+#    return STORE.q(
+#        "SELECT p.name name, count(*) n, SUM(t.amount) total FROM transactions t"
+#        " JOIN plans p ON p.id = t.plan_id"
+#        " WHERE t.status = 'approved' AND t.kind IN ('card', 'wallet')"
+#        " AND COALESCE(t.decided_at, t.created_at) >= ?"
+#        " GROUP BY p.id ORDER BY total DESC", (since,))
+#
+#
+#def stats_received(days=30):
+#    """Money actually paid in: approved receipts - a plan, a wallet top-up or
+#    a device bought by card. What is spent from the wallet was counted when
+#    it was topped up."""
+#    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+#    return STORE.one(
+#        "SELECT COALESCE(SUM(amount), 0) s FROM transactions WHERE status = 'approved'"
+#        " AND (kind IN ('card', 'topup') OR (kind = 'device' AND receipt_type IS NOT NULL))"
+#        " AND COALESCE(decided_at, created_at) >= ?",
+#        (since,))["s"]
+#
+#
+#def stats_top_users(days=30, limit=10):
+#    since = tehran_day(days - 1)
+#    return STORE.q(
+#        "SELECT u.*, SUM(g.up + g.down) b FROM usage g JOIN users u ON u.id = g.user_id"
+#        " WHERE g.grain = '1d' AND g.bucket >= ? GROUP BY u.id ORDER BY b DESC LIMIT ?",
+#        (since, limit))
+#
+#
+#def stats_daily_active(days=14):
+#    got = {r["day"]: r["n"] for r in STORE.q(
+#        "SELECT day, count(*) n FROM online_daily WHERE day >= ? GROUP BY day",
+#        (tehran_day(days - 1),))}
+#    return [(tehran_day(a)[5:], got.get(tehran_day(a), 0)) for a in range(days - 1, -1, -1)]
+#
+#
+#def stats_expiring(days=3):
+#    now_t = datetime.now(timezone.utc)
+#    return STORE.one(
+#        "SELECT count(*) n FROM users WHERE status IN ('active', 'over_quota')"
+#        " AND expires_at IS NOT NULL AND expires_at > ? AND expires_at <= ?",
+#        (now_t.isoformat(timespec="seconds"),
+#         (now_t + timedelta(days=days)).isoformat(timespec="seconds")))["n"]
+#
+#
+#def games_table(rows, empty):
+#    if not rows:
+#        return "<p class='muted'>%s</p>" % empty
+#    return ("<table><tr><th>بازی / سرویس</th><th>اتصال</th><th>مشتری</th><th>حجم</th></tr>%s</table>"
+#            % "".join("<tr><td>%s</td><td>%d</td><td>%d</td><td dir='ltr'>%s</td></tr>"
+#                      % (html.escape(g["label"]), g["conns"], g["users"], human(g["bytes"]))
+#                      for g in rows))
+#
+#
+#def stats_page(path):
+#    """The whole page; ?day= picks the day the games and the top online are
+#    counted for, ?u= shows one customer's activity instead."""
+#    p = CFG["ADMIN_PATH"]
+#    q = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+#    uid = (q.get("u") or [""])[0]
+#    if uid.isdigit():
+#        return user_activity_card(p, int(uid))
+#    day = (q.get("day") or [""])[0]
+#    if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
+#        day = tehran_day()
+#    out = [STATS_CSS]
+#    try:
+#        mod = panel_mod()
+#        mod.build_online(STORE)
+#        peaks = mod.online_peaks(STORE, datetime.now(timezone.utc))
+#        act = mod.activity_day(STORE, day, CATALOGUE)
+#    except Exception as e:
+#        log(ERROR, "stats: the panel's counting failed: %r" % e)
+#        mod, peaks, act = None, None, None
+#    online = len(online_rows())
+#    money = stats_revenue()
+#    tiles = [("آنلاین الان", online),
+#             ("اوج امروز", "%d <small>%s</small>" % (peaks["today"]["peak"], peaks["today"]["at"] or "")
+#              if peaks else "-"),
+#             ("اوج دیروز", peaks["yesterday"]["peak"] if peaks else "-"),
+#             ("فعال در این روز", act["active_users"] if act else "-"),
+#             ("نزدیک به پایان (۳ روز)", "<a href='/%s/users?expiring=3'>%d</a>" % (p, stats_expiring())),
+#             ("پرداختی ۳۰ روز", "%s <small>تومان</small>" % format(stats_received(), ","))]
+#    out.append("<div class='card'><h2>خلاصه</h2><div class='stiles'>%s</div></div>" % "".join(
+#        "<div><small class='muted'>%s</small><b>%s</b></div>" % (k, v) for k, v in tiles))
+#    out.append("<div class='card'><h2>آنلاین در هر ساعت — %s</h2>%s"
+#               "<p class='muted'>تعداد مشتری‌هایی که در هر ساعت (به وقت تهران) وصل بودند.</p></div>"
+#               % (show_date(day), stats_bars(stats_online_hours(day))))
+#    out.append("<div class='card'><h2>مشتری فعال در هر روز</h2>%s</div>"
+#               % stats_bars(stats_daily_active()))
+#    days = "".join("<option value='%s'%s>%s</option>" % (d, " selected" if d == day else "", show_date(d))
+#                   for d in (tehran_day(a) for a in range(14)))
+#    out.append("<div class='card'><h2>بازی‌ها و سرویس‌ها</h2>"
+#               "<form method='get' action='/%s/stats'><label>روز <select name='day'"
+#               " onchange='this.form.submit()'>%s</select></label></form>" % (p, days))
+#    if act:
+#        out.append("<h3>✅ رد شده از رله</h3>" + games_table(act["games_ok"], "چیزی ثبت نشده"))
+#        out.append("<h3>⛔ رد شد (در قالب مشتری نبود)</h3>"
+#                   + games_table(act["games_denied"], "چیزی رد نشده"))
+#        out.append("<h3>⚠️ به سرور خارج نرسید</h3>"
+#                   + games_table(act["games_failed"], "خطایی نبوده"))
+#    else:
+#        out.append("<p class='muted'>شمارش بازی‌ها الان در دسترس نیست.</p>")
+#    out.append("</div>")
+#    if act and act["top_users"]:
+#        out.append("<div class='card'><h2>بیشترین زمان آنلاین — %s</h2><table><tr><th>مشتری</th>"
+#                   "<th>دقیقه</th><th>دفعه</th><th>از</th><th>تا</th></tr>%s</table></div>"
+#                   % (show_date(day), "".join(
+#                       "<tr><td><a href='/%s/stats?u=%d'>%s</a></td><td>%d</td><td>%d</td>"
+#                       "<td>%s</td><td>%s</td></tr>"
+#                       % (p, r["id"], html.escape(r["label"]), r["minutes"], r["sessions"],
+#                          r["first"] or "", r["last"] or "") for r in act["top_users"][:10])))
+#    top = stats_top_users()
+#    out.append("<div class='card'><h2>۱۰ مشتری پرمصرف — ۳۰ روز</h2>%s</div>" % (
+#        "<table><tr><th>مشتری</th><th>مصرف</th></tr>%s</table>" % "".join(
+#            "<tr><td><a href='/%s/stats?u=%d'>%s</a></td><td dir='ltr'>%s</td></tr>"
+#            % (p, r["id"], html.escape(user_label(r)), human(r["b"] or 0)) for r in top)
+#        if top else "<p class='muted'>هنوز مصرفی ثبت نشده.</p>"))
+#    out.append("<div class='card'><h2>فروش هر پلن — ۳۰ روز</h2>%s</div>" % (
+#        "<table><tr><th>پلن</th><th>تعداد</th><th>مبلغ (تومان)</th></tr>%s</table>" % "".join(
+#            "<tr><td>%s</td><td>%d</td><td>%s</td></tr>"
+#            % (html.escape(r["name"]), r["n"], format(r["total"] or 0, ",")) for r in money)
+#        if money else "<p class='muted'>در این ۳۰ روز فروشی نبوده.</p>"))
+#    return "".join(out)
+#
+#
+#def stats_home_card(p):
+#    """On the home page: money paid in, who is about to run out, and the way
+#    to the whole stats page."""
+#    soon = stats_expiring()
+#    return ("<div class='card'><h2>آمار</h2><div class='stiles'>"
+#            "<div><small class='muted'>پرداختی ۳۰ روز</small><b>%s <small>تومان</small></b></div>"
+#            "<div><small class='muted'>نزدیک به پایان (۳ روز)</small><b><a href='/%s/users?expiring=3'>%d</a></b></div>"
+#            "</div><p><a href='/%s/stats'>📈 آمار و گزارش کامل</a></p></div>"
+#            % (format(stats_received(), ","), p, soon, p)) + STATS_CSS
+#
+#
+#def user_label(r):
+#    return (r["first_name"] or r["username"] or r["phone"]
+#            or ("تلگرام %s" % r["telegram_id"] if r["telegram_id"] else "#%d" % r["id"]))
+#
+#
+#ACT_VERDICT = {"ok": "✅", "sni_denied": "⛔", "exit_failed": "⚠️"}
+#
+#
+#def user_activity_card(p, uid):
+#    """One customer: online now or when last, how far setup got, the last
+#    seven days, and each game's results."""
+#    user = STORE.one("SELECT * FROM users WHERE id = ?", (uid,))
+#    if not user:
+#        return "<div class='card'><p class='muted'>کاربر پیدا نشد.</p></div>"
+#    try:
+#        view = panel_mod().activity_view(STORE, user, CATALOGUE)
+#    except Exception as e:
+#        log(ERROR, "stats: activity failed: %r" % e)
+#        return "<div class='card'><p class='muted'>فعالیت الان در دسترس نیست.</p></div>"
+#    setup = view["setup"]
+#    out = [STATS_CSS, "<div class='card'><h2>فعالیت %s</h2>" % html.escape(user_label(user)),
+#           "<p><a href='/%s/stats'>← آمار کل</a> · <a href='/%s/usage?u=%d'>نمودار مصرف</a></p>"
+#           % (p, p, uid)]
+#    rows = [("الان", "<span class='ok'>آنلاین</span>" if view["online"] else
+#             "آفلاین — آخرین بار %s" % (show_date(view["last_seen"], True) if view["last_seen"] else "هرگز")),
+#            ("سرور", html.escape(view["server"] or "-")),
+#            ("آی‌پی ثبت‌شده", setup["ips"]),
+#            ("آخرین DNS رسیده", show_date(setup["dns_seen_at"], True) if setup["dns_seen_at"] else "هنوز نه"),
+#            ("آخرین بازی موفق", show_date(setup["game_ok_at"], True) if setup["game_ok_at"] else "هنوز نه"),
+#            ("آخرین خطای رسیدن به خارج", show_date(setup["failed_at"], True) if setup["failed_at"] else "-")]
+#    out.append("<table>%s</table>" % "".join("<tr><th>%s</th><td>%s</td></tr>" % r for r in rows))
+#    out.append("<h3>هفت روز اخیر (دقیقهٔ آنلاین)</h3>")
+#    out.append(stats_bars([(d["day"][5:], d["minutes"]) for d in reversed(view["days"])]))
+#    out.append("<table><tr><th>روز</th><th>دقیقه</th><th>دفعه</th><th>از</th><th>تا</th><th>مصرف</th></tr>%s</table>"
+#               % "".join("<tr><td>%s</td><td>%d</td><td>%d</td><td>%s</td><td>%s</td><td dir='ltr'>%s</td></tr>"
+#                         % (show_date(d["day"]), d["minutes"], d["sessions"], d["first"] or "",
+#                            d["last"] or "", human(d["bytes"])) for d in view["days"]))
+#    out.append("<h3>بازی‌ها و سرویس‌ها — ۷ روز</h3>")
+#    if view["games"]:
+#        out.append("<table><tr><th>بازی / سرویس</th><th>✅ موفق</th><th>⛔ رد</th><th>⚠️ خطا</th>"
+#                   "<th>حجم</th><th>آخرین</th></tr>%s</table>" % "".join(
+#                       "<tr><td>%s</td><td>%d</td><td>%d</td><td>%d</td><td dir='ltr'>%s</td><td>%s</td></tr>"
+#                       % (html.escape(g["label"]), g.get("ok", 0), g.get("sni_denied", 0),
+#                          g.get("exit_failed", 0), human(g["bytes"]),
+#                          show_date(g["last_at"], True) if g["last_at"] else "")
+#                       for g in view["games"][:30]))
+#    else:
+#        out.append("<p class='muted'>در این هفت روز چیزی دیده نشده.</p>")
+#    out.append("</div>")
+#    return "".join(out)
 #
 #
 #IP_HISTORY_DAYS = 90
@@ -35034,7 +35283,7 @@ exit 0
 #                  ("tickets", "تیکت‌ها"), ("plans", "پلن‌ها و پرداخت"),
 #                  ("templates", "قالب‌ها و دامنه‌ها"), ("bot", "ربات و API"),
 #                  ("nodes", "نود و سرورها"), ("settings", "تنظیمات"),
-#                  ("logs", "لاگ و عیب‌یابی"))
+#                  ("logs", "لاگ و عیب‌یابی"), ("stats", "آمار و گزارش"))
 #PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
 #                "users-rows": "users", "wg": "users", "wireguard": "settings",
 #                "ovpn": "users", "openvpn": "settings",
@@ -35042,7 +35291,7 @@ exit 0
 #                "plans": "plans", "pay": "plans", "tickets": "tickets",
 #                "templates": "templates", "domains": "templates", "bot": "bot", "api": "bot",
 #                "nodes": "nodes", "quick": "nodes", "server": "nodes", "settings": "settings", "logs": "logs",
-#                "diagnose": "logs", "admins": OWNER, "restore": OWNER}
+#                "diagnose": "logs", "stats": "stats", "admins": OWNER, "restore": OWNER}
 #ACTION_SECTION = {
 #    "user-save": "users", "user-status": "users", "user-template": "users",
 #    "user-plan": "users", "user-reset": "users", "user-delete": "users",
@@ -35913,7 +36162,7 @@ exit 0
 #    # The sections in groups, each under a small heading; a group this admin
 #    # may see none of is left out, heading and all.
 #    groups = (
-#        ("اصلی", (("", "خانه"), ("users", "کاربران"), ("receipts", "رسیدها"),
+#        ("اصلی", (("", "خانه"), ("users", "کاربران"), ("stats", "آمار"), ("receipts", "رسیدها"),
 #                  ("tickets", "تیکت‌ها (%d)" % waiting if waiting else "تیکت‌ها"))),
 #        ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
 #                  ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
@@ -35981,6 +36230,7 @@ exit 0
 #    "wireguard": "کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن",
 #    "openvpn": "پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن",
 #    "diagnose": "کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند",
+#    "stats": "آنلاین‌ها، بازی‌ها، فروش و پرمصرف‌ها",
 #    "bot": "ربات تلگرام، پیام همگانی و تنظیمات آن",
 #    "api": "کلیدهای API و وب‌هوک‌ها",
 #    "settings": "تنظیمات کلی پنل و DNS",
@@ -37064,6 +37314,7 @@ exit 0
 #                 "restore": ("بازگردانی", self.restore_page),
 #                 "logs": ("لاگ", self.logs),
 #                 "diagnose": ("عیب‌یابی", diagnose_page),
+#                 "stats": ("آمار و گزارش", lambda: stats_page(self.path)),
 #                 "nodes": ("نود", nodes_page),
 #                 "quick": ("ساخت سریع", quick_page),
 #                 "site": ("سایت و ساب", lambda: site_admin_page(CFG["ADMIN_PATH"])),
@@ -37137,6 +37388,8 @@ exit 0
 #            # everybody's.
 #            return (seller_card(CFG["ADMIN_PATH"], s) + "".join(out)
 #                    + total_usage_card(CFG["ADMIN_PATH"], s["id"], "مصرف مشتری‌های من"))
+#        if may("stats"):
+#            out.append(stats_home_card(CFG["ADMIN_PATH"]))
 #        if me() is not None and not may("nodes"):
 #            return "".join(out)
 #        out.append(sellers_summary_card(CFG["ADMIN_PATH"]))
@@ -37431,8 +37684,10 @@ exit 0
 #                   *[html.escape(x) for x in joined_and_seen(r).split(" · ", 1)
 #                     + ([""] if " · " not in joined_and_seen(r) else [])],
 #                   html.escape(r["ip"] or "-"), operator_label(r["ip"]) + devices_cell(p, r),
-#                   "<a href='/%s/usage?u=%d' title='نمودار مصرف'>%s</a>"
-#                   % (p, r["id"], human(r["used_bytes"])),
+#                   "<a href='/%s/usage?u=%d' title='نمودار مصرف'>%s</a>%s"
+#                   % (p, r["id"], human(r["used_bytes"]),
+#                      " <a href='/%s/stats?u=%d' title='فعالیت و بازی‌ها'>📈</a>" % (p, r["id"])
+#                      if may("stats") else ""),
 #                   "<a href='/%s/wallet?u=%d' title='کیف پول و دعوت'>%s</a>"
 #                   % (p, r["id"], format(r["wallet"] or 0, ",")),
 #                   r["id"], p, r["id"], r["id"], r["id"], quota_gb,
@@ -50919,16 +51174,20 @@ exit 0
 #"؛ مشتری‌هایش دوباره سرویس می‌گیرند": "; their customers get service again",
 #"؛ مشتری‌هایش سرویس ندارند": "; their customers have no service",
 #"؛ هر هفته به‌روز می‌شود و فقط یک‌جا روشن یا خاموش می‌شود": "; updated weekly, and turned on or off only as a whole",
+#"آخرین": "Last",
 #"آخرین (UTC)": "Last (UTC)",
+#"آخرین DNS رسیده": "Last DNS received",
 #"آخرین آنلاین:": "Last online:",
 #"آخرین اتصال": "Last connected",
 #"آخرین اتصال:": "Last connected:",
 #"آخرین استفاده": "Last used",
 #"آخرین بار": "Last seen",
+#"آخرین بازی موفق": "Last successful game",
 #"آخرین ترافیک": "Last traffic",
 #"آخرین تست:": "Last test:",
 #"آخرین تغییر": "Last change",
 #"آخرین خریدها": "Latest purchases",
+#"آخرین خطای رسیدن به خارج": "Last failure to reach the exit",
 #"آخرین رله را نمی‌شود برداشت": "The last relay cannot be removed",
 #"آخرین نسخه در گیت‌هاب:": "Latest on GitHub:",
 #"آخرین پیام‌های ربات:": "The bot’s latest messages:",
@@ -50970,19 +51229,24 @@ exit 0
 #"آزمایش از پنل doctor-dns": "Test from the doctor-dns panel",
 #"آزمایش و ذخیره": "Test and save",
 #"آستتو کورسا": "Assetto Corsa",
+#"آفلاین — آخرین بار": "Offline — last seen",
 #"آلبیون آنلاین": "Albion Online",
 #"آماده": "ready",
 #"آماده است": "is ready",
 #"آماده است؛ ۳۰ دقیقه اعتبار دارد": "is ready; good for 30 minutes",
 #"آماده: آخرین بکاپ و نصب‌کننده روی": "Ready: the latest backup and installer are on",
+#"آمار": "Stats",
 #"آمار سرور": "Server stats",
 #"آمار و کارها": "Stats and actions",
+#"آمار و گزارش": "Stats and reports",
 #"آنجا باز کنید، وگرنه از بیرون در دسترس نخواهد بود. اگر بیرون ماندید، از روی خود سرور:": "there, or it will not be reachable from outside. If you get locked out, from the server itself:",
 #"آنلاین": "Online",
 #"آنلاین الان": "online now",
 #"آنلاین الان:": "Online now:",
+#"آنلاین در هر ساعت —": "Online each hour —",
 #"آنلاین و آخرین فعالیت": "Online and last seen",
 #"آنلاین یعنی در ۳ دقیقهٔ اخیر از راه رله ترافیک داشته. فقط سرویس‌هایی که قالبش از رله می‌برد شمرده می‌شوند؛ کسی که فقط چیزهای دیگر را باز کرده این‌جا نمی‌آید.": "Online means traffic through a relay in the last 3 minutes. Only the services their template routes through the relay count; someone who has opened only other things does not show here.",
+#"آنلاین‌ها، بازی‌ها، فروش و پرمصرف‌ها": "Who is online, games, sales and top users",
 #"آنچه برای مشتری‌ها مهم است ستون رله‌هاست: سؤال‌هایشان از آن‌جا پرسیده می‌شود.": "What matters for customers is the relays column: that is where their questions are asked from.",
 #"آپدیت": "Upgrade",
 #"آپدیت این سرور به": "Upgrading this server to",
@@ -51040,6 +51304,7 @@ exit 0
 #"آی‌پی:": "IP:",
 #"آی‌پی‌ها": "IPs",
 #"آی‌پی‌های ثبت‌شده": "Registered IPs",
+#"اتصال": "Connections",
 #"اتصال امن برقرار نشد": "A secure connection could not be made",
 #"اتصال برقرار نیست": "Not connected",
 #"اتصال به تلگرام": "Link to Telegram",
@@ -51154,6 +51419,8 @@ exit 0
 #"انصراف": "Cancel",
 #"انلیستد": "Enlisted",
 #"انیمه و هنتای": "Anime and hentai",
+#"اوج امروز": "Today's peak",
+#"اوج دیروز": "Yesterday's peak",
 #"اورواچ ۲": "Overwatch 2",
 #"اول": "First",
 #"اول حسابتان را کامل کنیم 🙂": "Let’s finish setting up your account first 🙂",
@@ -51335,10 +51602,13 @@ exit 0
 #"بازگردانی لغو شد": "Restore cancelled",
 #"بازگردانی نشد:": "Restore failed:",
 #"بازگردانی، دیتابیس فعلی را کامل جایگزین می‌کند. از وضعیت فعلی قبلش یک نسخه کنار دیتابیس نگه داشته می‌شود، پس این کار برگشت‌پذیر است — ولی سرویس چند ثانیه‌ای ری‌استارت می‌شود.": "Restoring replaces the current database completely. A copy of the current state is kept next to the database first, so this can be undone — but the service restarts for a few seconds.",
+#"بازی / سرویس": "Game / service",
 #"بازی دیگر": "more games",
 #"بازیابی با تلگرام": "Recover with Telegram",
 #"بازیابی رمز": "Password recovery",
 #"بازی‌ها": "Games",
+#"بازی‌ها و سرویس‌ها": "Games and services",
+#"بازی‌ها و سرویس‌ها — ۷ روز": "Games and services — 7 days",
 #"بازی‌های Focus": "Focus Entertainment games",
 #"باشد": "",
 #"باطل شده": "Revoked",
@@ -51467,6 +51737,7 @@ exit 0
 #"بیش از ۹۵٪ سهمیه‌تان مصرف شده —": "More than 95% of your quota is used —",
 #"بیشتر": "more",
 #"بیشتر از": "More than",
+#"بیشترین زمان آنلاین —": "Longest online —",
 #"بیشترین مصرف": "Most used",
 #"بیشترین کیف پول": "Most in wallet",
 #"بی‌حد": "Unlimited",
@@ -51521,6 +51792,7 @@ exit 0
 #"تصمیم باید approve یا reject باشد": "The decision must be approve or reject",
 #"تصمیم نامعتبر": "Invalid decision",
 #"تصمیم‌های قبلی": "Earlier decisions",
+#"تعداد": "Count",
 #"تعداد ثبت‌نام از این اینترنت زیاد بوده.": "Too many sign-ups from this internet connection.",
 #"تعداد دستگاه": "Number of devices",
 #"تعداد دستگاه باید از ۱ تا": "The number of devices must be from 1 to",
@@ -51530,6 +51802,7 @@ exit 0
 #"تعداد روز درست نیست": "The number of days is not valid",
 #"تعداد روز ریست را با عدد بنویسید؛ خالی یعنی خاموش": "Write the reset days as a number; empty means off",
 #"تعداد روز منفی نمی‌شود": "The number of days cannot be negative",
+#"تعداد مشتری‌هایی که در هر ساعت (به وقت تهران) وصل بودند.": "Customers connected in each hour (Tehran time).",
 #"تعداد پلن‌ها": "How many plans",
 #"تغییر به دست مدیر": "Changed by the admin",
 #"تغییر رمز": "Change password",
@@ -51797,6 +52070,7 @@ exit 0
 #"خطا": "Error",
 #"خطاهای nginx — اگر مشتری به سایتی وصل نمی‌شود، دلیلش معمولاً این‌جاست": "nginx errors — if a customer cannot reach a site, the reason is usually here",
 #"خطاهای nginx — سرور خارج": "nginx errors — exit server",
+#"خطایی نبوده": "No errors",
 #"خلاصه": "Summary",
 #"خلاصهٔ امروز: مشتری‌ها، مصرف و حال سرورها": "Today at a glance: customers, usage and the servers",
 #"خوب": "Good",
@@ -51854,6 +52128,8 @@ exit 0
 #"در انتظار فعال‌سازی": "Waiting for activation",
 #"در انتظار همگام‌سازی": "Waiting for sync",
 #"در انتظار پلن": "Waiting for a plan",
+#"در این هفت روز چیزی دیده نشده.": "Nothing seen in the last seven days.",
+#"در این ۳۰ روز فروشی نبوده.": "No sales in the last 30 days.",
 #"در برنامهٔ WireGuard: + ← Scan from QR code": "In the WireGuard app: + → Scan from QR code",
 #"در برنامهٔ WireGuard: + ← Scan from QR code، یا فایل را باز کنید.": "In the WireGuard app: + → Scan from QR code, or open the file.",
 #"در برنامهٔ WireGuard: + ← اسکن QR، یا فایل را باز کنید.": "In the WireGuard app: + → scan the QR, or open the file.",
@@ -51943,6 +52219,7 @@ exit 0
 #"دعوت از دوستان روشن شد:": "Inviting friends turned on:",
 #"دعوت‌شده": "Invited",
 #"دعوت‌شده‌ها (": "Invited (",
+#"دفعه": "Sessions",
 #"دقیقه": "minutes",
 #"دقیقه · یک‌بار": "min · once",
 #"دقیقه است جواب پنل به آن نمی‌رسد؛ کاربرها و تنظیمات تازه روی آن اعمال نمی‌شوند. راه بین این سرور و پنل را بررسی کنید.": "minutes the panel's answers have not reached it; new customers and settings are not applied there. Check the road between this server and the panel.",
@@ -52371,6 +52648,7 @@ exit 0
 #"شروع کار": "Getting started",
 #"شما": "You",
 #"شما مالک این پنل هستید:": "You are this panel’s owner:",
+#"شمارش بازی‌ها الان در دسترس نیست.": "Game counts are not available right now.",
 #"شماره کارت را در صفحهٔ «پرداخت» بنویسید؛ ربات از همان‌جا می‌خواند. پنل برای ربات یک کلید با دسترسی ادمین می‌سازد": "Write the card number on the “Payment” page; the bot reads it from there. The panel makes the bot a key with admin rights",
 #"شماره کارت، اسم صاحب کارت، و اگر لازم است یک خط توضیح (مثلاً «کد پیگیری را هم بفرستید»). تا": "Card number, card holder’s name, and if needed a line of explanation (for example “also send the tracking code”). Up to",
 #"شمارهٔ کارتی که مشتری به آن واریز می‌کند": "The card number customers pay into",
@@ -52468,6 +52746,7 @@ exit 0
 #"فرستاده‌شده‌ها": "Sent",
 #"فروش": "Sales",
 #"فروش این ماه (تومان)": "Sales this month (Toman)",
+#"فروش هر پلن — ۳۰ روز": "Sales per plan — 30 days",
 #"فروش کل (تومان)": "All sales (Toman)",
 #"فروش، تمدید و پشتیبانی از داخل تلگرام": "Sales, renewals and support inside Telegram",
 #"فروشنده": "seller",
@@ -52481,9 +52760,13 @@ exit 0
 #"فروشگاه، لانچر و اکانت": "Store, launcher and account",
 #"فرگ‌پانک": "FragPunk",
 #"فعال": "Active",
+#"فعال در این روز": "Active this day",
 #"فعال شد": "Enabled",
 #"فعال کردن": "Enable",
 #"فعال ✅": "Active ✅",
+#"فعالیت": "Activity of",
+#"فعالیت الان در دسترس نیست.": "Activity is not available right now.",
+#"فعالیت و بازی‌ها": "Activity and games",
 #"فعلاً نه، برو به حساب": "Not now, go to account",
 #"فعلاً پلنی برای فروش نیست. با پشتیبانی در تماس باشید.": "No plans are on sale right now. Please contact support.",
 #"فقط DNS گوشی یا مودم را عوض کنید. از {{min_price}} تومان.": "Just change your phone's or router's DNS. From {{min_price}} toman.",
@@ -52652,6 +52935,7 @@ exit 0
 #"مشتری جواب را در پنل خودش یا در ربات می‌بیند. اگر در تیکت بسته بنویسد، دوباره باز می‌شود. عکس‌های تیکت بسته": "The customer sees the reply in their own panel or in the bot. If they write in a closed ticket, it reopens. Pictures of a closed ticket",
 #"مشتری خودش در پنل و ربات کانفیگ بسازد و حذف کند": "Customers make and delete their own configs, on their page and in the bot",
 #"مشتری سرورها را به همین ترتیب می‌بیند، با شماره و توضیح هر کدام (در ربات و پنل خودش، کنار DNS، DoT و DoH آن سرور)؛ اولی را معمولاً برمی‌دارد. «پنهان» سرور را از فهرست همهٔ مشتری‌ها برمی‌دارد، مثلاً وقتی در حال تعمیر است، بدون اینکه تیک مشتری‌ها عوض شود. سرور پنهان هنوز کار می‌کند؛ فقط نشان داده نمی‌شود. فروشنده‌ای که اجازهٔ انتخاب رله دارد، می‌تواند برای مشتری‌های خودش توضیح خودش را بنویسد.": "Customers see the servers in this order, each with its number and note (in the bot and in their panel, beside that server’s DNS, DoT and DoH); they usually take the first. “Hidden” takes a server off every customer’s list, for example while it is being repaired, without changing anyone’s ticks. A hidden server still works; it is only not shown. A seller allowed to pick relays can write their own notes for their own customers.",
+#"مشتری فعال در هر روز": "Active customers each day",
 #"مشتری مبلغی را که می‌خواهد می‌نویسد و عکس رسید واریز را می‌فرستد. این رسید در صفحهٔ رسیدها با برچسب «شارژ کیف پول» می‌آید و با تأیید شما، همان مبلغ به کیف پولش اضافه می‌شود (اگر مبلغ رسید فرق داشت، همان‌جا درستش کنید). بعد مشتری با موجودی کیف پول، پلن را بدون رسید و فوری می‌خرد. خرید از کیف پول همیشه باز است، حتی وقتی شارژ بسته باشد؛ چون پورسانت دعوت و پولی که خودتان به کیف پول کسی اضافه کرده‌اید هم قابل خرج است.": "The customer writes the amount they want and sends a photo of the payment slip. The receipt appears on the receipts page marked “Wallet top-up”, and once you approve it that amount is added to their wallet (if the slip says otherwise, correct it there). The customer then buys a plan from the wallet at once, with no receipt. Buying from the wallet is always open, even when top-ups are closed, since referral commission and money you add to someone’s wallet can be spent too.",
 #"مشتری و همهٔ پلن‌ها، قالب‌ها و رباتش": "customers and all their plans, templates and bot",
 #"مشتری کد را موقع خرید (در پنل خودش یا ربات) وارد می‌کند و قیمت تخفیف‌خورده را می‌بیند؛ همان مبلغ را واریز می‌کند یا از کیف پول می‌پردازد. هر استفاده فقط وقتی شمرده می‌شود که خرید تأیید شود. پورسانت دعوت هم از مبلغی حساب می‌شود که واقعاً پرداخت شده.": "The customer enters the code when buying (in their panel or the bot) and sees the discounted price; they pay that or pay from the wallet. A use is counted only when the purchase is approved. Referral commission is also worked out from what was actually paid.",
@@ -52767,6 +53051,7 @@ exit 0
 #"نتیجه": "Result",
 #"ندارد": "none",
 #"نرسید": "Did not arrive",
+#"نزدیک به پایان (۳ روز)": "Ending soon (3 days)",
 #"نزدیک پر شدن است:": "is nearly full:",
 #"نسازد": "None",
 #"نسخه": "Version",
@@ -52855,6 +53140,7 @@ exit 0
 #"هشدارها": "Alerts",
 #"هشدارهای هستهٔ لینوکس — سرور خارج": "Linux kernel warnings — exit server",
 #"هشدارهای هستهٔ لینوکس — کم آمدن حافظه، پر شدن جدول اتصال‌ها": "Linux kernel warnings — running out of memory, the connection table filling up",
+#"هفت روز اخیر (دقیقهٔ آنلاین)": "Last seven days (minutes online)",
 #"هفتهٔ": "Week",
 #"هل لت لوز": "Hell Let Loose",
 #"هل‌دایورز ۲": "Helldivers 2",
@@ -52910,6 +53196,7 @@ exit 0
 #"هنوز قالبی نیست": "No templates yet",
 #"هنوز لاگی نفرستاده‌اند. هر سرور ایران لاگش را هر ۵ دقیقه یک بار می‌فرستد؛ سرورهای قدیمی‌تر بعد از ارتقا.": "They have not sent logs yet. Each Iran server sends its log every 5 minutes; older servers after they are upgraded.",
 #"هنوز مصرفی از این سرور ثبت نشده.": "No usage recorded from this server yet.",
+#"هنوز مصرفی ثبت نشده.": "No usage recorded yet.",
 #"هنوز مصرفی ثبت نشده. نمودارها از اولین همگام‌سازی رله بعد از این نسخه پر می‌شوند.": "No usage recorded yet. The charts fill from the relays’ first sync after this version.",
 #"هنوز نموداری نیست — چند دقیقه بعد از اولین گزارش": "No chart yet - a few minutes after the first report",
 #"هنوز نه": "not yet",
@@ -53013,6 +53300,7 @@ exit 0
 #"پر شده است:": "is full:",
 #"پراکسی": "Proxy",
 #"پرداخت": "Payment",
+#"پرداختی ۳۰ روز": "Paid in, 30 days",
 #"پردازنده": "CPU",
 #"پردازنده · رم": "CPU · RAM",
 #"پرسیده می‌شود": "is asked",
@@ -53140,6 +53428,8 @@ exit 0
 #"چه بخش‌هایی را ببیند": "Which parts they see",
 #"چه کاری؟": "Which action?",
 #"چیزی برای بازگردانی نیست": "Nothing to restore",
+#"چیزی ثبت نشده": "Nothing recorded",
+#"چیزی رد نشده": "Nothing refused",
 #"چیزی نیست": "Nothing",
 #"کار آپدیت متوقف شد": "The upgrade job stopped",
 #"کار آپدیت متوقف شد:": "The upgrade job stopped:",
@@ -53151,6 +53441,7 @@ exit 0
 #"کاربر مسدود شد؛ تا ۳۰ ثانیه دیگر قطع می‌شود": "User blocked; cut off within 30 seconds",
 #"کاربر پاک شد": "customers deleted",
 #"کاربر پیدا نشد": "User not found",
+#"کاربر پیدا نشد.": "User not found.",
 #"کاربر یا پلن پیدا نشد": "User or plan not found",
 #"کاربران": "Users",
 #"کاربران (": "Users (",
@@ -53321,6 +53612,7 @@ exit 0
 #"۱. برنامهٔ": "1. Install the",
 #"۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.": "1. Install OpenVPN Connect from the App Store or Google Play.",
 #"۱. برنامهٔ WireGuard را از App Store یا Google Play نصب کنید.": "1. Install the WireGuard app from the App Store or Google Play.",
+#"۱۰ مشتری پرمصرف — ۳۰ روز": "Top 10 customers by usage — 30 days",
 #"۱۲٫۴ گیگابایت": "12.4 GB",
 #"۱۴ روز": "14 days",
 #"۲ دقیقه": "2 minutes",
@@ -53381,6 +53673,7 @@ exit 0
 #"‹ برگشت به فهرست قالب‌ها": "‹ Back to templates",
 #"‹ برگشت به نود": "‹ Back to nodes",
 #"‹ برگشت به کاربران": "‹ Back to users",
+#"← آمار کل": "← All stats",
 #"↪ مستقیم": "↪ Direct",
 #"↺ جا داد به آی‌پی تازه": "↺ made way for a new address",
 #"↺ جایش را به آی‌پی تازه داد": "↺ made way for a new address",
@@ -53391,8 +53684,10 @@ exit 0
 #"⏳ یک رسید در انتظار بررسی دارید.": "⏳ You have a receipt waiting for review.",
 #"⚠️ آدرس پنل هنوز معلوم نیست؛ چند دقیقه دیگر امتحان کنید.": "⚠️ The panel address is not known yet; try again in a few minutes.",
 #"⚠️ آپدیت": "⚠️ Upgrade",
+#"⚠️ به سرور خارج نرسید": "⚠️ Did not reach the exit server",
 #"⚠️ ترافیک": "⚠️ Traffic",
 #"⚠️ جدول اتصال‌های": "⚠️ Connection table of",
+#"⚠️ خطا": "⚠️ Failed",
 #"⚠️ دامنهٔ": "⚠️ The domain",
 #"⚠️ دیسک": "⚠️ Disk",
 #"⚠️ رم": "⚠️ RAM",
@@ -53411,6 +53706,8 @@ exit 0
 #"⚠️ گواهی HTTPS": "⚠️ HTTPS certificate",
 #"⛔ تا فردا قطع (آی‌پی زیاد)": "⛔ off until tomorrow (too many addresses)",
 #"⛔ حجم فروشنده": "⛔ The traffic of seller",
+#"⛔ رد": "⛔ Refused",
+#"⛔ رد شد (در قالب مشتری نبود)": "⛔ Refused (not in the customer's template)",
 #"⛔ روزهای فروشنده": "⛔ The days of seller",
 #"⛔ فیلتر داخل ایران": "⛔ Filtered inside Iran",
 #"✅ از رله": "✅ Through the relay",
@@ -53422,10 +53719,12 @@ exit 0
 #"✅ حساب پنل شما ساخته شد": "✅ Your panel account has been created",
 #"✅ دیسک": "✅ Disk",
 #"✅ ربات به پنل وصل است.": "✅ The bot is connected to the panel.",
+#"✅ رد شده از رله": "✅ Carried by the relay",
 #"✅ رم": "✅ RAM",
 #"✅ سرور خارج": "✅ Exit server",
 #"✅ عضو شدم": "✅ I have joined",
 #"✅ ممنون! حالا از دکمه‌های پایین استفاده کنید.": "✅ Thank you! Now use the buttons below.",
+#"✅ موفق": "✅ OK",
 #"✅ همهٔ سرورها به نسخهٔ": "✅ All servers upgraded to version",
 #"✅ پردازندهٔ": "✅ Processor of",
 #"✅ پلن رزرو شما فعال شد:": "✅ Your reserved plan has started:",
@@ -53502,6 +53801,7 @@ exit 0
 #"💻 آیفون، ویندوز، کروم و فایرفاکس — آدرس شخصی شما (DoH):": "💻 iPhone, Windows, Chrome and Firefox — your personal address (DoH):",
 #"💾 حجم:": "💾 Allowance:",
 #"📅 مدت:": "📅 Length:",
+#"📈 آمار و گزارش کامل": "📈 Full stats and reports",
 #"📊 آمار کامل": "📊 Full stats",
 #"📊 حساب من": "📊 My account",
 #"📊 حساب من: وضعیت، حجم مانده و روزهای باقی‌مانده": "📊 My account: status, what is left and the days left",
