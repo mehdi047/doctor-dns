@@ -45510,64 +45510,98 @@ exit 0
 #__END_FONT_LICENSE__
 
 #__BEGIN_DOMAINS__
+#2k.com
 #3docean.net
+#aapanel.com
 #accounts.google.com
 #acm.org
 #activision.com
+#adafruit.com
 #adobe.com
+#adobe.io
+#adobecc.com
+#adobeexchange.com
 #adobelogin.com
+#adobess.com
 #ads.google.com
 #adservice.google.com
 #ageofempires.com
 #ai.google
 #aistudio.google.com
 #aka.ms
+#akismet.com
 #albiononline.com
 #algolia.com
 #algolia.net
+#almalinux.org
 #altera.com
 #amd.com
 #amp.dev
+#anaconda.com
+#anaconda.org
+#analog.com
 #analytics.google.com
 #android.com
+#angular.dev
+#angular.io
+#anker.com
 #ant.design
 #anthropic.com
+#antigravity.google
 #anydesk.com
+#aorus.com
 #apache.org
 #apexlegends.com
+#api.appsero.com
+#api.eu.mailgun.net
+#api.mailgun.net
 #apis.google.com
+#app.cline.bot
+#app.imagify.io
 #app.launchdarkly.com
 #appengine.google.com
 #apple.com
 #apps.admob.com
 #appspot.com
+#appwrite.cloud
+#appwrite.io
 #arcgis.com
 #archive.ubuntu.com
+#archlinux.org
 #arcraiders.com
 #arcsystemworks.com
 #arduino.cc
 #arena.net
 #arenabreakout.com
 #arenabreakoutinfinite.com
+#arm.com
 #arma3.com
 #arrowheadgamestudios.com
+#artifacthub.io
+#arubanetworks.com
 #arxiv.org
 #asana.com
+#asrock.com
 #assassinscreed.com
 #assets1.xboxlive.com
 #assets2.xboxlive.com
 #assettocorsa.net
+#asus.com
 #atlassian.com
 #atlassian.net
 #atvi.com
 #audio-ak-spotify-com.akamaized.net
+#auth0.com
+#autodesk.com
 #aws.amazon.com
 #b4x.com
+#babeljs.io
 #badguitarstudio.com
 #baeldung.com
 #bandainamco.co.jp
 #bandainamcoent.com
 #bandainamcoent.eu
+#baseus.com
 #battle.net
 #battlecode.org
 #battlefield.com
@@ -45575,7 +45609,10 @@ exit 0
 #battlenet.com.cn
 #battlestategames.com
 #battleye.com
+#beagleboard.org
 #beans.org
+#benq.com
+#bequiet.com
 #bethesda.net
 #bethsoft.com
 #bhsr.com
@@ -45585,12 +45622,15 @@ exit 0
 #bioware.com
 #bistudio.com
 #bit.dev
+#bitbucket.io
 #bitbucket.org
 #bitsrc.io
 #bitvise.com
+#blackbox.ai
 #blizzard.cn
 #blizzard.com
 #bloodstrike.com
+#bluehost.com
 #bluemix.net
 #blzstatic.com
 #bnetcmsus-a.akamaihd.net
@@ -45599,59 +45639,113 @@ exit 0
 #boombeach.com
 #bootstrapcdn.com
 #bootswatch.com
+#box.com
+#boxcdn.net
+#boxcloud.com
 #branch.io
 #brawlhalla.com
 #brawlstars.com
 #brawlstarsgame.com
+#bricksbuilder.io
+#brilliant.org
+#broadcom.com
+#brother.com
+#browserstack.com
+#buf.build
 #bugsnag.com
+#buildah.io
+#buildkite.com
+#bun.com
 #bun.sh
+#bundler.io
+#bungie.com
+#bungie.net
 #business.google.com
 #c9.io
 #caddy.com
 #caddyserver.com
 #callofduty.com
 #callofdutywarzone.com
+#canon.com
+#canva-apps.com
+#canva.ai
 #canva.com
+#canva.link
 #capcom-games.com
 #capcom.co.jp
 #capcom.com
 #cdn.blizzard.com
 #cdn.gog.com
 #cdn.ubi.com
+#cdn.workos.com
 #cdprojektred.com
 #centos.org
+#character.ai
 #chatgpt.com
+#checkpoint.com
 #chocolatey.org
+#chrome.com
+#chromium.org
+#circleci.com
 #cisco.com
+#ciscospark.com
 #clamav.net
 #clashofclans.com
 #clashroyale.com
 #classroom.google.com
 #claude.ai
+#claude.app
+#claude.com
+#claudemcpcontent.com
+#claudeusercontent.com
+#clickup.com
 #clients.google.com
 #clients2.google.com
 #clients6.google.com
 #clientstream.launchdarkly.com
 #cljdoc.org
+#clojars.org
 #cloud.google.com
+#cloudconvert.com
 #cloudera.com
 #cloudflare.com
 #cloudfront.net
 #cloudimperiumgames.com
+#cloudinary.com
+#cloudlinux.com
+#cncf.io
 #cncnet.org
 #cocalc.com
+#cocoapods.org
 #code.google.com
 #code.visualstudio.com
+#codeassist.google
+#codeberg.org
 #codecanyon.net
 #codecov.io
 #codeium.com
+#codepen.io
 #codesandbox.io
+#codewars.com
 #codex.cs.yale.edu
 #codwarzone.com
+#cohere.ai
+#cohere.com
 #coinbase.com
+#colab.google
 #colab.research.google.com
+#conan.io
 #conanexiles.com
+#conda-forge.org
+#conda.io
+#conda.org
+#consul.io
+#containerd.io
+#continue.dev
+#convertio.co
+#coolermaster.com
 #copilot.microsoft.com
+#corsair.com
 #count.ly
 #counter-strike.net
 #coursehero.com
@@ -45659,40 +45753,62 @@ exit 0
 #coursera.com
 #coursera.org
 #cp.maxcdn.com
+#cpan.org
+#cpanel.net
+#cpuid.com
 #crashlytics.com
 #crates.io
+#creativemarket.com
 #crimsondesert.com
 #criteriongames.com
+#crocoblock.com
+#crucial.com
 #crytek.com
 #csb.app
 #curd.io
+#cursor-cdn.com
 #cursor.com
 #cursor.sh
+#cursorapi.com
+#cursorvm.com
 #cyberpunk.net
 #cygames.co.jp
+#cypress.io
 #d1.xboxlive.com
 #d2.xboxlive.com
+#dart.dev
 #dartlang.org
+#dartpad.dev
 #datacamp.com
 #datadoghq.com
 #dayz.com
+#db.tt
 #deadbydaylight.com
+#deepinfra.com
+#deepl.com
 #deepmind.google
 #deepseek.com
 #dell.com
+#dellcdn.com
+#dellemc.com
+#delltechnologies.com
 #demandbase.com
+#deno.com
 #deno.land
 #design.google.com
+#destinythegame.com
 #developer.chrome.com
 #developer.google.com
 #developer.samsung.com
 #developers.google.com
+#devin.ai
 #diablo.com
 #diablo4.com
 #dice.se
 #digikey.com
 #digitalextremes.com
 #digitalocean.com
+#directadmin.com
 #dis.gd
 #discord-activities.com
 #discord.co
@@ -45705,27 +45821,41 @@ exit 0
 #discordcdn.com
 #discordstatus.com
 #dist.blizzard.com
+#dji.com
 #dl-ssl.google.com
 #dl.delivery.mp.microsoft.com
 #dl.google.com
 #dlassets-ssl.xboxlive.com
 #dlassets.xboxlive.com
+#dlink.com
 #dns.google.com
 #docker.com
 #docker.io
+#dockerstatic.com
+#dockerstatus.com
 #docs.datastax.com
+#docs.rs
 #domains.google.com
+#dot.net
 #dota2.com
 #dotnet.microsoft.com
 #doubleclick.net
 #doubleclickbygoogle.com
 #download.01.org
 #download.epicgames.com
+#download.imunify360.com
 #download.virtualbox.org
 #download2.epicgames.com
 #download3.epicgames.com
 #download4.epicgames.com
+#draw.io
+#draytek.com
+#dropbox.com
+#dropboxapi.com
+#dropboxstatic.com
+#dropboxusercontent.com
 #dunegames.com
+#duolingo.com
 #dyn.riotcdn.net
 #ea.com
 #ea.com.cn
@@ -45741,11 +45871,17 @@ exit 0
 #easyanticheat.net
 #edge.blizzard.com
 #edgesuite.net
+#editorx.com
 #edx.org
 #elastic.co
 #elderscrollsonline.com
+#electron.build
 #electronicarts.com
+#element.io
 #element14.com
+#elementor.com
+#elevenlabs.io
+#elgato.com
 #embark.games
 #embark.net
 #en25.com
@@ -45754,21 +45890,32 @@ exit 0
 #enterprisedb.com
 #envato-static.com
 #envato.com
+#envato.market
+#envatousercontent.com
 #epicgames-download1.akamaized.net
 #epicgames.com
 #epicgames.dev
 #epicgames.net
 #epicgames.statuspage.io
+#epson.com
 #es-dis.net
 #es.io
 #escapefromtarkov.com
 #eslint.org
+#esm.sh
 #espressif.com
 #events.google.com
 #events.launchdarkly.com
+#evga.com
+#exactmetrics.com
+#excalidraw.com
+#exercism.org
+#exp.host
 #explainshell.com
+#expo.dev
 #expo.io
 #expressjs.com
+#fab.com
 #fabric.io
 #faceit.com
 #facepunch.com
@@ -45777,58 +45924,108 @@ exit 0
 #fatsharkgames.com
 #fbsbx.com
 #fcmobile.com
+#fedoraproject.org
 #fiber.google.com
 #figma.com
+#figma.site
 #finalfantasyxiv.com
 #firebase.com
 #firebase.google.com
+#fiverr.com
+#fiverrcdn.com
+#flathub.org
+#flaticon.com
+#flatpak.org
 #flurry.com
 #flutter.dev
 #flutter.io
 #fluttercrashcourse.com
 #flutterlearn.com
+#fluxcd.io
 #fly.io
 #focus-entmt.com
 #fodev.org
+#fontawesome.com
+#forticlient.com
+#fortinet.com
 #fortnite.com
 #forums.cpanel.net
+#forwarder.workos.com
 #forzamotorsport.net
 #fragpunk.com
+#framer.com
+#framerusercontent.com
 #freecodecamp.org
+#freelancer.com
+#freemius.com
+#freepik.com
 #fromsoftware.jp
+#frontend-apps-multi-region.workos.com
 #frostbite.com
 #fsdn.com
+#fuchsia.dev
 #funcom.com
+#g.codefresh.io
 #gaijin.net
+#gaijinent.com
 #gallery.io
+#gallery.vsassets.io
 #gallerycdn.vsassets.io
 #gameloop.com
 #gamepass.com
 #gameranger.com
 #garena.com
+#garmin.com
 #gcr.io
 #geforce.com
 #geforcenow.com
+#gemini.google
 #gemini.google.com
+#generativeai.google
+#genspark.ai
+#gentoo.org
 #getbootstrap.com
 #getcaddy.com
+#getcomposer.org
+#getfedora.org
+#getliner.com
+#getmerlin.in
+#getpostman.com
+#getsentry.com
 #gfn.am
 #ggpht.com
 #ghcr.io
+#gigabyte.com
+#gitbook.com
+#gitbook.io
+#gitea.com
+#github.blog
 #github.com
+#github.community
+#github.dev
+#github.io
 #githubapp.com
 #githubassets.com
+#githubcopilot.com
+#githubstatus.com
 #githubusercontent.com
 #gitkraken.com
 #gitlab-static.net
 #gitlab.com
 #gitlab.io
+#gitlab.net
 #gitpod.io
+#gl-inet.com
+#glitch.com
+#glitch.me
 #go.dev
 #goanimate.com
 #godbolt.org
 #godoc.org
+#gog-galaxy.com
+#gog-statics.com
 #gog.com
+#goharbor.io
 #golang.org
 #google-analytics.com
 #google.ai
@@ -45840,26 +46037,44 @@ exit 0
 #googletagservices.com
 #googleusercontent.com
 #gopkg.in
+#gopro.com
+#gotomeeting.com
 #grabcad.com
+#gradio.app
+#gradle-dn.com
+#gradle.com
 #gradle.org
 #grafana.com
+#grafana.net
+#grafana.org
+#grammarly.com
+#grammarly.io
+#grammarly.net
 #graphicriver.net
 #graphql.org
 #gravatar.com
+#gravityforms.com
 #grayzonewarfare.com
 #grindinggear.com
 #grok.com
 #groq.com
 #gryphline.com
+#gsap.com
+#gskill.com
 #gst.prod.dl.playstation.net
 #gstatic.com
 #gtaonline.com
+#gtav.com
+#gtmetrix.com
 #guildwars2.com
 #guiltygear.com
 #gvt1.com
 #gvt2.com
 #hackerrank.com
+#hackthebox.com
+#hackthebox.eu
 #halowaypoint.com
+#hardkernel.com
 #hashicorp.com
 #haydaygame.com
 #hearthstone.com
@@ -45867,111 +46082,216 @@ exit 0
 #hellletloose.com
 #helm.sh
 #heroku.com
+#hetzner.cloud
 #hetzner.com
+#hetzner.de
+#hex.pm
+#hexdocs.pm
 #hf.co
+#hf.space
+#hicloud.com
+#hihonor.com
 #hirezstudios.com
+#hogwartslegacy.com
+#honeycomb.io
 #honkaiimpact3.com
 #honkaistarrail.com
+#honor.com
+#hoppscotch.io
+#hostinger.com
 #hoyolab.com
 #hoyoverse.com
+#hp.com
+#hpe.com
+#html5rocks.com
+#huawei.com
 #huggingface.co
 #humblebundle.com
 #huntshowdown.com
 #hyper.is
 #hypergryph.com
+#hyperx.com
+#hyperxgaming.com
 #i.stack.imgur.com
 #i18next.com
+#iask.ai
 #ibm.com
+#ideogram.ai
+#idx.dev
 #ieee.org
+#ilovepdf.com
+#imdb.com
+#in.appcenter.ms
 #incredibuild.com
+#infineon.com
 #infinityward.com
 #innersloth.com
+#insomnia.rest
+#insta360.com
 #intel.com
+#intellij.net
 #invis.io
+#ispsystem.com
 #issuetracker.google.com
+#istio.io
 #itch.io
+#itch.zone
+#ithemes.com
+#ixsystems.com
 #jaspersoft.com
 #java.com
 #javacardos.com
 #jenkins-ci.org
 #jenkins.org
 #jenkov.com
+#jestjs.io
+#jetbrains-ide-services.com
+#jetbrains.ai
 #jetbrains.com
+#jetbrains.space
+#jetbrains.team
+#jetpack.com
+#jfrog.com
 #jfrog.io
 #jfrog.org
 #jhipster.tech
 #jitpack.io
 #jitsi.org
 #joinsquad.com
+#jsr.io
 #jtvnw.net
+#jules.google
 #jungle.net
+#juniper.net
 #justpaste.it
 #jwplayer.com
 #k1-api.wbagora.com
+#k3d.io
+#k3s.io
+#k6.io
 #k8s.io
 #kaggle.com
+#kaggle.io
 #kaggle.net
 #kaggleusercontent.com
+#kali.download
+#kali.org
+#keil.com
+#keychron.com
 #khanacademy.org
 #kick.com
 #kineticgames.co.uk
+#kingston.com
+#kinsta.com
 #konami.com
 #konami.net
+#kotlinlang.org
 #krafton.com
+#krisp.ai
 #kubernetes.io
 #kurogame.com
 #kurogames.com
 #labix.org
 #labs.google
+#langchain.com
 #laravel.com
+#latticesemi.com
+#launchdarkly.com
+#launcher.rockstargames.net
 #launchpad.net
+#launchpadcontent.net
+#launchpadlibrarian.net
 #leagueoflegends.com
 #learn.microsoft.com
+#leetcode.com
 #lenovo.com
+#leonardo.ai
 #level3.blizzard.com
+#lian-li.com
 #libraries.io
 #lightstep.com
 #linear.app
+#linksys.com
 #linode.com
+#lit.dev
+#litespeedtech.com
 #livefyre.com
+#llama.com
+#llamameta.net
 #llnw.blizzard.com
+#logi.com
+#login.ml.youngjoygame.com
+#logitech.com
+#logitechg.com
+#logrocket.com
 #lolesports.com
 #lostlight.game
+#luarocks.org
+#lumalabs.ai
 #maas.io
 #madfingergames.com
+#mailchimp.com
 #mailgun.com
+#mandrillapp.com
+#mariadb.com
+#mariadb.org
 #marketingplatform.google.com
 #marketplace.visualstudio.com
 #marvelrivals.com
 #material.io
 #mathworks.com
+#matrix.org
 #maven.google.com
 #maven.org
 #maxis.com
 #mbed.com
+#mediatek.com
 #medium.com
+#meet.jit.si
+#mega.io
+#mega.nz
+#mendeley.com
+#meta.ai
+#metacpan.org
 #metasploit.com
+#mi.com
 #microchip.com
+#micron.com
 #midjourney.com
 #mihoyo.com
+#mikrotik.com
 #minecraft.net
 #minecraftservices.com
 #miro.com
 #mistral.ai
 #mit.edu
+#miui.com
 #mojang.com
 #mongodb.com
 #mongodb.org
 #monsterhunter.com
+#monsterinsights.com
 #mortalkombat.com
+#mouser.com
+#moz.com
 #mp.microsoft.com
+#msi.com
+#mt.lv
 #multiversus.com
+#mvnrepository.com
 #mybridge.co
 #myfonts.net
+#myget.org
 #mysql.com
 #nativescript.org
 #needforspeed.com
+#neon.tech
+#nestjs.com
+#netacad.com
+#netbird.io
 #netflix.com
+#netgate.com
+#netgear.com
 #netlify.app
 #netlify.com
 #newrelic.com
@@ -45982,62 +46302,118 @@ exit 0
 #nflximg.net
 #nflxvideo.net
 #nginx.com
+#ngrok-free.app
+#ngrok.com
+#ngrok.io
 #ni.com
 #nintendo.com
 #nintendo.net
 #nirsoft.net
+#nixos.org
+#noctua.at
+#nodejs.dev
 #nodejs.org
+#nodesource.com
+#nomadproject.io
+#nomanssky.com
+#nordicsemi.com
+#notebooklm.google
 #notebooklm.google.com
+#notion.com
+#notion.site
 #notion.so
 #npmjs.com
 #npmjs.org
 #nuget.org
+#nuxt.com
+#nvcr.io
 #nvidia.com
 #nvidiagrid.net
+#nxp.com
+#nzxt.com
 #oaistatic.com
+#oaistatsig.com
 #oaiusercontent.com
+#objectcache.pro
 #objectstore-cloud-prod-rex.egcp.demonware.net
 #objectstore-publishers-cod.prod.demonware.net
 #objectstore-publishers-rex.prod.demonware.net
+#obsidian.md
 #offworldindustries.com
+#okd.io
 #ollama.com
 #oncehuman.game
+#oneplus.com
+#oneplus.net
+#onesignal.com
+#onesignal.net
 #onstove.com
+#open-vsx.org
 #openai.com
+#opencontainers.org
 #openrouter.ai
+#openshift.com
+#opensuse.org
+#opentofu.org
+#openwrt.org
+#opnsense.org
+#oppo.com
 #optimize.google.com
 #optimizely.com
 #oracle.com
+#oraclecloud.com
+#orangepi.org
 #origin-a.akamaihd.net
 #origin.com
 #overleaf.com
 #overwatch2.com
+#overwolf.com
+#ovhcloud.com
+#oxygenbuilder.com
+#packagecloud.io
 #packagesource.com
+#packagist.com
 #packagist.org
+#packer.io
 #packtpub.com
+#paddle.com
 #paladins.com
+#paloaltonetworks.com
 #palworldgame.com
+#paperspace.com
 #parsely.com
 #patches.rockstargames.com
 #pathofexile.com
 #pathofexile2.com
+#patreon.com
 #paydaythegame.com
 #payments.google.com
 #paypal.com
 #paypalobjects.com
 #pearlabyss.com
+#penpot.app
+#percona.com
 #perfectworld.com
+#perfmatters.io
 #perplexity.ai
+#pfsense.org
 #photodune.net
+#photopea.com
+#photoroom.com
 #php.net
 #piles.overleaf.com
+#pine64.org
+#pkg.dev
 #pkg.go.dev
+#planetscale.com
 #play.google.com
+#play.ht
 #play2xko.com
 #playartifact.com
 #playblackdesert.com
 #playdarktide.com
 #playdeltaforce.com
+#playfab.com
 #playfabapi.com
 #playlostark.com
 #playoverwatch.com
@@ -46048,95 +46424,202 @@ exit 0
 #playstationnetwork.com
 #playthroneandliberty.com
 #playvalorant.com
+#playwright.dev
+#plesk.com
+#pluralsight.com
 #pnpm.io
 #pocketpair.jp
+#podman.io
 #poe.com
 #polymer-project.org
 #popcap.com
+#postman-echo.com
+#postman.co
 #postman.com
+#powershellgallery.com
 #proandroiddev.com
 #prod-network-api.wbagora.com
+#producer.ai
+#proton.me
+#protondrive.com
+#protonmail.com
+#proxmox.com
 #ps5cel.np.dl.playstation.net
 #pscdn.co
 #psn.dl.playstation.net
+#pstmn.io
 #psyonix.com
+#pub.dev
 #pubg.com
+#public.ecr.aws
+#pulumi.com
 #pwrd.com
+#pypa.io
 #pypi.org
 #python.org
+#pythonhosted.org
+#pytorch.org
+#qnap.com
+#qodana.cloud
 #qt.io
 #qualcomm.com
 #quay.io
+#quic.cloud
+#quillbot.com
 #radeon.com
+#radix-ui.com
+#radxa.com
 #railway.app
+#railway.com
 #rainbow6.com
+#rancher.com
+#rankmath.com
 #rapid7.com
+#rapidapi.com
 #raspberrypi.com
+#raspberrypi.org
 #ravensoftware.com
+#razer.com
+#razerzone.com
 #rbx.com
 #rbxcdn.com
 #re-logic.com
+#react.dev
 #reactjs.org
+#readthedocs-hosted.com
+#readthedocs.io
+#readthedocs.org
+#really-simple-ssl.com
 #realm.io
+#realme.com
+#realtek.com
 #recroom.com
 #reddeadonline.com
+#reddeadredemption.com
+#redhat.com
+#redhat.io
 #registry.k8s.io
+#reka.ai
 #releases.hashicorp.com
+#reload.getsentry.net
+#remini.ai
+#remove.bg
 #render.com
+#renesas.com
+#replicate.com
+#replicate.delivery
 #replit.com
+#repo.jetlicense.com
+#report.ml.youngjoygame.com
 #researchgate.net
 #respawn.com
 #rex-gvs.prod.demonware.net
 #rgpub.io
+#riotcdn.com
 #riotcdn.net
 #riotgames.co.kr
 #riotgames.com
 #riotgames.com.tr
 #riotgames.jp
 #riotgames.zendesk.com
+#rke2.io
 #robertsspaceindustries.com
 #roblox.cn
 #roblox.com
 #robloxlabs.com
+#roboflow.com
+#rocket.chat
+#rocketcdn.me
 #rocketleague.com
 #rockstargames.com
 #rockstargames.statuspage.io
 #rockstarnorth.com
+#rockstaronline.com
+#rockylinux.org
 #roguecompany.com
+#rollbar.com
+#rollupjs.org
 #rsg.sc
 #ruby-doc.org
 #rubygems.org
+#runway.com
+#runwayml.com
 #rust-lang.org
 #rustafied.com
+#rustup.rs
+#rxjs.dev
 #salesforce.com
+#samsung.com
+#samsungapps.com
+#samsungcloud.com
+#samsungknox.com
+#sandisk.com
+#sanity.io
+#sapphiretech.com
+#saucelabs.com
 #scdn.co
+#scene7.com
 #schema.org
 #sciencedirect.com
 #scopely.com
+#scribd.com
 #scssoft.com
+#seagate.com
 #seaofthieves.com
+#searchgpt.com
+#searchwp.com
+#seeedstudio.com
 #seleniumhq.org
+#semrush.com
 #sendgrid.com
+#sentry-cdn.com
 #sentry.io
+#seopress.org
 #serialport.io
 #serverfault.com
 #setup.rbxcdn.com
+#setup.workos.com
+#sevalla.com
+#shortpixel.ai
+#shortpixel.com
 #sie.com
+#silabs.com
+#similarweb.com
 #sims.com
+#siteground.com
+#sketch.com
+#sketchfab.com
+#sketchup.com
+#skillsforall.com
+#skypack.dev
 #slack-edge.com
+#slack-files.com
 #slack.com
 #sledgehammergames.com
+#slidesgo.com
 #smilegate.com
+#snapcraft.io
+#snapcraftcontent.com
 #sndcdn.com
+#snyk.io
 #socket.io
+#softaculous.com
 #softlayer.com
 #softonic.com
+#sonarcloud.io
 #sonarsource.com
 #sonatype.org
+#sonicwall.com
 #sonyentertainmentnetwork.com
+#sophos.com
+#sora.com
 #soulframe.com
 #soundcloud.com
+#sourcegraph.com
+#sourcehut.org
+#sparkfun.com
 #sparkjava.com
+#speedtest.net
 #spiceworks.com
 #splunk.com
 #spoti.fi
@@ -46147,12 +46630,16 @@ exit 0
 #squadbusters.game
 #squadbustersgame.com
 #square-enix.com
+#squarespace.com
+#sr.ht
 #sstatic.net
 #st.com
 #stackexchange.com
 #stackoverflow.com
 #starbreeze.com
+#steam-api.com
 #steam-chat.com
+#steam.tv
 #steamcommunity-a.akamaihd.net
 #steamcommunity.com
 #steamcontent.com
@@ -46162,30 +46649,50 @@ exit 0
 #steamstat.us
 #steamstatic.com
 #steamusercontent-a.akamaihd.net
+#steamusercontent.com
+#steelseries.com
+#stoplight.io
 #storage.googleapis.com
 #straightbackgames.com
+#strava.com
 #streetfighter.com
 #strinova.com
 #stripe.com
 #studiowildcard.com
 #stumbleguys.com
+#stytch.com
+#sublimehq.com
+#sublimetext.com
 #sun.com
+#suno.ai
+#suno.com
 #supabase.com
 #supercell.com
 #supercell.net
 #supercellid.com
 #superuser.com
+#support.brainstormforce.com
 #surveys.google.com
 #survivetheark.com
+#suse.com
+#svelte.dev
+#swagger.io
 #swaggerhub.com
 #swift.org
+#swiftpackageindex.com
 #swtor.com
 #symfony.com
+#synology.com
+#sysinternals.com
+#tabnine.com
 #tagmanager.google.com
+#tailscale.com
+#tailwindcss.com
 #take2games.com
 #team17.com
 #teamtreehouse.com
 #teamviewer.com
+#tekton.dev
 #telerik.com
 #tencentgames.com
 #tensorflow.org
@@ -46194,51 +46701,90 @@ exit 0
 #thedivisiongame.com
 #thefinals.com
 #themeforest.net
+#themeisle.com
+#thermaltake.com
 #thesims.com
 #thewitcher.com
 #ti.com
 #tiberiumalliances.com
+#ticktick.com
 #tinyjpg.com
 #tinypng.com
+#todoist.com
 #together.ai
 #toggl.com
+#totalbattle.com
 #toweroffantasy-global.com
+#tp-link.com
+#tplinkcloud.com
 #trackmania.com
+#trae.ai
+#travis-ci.com
+#travis-ci.org
 #traviscistatus.com
 #trello.com
+#trellocdn.com
 #treyarch.com
 #truckersmp.com
+#truenas.com
+#tryhackme.com
 #ttvnw.net
+#twilio.com
 #twitch.tv
 #twitchcdn.net
+#typekit.com
+#typekit.net
+#typescriptlang.org
 #ubi.com
+#ubiquiti.com
 #ubisoft.ca
 #ubisoft.com
 #ubisoftconnect.com
+#ubnt.com
 #udemy.com
 #udemycdn-a.com
 #udemycdn.com
+#udio.com
 #uef.np.dl.playstation.net
 #uflgame.com
+#ugreen.com
+#ui.com
+#ultralytics.com
 #umamusume.jp
 #underlords.com
 #unity.com
 #unity3d.com
 #unrealengine.com
 #unrealengine.dev
+#unrealtournament.com
 #unsplash.com
+#updates.themepunch-ext-a.tools
+#updates.themepunch-ext-b.tools
+#updates.themepunch-ext-c.tools
+#updates.themepunch.tools
 #uplay.com
 #upwork.com
 #user-consent.prod.demonware.net
+#v0.dev
 #vagrantup.com
 #valorant.com
 #valorantesports.com
 #valvesoftware.com
+#vaultproject.io
+#vcpkg.io
 #vercel.app
 #vercel.com
 #videohive.net
+#viewsonic.com
 #virtualbox.org
+#virtualizor.com
+#virtualmin.com
+#virustotal.com
+#visualstudio.com
 #visualstudio.microsoft.com
+#vite.dev
+#vitejs.dev
+#vitest.dev
 #vmcdn.com
 #vmware.com
 #voidinteractive.net
@@ -46249,21 +46795,49 @@ exit 0
 #vuejs.org
 #vuetifyjs.com
 #vuforia.com
+#vultr.com
+#wandb.ai
 #warframe.com
 #wargaming.net
+#warnerbrosgames.com
 #warthunder.com
+#watchguard.com
 #wbgames.com
+#wbplay.com
+#wbx2.com
+#wd.com
 #web.dev
+#webex.com
+#webexapis.com
+#webmin.com
+#webrtc.org
+#westerndigital.com
+#wetransfer.com
+#whereby.com
+#whmcsglobalservices.com
 #wikia.com
 #windsurf.com
 #withgoogle.com
+#wix.com
+#wizardingworld.com
 #wolframalpha.com
+#woocommerce.com
+#wordfence.com
+#wordpress.org
+#wordtune.com
 #worldoftanks.com
 #worldoftanks.eu
 #worldoftrucks.com
 #worldofwarcraft.com
 #worldofwarships.com
+#wp-rocket.me
+#wp.com
 #wpastra.com
+#wpbakery.com
+#wpforms.com
+#wpmailsmtp.com
+#wpml.org
+#wpmudev.com
 #wutheringwaves.kurogames.com
 #x.ai
 #xbox.com
@@ -46272,20 +46846,33 @@ exit 0
 #xboxlive.com
 #xboxservices.com
 #xdefiant.com
+#xiaomi.com
 #xilinx.com
 #xvcf1.xboxlive.com
 #xvcf2.xboxlive.com
 #xvcf3.xboxlive.com
 #yarnpkg.com
 #yarnpkg.org
+#yithemes.com
+#yoa.st
+#yoast.com
 #you.com
 #yuanshen.com
+#zapier.com
+#zed.dev
 #zeit.co
 #zenimax.com
 #zenlesszonezero.com
 #zeplin.io
+#zerossl.com
+#zerotier.com
 #zeus.dl.playstation.net
+#zoho.com
+#zoom.com
 #zoom.us
+#zotac.com
+#zotero.org
+#zyxel.com
 #__END_DOMAINS__
 
 #__BEGIN_SERVICES__
@@ -46390,7 +46977,9 @@ exit 0
 #            "counter-strike.net",
 #            "dota2.com",
 #            "playartifact.com",
+#            "steam-api.com",
 #            "steam-chat.com",
+#            "steam.tv",
 #            "steamcommunity-a.akamaihd.net",
 #            "steamcommunity.com",
 #            "steamdeck.com",
@@ -46407,7 +46996,8 @@ exit 0
 #          "label": "دانلود بازی",
 #          "domains": [
 #            "steamcontent.com",
-#            "steamusercontent-a.akamaihd.net"
+#            "steamusercontent-a.akamaihd.net",
+#            "steamusercontent.com"
 #          ],
 #          "section": "downloads"
 #        }
@@ -46427,12 +47017,14 @@ exit 0
 #            "epicgames.dev",
 #            "epicgames.net",
 #            "epicgames.statuspage.io",
+#            "fab.com",
 #            "fallguys.com",
 #            "fortnite.com",
 #            "psyonix.com",
 #            "rocketleague.com",
 #            "unrealengine.com",
-#            "unrealengine.dev"
+#            "unrealengine.dev",
+#            "unrealtournament.com"
 #          ]
 #        },
 #        {
@@ -46603,6 +47195,7 @@ exit 0
 #            "playruneterra.com",
 #            "playvalorant.com",
 #            "rgpub.io",
+#            "riotcdn.com",
 #            "riotcdn.net",
 #            "riotgames.co.kr",
 #            "riotgames.com",
@@ -46633,10 +47226,14 @@ exit 0
 #          "label": "همه",
 #          "domains": [
 #            "gtaonline.com",
+#            "gtav.com",
+#            "launcher.rockstargames.net",
 #            "reddeadonline.com",
+#            "reddeadredemption.com",
 #            "rockstargames.com",
 #            "rockstargames.statuspage.io",
 #            "rockstarnorth.com",
+#            "rockstaronline.com",
 #            "rsg.sc",
 #            "take2games.com"
 #          ]
@@ -46675,9 +47272,12 @@ exit 0
 #          "key": "main",
 #          "label": "همه",
 #          "domains": [
+#            "gog-galaxy.com",
+#            "gog-statics.com",
 #            "gog.com",
 #            "humblebundle.com",
-#            "itch.io"
+#            "itch.io",
+#            "itch.zone"
 #          ]
 #        },
 #        {
@@ -47168,6 +47768,7 @@ exit 0
 #          "domains": [
 #            "enlisted.net",
 #            "gaijin.net",
+#            "gaijinent.com",
 #            "warthunder.com"
 #          ]
 #        },
@@ -47330,11 +47931,15 @@ exit 0
 #          "key": "wbgames",
 #          "label": "Warner — Mortal Kombat & MultiVersus",
 #          "domains": [
+#            "hogwartslegacy.com",
 #            "k1-api.wbagora.com",
 #            "mortalkombat.com",
 #            "multiversus.com",
 #            "prod-network-api.wbagora.com",
-#            "wbgames.com"
+#            "warnerbrosgames.com",
+#            "wbgames.com",
+#            "wbplay.com",
+#            "wizardingworld.com"
 #          ]
 #        },
 #        {
@@ -47386,6 +47991,7 @@ exit 0
 #            "eac-cdn.com",
 #            "easebar.com",
 #            "easyanticheat.net",
+#            "playfab.com",
 #            "playfabapi.com"
 #          ]
 #        }
@@ -47447,10 +48053,19 @@ exit 0
 #          "key": "misc",
 #          "label": "Odds and ends",
 #          "domains": [
+#            "2k.com",
 #            "badguitarstudio.com",
 #            "battlecode.org",
+#            "bungie.com",
+#            "bungie.net",
+#            "destinythegame.com",
 #            "gameranger.com",
-#            "incredibuild.com"
+#            "incredibuild.com",
+#            "login.ml.youngjoygame.com",
+#            "nomanssky.com",
+#            "overwolf.com",
+#            "report.ml.youngjoygame.com",
+#            "totalbattle.com"
 #          ]
 #        }
 #      ],
@@ -47547,8 +48162,11 @@ exit 0
 #          "domains": [
 #            "chatgpt.com",
 #            "oaistatic.com",
+#            "oaistatsig.com",
 #            "oaiusercontent.com",
-#            "openai.com"
+#            "openai.com",
+#            "searchgpt.com",
+#            "sora.com"
 #          ]
 #        }
 #      ],
@@ -47563,7 +48181,11 @@ exit 0
 #          "label": "همه",
 #          "domains": [
 #            "anthropic.com",
-#            "claude.ai"
+#            "claude.ai",
+#            "claude.app",
+#            "claude.com",
+#            "claudemcpcontent.com",
+#            "claudeusercontent.com"
 #          ]
 #        }
 #      ],
@@ -47577,29 +48199,89 @@ exit 0
 #          "key": "main",
 #          "label": "همه",
 #          "domains": [
+#            "antigravity.google",
+#            "app.cline.bot",
 #            "bing.com",
+#            "blackbox.ai",
+#            "character.ai",
+#            "codeassist.google",
 #            "codeium.com",
+#            "cohere.ai",
+#            "cohere.com",
+#            "colab.google",
+#            "continue.dev",
 #            "copilot.microsoft.com",
+#            "cursor-cdn.com",
 #            "cursor.com",
 #            "cursor.sh",
+#            "cursorapi.com",
+#            "cursorvm.com",
+#            "deepinfra.com",
+#            "deepl.com",
 #            "deepmind.google",
 #            "deepseek.com",
+#            "devin.ai",
+#            "elevenlabs.io",
+#            "gemini.google",
+#            "generativeai.google",
+#            "genspark.ai",
+#            "getliner.com",
+#            "getmerlin.in",
+#            "githubcopilot.com",
+#            "gradio.app",
+#            "grammarly.com",
+#            "grammarly.io",
+#            "grammarly.net",
 #            "grok.com",
 #            "groq.com",
 #            "hf.co",
+#            "hf.space",
 #            "huggingface.co",
+#            "iask.ai",
+#            "ideogram.ai",
+#            "idx.dev",
+#            "jules.google",
 #            "kaggle.com",
 #            "kaggle.net",
 #            "kaggleusercontent.com",
+#            "krisp.ai",
+#            "langchain.com",
+#            "leonardo.ai",
+#            "llama.com",
+#            "llamameta.net",
+#            "lumalabs.ai",
+#            "meta.ai",
 #            "midjourney.com",
 #            "mistral.ai",
+#            "notebooklm.google",
 #            "ollama.com",
 #            "openrouter.ai",
 #            "perplexity.ai",
+#            "photoroom.com",
+#            "play.ht",
 #            "poe.com",
+#            "producer.ai",
+#            "quillbot.com",
+#            "reka.ai",
+#            "remini.ai",
+#            "remove.bg",
+#            "replicate.com",
+#            "replicate.delivery",
+#            "roboflow.com",
+#            "runway.com",
+#            "runwayml.com",
+#            "suno.ai",
+#            "suno.com",
+#            "tabnine.com",
 #            "tensorflow.org",
 #            "together.ai",
+#            "trae.ai",
+#            "udio.com",
+#            "ultralytics.com",
+#            "v0.dev",
+#            "wandb.ai",
 #            "windsurf.com",
+#            "wordtune.com",
 #            "x.ai",
 #            "you.com"
 #          ]
@@ -47615,9 +48297,14 @@ exit 0
 #          "key": "main",
 #          "label": "همه",
 #          "domains": [
+#            "github.blog",
 #            "github.com",
+#            "github.community",
+#            "github.dev",
+#            "github.io",
 #            "githubapp.com",
 #            "githubassets.com",
+#            "githubstatus.com",
 #            "githubusercontent.com"
 #          ]
 #        }
@@ -47632,12 +48319,19 @@ exit 0
 #          "key": "main",
 #          "label": "همه",
 #          "domains": [
+#            "bitbucket.io",
 #            "bitbucket.org",
+#            "codeberg.org",
+#            "gitea.com",
 #            "gitkraken.com",
 #            "gitlab-static.net",
 #            "gitlab.com",
 #            "gitlab.io",
-#            "gitpod.io"
+#            "gitlab.net",
+#            "gitpod.io",
+#            "sourcegraph.com",
+#            "sourcehut.org",
+#            "sr.ht"
 #          ]
 #        }
 #      ],
@@ -47651,15 +48345,36 @@ exit 0
 #          "key": "main",
 #          "label": "همه",
 #          "domains": [
+#            "artifacthub.io",
+#            "buildah.io",
+#            "cncf.io",
+#            "containerd.io",
 #            "docker.com",
 #            "docker.io",
+#            "dockerstatic.com",
+#            "dockerstatus.com",
+#            "fluxcd.io",
 #            "gcr.io",
 #            "ghcr.io",
+#            "goharbor.io",
 #            "helm.sh",
+#            "istio.io",
+#            "k3d.io",
+#            "k3s.io",
 #            "k8s.io",
 #            "kubernetes.io",
+#            "nvcr.io",
+#            "okd.io",
+#            "opencontainers.org",
+#            "openshift.com",
+#            "pkg.dev",
+#            "podman.io",
+#            "public.ecr.aws",
 #            "quay.io",
-#            "registry.k8s.io"
+#            "rancher.com",
+#            "registry.k8s.io",
+#            "rke2.io",
+#            "tekton.dev"
 #          ]
 #        }
 #      ],
@@ -47673,38 +48388,202 @@ exit 0
 #          "key": "main",
 #          "label": "همه",
 #          "domains": [
+#            "anaconda.com",
+#            "anaconda.org",
 #            "archive.ubuntu.com",
 #            "bintray.com",
+#            "buf.build",
+#            "bun.com",
+#            "bundler.io",
 #            "centos.org",
 #            "chocolatey.org",
+#            "clojars.org",
+#            "cocoapods.org",
+#            "conan.io",
+#            "conda-forge.org",
+#            "conda.io",
+#            "conda.org",
+#            "cpan.org",
 #            "crates.io",
+#            "dart.dev",
+#            "dartpad.dev",
+#            "deno.com",
+#            "docs.rs",
+#            "esm.sh",
 #            "fsdn.com",
+#            "gallery.vsassets.io",
+#            "getcomposer.org",
 #            "go.dev",
 #            "godoc.org",
 #            "golang.org",
 #            "gopkg.in",
+#            "gradle-dn.com",
+#            "gradle.com",
 #            "gradle.org",
+#            "hex.pm",
+#            "hexdocs.pm",
 #            "jfrog.io",
 #            "jfrog.org",
 #            "jitpack.io",
+#            "jsr.io",
 #            "labix.org",
 #            "launchpad.net",
 #            "libraries.io",
+#            "luarocks.org",
 #            "maas.io",
 #            "maven.google.com",
 #            "maven.org",
+#            "metacpan.org",
+#            "mvnrepository.com",
+#            "myget.org",
+#            "nodejs.dev",
+#            "nodesource.com",
 #            "npmjs.com",
 #            "npmjs.org",
 #            "nuget.org",
+#            "open-vsx.org",
+#            "packagecloud.io",
 #            "packagesource.com",
+#            "packagist.com",
 #            "packagist.org",
 #            "pkg.go.dev",
 #            "pnpm.io",
+#            "powershellgallery.com",
+#            "pub.dev",
+#            "pypa.io",
 #            "pypi.org",
+#            "pythonhosted.org",
+#            "pytorch.org",
 #            "rubygems.org",
+#            "rustup.rs",
+#            "skypack.dev",
 #            "sonatype.org",
+#            "swiftpackageindex.com",
+#            "vcpkg.io",
 #            "yarnpkg.com",
 #            "yarnpkg.org"
+#          ]
+#        }
+#      ],
+#      "section": "dev"
+#    },
+#    {
+#      "key": "devops",
+#      "label": "DevOps & monitoring",
+#      "groups": [
+#        {
+#          "key": "main",
+#          "label": "همه",
+#          "domains": [
+#            "browserstack.com",
+#            "buildkite.com",
+#            "circleci.com",
+#            "consul.io",
+#            "cypress.io",
+#            "exp.host",
+#            "expo.dev",
+#            "g.codefresh.io",
+#            "getpostman.com",
+#            "getsentry.com",
+#            "gitbook.com",
+#            "gitbook.io",
+#            "grafana.net",
+#            "grafana.org",
+#            "honeycomb.io",
+#            "hoppscotch.io",
+#            "insomnia.rest",
+#            "jfrog.com",
+#            "k6.io",
+#            "launchdarkly.com",
+#            "logrocket.com",
+#            "netbird.io",
+#            "ngrok-free.app",
+#            "ngrok.com",
+#            "ngrok.io",
+#            "nomadproject.io",
+#            "opentofu.org",
+#            "packer.io",
+#            "playwright.dev",
+#            "postman-echo.com",
+#            "postman.co",
+#            "pstmn.io",
+#            "pulumi.com",
+#            "rapidapi.com",
+#            "readthedocs-hosted.com",
+#            "readthedocs.io",
+#            "readthedocs.org",
+#            "reload.getsentry.net",
+#            "rollbar.com",
+#            "saucelabs.com",
+#            "sentry-cdn.com",
+#            "snyk.io",
+#            "sonarcloud.io",
+#            "stoplight.io",
+#            "sublimehq.com",
+#            "sublimetext.com",
+#            "swagger.io",
+#            "tailscale.com",
+#            "travis-ci.com",
+#            "travis-ci.org",
+#            "vaultproject.io",
+#            "zed.dev",
+#            "zerotier.com"
+#          ]
+#        }
+#      ],
+#      "section": "dev"
+#    },
+#    {
+#      "key": "wordpress",
+#      "label": "WordPress",
+#      "groups": [
+#        {
+#          "key": "main",
+#          "label": "همه",
+#          "domains": [
+#            "akismet.com",
+#            "api.appsero.com",
+#            "app.imagify.io",
+#            "bricksbuilder.io",
+#            "crocoblock.com",
+#            "elementor.com",
+#            "envato.market",
+#            "envatousercontent.com",
+#            "exactmetrics.com",
+#            "freemius.com",
+#            "gravityforms.com",
+#            "ithemes.com",
+#            "jetpack.com",
+#            "monsterinsights.com",
+#            "objectcache.pro",
+#            "oxygenbuilder.com",
+#            "perfmatters.io",
+#            "rankmath.com",
+#            "really-simple-ssl.com",
+#            "rocketcdn.me",
+#            "searchwp.com",
+#            "seopress.org",
+#            "shortpixel.ai",
+#            "shortpixel.com",
+#            "support.brainstormforce.com",
+#            "themeisle.com",
+#            "updates.themepunch-ext-a.tools",
+#            "updates.themepunch-ext-b.tools",
+#            "updates.themepunch-ext-c.tools",
+#            "updates.themepunch.tools",
+#            "woocommerce.com",
+#            "wordfence.com",
+#            "wordpress.org",
+#            "wp-rocket.me",
+#            "wp.com",
+#            "wpbakery.com",
+#            "wpforms.com",
+#            "wpmailsmtp.com",
+#            "wpml.org",
+#            "wpmudev.com",
+#            "yithemes.com",
+#            "yoa.st",
+#            "yoast.com"
 #          ]
 #        }
 #      ],
@@ -47720,10 +48599,14 @@ exit 0
 #          "domains": [
 #            "aka.ms",
 #            "code.visualstudio.com",
+#            "dot.net",
 #            "dotnet.microsoft.com",
 #            "gallerycdn.vsassets.io",
+#            "in.appcenter.ms",
 #            "learn.microsoft.com",
 #            "marketplace.visualstudio.com",
+#            "sysinternals.com",
+#            "visualstudio.com",
 #            "visualstudio.microsoft.com",
 #            "vscode-cdn.net",
 #            "vscode.dev"
@@ -47740,7 +48623,15 @@ exit 0
 #          "key": "main",
 #          "label": "همه",
 #          "domains": [
-#            "jetbrains.com"
+#            "intellij.net",
+#            "jetbrains-ide-services.com",
+#            "jetbrains.ai",
+#            "jetbrains.com",
+#            "jetbrains.space",
+#            "jetbrains.team",
+#            "kotlinlang.org",
+#            "qodana.cloud",
+#            "repo.jetlicense.com"
 #          ]
 #        }
 #      ],
@@ -47755,7 +48646,16 @@ exit 0
 #          "label": "همه",
 #          "domains": [
 #            "adobe.com",
-#            "adobelogin.com"
+#            "adobe.io",
+#            "adobecc.com",
+#            "adobeexchange.com",
+#            "adobelogin.com",
+#            "adobess.com",
+#            "autodesk.com",
+#            "scene7.com",
+#            "sketch.com",
+#            "sketchfab.com",
+#            "sketchup.com"
 #          ]
 #        }
 #      ],
@@ -47900,9 +48800,21 @@ exit 0
 #          "key": "main",
 #          "label": "همه",
 #          "domains": [
+#            "ciscospark.com",
+#            "element.io",
+#            "gotomeeting.com",
 #            "jitsi.org",
+#            "matrix.org",
+#            "meet.jit.si",
+#            "rocket.chat",
 #            "slack-edge.com",
+#            "slack-files.com",
 #            "slack.com",
+#            "wbx2.com",
+#            "webex.com",
+#            "webexapis.com",
+#            "whereby.com",
+#            "zoom.com",
 #            "zoom.us"
 #          ]
 #        }
@@ -47918,18 +48830,64 @@ exit 0
 #          "label": "همه",
 #          "domains": [
 #            "asana.com",
+#            "canva-apps.com",
+#            "canva.ai",
 #            "canva.com",
+#            "canva.link",
+#            "clickup.com",
+#            "draw.io",
+#            "excalidraw.com",
 #            "figma.com",
+#            "figma.site",
+#            "framer.com",
+#            "framerusercontent.com",
 #            "invis.io",
 #            "linear.app",
 #            "miro.com",
+#            "notion.com",
+#            "notion.site",
 #            "notion.so",
+#            "obsidian.md",
+#            "penpot.app",
+#            "ticktick.com",
+#            "todoist.com",
 #            "trello.com",
-#            "zeplin.io"
+#            "trellocdn.com",
+#            "zapier.com",
+#            "zeplin.io",
+#            "zoho.com"
 #          ]
 #        }
 #      ],
 #      "section": "dev"
+#    },
+#    {
+#      "key": "storage",
+#      "label": "Cloud storage & file transfer",
+#      "groups": [
+#        {
+#          "key": "main",
+#          "label": "همه",
+#          "domains": [
+#            "box.com",
+#            "boxcdn.net",
+#            "boxcloud.com",
+#            "db.tt",
+#            "dropbox.com",
+#            "dropboxapi.com",
+#            "dropboxstatic.com",
+#            "dropboxusercontent.com",
+#            "mega.io",
+#            "mega.nz",
+#            "proton.me",
+#            "protondrive.com",
+#            "protonmail.com",
+#            "wetransfer.com"
+#          ],
+#          "section": "downloads"
+#        }
+#      ],
+#      "section": "other"
 #    },
 #    {
 #      "key": "cloud",
@@ -47939,12 +48897,20 @@ exit 0
 #          "key": "main",
 #          "label": "همه",
 #          "domains": [
+#            "api.eu.mailgun.net",
+#            "api.mailgun.net",
 #            "appspot.com",
+#            "appwrite.cloud",
+#            "appwrite.io",
+#            "auth0.com",
 #            "aws.amazon.com",
+#            "bluehost.com",
 #            "bluemix.net",
 #            "c9.io",
+#            "cdn.workos.com",
 #            "cloudflare.com",
 #            "cloudfront.net",
+#            "cloudinary.com",
 #            "cocalc.com",
 #            "codesandbox.io",
 #            "csb.app",
@@ -47953,26 +48919,122 @@ exit 0
 #            "es.io",
 #            "firebase.com",
 #            "fly.io",
+#            "forwarder.workos.com",
+#            "frontend-apps-multi-region.workos.com",
+#            "glitch.com",
+#            "glitch.me",
 #            "heroku.com",
+#            "hetzner.cloud",
 #            "hetzner.com",
+#            "hetzner.de",
+#            "hostinger.com",
 #            "ibm.com",
 #            "java.com",
+#            "kinsta.com",
 #            "linode.com",
+#            "mailchimp.com",
+#            "mandrillapp.com",
+#            "neon.tech",
 #            "netlify.app",
 #            "netlify.com",
+#            "onesignal.com",
+#            "onesignal.net",
 #            "oracle.com",
+#            "oraclecloud.com",
+#            "ovhcloud.com",
+#            "paperspace.com",
+#            "planetscale.com",
 #            "railway.app",
+#            "railway.com",
 #            "render.com",
 #            "replit.com",
+#            "sanity.io",
+#            "setup.workos.com",
+#            "sevalla.com",
+#            "siteground.com",
 #            "softlayer.com",
 #            "sparkjava.com",
+#            "stytch.com",
 #            "supabase.com",
+#            "twilio.com",
 #            "vercel.app",
 #            "vercel.com",
 #            "virtualbox.org",
 #            "vmware.com",
-#            "zeit.co"
+#            "vultr.com",
+#            "zeit.co",
+#            "zerossl.com"
 #          ]
+#        }
+#      ],
+#      "section": "infra"
+#    },
+#    {
+#      "key": "hosting",
+#      "label": "Hosting panels & databases",
+#      "groups": [
+#        {
+#          "key": "main",
+#          "label": "همه",
+#          "domains": [
+#            "aapanel.com",
+#            "cloudlinux.com",
+#            "cpanel.net",
+#            "directadmin.com",
+#            "download.imunify360.com",
+#            "ispsystem.com",
+#            "litespeedtech.com",
+#            "mariadb.com",
+#            "mariadb.org",
+#            "percona.com",
+#            "plesk.com",
+#            "quic.cloud",
+#            "softaculous.com",
+#            "virtualizor.com",
+#            "virtualmin.com",
+#            "webmin.com",
+#            "whmcsglobalservices.com"
+#          ]
+#        }
+#      ],
+#      "section": "infra"
+#    },
+#    {
+#      "key": "linux",
+#      "label": "Linux & servers",
+#      "groups": [
+#        {
+#          "key": "main",
+#          "label": "سایت و مخزن",
+#          "domains": [
+#            "almalinux.org",
+#            "archlinux.org",
+#            "fedoraproject.org",
+#            "flathub.org",
+#            "flatpak.org",
+#            "gentoo.org",
+#            "getfedora.org",
+#            "kali.org",
+#            "nixos.org",
+#            "opensuse.org",
+#            "proxmox.com",
+#            "redhat.com",
+#            "redhat.io",
+#            "rockylinux.org",
+#            "snapcraft.io",
+#            "suse.com"
+#          ]
+#        },
+#        {
+#          "key": "download",
+#          "label": "دانلود",
+#          "domains": [
+#            "kali.download",
+#            "launchpadcontent.net",
+#            "launchpadlibrarian.net",
+#            "snapcraftcontent.com"
+#          ],
+#          "section": "downloads"
 #        }
 #      ],
 #      "section": "infra"
@@ -47988,33 +49050,46 @@ exit 0
 #            "acm.org",
 #            "arxiv.org",
 #            "baeldung.com",
+#            "brilliant.org",
 #            "cljdoc.org",
+#            "codepen.io",
+#            "codewars.com",
 #            "codex.cs.yale.edu",
 #            "coursehero.com",
 #            "coursera-apps.org",
 #            "coursera.com",
 #            "coursera.org",
 #            "datacamp.com",
+#            "duolingo.com",
 #            "edx.org",
+#            "exercism.org",
 #            "fluttercrashcourse.com",
 #            "flutterlearn.com",
 #            "freecodecamp.org",
 #            "goanimate.com",
 #            "grabcad.com",
 #            "hackerrank.com",
+#            "hackthebox.com",
+#            "hackthebox.eu",
 #            "ieee.org",
+#            "imdb.com",
 #            "jenkov.com",
+#            "kaggle.io",
 #            "khanacademy.org",
+#            "leetcode.com",
 #            "mathworks.com",
 #            "medium.com",
+#            "mendeley.com",
 #            "mit.edu",
 #            "mybridge.co",
 #            "overleaf.com",
 #            "packtpub.com",
 #            "piles.overleaf.com",
+#            "pluralsight.com",
 #            "proandroiddev.com",
 #            "researchgate.net",
 #            "sciencedirect.com",
+#            "scribd.com",
 #            "serverfault.com",
 #            "spiceworks.com",
 #            "springer.com",
@@ -48022,11 +49097,13 @@ exit 0
 #            "stackoverflow.com",
 #            "superuser.com",
 #            "teamtreehouse.com",
+#            "tryhackme.com",
 #            "udemy.com",
 #            "udemycdn-a.com",
 #            "udemycdn.com",
 #            "wikia.com",
-#            "wolframalpha.com"
+#            "wolframalpha.com",
+#            "zotero.org"
 #          ]
 #        }
 #      ],
@@ -48038,7 +49115,7 @@ exit 0
 #      "groups": [
 #        {
 #          "key": "main",
-#          "label": "همه",
+#          "label": "سایر سخت‌افزارها",
 #          "domains": [
 #            "altera.com",
 #            "amd.com",
@@ -48069,6 +49146,150 @@ exit 0
 #            "ti.com",
 #            "xilinx.com"
 #          ]
+#        },
+#        {
+#          "key": "pc",
+#          "label": "قطعات کامپیوتر و جانبی",
+#          "domains": [
+#            "aorus.com",
+#            "asrock.com",
+#            "asus.com",
+#            "benq.com",
+#            "bequiet.com",
+#            "brother.com",
+#            "canon.com",
+#            "coolermaster.com",
+#            "corsair.com",
+#            "cpuid.com",
+#            "crucial.com",
+#            "dellcdn.com",
+#            "dellemc.com",
+#            "delltechnologies.com",
+#            "elgato.com",
+#            "epson.com",
+#            "evga.com",
+#            "gigabyte.com",
+#            "gskill.com",
+#            "hp.com",
+#            "hpe.com",
+#            "hyperx.com",
+#            "hyperxgaming.com",
+#            "keychron.com",
+#            "kingston.com",
+#            "lian-li.com",
+#            "logi.com",
+#            "logitech.com",
+#            "logitechg.com",
+#            "micron.com",
+#            "msi.com",
+#            "noctua.at",
+#            "nzxt.com",
+#            "razer.com",
+#            "razerzone.com",
+#            "realtek.com",
+#            "sandisk.com",
+#            "sapphiretech.com",
+#            "seagate.com",
+#            "steelseries.com",
+#            "thermaltake.com",
+#            "viewsonic.com",
+#            "wd.com",
+#            "westerndigital.com",
+#            "zotac.com"
+#          ]
+#        },
+#        {
+#          "key": "phones",
+#          "label": "گوشی و گجت",
+#          "domains": [
+#            "anker.com",
+#            "baseus.com",
+#            "dji.com",
+#            "garmin.com",
+#            "gopro.com",
+#            "hicloud.com",
+#            "hihonor.com",
+#            "honor.com",
+#            "huawei.com",
+#            "insta360.com",
+#            "mi.com",
+#            "miui.com",
+#            "oneplus.com",
+#            "oneplus.net",
+#            "oppo.com",
+#            "realme.com",
+#            "samsung.com",
+#            "samsungapps.com",
+#            "samsungcloud.com",
+#            "samsungknox.com",
+#            "ugreen.com",
+#            "xiaomi.com"
+#          ]
+#        },
+#        {
+#          "key": "network",
+#          "label": "شبکه و ذخیره‌سازی",
+#          "domains": [
+#            "arubanetworks.com",
+#            "broadcom.com",
+#            "checkpoint.com",
+#            "dlink.com",
+#            "draytek.com",
+#            "forticlient.com",
+#            "fortinet.com",
+#            "gl-inet.com",
+#            "ixsystems.com",
+#            "juniper.net",
+#            "linksys.com",
+#            "mikrotik.com",
+#            "mt.lv",
+#            "netacad.com",
+#            "netgate.com",
+#            "netgear.com",
+#            "openwrt.org",
+#            "opnsense.org",
+#            "paloaltonetworks.com",
+#            "pfsense.org",
+#            "qnap.com",
+#            "skillsforall.com",
+#            "sonicwall.com",
+#            "sophos.com",
+#            "synology.com",
+#            "tp-link.com",
+#            "tplinkcloud.com",
+#            "truenas.com",
+#            "ubiquiti.com",
+#            "ubnt.com",
+#            "ui.com",
+#            "watchguard.com",
+#            "zyxel.com"
+#          ]
+#        },
+#        {
+#          "key": "embedded",
+#          "label": "الکترونیک و بردهای توسعه",
+#          "domains": [
+#            "adafruit.com",
+#            "analog.com",
+#            "arm.com",
+#            "beagleboard.org",
+#            "hardkernel.com",
+#            "infineon.com",
+#            "keil.com",
+#            "latticesemi.com",
+#            "mediatek.com",
+#            "mouser.com",
+#            "nordicsemi.com",
+#            "nxp.com",
+#            "orangepi.org",
+#            "pine64.org",
+#            "radxa.com",
+#            "raspberrypi.org",
+#            "renesas.com",
+#            "seeedstudio.com",
+#            "silabs.com",
+#            "sparkfun.com"
+#          ]
 #        }
 #      ],
 #      "section": "other"
@@ -48097,6 +49318,38 @@ exit 0
 #      "section": "other"
 #    },
 #    {
+#      "key": "tools",
+#      "label": "Online tools & marketplaces",
+#      "groups": [
+#        {
+#          "key": "main",
+#          "label": "همه",
+#          "domains": [
+#            "cloudconvert.com",
+#            "convertio.co",
+#            "editorx.com",
+#            "fiverr.com",
+#            "fiverrcdn.com",
+#            "freelancer.com",
+#            "gtmetrix.com",
+#            "ilovepdf.com",
+#            "moz.com",
+#            "paddle.com",
+#            "patreon.com",
+#            "photopea.com",
+#            "semrush.com",
+#            "similarweb.com",
+#            "speedtest.net",
+#            "squarespace.com",
+#            "strava.com",
+#            "virustotal.com",
+#            "wix.com"
+#          ]
+#        }
+#      ],
+#      "section": "other"
+#    },
+#    {
 #      "key": "webdev",
 #      "label": "Web tools & frameworks",
 #      "groups": [
@@ -48107,12 +49360,15 @@ exit 0
 #            "algolia.com",
 #            "algolia.net",
 #            "amp.dev",
+#            "angular.dev",
+#            "angular.io",
 #            "ant.design",
 #            "apache.org",
 #            "arcgis.com",
 #            "atlassian.com",
 #            "atlassian.net",
 #            "b4x.com",
+#            "babeljs.io",
 #            "beans.org",
 #            "bit.dev",
 #            "bitsrc.io",
@@ -48121,6 +49377,8 @@ exit 0
 #            "bun.sh",
 #            "caddy.com",
 #            "caddyserver.com",
+#            "chrome.com",
+#            "chromium.org",
 #            "cloudera.com",
 #            "codecov.io",
 #            "curd.io",
@@ -48129,6 +49387,7 @@ exit 0
 #            "developer.chrome.com",
 #            "docs.datastax.com",
 #            "elastic.co",
+#            "electron.build",
 #            "enterprisedb.com",
 #            "eslint.org",
 #            "explainshell.com",
@@ -48136,13 +49395,16 @@ exit 0
 #            "flutter.dev",
 #            "flutter.io",
 #            "forums.cpanel.net",
+#            "fuchsia.dev",
 #            "gallery.io",
 #            "getbootstrap.com",
 #            "getcaddy.com",
 #            "godbolt.org",
 #            "grafana.com",
 #            "graphql.org",
+#            "gsap.com",
 #            "hashicorp.com",
+#            "html5rocks.com",
 #            "hyper.is",
 #            "i.stack.imgur.com",
 #            "i18next.com",
@@ -48150,9 +49412,11 @@ exit 0
 #            "javacardos.com",
 #            "jenkins-ci.org",
 #            "jenkins.org",
+#            "jestjs.io",
 #            "jhipster.tech",
 #            "jungle.net",
 #            "laravel.com",
+#            "lit.dev",
 #            "material.io",
 #            "mbed.com",
 #            "metasploit.com",
@@ -48160,20 +49424,26 @@ exit 0
 #            "mongodb.org",
 #            "mysql.com",
 #            "nativescript.org",
+#            "nestjs.com",
 #            "nextjs.org",
 #            "nginx.com",
 #            "nodejs.org",
+#            "nuxt.com",
 #            "php.net",
 #            "polymer-project.org",
 #            "postman.com",
 #            "python.org",
 #            "qt.io",
+#            "radix-ui.com",
 #            "rapid7.com",
+#            "react.dev",
 #            "reactjs.org",
 #            "realm.io",
 #            "releases.hashicorp.com",
+#            "rollupjs.org",
 #            "ruby-doc.org",
 #            "rust-lang.org",
+#            "rxjs.dev",
 #            "schema.org",
 #            "seleniumhq.org",
 #            "serialport.io",
@@ -48182,16 +49452,23 @@ exit 0
 #            "splunk.com",
 #            "spring.io",
 #            "sstatic.net",
+#            "svelte.dev",
 #            "swaggerhub.com",
 #            "swift.org",
 #            "symfony.com",
+#            "tailwindcss.com",
 #            "telerik.com",
 #            "terraform.io",
 #            "traviscistatus.com",
+#            "typescriptlang.org",
 #            "vagrantup.com",
+#            "vite.dev",
+#            "vitejs.dev",
+#            "vitest.dev",
 #            "vuejs.org",
 #            "vuetifyjs.com",
-#            "web.dev"
+#            "web.dev",
+#            "webrtc.org"
 #          ]
 #        }
 #      ],
@@ -48208,18 +49485,25 @@ exit 0
 #            "3docean.net",
 #            "codecanyon.net",
 #            "cp.maxcdn.com",
+#            "creativemarket.com",
 #            "envato-static.com",
 #            "envato.com",
+#            "flaticon.com",
+#            "fontawesome.com",
+#            "freepik.com",
 #            "graphicriver.net",
 #            "gravatar.com",
 #            "justpaste.it",
 #            "jwplayer.com",
 #            "myfonts.net",
 #            "photodune.net",
+#            "slidesgo.com",
 #            "themeforest.net",
 #            "tinyjpg.com",
 #            "tinypng.com",
 #            "toggl.com",
+#            "typekit.com",
+#            "typekit.net",
 #            "unsplash.com",
 #            "videohive.net",
 #            "vmcdn.com",
@@ -50671,6 +51955,7 @@ exit 0
 #"الان کسی آنلاین نیست.": "Nobody is online right now.",
 #"الدر اسکرولز آنلاین": "Elder Scrolls Online",
 #"الدن رینگ": "Elden Ring",
+#"الکترونیک و بردهای توسعه": "Electronics and dev boards",
 #"امروز": "Today",
 #"امروز از آی‌پی‌های زیادی وصل شده؛ تا فردا قطع است": "connected from too many addresses today; off until tomorrow",
 #"امروز بیش از سقف آی‌پی وصل شده و تا فردا قطع است": "connected from more addresses than allowed today; off until tomorrow",
@@ -51785,11 +53070,13 @@ exit 0
 #"سال جاری، برای پانویس": "This year, for a footer",
 #"سایبرپانک ۲۰۷۷": "Cyberpunk 2077",
 #"سایت و ساب": "Site and sub",
+#"سایت و مخزن": "Sites and repositories",
 #"سایتی ندارد": "has no site",
 #"سایت‌های بزرگسال را هم برای همهٔ مشتری‌ها می‌بندد.": "Also closes adult sites for every customer.",
 #"سایت‌های بزرگسالان — فهرست‌های Sinfonietta و Clefspeare13 از مجموعهٔ StevenBlack": "Adult sites — the Sinfonietta and Clefspeare13 lists from the StevenBlack collection",
 #"سایت‌های دیگر ویدیو": "Other video sites",
 #"سایر": "Other",
+#"سایر سخت‌افزارها": "Other hardware",
 #"سر تونل": "tunnel end",
 #"سر تونل روی رله": "Tunnel end on the relay",
 #"سر تونل نودها": "the nodes' tunnel ends",
@@ -51870,6 +53157,7 @@ exit 0
 #"شارژ کیف پول فعلاً بسته است": "Wallet top-ups are closed for now",
 #"شارژ کیف پول فعلاً بسته است.": "Wallet top-ups are closed for now.",
 #"شبکه": "Network",
+#"شبکه و ذخیره‌سازی": "Networking and storage",
 #"شبکهٔ دو سرور": "a network of the two servers",
 #"شبیه یک سایت HTTPS معمولی": "Looks like an ordinary HTTPS site",
 #"شدوگان": "Shadowgun",
@@ -52051,6 +53339,7 @@ exit 0
 #"قطع": "Down",
 #"قطع تا فردا": "off until tomorrow",
 #"قطع تا فردا (سقف آی‌پی)": "off until tomorrow (address limit)",
+#"قطعات کامپیوتر و جانبی": "PC parts and peripherals",
 #"قفل فوروارد OpenVPN بار نشد:": "OpenVPN's forwarding lock did not load:",
 #"قفل فوروارد وایرگارد بار نشد:": "WireGuard's forwarding lock did not load:",
 #"قیمت (تومان)": "Price (Toman)",
@@ -52769,6 +54058,7 @@ exit 0
 #"گواهی نامعتبر — جواب از جای دیگری آمد": "Invalid certificate — the answer came from somewhere else",
 #"گواهی‌ها هنوز نرسیده‌اند": "The certificates have not arrived yet",
 #"گوشی مشتری با وایرگارد فقط به رلهٔ ایران وصل می‌شود و از راه آن فقط DNS و سرویس‌هایی که این سرویس باز می‌کند؛ بقیهٔ اینترنتش مستقیم است و رله چیزی را فوروارد نمی‌کند، پس VPN نیست. هر مشتری برای هر رله یک کانفیگ می‌گیرد، مثل یک آدرس DNS برای هر رله. کانفیگ‌ها را از «کاربران ← 📱 دستگاه‌ها» بسازید.": "With WireGuard a customer's phone reaches only the relay in Iran, and through it only DNS and the services this service opens; the rest of their internet goes direct, and the relay forwards nothing, so it is not a VPN. Each customer gets one config for each relay, as one DNS address for each relay. Make configs from Users → 📱 Devices.",
+#"گوشی و گجت": "Phones and gadgets",
 #"گیت‌هاب جواب درستی نداد:": "GitHub did not answer properly:",
 #"گیرنده‌ها را انتخاب کنید": "Choose the recipients",
 #"گیلتی گیر": "Guilty Gear",
