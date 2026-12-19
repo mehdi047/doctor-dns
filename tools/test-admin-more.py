@@ -162,6 +162,33 @@ check("a reseller does not get the buttons for everybody",
       "if seller() is None:\n                out.append(compensation_card(" in src
       and '"users-extend-all": "users"' in src)
 
+print("ending soon")
+soon1 = account(5101, days=1)
+soon5 = account(5102, days=5)
+later = account(5103, days=40)
+cond, cargs = admin.expiring_cond(3)
+ids = {r["id"] for r in admin.STORE.q("SELECT u.id FROM users u WHERE " + cond, cargs)}
+check("the filter takes those ending within the days, not later ones or the ended",
+      soon1 in ids and soon5 not in ids and later not in ids)
+check("  from the page's address", admin.expiring_days("/p/users?expiring=7") == 7
+      and admin.expiring_days("/p/users?expiring=99") == 0)
+bar = admin.expiring_bar("p", 3, 2)
+check("the bar offers the days and the reminder", "expiring=7" in bar and "users-remind" in bar)
+check("  no reminder with nobody listed", "users-remind" not in admin.expiring_bar("p", 3, 0))
+page = Rec()
+page.path = "/p/users?expiring=3"
+page.headers = {}
+html_out = admin.Admin.users(page)
+check("the users page lists only those, with the reminder",
+      "users-remind" in html_out and "u5101" in html_out and "u5103" not in html_out)
+said = act("users-remind", days=3, text="تا {days} تمدید کنید")
+got = events(soon1, "plan.expiring")
+check("the reminder reaches those ending soon, with their days",
+      got and got[-1]["data"]["text"] == "تا امروز تمدید کنید" or
+      got and got[-1]["data"]["text"] == "تا 2 روز دیگر تمدید کنید", (said, got))
+check("  and not the others", not events(later, "plan.expiring") and not events(soon5, "plan.expiring"))
+check("  days out of range refused", act("users-remind", days=0).startswith("users?m=!"))
+
 shutil.rmtree(tmp, ignore_errors=True)
 print()
 print("%d FAILED: %s" % (len(fails), "; ".join(fails)) if fails else "all checks passed")

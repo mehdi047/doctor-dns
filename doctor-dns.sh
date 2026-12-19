@@ -35296,7 +35296,7 @@ exit 0
 #    "user-save": "users", "user-status": "users", "user-template": "users",
 #    "user-plan": "users", "user-reset": "users", "user-delete": "users",
 #    "users-purge": "users", "user-reserve-cancel": "users",
-#    "user-extend": "users", "user-quota": "users", "user-ip": "users",
+#    "user-extend": "users", "user-quota": "users", "user-ip": "users", "users-remind": "users",
 #    "users-extend-all": "users", "users-quota-all": "users",
 #    "user-relays": "users", "user-exit": "users", "user-devices": "users",
 #    "user-password-reset": "users", "user-unlink-telegram": "users", "wallet-adjust": "users",
@@ -35543,6 +35543,68 @@ exit 0
 #    if upto.isdigit() and int(upto) > USERS_PER_PAGE:
 #        out.append("upto=" + upto)
 #    return out
+#
+#
+#EXPIRING_CHOICES = (1, 3, 7, 14)
+#REMIND_DEFAULT = "دورهٔ سرویس شما {days} تمام می‌شود. برای قطع نشدن، زودتر تمدید کنید."
+#
+#
+#def expiring_days(path):
+#    raw = (urllib.parse.parse_qs(urllib.parse.urlparse(path or "").query).get("expiring")
+#           or [""])[0]
+#    return int(raw) if raw.isdigit() and 1 <= int(raw) <= 30 else 0
+#
+#
+#def expiring_cond(days, alias="u"):
+#    """Accounts still running whose term ends within `days`: SQL and its
+#    arguments."""
+#    stamp = datetime.now(timezone.utc)
+#    return ("%s.status IN ('active', 'over_quota') AND %s.expires_at IS NOT NULL"
+#            " AND %s.expires_at > ? AND %s.expires_at <= ?" % ((alias,) * 4),
+#            (stamp.isoformat(timespec="seconds"),
+#             (stamp + timedelta(days=days)).isoformat(timespec="seconds")))
+#
+#
+#def expiring_bar(p, days, found):
+#    """Under the search: show only the accounts about to end, and - while
+#    they are shown - a reminder for just them through the bot."""
+#    links = " ".join("<a href='/%s/users?expiring=%d'%s>%d روز</a>"
+#                     % (p, d, " class='on'" if d == days else "", d) for d in EXPIRING_CHOICES)
+#    out = ["<div class='row'><span class='muted'>⏳ دوره‌شان تمام می‌شود تا:</span> %s%s</div>"
+#           % (links, " <a href='/%s/users'>همه</a>" % p if days else "")]
+#    if days and found and seller() is None:
+#        out.append(
+#            "<details class='card'><summary>🔔 یادآوری تمدید برای همین %d نفر</summary>"
+#            "<form method='post' action='/%s/users-remind'"
+#            " onsubmit=\"return confirm('پیام یادآوری برای %d نفر از راه ربات فرستاده شود؟')\">"
+#            "<input type='hidden' name='days' value='%d'>"
+#            "<label>متن پیام <textarea name='text' rows='2'>%s</textarea></label>"
+#            "<p class='muted'>{days} جای «امروز» یا «۳ روز دیگر» را برای هر مشتری می‌گیرد."
+#            " فقط به کسانی می‌رسد که تلگرامشان وصل است.</p>"
+#            "<button>فرستادن</button></form></details>"
+#            % (found, p, found, days, html.escape(REMIND_DEFAULT)))
+#    return "".join(out)
+#
+#
+#def remind_expiring(days, text):
+#    """The "ending soon" message to each account ending within `days`, through
+#    its bot. How many it was queued for."""
+#    extra, args = mine()
+#    cond, cargs = expiring_cond(days)
+#    stamp = datetime.now(timezone.utc)
+#    sent = 0
+#    for u in STORE.q("SELECT u.id, u.expires_at, u.telegram_id FROM users u WHERE " + cond + extra,
+#                     cargs + args):
+#        if not u["telegram_id"]:
+#            continue
+#        due = parse_ts(u["expires_at"])
+#        secs = (due - stamp).total_seconds() if due else 0
+#        left = max(1, int(secs // 86400) + 1)
+#        when = "امروز" if secs < 86400 else "%d روز دیگر" % left
+#        emit("plan.expiring", u["id"], {"expires_at": u["expires_at"], "days_left": left,
+#                                        "text": text.replace("{days}", when), "manual": True})
+#        sent += 1
+#    return sent
 #
 #
 #def user_search_box(p, q, sort="new"):
@@ -37526,6 +37588,12 @@ exit 0
 #        q = (urllib.parse.parse_qs(urllib.parse.urlparse(path).query).get("q")
 #             or [""])[0].strip()[:64]
 #        find, find_args = user_search(q)
+#        # Only those whose term ends within so many days: from the stats
+#        # page's link, or the filter beside the search.
+#        soon_days = expiring_days(path)
+#        if soon_days:
+#            cond, cargs = expiring_cond(soon_days)
+#            find, find_args = find + " AND " + cond, find_args + cargs
 #        # The order asked for, else the one this browser picked last.
 #        asked = (urllib.parse.parse_qs(urllib.parse.urlparse(path).query).get("sort")
 #                 or [""])[0]
@@ -37539,7 +37607,7 @@ exit 0
 #        sort, order = user_order(asked)
 #        total = STORE.one("SELECT count(*) c FROM users u WHERE 1 = 1" + extra, args)["c"]
 #        found = STORE.one("SELECT count(*) c FROM users u WHERE 1 = 1" + extra + find,
-#                          args + find_args)["c"] if q else total
+#                          args + find_args)["c"] if q or soon_days else total
 #        given = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
 #
 #        def number(key):
@@ -37561,16 +37629,18 @@ exit 0
 #        out = []
 #        if not rows_only:
 #            out.append("<div class='card wide'><h2>کاربران (%s)</h2>"
-#                       % ("%d از %d" % (found, total) if q else total))
+#                       % ("%d از %d" % (found, total) if q or soon_days else total))
 #            if not total:
 #                return "".join(out) + "<p class='muted'>هنوز کسی ثبت‌نام نکرده.</p></div>"
 #            out.append(purge_card(CFG["ADMIN_PATH"]))
 #            if seller() is None:
 #                out.append(compensation_card(CFG["ADMIN_PATH"]))
 #            out.append(user_search_box(CFG["ADMIN_PATH"], q, sort))
+#            out.append(expiring_bar(CFG["ADMIN_PATH"], soon_days, found))
 #            if not rows:
-#                return "".join(out) + ("<p class='muted'>کسی با «%s» پیدا نشد.</p></div>"
-#                                       % html.escape(q))
+#                return "".join(out) + ("<p class='muted'>%s</p></div>" % (
+#                    "در این %d روز دورهٔ کسی تمام نمی‌شود." % soon_days if soon_days and not q
+#                    else "کسی با «%s» پیدا نشد." % html.escape(q)))
 #            # Above the table: below it is wherever the last rows fetched end.
 #            out.append(USERS_HELP)
 #        # Where a customer goes out is the owner's to choose, or a
@@ -37713,7 +37783,9 @@ exit 0
 #            out.append("<div id='umore' class='umore' data-total='%d' data-next='%s'>%d از %d"
 #                       "</div>" % (found, html.escape(
 #                           "/%s/users-rows?%s" % (p, urllib.parse.urlencode(
-#                               [("q", q), ("sort", sort), ("from", "")])), quote=True),
+#                               [("q", q), ("sort", sort)]
+#                               + ([("expiring", soon_days)] if soon_days else [])
+#                               + [("from", "")])), quote=True),
 #                           len(rows), found))
 #        out.append(USERS_SCRIPT + "</div>")
 #        return "".join(out)
@@ -39600,6 +39672,19 @@ exit 0
 #            log(INFO, "plan #%d given to user #%d by hand" % (pid, uid))
 #            emit("plan.activated", uid, dict(plan_event(uid), text=done))
 #            return self.redirect("users?m=%s" % done)
+#
+#        if rest == "users-remind":
+#            days = int(one("days") or 0) if one("days").isdigit() else 0
+#            if not 1 <= days <= 30:
+#                return self.redirect("users?m=!چند روز؟")
+#            text = one("text").strip()[:1000] or REMIND_DEFAULT
+#            if not bot_keys(seller_id()):
+#                return self.redirect("users?expiring=%d&m=!رباتی به پنل وصل نیست" % days)
+#            sent = remind_expiring(days, text)
+#            log(INFO, "expiring reminder (%d days) to %d customers" % (days, sent))
+#            return self.redirect("users?expiring=%d&m=%s" % (
+#                days, "یادآوری برای %d نفر در صف فرستادن است" % sent if sent
+#                else "!هیچ‌کدام تلگرام وصل ندارند"))
 #
 #        if rest == "user-ip":
 #            uid = int(one("id") or 0)
@@ -52128,6 +52213,7 @@ exit 0
 #"در انتظار فعال‌سازی": "Waiting for activation",
 #"در انتظار همگام‌سازی": "Waiting for sync",
 #"در انتظار پلن": "Waiting for a plan",
+#"در این": "Nobody's term ends in these",
 #"در این هفت روز چیزی دیده نشده.": "Nothing seen in the last seven days.",
 #"در این ۳۰ روز فروشی نبوده.": "No sales in the last 30 days.",
 #"در برنامهٔ WireGuard: + ← Scan from QR code": "In the WireGuard app: + → Scan from QR code",
@@ -52257,6 +52343,7 @@ exit 0
 #"دورهٔ این حساب تمام شده؛ برای برگرداندنش": "this account's term has ended; to bring it back send",
 #"دورهٔ این حساب تمام شده؛ برای برگرداندنش تیک «برگرداندن» را بزنید": "This account's period has ended; tick “bring back” to revive it",
 #"دورهٔ سرویس شما": "Your service period",
+#"دورهٔ سرویس شما {days} تمام می‌شود. برای قطع نشدن، زودتر تمدید کنید.": "Your service ends {days}. Renew soon so it doesn't stop.",
 #"دورهٔ سرویس شما تمام شد. برای ادامه، پلن را تمدید کنید.": "Your service period has ended. To continue, renew your plan.",
 #"دورهٔ شما تمام شد": "Your period has ended",
 #"دورهٔ شما تمام شد.": "Your period has ended.",
@@ -52441,6 +52528,7 @@ exit 0
 #"روز بعد پاک می‌شوند؛ متن می‌ماند.": "days later; the text stays.",
 #"روز به": "days added to",
 #"روز به سرویس شما اضافه شد": "days were added to your service",
+#"روز دورهٔ کسی تمام نمی‌شود.": "days.",
 #"روز دیگر": "days",
 #"روز دیگر منقضی می‌شود و هنوز تمدید نشده؛ لاگ «تمدید گواهی» را ببینید.": "days and has not been renewed; see the “certificate renewal” log.",
 #"روز قبل": "days before",
@@ -53082,6 +53170,7 @@ exit 0
 #"نصب‌کننده گرفته نشد:": "The installer was not taken:",
 #"نصب‌کننده‌ای روی این سرور نگه داشته نشده": "No installer has been kept on this server",
 #"نفر": "people",
+#"نفر از راه ربات فرستاده شود؟": "people through the bot?",
 #"نفر با لینک شما آمده‌اند و": "people have come with your link and",
 #"نفر به‌خاطر کیف پول یا رسید منتظر ماندند": "kept for a wallet or a waiting receipt",
 #"نفر تا ۳ روز دیگر تمام می‌شود": "people end within 3 days",
@@ -53223,6 +53312,7 @@ exit 0
 #"هیچ رله‌ای هنوز DNS امن را روشن نکرده؛ رله برای این کار به دامنه و گواهی نیاز دارد.": "No relay has turned secure DNS on yet; a relay needs a domain and a certificate for it.",
 #"هیچ قالبی": "No template",
 #"هیچ‌کدام": "None",
+#"هیچ‌کدام تلگرام وصل ندارند": "None of them has Telegram linked",
 #"و دومی را": "and the second as",
 #"و هم": "and",
 #"وار ثاندر": "War Thunder",
@@ -53399,6 +53489,7 @@ exit 0
 #"پیام تازه — تیکت دوباره باز می‌شود": "New message — the ticket reopens",
 #"پیام فرستاده شد": "Message sent",
 #"پیام فقط به مشتری‌هایی می‌رسد که تلگرامشان به ربات وصل است. ربات پیام‌ها را یکی‌یکی و با فاصله می‌فرستد تا تلگرام محدودش نکند؛ برای همین اگر مشتری زیاد باشد، چند دقیقه طول می‌کشد. عدد کنار هر گزینه، تعداد همین لحظه است.": "The message reaches only customers whose Telegram is linked to the bot. The bot sends them one by one, spaced out, so Telegram does not limit it; with many customers it takes a few minutes. The number beside each choice is the count right now.",
+#"پیام یادآوری برای": "Send the reminder to",
 #"پیامتان را بنویسید یا عکس بفرستید:": "Write your message or send a picture:",
 #"پیام‌های مشتری‌ها و جواب‌ها": "Customers' messages and the replies",
 #"پیام‌هایتان زیاد شده؛ کمی بعد دوباره بنویسید": "You have sent many messages; write again a little later",
@@ -53421,6 +53512,7 @@ exit 0
 #"چند دقیقه دیگر دوباره.": "Try again in a few minutes.",
 #"چند روز اعتبار": "Valid for how many days",
 #"چند روز دیگر": "How many more days",
+#"چند روز؟": "How many days?",
 #"چنین آدرسی نیست": "No such address",
 #"چنین اسمی نیست": "No such name",
 #"چنین کاری نیست": "No such action",
@@ -53573,6 +53665,7 @@ exit 0
 #"یا آی‌پی را همین‌جا بفرستید.": "Or send the IP here.",
 #"یا تازه‌تر را دارند": "or newer",
 #"یا لینک اتصال — گزینهٔ ۵ نصب‌کننده": "Or the join link - installer option 5",
+#"یادآوری برای": "Reminder queued for",
 #"یادداشت": "Note",
 #"یادداشت (اختیاری)": "Note (optional)",
 #"یادداشت نسخه": "release notes",
@@ -53677,6 +53770,7 @@ exit 0
 #"↪ مستقیم": "↪ Direct",
 #"↺ جا داد به آی‌پی تازه": "↺ made way for a new address",
 #"↺ جایش را به آی‌پی تازه داد": "↺ made way for a new address",
+#"⏳ دوره‌شان تمام می‌شود تا:": "⏳ Ending within:",
 #"⏳ رزرو:": "⏳ Reserved:",
 #"⏳ مدت:": "⏳ Length:",
 #"⏳ پلن رزرو:": "⏳ Reserved plan:",
@@ -53848,6 +53942,7 @@ exit 0
 #"🔒 تنظیمات OpenVPN": "🔒 OpenVPN settings",
 #"🔒 پروفایل OpenVPN:": "🔒 OpenVPN profiles:",
 #"🔒 پروفایل‌های OpenVPN": "🔒 OpenVPN profiles of",
+#"🔔 یادآوری تمدید برای همین": "🔔 Renewal reminder for these",
 #"🔖 پلن رزرو در صف:": "🔖 Reserved plans waiting:",
 #"🔗 ورود با یک کلیک": "🔗 One-click sign-in",
 #"🔗 ورود به پنل وب": "🔗 Sign in to the web panel",
