@@ -85,6 +85,15 @@ absent = [d for d in sorted(set(loose[0]))
           and not any(x.endswith("." + d) for x in catalogued)]
 check("every name in bypass.conf is reachable from the catalogue",
       not absent, str(absent))
+# The other way round for the locked groups: the relay's main resolver -
+# every customer on the default template - knows only bypass.conf, so a
+# locked name missing there was routed after all (stun.playstation.net,
+# which broke the PS5's NAT test, #27).
+listed = set(loose[0])
+unlisted = [d for g in byp["groups"] if g.get("locked") for d in g["domains"]
+            if d not in listed]
+check("every locked name is in bypass.conf, for the main resolver",
+      not unlisted, str(unlisted))
 
 check("Epic's group still holds the hosts epic-pin pins",
       len(groups["epic"]["domains"]) >= 15, str(len(groups["epic"]["domains"])))

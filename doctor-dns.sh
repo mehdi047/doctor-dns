@@ -3882,6 +3882,8 @@ exit 0
 ##
 ##      np.playstation.net      ps5.np - STUN + PSN API
 ##      np.dl.playstation.net   envelope2, uef, gs-sec.ww
+##      stun.playstation.net    the PS5's own STUN, on UDP, which the relay
+##                              cannot carry - routed, NAT type says Failed
 ##
 ##    The same reasoning was tried for Epic's backend and reverted - see below -
 ##    so verify per-name rather than assuming the rule generalises.
@@ -3927,6 +3929,7 @@ exit 0
 #server=/mgate-wtm-fallback-01.warthunder.com/#
 #server=/np.playstation.net/#
 #server=/np.dl.playstation.net/#
+#server=/stun.playstation.net/#
 #server=/ol.epicgames.com/#
 #server=/ogs.live.on.epicgames.com/#
 #server=/edea.live.use1a.on.epicgames.com/#
