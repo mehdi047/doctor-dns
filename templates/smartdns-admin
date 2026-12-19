@@ -2744,11 +2744,37 @@ def apply_exit_tunnels():
         apply_exit_tunnel(ip)
 
 
+TUNNEL_HEALTH_STALE = 600
+
+
+def tunnel_health_line(ip):
+    """Whether the tunnel from this relay carries anything - from the
+    relay's own calls through it - or "" when it has not said lately."""
+    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_tunnel_health:" + ip,))
+    try:
+        h = json.loads(row["value"]) if row and row["value"] else None
+    except ValueError:
+        h = None
+    if not h:
+        return ""
+    at = parse_ts(h.get("at") or "")
+    if not at or (datetime.now(timezone.utc) - at).total_seconds() > TUNNEL_HEALTH_STALE:
+        return ("<div class='muted'>⚪ سلامت تونل: رله مدتی است گزارشی نفرستاده</div>")
+    if h.get("down"):
+        since = parse_ts(h.get("down_since") or "")
+        return ("<div class='bad'>🔴 تونل روشن است ولی چیزی رد نمی‌کند%s — مشتری‌های این رله فعلاً "
+                "مستقیم به سرور خارج می‌روند</div>"
+                % (" از %s" % show_date(h["down_since"], True) if since else ""))
+    return ("<div class='ok'>🟢 تونل رد می‌کند%s · آخرین بررسی %s</div>"
+            % (" (%d میلی‌ثانیه)" % h["ms"] if isinstance(h.get("ms"), int) else "",
+               show_date(h.get("checked_at") or h["at"], True)))
+
+
 def tunnel_cell(p, ip):
     """The relays card's tunnel column for one relay: one line for each exit
     it can have a tunnel to - this one, and every node."""
     here = exit_address()
-    return "".join(tunnel_block(p, ip, to) for to in [here] + node_list())
+    return tunnel_health_line(ip) + "".join(tunnel_block(p, ip, to) for to in [here] + node_list())
 
 
 def tunnel_block(p, ip, to):
@@ -9701,6 +9727,79 @@ def run_diagnosis():
         DIAG["running"] = False
 
 
+def domain_owner(name):
+    """The catalogue's group that carries this name - the longest of its
+    domains the name is, or ends in - as (service key, service label, group
+    key, group label, domain), or None."""
+    best = None
+    for svc in catalogue_now():
+        for g in svc["groups"]:
+            for d in g["domains"]:
+                if (name == d or name.endswith("." + d)) and (best is None or len(d) > len(best[4])):
+                    best = (svc["key"], svc.get("label") or svc["key"], g["key"],
+                            g.get("label") or g["key"], d)
+    return best
+
+
+def domain_templates(owner):
+    """For each template, whether a name in this group goes through the relay."""
+    out = []
+    for t in STORE.q("SELECT id, name FROM templates ORDER BY is_default DESC, name"):
+        routed = bool(owner) and (owner[0], owner[2]) in STORE.template_groups(t["id"]) \
+            and owner[4] not in STORE.template_domains_off(t["id"])
+        out.append((t["name"], routed))
+    return out
+
+
+def run_domain_test(name, host):
+    """One name, from this server now and from every relay at its next sync -
+    the service check's way, its results in the same place."""
+    try:
+        job = {"id": secrets.token_hex(6), "asked_at": now(), "single": name,
+               "items": [["_one", name, name, host]], "hosts": [host]}
+        STORE.run("INSERT INTO settings (key, value) VALUES ('probe_job', ?)"
+                  " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (json.dumps(job),))
+        STORE.run("DELETE FROM probe_results")
+        results = probe_all(job["hosts"])
+        STORE.run("INSERT OR REPLACE INTO probe_results (source, job_id, at, data)"
+                  " VALUES ('exit', ?, ?, ?)", (job["id"], now(), json.dumps(results)))
+    except Exception as e:
+        log(WARN, "domain not checked: %r" % e)
+    finally:
+        DIAG["running"] = False
+
+
+def domain_test_card(p, job):
+    """Above the service check: one name, tried from the exit and from every
+    relay, and - for each template - whether it goes through the relay."""
+    out = ["<div class='card'><h2>تست یک دامنه</h2>"
+           "<form method='post' action='/%s/domain-test' class='row'>"
+           "<input name='domain' dir='ltr' placeholder='مثلاً api.example.com' required"
+           " value='%s'><button>تست</button></form>"
+           "<p class='muted'>از سرور خارج همین الان، و از هر رله در همگام‌سازی بعدی (حدود نیم "
+           "دقیقه) امتحان می‌شود؛ جواب‌ها پایین همین صفحه می‌آیند.</p>"
+           % (p, html.escape((job or {}).get("single") or "", quote=True))]
+    name = (job or {}).get("single")
+    if name:
+        owner = domain_owner(name)
+        if owner:
+            out.append("<p>«<code dir='ltr'>%s</code>» در گروه <b>%s، %s</b> است (دامنهٔ "
+                       "<code dir='ltr'>%s</code>).</p>"
+                       % (html.escape(name), html.escape(owner[1]), html.escape(owner[3]),
+                          html.escape(owner[4])))
+        else:
+            out.append("<p class='warn'>«<code dir='ltr'>%s</code>» در هیچ گروهی نیست؛ برای "
+                       "هیچ قالبی از رله نمی‌رود. برای فرستادنش از رله، آن را در «دامنه‌ها» "
+                       "اضافه کنید.</p>" % html.escape(name))
+        out.append("<table><tr><th>قالب</th><th>این دامنه</th></tr>%s</table>" % "".join(
+            "<tr><td>%s</td><td class='%s'>%s</td></tr>"
+            % (html.escape(t), "ok" if r else "muted",
+               "✓ از رله می‌رود" if r else "مستقیم (از رله نمی‌رود)")
+            for t, r in domain_templates(owner)))
+    out.append("</div>")
+    return "".join(out)
+
+
 def diagnose_page():
     p = CFG["ADMIN_PATH"]
     try:
@@ -9718,6 +9817,7 @@ def diagnose_page():
            "این‌جا نیستند.</p>"
            "<form method='post' action='/%s/diagnose-start'><button>%s</button></form>"
            % (p, "در حال تست…" if DIAG["running"] else "شروع تست")]
+    out.insert(0, domain_test_card(p, job))
     if not job:
         out.append("</div>")
         return "".join(out)
@@ -10342,7 +10442,7 @@ ACTION_SECTION = {
     "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
     "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
     "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
-    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs",
+    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
     "local-names": "settings", "admin-idle": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
 # Everything else - the owner's password, the panel's address, backups and
 # restoring them, the standby, upgrading from GitHub, the admins - is the
@@ -14301,6 +14401,18 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 return self.redirect("tickets?m=!این تیکت پیدا نشد")
             return self.redirect("tickets?t=%d&m=%s" % (
                 tid, "تیکت بسته شد" if to == "closed" else "تیکت دوباره باز شد"))
+
+        if rest == "domain-test":
+            name = one("domain").strip().lower().rstrip(".")
+            name = re.sub(r"^[a-z]+://", "", name).split("/", 1)[0]
+            if not re.fullmatch(r"([a-z0-9-]{1,63}\.)+[a-z]{2,63}", name):
+                return self.redirect("diagnose?m=!دامنه درست نیست")
+            if DIAG["running"]:
+                return self.redirect("diagnose?m=!تست قبلی هنوز تمام نشده")
+            host = PROBE_HOSTS.get(name, name) or name
+            DIAG["running"] = True
+            threading.Thread(target=run_domain_test, args=(name, host), daemon=True).start()
+            return self.redirect("diagnose?m=تست %s شروع شد" % name)
 
         if rest == "diagnose-start":
             if DIAG["running"]:

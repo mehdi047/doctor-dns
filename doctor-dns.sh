@@ -12217,6 +12217,27 @@ exit 0
 #    return dict(dict(u), ok=True)
 #
 #
+#def keep_tunnel_health(store, relay, health):
+#    def stamp(v):
+#        return str(v)[:32] if v and parse_ts(str(v)) else None
+#    try:
+#        ms = int(health.get("ms")) if health.get("ms") is not None else None
+#    except (TypeError, ValueError):
+#        ms = None
+#    new = {"down": bool(health.get("down")), "ms": ms,
+#           "checked_at": stamp(health.get("checked_at")),
+#           "down_since": stamp(health.get("down_since")), "at": now()}
+#    key = "relay_tunnel_health:" + relay
+#    try:
+#        old = json.loads(store.setting(key) or "{}")
+#    except ValueError:
+#        old = {}
+#    last = parse_ts(old.get("at") or "")
+#    if (old.get("down") != new["down"] or last is None
+#            or datetime.now(timezone.utc) - last > timedelta(seconds=120)):
+#        store.set_setting(key, json.dumps(new, sort_keys=True))
+#
+#
 #def relay_tunnel(store, relay, relays, installer_tunnel):
 #    """What the admin panel set for this relay's tunnel, for its sync: None
 #    for the first relay while the exit's installer tunnels to it - that one
@@ -12704,6 +12725,12 @@ exit 0
 #                                   "error": str(state.get("error") or "")[:400]}, sort_keys=True)
 #                if self.store.setting("relay_tunnel_state:" + who) != text:
 #                    self.store.set_setting("relay_tunnel_state:" + who, text)
+#            # Whether the relay's tunnel carries anything, as its own calls
+#            # through it found - for the relays card. Written when it turns,
+#            # else every two minutes.
+#            health = body.get("tunnel_health")
+#            if isinstance(health, dict):
+#                keep_tunnel_health(self.store, who, health)
 #            state = body.get("doh_name")
 #            if isinstance(state, dict):
 #                text = json.dumps({k: str(state.get(k) or "")[:400]
@@ -15215,15 +15242,26 @@ exit 0
 ## and a tunnel that connected but carries nothing takes it and keeps it. Both
 ## cut every customer of the relay until the tunnel came back.
 #TUNNEL_DOWN = {"down": False}
+## The same, for the admin panel's relays card: when the tunnel was last
+## tried, how long a call through it took, and since when it has carried
+## nothing - whoever set the tunnel up, the installer or the panel.
+#TUNNEL_HEALTH = {"checked_at": None, "ms": None, "down_since": None}
 #
 #
-#def note_tunnel(down):
+#def note_tunnel(down, ms=None):
 #    """What the last call found of the tunnel; said when it changes."""
 #    if down != TUNNEL_DOWN["down"]:
 #        log(WARN if down else INFO,
 #            "the tunnel carries nothing - customers go straight to the exit until it does"
 #            if down else "the tunnel carries again - customers go through it")
 #    TUNNEL_DOWN["down"] = down
+#    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+#    TUNNEL_HEALTH["checked_at"] = stamp
+#    if down:
+#        TUNNEL_HEALTH["down_since"] = TUNNEL_HEALTH["down_since"] or stamp
+#    else:
+#        TUNNEL_HEALTH["down_since"] = None
+#        TUNNEL_HEALTH["ms"] = ms
 #
 #
 #def api_endpoints():
@@ -15310,6 +15348,7 @@ exit 0
 #    tunnel_failed = False
 #    for i, (host, port) in enumerate(ways):
 #        through_tunnel = (host, port) == ("127.0.0.1", API_TUNNEL_PORT)
+#        began = time.monotonic()
 #        conn = NamedHTTPS(host, port, sync_sni(), timeout=25, context=ctx)
 #        try:
 #            try:
@@ -15338,7 +15377,7 @@ exit 0
 #            res = conn.getresponse()
 #            data = json.loads(res.read() or b"{}")
 #            if through_tunnel:
-#                note_tunnel(False)
+#                note_tunnel(False, int((time.monotonic() - began) * 1000))
 #            elif tunnel_failed:
 #                # Straight to the exit answered where the tunnel did not.
 #                note_tunnel(True)
@@ -19392,6 +19431,8 @@ exit 0
 #        payload["probe_result"] = checked
 #    if TUNNEL_REPORT["state"] is not None:
 #        payload["tunnel_state"] = TUNNEL_REPORT["state"]
+#    if TUNNEL_HEALTH["checked_at"] and tunnel_engine_on():
+#        payload["tunnel_health"] = dict(TUNNEL_HEALTH, down=TUNNEL_DOWN["down"])
 #    if WG_REPORT["state"] is not None:
 #        if WG_REPORT["state"].get("on"):
 #            try:
@@ -27777,11 +27818,37 @@ exit 0
 #        apply_exit_tunnel(ip)
 #
 #
+#TUNNEL_HEALTH_STALE = 600
+#
+#
+#def tunnel_health_line(ip):
+#    """Whether the tunnel from this relay carries anything - from the
+#    relay's own calls through it - or "" when it has not said lately."""
+#    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_tunnel_health:" + ip,))
+#    try:
+#        h = json.loads(row["value"]) if row and row["value"] else None
+#    except ValueError:
+#        h = None
+#    if not h:
+#        return ""
+#    at = parse_ts(h.get("at") or "")
+#    if not at or (datetime.now(timezone.utc) - at).total_seconds() > TUNNEL_HEALTH_STALE:
+#        return ("<div class='muted'>⚪ سلامت تونل: رله مدتی است گزارشی نفرستاده</div>")
+#    if h.get("down"):
+#        since = parse_ts(h.get("down_since") or "")
+#        return ("<div class='bad'>🔴 تونل روشن است ولی چیزی رد نمی‌کند%s — مشتری‌های این رله فعلاً "
+#                "مستقیم به سرور خارج می‌روند</div>"
+#                % (" از %s" % show_date(h["down_since"], True) if since else ""))
+#    return ("<div class='ok'>🟢 تونل رد می‌کند%s · آخرین بررسی %s</div>"
+#            % (" (%d میلی‌ثانیه)" % h["ms"] if isinstance(h.get("ms"), int) else "",
+#               show_date(h.get("checked_at") or h["at"], True)))
+#
+#
 #def tunnel_cell(p, ip):
 #    """The relays card's tunnel column for one relay: one line for each exit
 #    it can have a tunnel to - this one, and every node."""
 #    here = exit_address()
-#    return "".join(tunnel_block(p, ip, to) for to in [here] + node_list())
+#    return tunnel_health_line(ip) + "".join(tunnel_block(p, ip, to) for to in [here] + node_list())
 #
 #
 #def tunnel_block(p, ip, to):
@@ -34734,6 +34801,79 @@ exit 0
 #        DIAG["running"] = False
 #
 #
+#def domain_owner(name):
+#    """The catalogue's group that carries this name - the longest of its
+#    domains the name is, or ends in - as (service key, service label, group
+#    key, group label, domain), or None."""
+#    best = None
+#    for svc in catalogue_now():
+#        for g in svc["groups"]:
+#            for d in g["domains"]:
+#                if (name == d or name.endswith("." + d)) and (best is None or len(d) > len(best[4])):
+#                    best = (svc["key"], svc.get("label") or svc["key"], g["key"],
+#                            g.get("label") or g["key"], d)
+#    return best
+#
+#
+#def domain_templates(owner):
+#    """For each template, whether a name in this group goes through the relay."""
+#    out = []
+#    for t in STORE.q("SELECT id, name FROM templates ORDER BY is_default DESC, name"):
+#        routed = bool(owner) and (owner[0], owner[2]) in STORE.template_groups(t["id"]) \
+#            and owner[4] not in STORE.template_domains_off(t["id"])
+#        out.append((t["name"], routed))
+#    return out
+#
+#
+#def run_domain_test(name, host):
+#    """One name, from this server now and from every relay at its next sync -
+#    the service check's way, its results in the same place."""
+#    try:
+#        job = {"id": secrets.token_hex(6), "asked_at": now(), "single": name,
+#               "items": [["_one", name, name, host]], "hosts": [host]}
+#        STORE.run("INSERT INTO settings (key, value) VALUES ('probe_job', ?)"
+#                  " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (json.dumps(job),))
+#        STORE.run("DELETE FROM probe_results")
+#        results = probe_all(job["hosts"])
+#        STORE.run("INSERT OR REPLACE INTO probe_results (source, job_id, at, data)"
+#                  " VALUES ('exit', ?, ?, ?)", (job["id"], now(), json.dumps(results)))
+#    except Exception as e:
+#        log(WARN, "domain not checked: %r" % e)
+#    finally:
+#        DIAG["running"] = False
+#
+#
+#def domain_test_card(p, job):
+#    """Above the service check: one name, tried from the exit and from every
+#    relay, and - for each template - whether it goes through the relay."""
+#    out = ["<div class='card'><h2>تست یک دامنه</h2>"
+#           "<form method='post' action='/%s/domain-test' class='row'>"
+#           "<input name='domain' dir='ltr' placeholder='مثلاً api.example.com' required"
+#           " value='%s'><button>تست</button></form>"
+#           "<p class='muted'>از سرور خارج همین الان، و از هر رله در همگام‌سازی بعدی (حدود نیم "
+#           "دقیقه) امتحان می‌شود؛ جواب‌ها پایین همین صفحه می‌آیند.</p>"
+#           % (p, html.escape((job or {}).get("single") or "", quote=True))]
+#    name = (job or {}).get("single")
+#    if name:
+#        owner = domain_owner(name)
+#        if owner:
+#            out.append("<p>«<code dir='ltr'>%s</code>» در گروه <b>%s، %s</b> است (دامنهٔ "
+#                       "<code dir='ltr'>%s</code>).</p>"
+#                       % (html.escape(name), html.escape(owner[1]), html.escape(owner[3]),
+#                          html.escape(owner[4])))
+#        else:
+#            out.append("<p class='warn'>«<code dir='ltr'>%s</code>» در هیچ گروهی نیست؛ برای "
+#                       "هیچ قالبی از رله نمی‌رود. برای فرستادنش از رله، آن را در «دامنه‌ها» "
+#                       "اضافه کنید.</p>" % html.escape(name))
+#        out.append("<table><tr><th>قالب</th><th>این دامنه</th></tr>%s</table>" % "".join(
+#            "<tr><td>%s</td><td class='%s'>%s</td></tr>"
+#            % (html.escape(t), "ok" if r else "muted",
+#               "✓ از رله می‌رود" if r else "مستقیم (از رله نمی‌رود)")
+#            for t, r in domain_templates(owner)))
+#    out.append("</div>")
+#    return "".join(out)
+#
+#
 #def diagnose_page():
 #    p = CFG["ADMIN_PATH"]
 #    try:
@@ -34751,6 +34891,7 @@ exit 0
 #           "این‌جا نیستند.</p>"
 #           "<form method='post' action='/%s/diagnose-start'><button>%s</button></form>"
 #           % (p, "در حال تست…" if DIAG["running"] else "شروع تست")]
+#    out.insert(0, domain_test_card(p, job))
 #    if not job:
 #        out.append("</div>")
 #        return "".join(out)
@@ -35375,7 +35516,7 @@ exit 0
 #    "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
 #    "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
-#    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs",
+#    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
 #    "local-names": "settings", "admin-idle": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
 ## Everything else - the owner's password, the panel's address, backups and
 ## restoring them, the standby, upgrading from GitHub, the admins - is the
@@ -39334,6 +39475,18 @@ exit 0
 #                return self.redirect("tickets?m=!این تیکت پیدا نشد")
 #            return self.redirect("tickets?t=%d&m=%s" % (
 #                tid, "تیکت بسته شد" if to == "closed" else "تیکت دوباره باز شد"))
+#
+#        if rest == "domain-test":
+#            name = one("domain").strip().lower().rstrip(".")
+#            name = re.sub(r"^[a-z]+://", "", name).split("/", 1)[0]
+#            if not re.fullmatch(r"([a-z0-9-]{1,63}\.)+[a-z]{2,63}", name):
+#                return self.redirect("diagnose?m=!دامنه درست نیست")
+#            if DIAG["running"]:
+#                return self.redirect("diagnose?m=!تست قبلی هنوز تمام نشده")
+#            host = PROBE_HOSTS.get(name, name) or name
+#            DIAG["running"] = True
+#            threading.Thread(target=run_domain_test, args=(name, host), daemon=True).start()
+#            return self.redirect("diagnose?m=تست %s شروع شد" % name)
 #
 #        if rest == "diagnose-start":
 #            if DIAG["running"]:
@@ -51367,6 +51520,7 @@ exit 0
 #"|  ✅ تأیید امروز:": "|  ✅ Approved today:",
 #"|  🧪 تست امروز:": "|  🧪 Trials today:",
 #"«ترافیک این ماه» از شمارندهٔ کارت شبکهٔ خود سرور است، همان چیزی که سرویس‌دهنده حساب می‌کند؛ رویش بزنید تا سقف ماهانه، روز شروع دوره و کاری که با رسیدن به سقف بشود را تعیین کنید. هشدار در ۸۰ و ۹۵ و ۱۰۰ درصد می‌آید.": "“This month’s traffic” comes from the server’s own network card counter, the same thing the provider bills; click it to set the monthly cap, the day the period starts and what happens when the cap is reached. Alerts come at 80, 95 and 100 percent.",
+#"· آخرین بررسی": "· last checked",
 #"· آخرین نسخه در گیت‌هاب:": "· latest on GitHub:",
 #"· آپلود": "· upload",
 #"· از کیف پول": "· from wallet",
@@ -51380,6 +51534,8 @@ exit 0
 #"» جدا شود؟ بعد از آن بازیابی رمز با تلگرام کار نمی‌کند تا دوباره وصل کند.": "” be unlinked? After that, password recovery by Telegram will not work until they link again.",
 #"» جواب داد:": "” answered:",
 #"» حذف شود؟": "” be deleted?",
+#"» در هیچ گروهی نیست؛ برای هیچ قالبی از رله نمی‌رود. برای فرستادنش از رله، آن را در «دامنه‌ها» اضافه کنید.": "» is in no group; it does not go through the relay for any template. To send it through the relay, add it under \"Domains\".",
+#"» در گروه": "» is in the group",
 #"» درست نیست": "” is not right",
 #"» درست نیست (حداکثر": "” is not right (at most",
 #"» درست نیست؛ مثل 2083، 2000-2010، 8080=80 یا 2096=1.2.3.4:443 بنویسید": "” is not right; write it like 2083, 2000-2010, 8080=80 or 2096=1.2.3.4:443",
@@ -51581,6 +51737,7 @@ exit 0
 #"از رلهٔ": "from relay",
 #"از روی لینک دعوت نمی‌شود کانال را پیدا کرد؛ برای کانال خصوصی آیدی عددی آن را بنویسید (با -100 شروع می‌شود) و لینک را در خانهٔ لینک": "A channel cannot be found from its invitation link; for a private channel write its number (it starts with -100) and put the link in the link box",
 #"از سرور خارج": "from the exit server",
+#"از سرور خارج همین الان، و از هر رله در همگام‌سازی بعدی (حدود نیم دقیقه) امتحان می‌شود؛ جواب‌ها پایین همین صفحه می‌آیند.": "Tried from the exit server now, and from each relay at its next sync (about half a minute); the results appear below on this page.",
 #"از قبل DNS جداگانه دارد؛ اول حذفش کنید": "already has a separate DNS; delete that first",
 #"از قبل اضافه شده": "already added",
 #"از قبل در سرویس": "is already in the service",
@@ -51594,6 +51751,7 @@ exit 0
 #"اساسینز کرید": "Assassin's Creed",
 #"است": "is",
 #"است (بکاپ": "is (backup",
+#"است (دامنهٔ": "(domain",
 #"است که خبری نیست؛ روشن است؟": "without a word; is it on?",
 #"است، نه در دیتابیس — پس نسخهٔ پشتیبان هم رمزگذاری‌شده است. برای بازگردانی روی سرور دیگری این کلید را هم لازم دارید؛ کنار نسخهٔ پشتیبان ولی جدا از آن نگهش دارید. کلید گم شود، عکس‌ها برنمی‌گردند (بقیهٔ اطلاعات چرا).": ", not in the database — so the backup is encrypted too. To restore on another server you need this key as well; keep it next to the backup but apart from it. If the key is lost, the pictures cannot be recovered (the rest of the data can).",
 #"است؛ از این به بعد با آن وارد شوید": "; sign in with it from now on",
@@ -51721,6 +51879,7 @@ exit 0
 #"این حساب نام کاربری ندارد و از پنل وارد نمی‌شود": "This account has no username and does not sign in to the panel",
 #"این حساب هنوز نام کاربری ندارد": "This account has no username yet",
 #"این حساب پیدا نشد": "This account was not found",
+#"این دامنه": "This domain",
 #"این دامنه درست نیست یا برای دو سرور نوشته شده:": "This domain is not valid or is written for two servers:",
 #"این دامنه را نمی‌شود مسیر داد": "This domain cannot be routed",
 #"این دامنه و همهٔ زیردامنه‌هایش برای مشتری‌های قالب‌های انتخاب‌شده از همین DNS پرسیده می‌شوند، نه از DNS بالادستی. اگر جزو دامنه‌هایی باشد که سرویس از رله می‌برد، دیگر از رله نمی‌رود و جواب همین DNS به مشتری داده می‌شود. چند DNS را با فاصله بنویسید؛ پورت غیر ۵۳ با #، مثل": "This domain and all its subdomains are asked of this DNS for customers of the chosen templates, not of the upstream DNS. If it is one of the domains the service routes through the relay, it no longer goes through the relay and the customer gets this DNS’s answer. Write several DNS servers separated by spaces; a port other than 53 with #, like",
@@ -52022,6 +52181,7 @@ exit 0
 #"ترراریا": "Terraria",
 #"ترنسپورت": "Transport",
 #"ترنسپورت:": "Transport:",
+#"تست": "Test",
 #"تست رایگان": "Free trial",
 #"تست رایگان امروز:": "Free trials today:",
 #"تست رایگان را قبلاً گرفته‌اید": "You have already had the free trial",
@@ -52031,6 +52191,7 @@ exit 0
 #"تست رایگانی تعریف نشده": "No free trial is set up",
 #"تست شروع شد؛ از سرور خارج چند دقیقه، و از رله‌ها بعد از همگام‌سازی بعدی": "Test started; a few minutes from the exit server, and from the relays after their next sync",
 #"تست قبلی هنوز تمام نشده": "The previous test has not finished yet",
+#"تست یک دامنه": "Test one domain",
 #"تصمیم": "Decision",
 #"تصمیم باید approve یا reject باشد": "The decision must be approve or reject",
 #"تصمیم نامعتبر": "Invalid decision",
@@ -52334,6 +52495,7 @@ exit 0
 #"دارد؛ ربات با این رمز چکش می‌کند که از طرف پنل آمده باشد. راهنما: docs/bot-api.md": "; the bot checks with this secret that it came from the panel. Guide: docs/bot-api.md",
 #"دامنه": "Domain",
 #"دامنه (DoH و DoT)": "Domain (DoH and DoT)",
+#"دامنه درست نیست": "The domain is not valid",
 #"دامنه درست نیست؛ مثل dns.example.ir بنویسید، بدون http": "The domain is not right; write it like dns.example.ir, without http",
 #"دامنه: اول یک رکورد A بسازید که به آی‌پی همان سرور اشاره کند و پورت‌های ۸۰، ۴۴۳ و ۸۵۳ آن را باز کنید؛ بعد دامنه را این‌جا بنویسید و ذخیره کنید. سرور تا یک دقیقه خودش گواهی می‌گیرد و DoH و DoT را روی آن روشن می‌کند (چند دقیقه‌ای طول می‌کشد، و دانلود کنسول‌ها روی همان سرور حدود بیست ثانیه مکث می‌کند)؛ بعد به مشتری‌ها نشان داده می‌شود. اگر رکورد هنوز درست نباشد، همین‌جا گفته می‌شود و ربع ساعت بعد دوباره امتحان می‌شود.": "Domain: first make an A record pointing at that server’s IP and open its ports 80, 443 and 853; then write the domain here and save. Within a minute the server gets a certificate by itself and turns DoH and DoT on for it (it takes a few minutes, and console downloads on that server pause for about twenty seconds); then customers are shown it. If the record is not right yet, it says so here and tries again a quarter of an hour later.",
 #"دامنهٔ داخلش پاک شوند؟": "domains in it?",
@@ -52897,6 +53059,7 @@ exit 0
 #"شروع": "Start",
 #"شروع با یک پلن آماده": "Start from a ready-made plan",
 #"شروع تست": "Start test",
+#"شروع شد": "started",
 #"شروع شد؛ پنل چند ثانیه‌ای قطع می‌شود و بعد خودش بقیهٔ سرورها را آپدیت می‌کند": "started; the panel is down for a few seconds, then upgrades the other servers by itself",
 #"شروع کار": "Getting started",
 #"شما": "You",
@@ -53147,6 +53310,7 @@ exit 0
 #"مثل pck، که با نام یک سایت مجاز شروع می‌شود — فقط L3": "as pck, opening with the name of a site the route lets through - L3 only",
 #"مثل وایرگارد: گوشی مشتری با OpenVPN فقط به رلهٔ ایران وصل می‌شود و از راه آن فقط DNS و سرویس‌هایی که این سرویس باز می‌کند؛ بقیهٔ اینترنتش مستقیم است و رله چیزی را فوروارد نمی‌کند. هر مشتری برای هر رله یک پروفایل می‌گیرد، با دو فایل: UDP (سریع‌تر) و TCP (جایی که UDP بسته است). مصرف به حجم مشتری حساب می‌شود و با تمام شدن پلن یا حجم، مثل DNS بسته می‌شود.": "Like WireGuard: with OpenVPN the customer's phone connects only to the Iran relay, and through it only the DNS and the services this service opens; the rest of their internet goes direct and the relay forwards nothing. Each customer gets one profile per relay, with two files: UDP (faster) and TCP (where UDP is blocked). Usage counts against the customer's quota, and it stops like the DNS when the plan or quota runs out.",
 #"مثلاً 203.0.113.7": "e.g. 203.0.113.7",
+#"مثلاً api.example.com": "e.g. api.example.com",
 #"مثلاً مخصوص ایرانسل": "e.g. for Irancell",
 #"مثلاً گیمینگ ماهانه": "e.g. Gaming monthly",
 #"محدودیت‌ها": "Limits",
@@ -53155,6 +53319,7 @@ exit 0
 #"مرتب‌سازی:": "Sort:",
 #"مرحله انجام شده — قدم‌به‌قدم تا اولین فروش": "steps done - step by step to your first sale",
 #"مستقیم": "Direct",
+#"مستقیم (از رله نمی‌رود)": "direct (not through the relay)",
 #"مستقیم تا نود از نسخهٔ": "Direct to a node is from version",
 #"مستقیم قدیمی": "old direct",
 #"مستقیم قدیمی دیگر انتخاب نمی‌شود؛ معکوس یا مستقیم را انتخاب کنید": "The old direct is not offered any more; pick reverse or direct",
@@ -53267,6 +53432,7 @@ exit 0
 #"میانگین ۵ دقیقهٔ اخیر": "Average of the last 5 minutes",
 #"میلادی (2026-09-29)": "Gregorian (2026-09-29)",
 #"میلی‌ثانیه": "ms",
+#"میلی‌ثانیه)": "ms)",
 #"می‌بیند.": "sees it.",
 #"می‌خواهند.": "want it.",
 #"می‌رود": "goes",
@@ -53925,6 +54091,7 @@ exit 0
 #"— سرویس را از شما می‌خرد و به مشتری‌های خودش می‌فروشد. فقط مشتری‌هایی را می‌بیند که خودش آورده؛ پلن و قیمت و شماره کارت هم مال خودش. بدون این تیک، مثل کارمند شماست و همهٔ مشتری‌ها را می‌بیند.": "— buys the service from you and sells it to their own customers. Sees only the customers they brought; the plans, prices and card number are theirs too. Without this tick, they are like your staff and see every customer.",
 #"— قیمت پلن": "— plan price",
 #"— مثلاً وی‌پی‌ان روشن است یا از اینترنت دیگری وارد شده‌اید — آن را ببندید، همین صفحه را تازه کنید و بعد ثبت کنید.": "— for example a VPN is on, or you came in from another internet connection — turn it off, refresh this page and then register.",
+#"— مشتری‌های این رله فعلاً مستقیم به سرور خارج می‌روند": "— this relay's customers go straight to the exit for now",
 #"— موجودی فعلی:": "— current balance:",
 #"— هر ۵ دقیقه تازه می‌شود. روی خود سرور:": "— refreshed every 5 minutes. On the server itself:",
 #"— هیچ —": "— none —",
@@ -53967,6 +54134,7 @@ exit 0
 #"⚠️ پروفایل فرستاده نشد؛ کمی بعد دوباره بزنید، یا از پنل وب بگیریدش.": "⚠️ The profile was not sent; press again in a little while, or get it from the web panel.",
 #"⚠️ کانفیگ فرستاده نشد؛ کمی بعد دوباره بزنید، یا از پنل وب بگیریدش.": "⚠️ The config was not sent; try again shortly, or get it from the web panel.",
 #"⚠️ گواهی HTTPS": "⚠️ HTTPS certificate",
+#"⚪ سلامت تونل: رله مدتی است گزارشی نفرستاده": "⚪ Tunnel health: the relay has not reported for a while",
 #"⛔ تا فردا قطع (آی‌پی زیاد)": "⛔ off until tomorrow (too many addresses)",
 #"⛔ حجم فروشنده": "⛔ The traffic of seller",
 #"⛔ رد": "⛔ Refused",
@@ -53996,6 +54164,7 @@ exit 0
 #"✍️ جواب": "✍️ Reply",
 #"✍️ پیام تازه": "✍️ New message",
 #"✓ DoH و DoT روشن": "✓ DoH and DoT on",
+#"✓ از رله می‌رود": "✓ goes through the relay",
 #"✓ روی": "✓ on",
 #"✓ همه (": "✓ All (",
 #"✔️ بستن": "✔️ Close",
@@ -54116,6 +54285,7 @@ exit 0
 #"🔗 ورود با یک کلیک": "🔗 One-click sign-in",
 #"🔗 ورود به پنل وب": "🔗 Sign in to the web panel",
 #"🔞 پورن": "🔞 Porn",
+#"🔴 تونل روشن است ولی چیزی رد نمی‌کند": "🔴 The tunnel is on but carries nothing",
 #"🕒 زمان:": "🕒 Sent:",
 #"🖼 با عکس": "🖼 with a picture",
 #"🖼 عکس": "🖼 picture",
@@ -54135,6 +54305,7 @@ exit 0
 #"🛡 کانفیگ‌های وایرگارد": "🛡 WireGuard configs of",
 #"🟢 آنلاین": "🟢 online",
 #"🟢 آنلاین الان (": "🟢 Online now (",
+#"🟢 تونل رد می‌کند": "🟢 The tunnel carries traffic",
 #"🤖 لینک ربات:": "🤖 Bot link:",
 #"🤖 پنل مدیریت": "🤖 Admin panel",
 #"🧾 رسید #": "🧾 Receipt #",

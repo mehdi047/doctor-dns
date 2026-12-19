@@ -167,15 +167,26 @@ API_TUNNEL_PORT = 18843
 # and a tunnel that connected but carries nothing takes it and keeps it. Both
 # cut every customer of the relay until the tunnel came back.
 TUNNEL_DOWN = {"down": False}
+# The same, for the admin panel's relays card: when the tunnel was last
+# tried, how long a call through it took, and since when it has carried
+# nothing - whoever set the tunnel up, the installer or the panel.
+TUNNEL_HEALTH = {"checked_at": None, "ms": None, "down_since": None}
 
 
-def note_tunnel(down):
+def note_tunnel(down, ms=None):
     """What the last call found of the tunnel; said when it changes."""
     if down != TUNNEL_DOWN["down"]:
         log(WARN if down else INFO,
             "the tunnel carries nothing - customers go straight to the exit until it does"
             if down else "the tunnel carries again - customers go through it")
     TUNNEL_DOWN["down"] = down
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    TUNNEL_HEALTH["checked_at"] = stamp
+    if down:
+        TUNNEL_HEALTH["down_since"] = TUNNEL_HEALTH["down_since"] or stamp
+    else:
+        TUNNEL_HEALTH["down_since"] = None
+        TUNNEL_HEALTH["ms"] = ms
 
 
 def api_endpoints():
@@ -262,6 +273,7 @@ def post(path, payload):
     tunnel_failed = False
     for i, (host, port) in enumerate(ways):
         through_tunnel = (host, port) == ("127.0.0.1", API_TUNNEL_PORT)
+        began = time.monotonic()
         conn = NamedHTTPS(host, port, sync_sni(), timeout=25, context=ctx)
         try:
             try:
@@ -290,7 +302,7 @@ def post(path, payload):
             res = conn.getresponse()
             data = json.loads(res.read() or b"{}")
             if through_tunnel:
-                note_tunnel(False)
+                note_tunnel(False, int((time.monotonic() - began) * 1000))
             elif tunnel_failed:
                 # Straight to the exit answered where the tunnel did not.
                 note_tunnel(True)
@@ -4344,6 +4356,8 @@ def sync_once():
         payload["probe_result"] = checked
     if TUNNEL_REPORT["state"] is not None:
         payload["tunnel_state"] = TUNNEL_REPORT["state"]
+    if TUNNEL_HEALTH["checked_at"] and tunnel_engine_on():
+        payload["tunnel_health"] = dict(TUNNEL_HEALTH, down=TUNNEL_DOWN["down"])
     if WG_REPORT["state"] is not None:
         if WG_REPORT["state"].get("on"):
             try:
