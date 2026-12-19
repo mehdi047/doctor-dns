@@ -33310,6 +33310,132 @@ exit 0
 #            "expires_at": row["expires_at"], "quota_bytes": row["quota_bytes"]}
 #
 #
+## ------------------------------------------- more days, more gigabytes
+## The panel's api_admin_extend and api_admin_quota (#19, #25), word for word
+## in effect, for the users page and its buttons for everybody at once.
+#WARNED_EXPIRING = 4     # the panel's bit: "your service ends soon" was sent
+#
+#
+#def extend_user(uid, days, note="", revive=False):
+#    """Days added to the account's current end. (True, message) or
+#    (False, why). An ended account only with revive; a suspended one stays
+#    suspended; a monthly allowance's reset moves with the end."""
+#    user = STORE.one("SELECT * FROM users WHERE id = ?", (uid,))
+#    if not user:
+#        return False, "کاربر پیدا نشد"
+#    if not 1 <= days <= 90:
+#        return False, "تعداد روز باید از ۱ تا ۹۰ باشد"
+#    stamp = datetime.now(timezone.utc)
+#    end = parse_ts(user["expires_at"])
+#    revived = False
+#    if user["status"] == "expired" or (end and end <= stamp):
+#        if not revive:
+#            return False, "دورهٔ این حساب تمام شده؛ برای برگرداندنش تیک «برگرداندن» را بزنید"
+#        new_end, revived = stamp + timedelta(days=days), True
+#    elif not end:
+#        return False, "این حساب تاریخ پایان ندارد"
+#    else:
+#        new_end = end + timedelta(days=days)
+#    new_end_s = new_end.isoformat(timespec="seconds")
+#    reset = parse_ts(user["quota_reset_at"]) if user["quota_mode"] == "monthly" else None
+#    STORE.run("UPDATE users SET expires_at = ?, warned = warned & ?,"
+#              " quota_reset_at = COALESCE(?, quota_reset_at),"
+#              " status = CASE WHEN ? AND status = 'expired' THEN 'active' ELSE status END"
+#              " WHERE id = ?",
+#              (new_end_s, ~WARNED_EXPIRING,
+#               (reset + timedelta(days=days)).isoformat(timespec="seconds") if reset else None,
+#               1 if revived else 0, uid))
+#    message = "%d روز به سرویس شما اضافه شد%s. پایان تازه: %s" % (
+#        days, " (%s)" % note if note else "", show_date(new_end_s))
+#    emit("plan.extended", uid, {"days": days, "revived": revived, "expires_at": new_end_s,
+#                                "text": "🎁 " + message})
+#    log(INFO, "user #%d +%d days%s" % (uid, days, " (revived)" if revived else ""))
+#    return True, message
+#
+#
+#def add_quota(uid, gb, note=""):
+#    """Gigabytes added to the account's current allowance. (True, message)
+#    or (False, why). Days, plan and usage are not touched; an account over
+#    its allowance with some left again is active at once."""
+#    user = STORE.one("SELECT * FROM users WHERE id = ?", (uid,))
+#    if not user:
+#        return False, "کاربر پیدا نشد"
+#    if not 1 <= gb <= 1000:
+#        return False, "حجم باید از ۱ تا ۱۰۰۰ گیگ باشد"
+#    if not user["quota_bytes"]:
+#        return False, "حجم این حساب نامحدود است"
+#    end = parse_ts(user["expires_at"])
+#    if user["status"] == "expired" or (end and end <= datetime.now(timezone.utc)):
+#        return False, "دورهٔ این حساب تمام شده"
+#    quota = user["quota_bytes"] + gb * GB
+#    reactivated = user["status"] == "over_quota" and (user["used_bytes"] or 0) < quota
+#    STORE.run("UPDATE users SET quota_bytes = ?, warned = warned & ?,"
+#              " status = CASE WHEN ? THEN 'active' ELSE status END WHERE id = ?",
+#              (quota, WARNED_EXPIRING, 1 if reactivated else 0, uid))
+#    message = "%d گیگابایت به حجم شما اضافه شد%s." % (gb, " (%s)" % note if note else "")
+#    emit("plan.quota_added", uid, {"gb": gb, "quota_bytes": quota,
+#                                   "reactivated": reactivated, "text": "📦 " + message})
+#    log(INFO, "user #%d +%d GB%s" % (uid, gb, " (active again)" if reactivated else ""))
+#    return True, message
+#
+#
+#def compensation_targets(kind):
+#    """Who a button for everybody reaches: the accounts working now - active,
+#    or over their allowance - whose period has not ended; for gigabytes, only
+#    those with an allowance. A suspended account was not using the service."""
+#    rows = STORE.q("SELECT id, expires_at, quota_bytes FROM users"
+#                   " WHERE status IN ('active', 'over_quota') AND expires_at IS NOT NULL")
+#    stamp = datetime.now(timezone.utc)
+#    out = [r["id"] for r in rows if (parse_ts(r["expires_at"]) or stamp) > stamp]
+#    if kind == "gb":
+#        have = {r["id"] for r in rows if r["quota_bytes"]}
+#        out = [i for i in out if i in have]
+#    return out
+#
+#
+#def compensation_card(p):
+#    """Two buttons on the users page: days, or gigabytes, for every account
+#    working now - after an outage, say."""
+#    days_n, gb_n = len(compensation_targets("days")), len(compensation_targets("gb"))
+#    return ("<div class='purge'><span class='muted'>جبران برای همه:</span>"
+#            "<form method='post' action='/%s/users-extend-all' onsubmit=\"return confirm("
+#            "'به همهٔ %d حساب فعال، این تعداد روز اضافه شود؟ پیام هم برایشان فرستاده می‌شود.')\">"
+#            "<input name='days' size='3' dir='ltr' placeholder='روز' required>"
+#            "<input name='note' placeholder='دلیل (اختیاری)' size='14'>"
+#            "<button class='ghost'%s>➕ روز برای همه (%d)</button></form>"
+#            "<form method='post' action='/%s/users-quota-all' onsubmit=\"return confirm("
+#            "'به همهٔ %d حساب حجمی فعال، این مقدار گیگ اضافه شود؟ پیام هم برایشان فرستاده می‌شود.')\">"
+#            "<input name='gb' size='3' dir='ltr' placeholder='گیگ' required>"
+#            "<input name='note' placeholder='دلیل (اختیاری)' size='14'>"
+#            "<button class='ghost'%s>➕ حجم برای همه (%d)</button></form>"
+#            "<span class='muted'>فقط حساب‌های فعالی که دوره‌شان تمام نشده؛ حجم فقط برای "
+#            "پلن‌های حجمی.</span></div>"
+#            % (p, days_n, "" if days_n else " disabled", days_n,
+#               p, gb_n, "" if gb_n else " disabled", gb_n))
+#
+#
+#def more_cell(user):
+#    """In the plan drawer: days, and for an allowance gigabytes, added to
+#    what the account has - with a message to the customer's bot."""
+#    p = CFG["ADMIN_PATH"]
+#    out = ("<form method='post' action='/%s/user-extend'>"
+#           "<input type='hidden' name='id' value='%d'>"
+#           "<label>اضافه کردن روز</label>"
+#           "<input name='days' size='3' dir='ltr' placeholder='۱ تا ۹۰' required> "
+#           "<input name='note' placeholder='دلیل (اختیاری)' size='14'> "
+#           "<label style='display:inline'><input type='checkbox' name='revive' value='1'>"
+#           " برگرداندن اگر تمام شده</label> <button class='ghost'>اضافه کن</button></form>"
+#           % (p, user["id"]))
+#    if user["quota_bytes"]:
+#        out += ("<form method='post' action='/%s/user-quota'>"
+#                "<input type='hidden' name='id' value='%d'>"
+#                "<label>اضافه کردن حجم (گیگ)</label>"
+#                "<input name='gb' size='3' dir='ltr' placeholder='۱ تا ۱۰۰۰' required> "
+#                "<input name='note' placeholder='دلیل (اختیاری)' size='14'> "
+#                "<button class='ghost'>اضافه کن</button></form>" % (p, user["id"]))
+#    return out
+#
+#
 ## ------------------------------------------------------- wallet and invites
 ## The panel's rules, word for word in effect - tools/test-wallet.py holds the
 ## two to the same answers.
@@ -34428,7 +34554,7 @@ exit 0
 #    """Under the template: the plan this account is on, and a way to give
 #    it one by hand - for somebody who paid in cash, or a gift."""
 #    if not plans:
-#        return ""
+#        return "<details><summary class='muted'>روز و حجم</summary>%s</details>" % more_cell(user)
 #    held = next((x["name"] for x in plans if x["id"] == user["plan_id"]), "")
 #    opts = "".join("<option value='%d'>%s%s</option>"
 #                   % (x["id"], html.escape(x["name"]),
@@ -34456,10 +34582,10 @@ exit 0
 #            "<input type='hidden' name='id' value='%d'>"
 #            "<label>دادن پلن بدون رسید</label>"
 #            "<select name='plan_id' required><option value=''>انتخاب پلن…</option>"
-#            "%s</select> <button class='ghost'>اعمال</button></form></details>"
+#            "%s</select> <button class='ghost'>اعمال</button></form>%s</details>"
 #            % (html.escape(held) if held else "<span class='muted'>بدون پلن</span>",
 #               " <small class='reserved'>+%d رزرو</small>" % len(waiting) if waiting else "",
-#               reserved, CFG["ADMIN_PATH"], user["id"], opts))
+#               reserved, CFG["ADMIN_PATH"], user["id"], opts, more_cell(user)))
 #
 #
 ## What one template in use costs every relay: its own resolver, measured at
@@ -34637,6 +34763,8 @@ exit 0
 #    "user-save": "users", "user-status": "users", "user-template": "users",
 #    "user-plan": "users", "user-reset": "users", "user-delete": "users",
 #    "users-purge": "users", "user-reserve-cancel": "users",
+#    "user-extend": "users", "user-quota": "users",
+#    "users-extend-all": "users", "users-quota-all": "users",
 #    "user-relays": "users", "user-exit": "users", "user-devices": "users",
 #    "user-password-reset": "users", "user-unlink-telegram": "users", "wallet-adjust": "users",
 #    "user-wg-new": "users", "user-wg-del": "users", "wg-save": "settings",
@@ -36900,6 +37028,8 @@ exit 0
 #            if not total:
 #                return "".join(out) + "<p class='muted'>هنوز کسی ثبت‌نام نکرده.</p></div>"
 #            out.append(purge_card(CFG["ADMIN_PATH"]))
+#            if seller() is None:
+#                out.append(compensation_card(CFG["ADMIN_PATH"]))
 #            out.append(user_search_box(CFG["ADMIN_PATH"], q, sort))
 #            if not rows:
 #                return "".join(out) + ("<p class='muted'>کسی با «%s» پیدا نشد.</p></div>"
@@ -38931,6 +39061,32 @@ exit 0
 #            log(INFO, "plan #%d given to user #%d by hand" % (pid, uid))
 #            emit("plan.activated", uid, dict(plan_event(uid), text=done))
 #            return self.redirect("users?m=%s" % done)
+#
+#        if rest in ("user-extend", "user-quota"):
+#            uid = int(one("id") or 0)
+#            raw = (one("days") if rest == "user-extend" else one("gb")).strip().translate(MONEY_DIGITS)
+#            if not raw.isdigit():
+#                return self.redirect("users?m=!عدد را درست بنویسید")
+#            note = one("note").strip()[:200]
+#            ok, message = (extend_user(uid, int(raw), note, one("revive") == "1")
+#                           if rest == "user-extend" else add_quota(uid, int(raw), note))
+#            return self.redirect("users?m=%s%s" % ("" if ok else "!", message))
+#
+#        if rest in ("users-extend-all", "users-quota-all"):
+#            gb = rest == "users-quota-all"
+#            raw = (one("gb") if gb else one("days")).strip().translate(MONEY_DIGITS)
+#            n = int(raw) if raw.isdigit() else 0
+#            if not (1 <= n <= (1000 if gb else 90)):
+#                return self.redirect("users?m=!%s" % ("حجم باید از ۱ تا ۱۰۰۰ گیگ باشد" if gb
+#                                                      else "تعداد روز باید از ۱ تا ۹۰ باشد"))
+#            note = one("note").strip()[:200]
+#            done = 0
+#            for uid in compensation_targets("gb" if gb else "days"):
+#                ok, _ = add_quota(uid, n, note) if gb else extend_user(uid, n, note)
+#                done += 1 if ok else 0
+#            log(INFO, "%d %s given to %d accounts at once" % (n, "GB" if gb else "days", done))
+#            return self.redirect("users?m=%s" % (
+#                ("%d گیگ به %d حساب اضافه شد" if gb else "%d روز به %d حساب اضافه شد") % (n, done)))
 #
 #        if rest == "user-status":
 #            uid = int(one("id") or 0)
@@ -50652,6 +50808,9 @@ exit 0
 #"اصلی": "main",
 #"اضافه شد": "added",
 #"اضافه شد؛ دستور یک‌خطی نصبش در کارتش آماده است — روی خود آن سرور اجرا کنید": "added; its one-line install command is on its card - run it on that server",
+#"اضافه کردن حجم (گیگ)": "Add data (GB)",
+#"اضافه کردن روز": "Add days",
+#"اضافه کن": "Add",
 #"اطلاعات پرداخت": "Payment details",
 #"اطلاعات پرداخت ذخیره شد؛ در پنل مشتری و ربات دیده می‌شود": "Payment details saved; they show in the customer panel and the bot",
 #"اطلاعات پرداخت پاک شد": "Payment details cleared",
@@ -50933,6 +51092,7 @@ exit 0
 #"برنامه‌نویسی و ابزار": "Development and tools",
 #"بروید،": "go to",
 #"برگرداندن": "Restore",
+#"برگرداندن اگر تمام شده": "bring back if ended",
 #"برگشت": "Back",
 #"برگشت به API": "Back to API",
 #"برگشت به حساب": "Back to account",
@@ -50970,6 +51130,7 @@ exit 0
 #"به سقف": "You have reached the limit of",
 #"به سقف ماهانه‌اش رسید": "reached its monthly cap",
 #"به نسخهٔ": "to version",
+#"به همهٔ": "To all",
 #"به کارت زیر واریز کنید:": "to the card below:",
 #"به کیف پول شما اضافه می‌شود.": "is added to your wallet.",
 #"به گروه دیگری رفت": "moved to another group",
@@ -51049,6 +51210,7 @@ exit 0
 #"تعداد دستگاه باید از ۱ تا": "The number of devices must be from 1 to",
 #"تعداد دستگاه باید از ۱ تا ۵ باشد": "The number of devices must be from 1 to 5",
 #"تعداد دستگاه ذخیره شد؛ تا ۳۰ ثانیه دیگر روی رله‌ها": "Number of devices saved; on the relays within 30 seconds",
+#"تعداد روز باید از ۱ تا ۹۰ باشد": "Days must be from 1 to 90",
 #"تعداد روز درست نیست": "The number of days is not valid",
 #"تعداد روز ریست را با عدد بنویسید؛ خالی یعنی خاموش": "Write the reset days as a number; empty means off",
 #"تعداد روز منفی نمی‌شود": "The number of days cannot be negative",
@@ -51190,6 +51352,7 @@ exit 0
 #"ثرون اند لیبرتی": "Throne and Liberty",
 #"جای پروفایل تازه نمانده است": "There is no room for a new profile",
 #"جای کانفیگ تازه نمانده است": "There is no room for another config",
+#"جبران برای همه:": "Compensate everyone:",
 #"جدا کردن تلگرام": "Unlink Telegram",
 #"جدول روزانه": "Daily table",
 #"جدیدترین ثبت‌نام": "Newest sign-up",
@@ -51215,6 +51378,7 @@ exit 0
 #"حجم": "Traffic",
 #"حجم (گیگ)": "Quota (GB)",
 #"حجم این حساب نامحدود است": "this account's allowance is unlimited",
+#"حجم باید از ۱ تا ۱۰۰۰ گیگ باشد": "The data must be from 1 to 1000 GB",
 #"حجم تمام شده": "Out of data",
 #"حجم تمام شده ⛔": "Quota used up ⛔",
 #"حجم را به گیگ بنویسید، یا تیک «نامحدود» را بزنید": "Write the quota in GB, or tick “Unlimited”",
@@ -51242,7 +51406,9 @@ exit 0
 #"حذف کانفیگی که چند روز وصل نشده": "Delete a config unused for this many days",
 #"حذف گروه دامنه‌های داخلش را هم پاک می‌کند.": "Deleting a group deletes the domains in it too.",
 #"حساب": "Account",
+#"حساب اضافه شد": "accounts",
 #"حساب این مشتری ←": "This customer’s account →",
+#"حساب حجمی فعال، این مقدار گیگ اضافه شود؟ پیام هم برایشان فرستاده می‌شود.": "active accounts with a data allowance, add this many GB? They are sent a message too.",
 #"حساب خود": "your account",
 #"حساب دارید؟": "Have an account?",
 #"حساب ساخته شد": "Account created",
@@ -51253,6 +51419,7 @@ exit 0
 #"حساب شما سر جایش است؛ برای وصل شدن دوباره با فروشنده‌تان تماس بگیرید.": "Your account is safe; contact your seller to get connected again.",
 #"حساب شما غیرفعال است.": "Your account is inactive.",
 #"حساب فروشنده": "Seller account",
+#"حساب فعال، این تعداد روز اضافه شود؟ پیام هم برایشان فرستاده می‌شود.": "active accounts, add this many days? They are sent a message too.",
 #"حساب مشتری": "The customer's account",
 #"حساب من": "My account",
 #"حساب من —": "My account —",
@@ -51466,6 +51633,7 @@ exit 0
 #"دقیقهٔ دیگر خودش خاموش می‌شود": "minutes it turns itself off",
 #"دلتا فورس": "Delta Force",
 #"دلخواه": "Custom",
+#"دلیل (اختیاری)": "Reason (optional)",
 #"دلیل (به مشتری هم گفته می‌شود)": "Reason (the customer is told too)",
 #"ده دقیقه است به‌طور میانگین": "for ten minutes, on average",
 #"دو بار آمده": "given twice",
@@ -51488,6 +51656,7 @@ exit 0
 #"دورهٔ": "period",
 #"دورهٔ این حساب تمام شده": "this account's term has ended",
 #"دورهٔ این حساب تمام شده؛ برای برگرداندنش": "this account's term has ended; to bring it back send",
+#"دورهٔ این حساب تمام شده؛ برای برگرداندنش تیک «برگرداندن» را بزنید": "This account's period has ended; tick “bring back” to revive it",
 #"دورهٔ سرویس شما": "Your service period",
 #"دورهٔ سرویس شما تمام شد. برای ادامه، پلن را تمدید کنید.": "Your service period has ended. To continue, renew your plan.",
 #"دورهٔ شما تمام شد": "Your period has ended",
@@ -51670,6 +51839,7 @@ exit 0
 #"روز": "days",
 #"روز ·": "days ·",
 #"روز بعد پاک می‌شوند؛ متن می‌ماند.": "days later; the text stays.",
+#"روز به": "days added to",
 #"روز به سرویس شما اضافه شد": "days were added to your service",
 #"روز دیگر": "days",
 #"روز دیگر منقضی می‌شود و هنوز تمدید نشده؛ لاگ «تمدید گواهی» را ببینید.": "days and has not been renewed; see the “certificate renewal” log.",
@@ -51677,6 +51847,7 @@ exit 0
 #"روز قبل از پایان دوره": "days before the period ends",
 #"روز مانده": "Days left",
 #"روز و": "days,",
+#"روز و حجم": "Days and data",
 #"روز و ساعت به وقت تهران. روی نام هر مشتری بزنید تا نمودار خودش را ببینید.": "Day and hour in Tehran time. Click a customer’s name to see their own chart.",
 #"روز و سقف استفاده را با عدد بنویسید": "Write the days and the use limit as numbers",
 #"روز پیش": "days ago",
@@ -51901,6 +52072,7 @@ exit 0
 #"ظرفیت ثبت‌نام این فروشنده پر است": "This seller has no room for new sign-ups",
 #"ظرفیت ثبت‌نام این فروشنده پر است؛ با خودش تماس بگیرید": "This seller has no room for new sign-ups; contact them",
 #"عالی": "Excellent",
+#"عدد را درست بنویسید": "Write the number correctly",
 #"عدد سرعت درست نیست": "The speed number is not valid",
 #"عدد سهمیه درست نیست": "The quota number is not valid",
 #"عدد مثبت به موجودی اضافه می‌کند و عدد منفی از آن کم می‌کند؛ موجودی کمتر از صفر نمی‌شود. به مشتری هم پیام می‌رود.": "A positive number adds to the balance and a negative one takes from it; the balance never goes below zero. The customer is told too.",
@@ -51999,6 +52171,7 @@ exit 0
 #"فقط این‌ها:": "Only these:",
 #"فقط برای این پلن‌ها (هیچ‌کدام = همه):": "Only for these plans (none = all):",
 #"فقط تعداد؛ اینکه چه اسمی پرسیده شد جایی نگه داشته نمی‌شود. روز به وقت تهران.": "Counts only; which names were asked is not kept anywhere. Days in Tehran time.",
+#"فقط حساب‌های فعالی که دوره‌شان تمام نشده؛ حجم فقط برای پلن‌های حجمی.": "Only active accounts whose period has not ended; data only for plans with an allowance.",
 #"فقط خروجی": "Outgoing only",
 #"فقط خطاها). توکن ربات همه‌جا با": "errors only). The bot token everywhere as",
 #"فقط خودتان این را می‌بینید. چیزی که نگه داشته می‌شود فقط «کدام سرویس، کدام روز، چقدر» است — نه اینکه چه سایتی را کِی باز کرده‌اید — و بعد از ۳۰ روز پاک می‌شود. «دانلود کنسول و HTTP» بیشتر دانلود بازی‌های پلی‌استیشن و ایکس‌باکس است.": "Only you see this. All that is kept is “which service, which day, how much” — not which site you opened when — and it is deleted after 30 days. “Console downloads and HTTP” is mostly PlayStation and Xbox game downloads.",
@@ -52650,6 +52823,7 @@ exit 0
 #"کاربر مسدود شد": "User blocked",
 #"کاربر مسدود شد؛ تا ۳۰ ثانیه دیگر قطع می‌شود": "User blocked; cut off within 30 seconds",
 #"کاربر پاک شد": "customers deleted",
+#"کاربر پیدا نشد": "User not found",
 #"کاربر یا پلن پیدا نشد": "User or plan not found",
 #"کاربران": "Users",
 #"کاربران (": "Users (",
@@ -52772,6 +52946,7 @@ exit 0
 #"گیلد وارز ۲": "Guild Wars 2",
 #"گیم‌لوپ تنسنت": "GameLoop",
 #"گیگ": "GB",
+#"گیگ به": "GB added to",
 #"گیگ در ماه": "GB a month",
 #"گیگابایت": "GB",
 #"گیگابایت به حجم شما اضافه شد": "GB were added to your allowance",
@@ -52812,6 +52987,8 @@ exit 0
 #"یکی از رله‌هاست، نه سرور خارج": "is one of the relays, not a server abroad",
 #"یکی از سرورهای خارج است": "is one of the exit servers",
 #"یکی را بزنید تا ساخته شود؛ بعد اسم، حجم و قیمتش را همین‌جا عوض کنید. قیمت‌ها فقط نمونه‌اند.": "Tap one to make it, then change its name, data and price right here. The prices are only examples.",
+#"۱ تا ۱۰۰۰": "1 to 1000",
+#"۱ تا ۹۰": "1 to 90",
 #"۱ دقیقه": "1 minute",
 #"۱ گیگ": "1 GB",
 #"۱. برنامهٔ": "1. Install the",
@@ -52937,6 +53114,8 @@ exit 0
 #"❌ لغو": "❌ Cancel",
 #"❓ راهنما": "❓ Help",
 #"➕ تیکت تازه": "➕ New ticket",
+#"➕ حجم برای همه (": "➕ Data for everyone (",
+#"➕ روز برای همه (": "➕ Days for everyone (",
 #"➕ شارژ کیف پول": "➕ Top up wallet",
 #"🆕 ثبت‌نام امروز:": "🆕 Signed up today:",
 #"🆕 نسخهٔ تازه از گیت‌هاب": "🆕 New version from GitHub",
