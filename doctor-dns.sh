@@ -37,7 +37,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # What this file is. Written to the machine once an install finishes, so the
 # next run can tell whether it is an upgrade, a re-run, or somebody about to
 # put an older version over a newer one by accident.
-VERSION="0.11.1"
+VERSION="0.11.2"
 
 # What this install did, so uninstall can undo exactly that and nothing more.
 # Without it, removal would be guesswork: whether dnsmasq was ours or already
@@ -2698,7 +2698,7 @@ if is_relay; then
     note_file /etc/dnsmasq.d/smart-dns.conf
     # The spare address the admin panel switched this relay's answers to
     # (#16), kept across a re-run - while it is still on this machine.
-    ANSWER_IP="$(sed -n 's/^ANSWER_IP=//p' /etc/smart-dns/sync.env 2>/dev/null | head -1)"
+    ANSWER_IP="$(sed -n 's/^ANSWER_IP=//p' /etc/smart-dns/sync.env 2>/dev/null | head -1 || true)"
     if [ -n "$ANSWER_IP" ] && ! ip -4 -o addr show | grep -q "inet $ANSWER_IP/"; then
         warn "the spare address $ANSWER_IP is no longer on this machine - answering with $RELAY_IP"
         ANSWER_IP=""
