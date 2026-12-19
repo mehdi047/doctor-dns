@@ -6872,6 +6872,52 @@ def connected_ips_box(info, here):
                "".join(rows)))
 
 
+IP_ACTION = {"add": "➕ ثبت شد", "remove": "➖ حذف شد",
+             "replaced": "↺ جایش را به آی‌پی تازه داد"}
+
+
+def ip_by(by):
+    """Who did it, in the customer's words."""
+    if (by or "").startswith("admin"):
+        return "پشتیبانی"
+    return {"customer": "خودتان", "bot": "ربات", "system": "خودکار"}.get(by, by or "")
+
+
+def ip_manage_box(info):
+    """The customer's own addresses, each with a way to take it off or swap
+    it for another, and what happened to them lately. Outside the part of
+    the page that refreshes itself, so a swap being typed is not wiped."""
+    items = connected_ips(info)
+    if not items and not info.get("ip_history"):
+        return ""
+    rows = []
+    for item in items:
+        ip = html.escape(item["ip"])
+        rows.append(
+            "<div class='iprow'><code>%s</code>"
+            "<form method='post' action='/remove-ip' style='margin:0'"
+            " onsubmit=\"return confirm('آی‌پی %s حذف شود؟ روی آن اینترنت سرویس قطع می‌شود.')\">"
+            "<input type='hidden' name='ip' value='%s'>"
+            "<button class='ghost' style='padding:4px 10px'>حذف</button></form>"
+            "<details style='width:100%%'><summary>عوض کردن</summary>"
+            "<form method='post' action='/change-ip'>"
+            "<input type='hidden' name='ip' value='%s'>"
+            "<input name='new' dir='ltr' placeholder='آی‌پی تازه' required>"
+            "<button>جایگزین کن</button></form></details></div>" % (ip, ip, ip, ip))
+    history = []
+    for h in (info.get("ip_history") or [])[:20]:
+        secs = seconds_since(h.get("at"))
+        history.append("<div class='iprow'><code>%s</code><span>%s · %s</span><small>%s</small></div>"
+                       % (html.escape(h.get("ip") or ""), IP_ACTION.get(h.get("action"), ""),
+                          ip_by(h.get("by")), ago(secs) if secs is not None else ""))
+    return ("<div class='ipbox'><div class='ipbox-h'><span>مدیریت آی‌پی‌ها</span></div>%s"
+            "<p class='note'>آی‌پی تازه هم مثل دکمهٔ ثبت، در سقف تغییر روزانه حساب می‌شود.</p>%s"
+            "</div>"
+            % ("".join(rows) or "<p class='note'>آی‌پی ثبت‌شده‌ای ندارید.</p>",
+               ("<details><summary>تاریخچهٔ آی‌پی‌ها</summary>%s</details>" % "".join(history))
+               if history else ""))
+
+
 # How the report says where a name went, and why.
 QLOG_VERDICT = {"via relay": "✅ از رله", "no such name": "چنین اسمی نیست",
                 "filtered in Iran": "⛔ فیلتر داخل ایران", "no answer": "جوابی نیامد",
@@ -8373,6 +8419,25 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
             return self.redirect("/", res.get("message", ""),
                                  bad=not res.get("ok"))
 
+        if path in ("/remove-ip", "/change-ip"):
+            form = self.form()
+            old, why = typed_ip((form.get("ip") or "").strip())
+            if not old:
+                return self.redirect("/", why, bad=True)
+            payload = {"session": self.session(), "ip": old}
+            if path == "/change-ip":
+                new, why = typed_ip((form.get("new") or "").strip())
+                if not new:
+                    return self.redirect("/", why, bad=True)
+                payload["new"] = new
+            try:
+                res = post("/user-ip-remove" if path == "/remove-ip" else "/user-ip-change", payload)
+            except Exception as e:
+                log(ERROR, "panel: %s failed: %s" % (path, e))
+                res = {"ok": False, "message": "الان نشد"}
+            log(INFO, "panel: %s %s %s" % (self.client_ip(), path[1:], old))
+            return self.redirect("/", res.get("message", ""), bad=not res.get("ok"))
+
         if path != "/register-ip":
             return self.send_html("<h1>404</h1>", 404)
         # Nothing typed is the button: the address this page is opened from.
@@ -8720,7 +8785,7 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
                 "<p class='note'>آی‌پی شما درست ثبت شده. اگر مودم را ریست کردید و "
                 "سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.</p>")
         home += body + ["<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>"]
-        sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"),
+        sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"), ip_manage_box(info),
                              doh_box(info), wg_box(info), ovpn_box(info)]
         sections["ping"] = [ping_box(info)]
         sections["buy"] = [trial_box(info), receipt_box(info), device_box(info)]

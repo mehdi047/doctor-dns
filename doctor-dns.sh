@@ -6015,6 +6015,19 @@ exit 0
 #);
 #CREATE INDEX IF NOT EXISTS ip_log_user ON ip_log(user_id, at);
 #
+#-- What happened to a customer's registered addresses, for them and for the
+#-- admin to read: added, removed, by whom - the customer, an admin by name,
+#-- a bot, or the service itself when an older address made way. Kept 90 days.
+#CREATE TABLE IF NOT EXISTS ip_history (
+#    id      INTEGER PRIMARY KEY,
+#    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+#    ip      TEXT NOT NULL,
+#    action  TEXT NOT NULL,
+#    by      TEXT NOT NULL,
+#    at      TEXT NOT NULL
+#);
+#CREATE INDEX IF NOT EXISTS ip_history_user ON ip_history(user_id, at);
+#
 #-- Discount codes the admin hands out, and who used which: a percent or a
 #-- sum off a plan, until a date, for so many uses, once a customer or not,
 #-- on some plans or all of them.
@@ -8131,10 +8144,11 @@ exit 0
 #                   (total, max(0, int(extra)), uid))
 #    # The registered addresses only: WireGuard configs are one per relay,
 #    # not devices, and stay.
-#    ips = db.execute("SELECT id FROM ips WHERE user_id = ? AND wg = 0"
+#    ips = db.execute("SELECT id, ip FROM ips WHERE user_id = ? AND wg = 0"
 #                     " ORDER BY added_at DESC, id DESC", (uid,)).fetchall()
 #    for row in ips[total:]:
 #        db.execute("DELETE FROM ips WHERE id = ?", (row[0],))
+#        ip_history_log(db, uid, "replaced", row[1], "system")
 #    return total
 #
 #
@@ -8534,7 +8548,63 @@ exit 0
 #            else "رسید فرستاده شد. پس از بررسی حسابتان شارژ می‌شود"}
 #
 #
-#def register_ip(store, user_id, ip, limited=False):
+#IP_HISTORY_DAYS = 90
+#
+#
+#def ip_history_log(db, user_id, action, ip, by):
+#    """One line of an account's address history - inside the caller's
+#    transaction. `action`: add, remove or replaced; `by`: customer, bot,
+#    system, or "admin:<name>"."""
+#    stamp = datetime.now(timezone.utc)
+#    db.execute("INSERT INTO ip_history (user_id, ip, action, by, at) VALUES (?, ?, ?, ?, ?)",
+#               (user_id, ip, action, by, stamp.isoformat(timespec="seconds")))
+#    db.execute("DELETE FROM ip_history WHERE at < ?",
+#               ((stamp - timedelta(days=IP_HISTORY_DAYS)).isoformat(timespec="seconds"),))
+#
+#
+#def ip_history(store, user_id, limit=30):
+#    """The newest lines of an account's address history."""
+#    return [dict(r) for r in store.q(
+#        "SELECT ip, action, by, at FROM ip_history WHERE user_id = ?"
+#        " ORDER BY at DESC, id DESC LIMIT ?", (user_id, limit))]
+#
+#
+#def remove_ip(store, user_id, ip, by):
+#    """Take a registered address off an account - never a config's own."""
+#    with store.lock:
+#        db = store.db
+#        try:
+#            db.execute("BEGIN IMMEDIATE")
+#            cur = db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 0",
+#                             (user_id, ip))
+#            if cur.rowcount:
+#                ip_history_log(db, user_id, "remove", ip, by)
+#            db.commit()
+#        except Exception:
+#            db.rollback()
+#            raise
+#    if not cur.rowcount:
+#        return refused("ip_not_found", "این آی‌پی روی این حساب نیست")
+#    return {"ok": True, "message": "آی‌پی %s حذف شد" % ip}
+#
+#
+#def change_ip(store, user_id, old, new, by, limited=False):
+#    """One registered address swapped for another: the new one registered
+#    first - held to the same rules - and the old one taken off after."""
+#    if old == new:
+#        return refused("same_ip", "آی‌پی تازه با قبلی یکی است")
+#    if not store.one("SELECT 1 FROM ips WHERE user_id = ? AND ip = ? AND wg = 0",
+#                     (user_id, old)):
+#        return refused("ip_not_found", "این آی‌پی روی این حساب نیست")
+#    res = register_ip(store, user_id, new, limited=limited, by=by)
+#    if not res.get("ok"):
+#        return res
+#    if store.one("SELECT 1 FROM ips WHERE user_id = ? AND ip = ? AND wg = 0", (user_id, old)):
+#        remove_ip(store, user_id, old, by)
+#    return {"ok": True, "message": "آی‌پی %s جای %s را گرفت" % (new, old)}
+#
+#
+#def register_ip(store, user_id, ip, limited=False, by="customer"):
 #    """Put an address on an account - the web panel's button and the API's
 #    call both land here. `limited`: the customer themselves, held to the
 #    admin's number of new addresses a day; the admin is not.
@@ -8590,9 +8660,11 @@ exit 0
 #                for old in existing[: len(existing) - user["max_ips"] + 1]:
 #                    if old["ip"] != ip:
 #                        db.execute("DELETE FROM ips WHERE id = ?", (old["id"],))
+#                        ip_history_log(db, user_id, "replaced", old["ip"], by)
 #            if new:
 #                db.execute("INSERT INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
 #                           (user_id, ip, stamp))
+#                ip_history_log(db, user_id, "add", ip, by)
 #            else:
 #                db.execute("UPDATE ips SET added_at = ? WHERE ip = ? AND user_id = ?",
 #                           (stamp, ip, user_id))
@@ -12800,6 +12872,10 @@ exit 0
 #            return self.reply(200, sub_info(self.store, body.get("token")))
 #        if self.path == "/user-claim":
 #            return self.reply(200, self.do_user_claim(body))
+#        if self.path == "/user-ip-remove":
+#            return self.reply(200, self.do_user_ip(body, "remove"))
+#        if self.path == "/user-ip-change":
+#            return self.reply(200, self.do_user_ip(body, "change"))
 #        if self.path == "/user-signup":
 #            return self.reply(200, self.do_user_signup(body))
 #        if self.path == "/user-password-login":
@@ -13201,6 +13277,27 @@ exit 0
 #            return {"ok": False, "message": "آی‌پی نامعتبر"}
 #        return self.do_claim_register(user["id"], ip)
 #
+#    def do_user_ip(self, body, what):
+#        """The customer taking one of their addresses off, or swapping it for
+#        another - a new one held to the admin's daily limit, like the button."""
+#        user = self._session_user(body.get("session"))
+#        if not user:
+#            return {"ok": False, "message": "نشست معتبر نیست"}
+#        if self._must_choose(user):
+#            return self._must_choose(user)
+#        old = str(body.get("ip") or "")
+#        if not valid_ip(old):
+#            return {"ok": False, "message": "آی‌پی نامعتبر"}
+#        if what == "remove":
+#            res = remove_ip(self.store, user["id"], old, "customer")
+#        else:
+#            new = str(body.get("new") or "")
+#            if not valid_ip(new):
+#                return {"ok": False, "message": "آی‌پی تازه نامعتبر است"}
+#            res = change_ip(self.store, user["id"], old, new, "customer", limited=True)
+#        res.pop("error", None)
+#        return res
+#
 #    def do_claim_register(self, user_id, ip):
 #        res = register_ip(self.store, user_id, ip, limited=True)
 #        res.pop("error", None)
@@ -13268,6 +13365,8 @@ exit 0
 #                         "dns_seen_at": r["dns_seen_at"] if "dns_seen_at" in r.keys() else None}
 #                        for r in ips],
 #            "devices": user["max_ips"] or 1,
+#            # What happened to the addresses, newest first.
+#            "ip_history": ip_history(self.store, user["id"], 20),
 #            "device_offer": device_offer(self.store, user),
 #            # The wallet: whether it can be topped up, and its last moves.
 #            "wallet_on": wallet_on(self.store),
@@ -14251,7 +14350,7 @@ exit 0
 #        if not public_ipv4(ip):
 #            return 400, refused("bad_ip", "آی‌پی نامعتبر است؛ آی‌پی عمومی اینترنت "
 #                                          "مشتری لازم است")
-#        res = register_ip(self.store, user["id"], ip, limited=True)
+#        res = register_ip(self.store, user["id"], ip, limited=True, by="bot")
 #        if not res["ok"]:
 #            return 409, res
 #        return 200, {"ok": True, "message": res["message"],
@@ -14261,11 +14360,10 @@ exit 0
 #        user, err = self.customer(tg)
 #        if err:
 #            return err
-#        cur = self.store.run("DELETE FROM ips WHERE user_id = ? AND ip = ?",
-#                             (user["id"], ip))
-#        if not cur.rowcount:
-#            return 404, refused("ip_not_found", "این آی‌پی روی این حساب نیست")
-#        return 200, {"ok": True, "message": "آی‌پی %s حذف شد" % ip,
+#        res = remove_ip(self.store, user["id"], ip, "bot")
+#        if not res.get("ok"):
+#            return 404, res
+#        return 200, {"ok": True, "message": res["message"],
 #                     "user": user_view(self.store, user, self.relays)}
 #
 #    def api_add_receipt(self, body, tg):
@@ -21819,6 +21917,52 @@ exit 0
 #               "".join(rows)))
 #
 #
+#IP_ACTION = {"add": "➕ ثبت شد", "remove": "➖ حذف شد",
+#             "replaced": "↺ جایش را به آی‌پی تازه داد"}
+#
+#
+#def ip_by(by):
+#    """Who did it, in the customer's words."""
+#    if (by or "").startswith("admin"):
+#        return "پشتیبانی"
+#    return {"customer": "خودتان", "bot": "ربات", "system": "خودکار"}.get(by, by or "")
+#
+#
+#def ip_manage_box(info):
+#    """The customer's own addresses, each with a way to take it off or swap
+#    it for another, and what happened to them lately. Outside the part of
+#    the page that refreshes itself, so a swap being typed is not wiped."""
+#    items = connected_ips(info)
+#    if not items and not info.get("ip_history"):
+#        return ""
+#    rows = []
+#    for item in items:
+#        ip = html.escape(item["ip"])
+#        rows.append(
+#            "<div class='iprow'><code>%s</code>"
+#            "<form method='post' action='/remove-ip' style='margin:0'"
+#            " onsubmit=\"return confirm('آی‌پی %s حذف شود؟ روی آن اینترنت سرویس قطع می‌شود.')\">"
+#            "<input type='hidden' name='ip' value='%s'>"
+#            "<button class='ghost' style='padding:4px 10px'>حذف</button></form>"
+#            "<details style='width:100%%'><summary>عوض کردن</summary>"
+#            "<form method='post' action='/change-ip'>"
+#            "<input type='hidden' name='ip' value='%s'>"
+#            "<input name='new' dir='ltr' placeholder='آی‌پی تازه' required>"
+#            "<button>جایگزین کن</button></form></details></div>" % (ip, ip, ip, ip))
+#    history = []
+#    for h in (info.get("ip_history") or [])[:20]:
+#        secs = seconds_since(h.get("at"))
+#        history.append("<div class='iprow'><code>%s</code><span>%s · %s</span><small>%s</small></div>"
+#                       % (html.escape(h.get("ip") or ""), IP_ACTION.get(h.get("action"), ""),
+#                          ip_by(h.get("by")), ago(secs) if secs is not None else ""))
+#    return ("<div class='ipbox'><div class='ipbox-h'><span>مدیریت آی‌پی‌ها</span></div>%s"
+#            "<p class='note'>آی‌پی تازه هم مثل دکمهٔ ثبت، در سقف تغییر روزانه حساب می‌شود.</p>%s"
+#            "</div>"
+#            % ("".join(rows) or "<p class='note'>آی‌پی ثبت‌شده‌ای ندارید.</p>",
+#               ("<details><summary>تاریخچهٔ آی‌پی‌ها</summary>%s</details>" % "".join(history))
+#               if history else ""))
+#
+#
 ## How the report says where a name went, and why.
 #QLOG_VERDICT = {"via relay": "✅ از رله", "no such name": "چنین اسمی نیست",
 #                "filtered in Iran": "⛔ فیلتر داخل ایران", "no answer": "جوابی نیامد",
@@ -23320,6 +23464,25 @@ exit 0
 #            return self.redirect("/", res.get("message", ""),
 #                                 bad=not res.get("ok"))
 #
+#        if path in ("/remove-ip", "/change-ip"):
+#            form = self.form()
+#            old, why = typed_ip((form.get("ip") or "").strip())
+#            if not old:
+#                return self.redirect("/", why, bad=True)
+#            payload = {"session": self.session(), "ip": old}
+#            if path == "/change-ip":
+#                new, why = typed_ip((form.get("new") or "").strip())
+#                if not new:
+#                    return self.redirect("/", why, bad=True)
+#                payload["new"] = new
+#            try:
+#                res = post("/user-ip-remove" if path == "/remove-ip" else "/user-ip-change", payload)
+#            except Exception as e:
+#                log(ERROR, "panel: %s failed: %s" % (path, e))
+#                res = {"ok": False, "message": "الان نشد"}
+#            log(INFO, "panel: %s %s %s" % (self.client_ip(), path[1:], old))
+#            return self.redirect("/", res.get("message", ""), bad=not res.get("ok"))
+#
 #        if path != "/register-ip":
 #            return self.send_html("<h1>404</h1>", 404)
 #        # Nothing typed is the button: the address this page is opened from.
@@ -23667,7 +23830,7 @@ exit 0
 #                "<p class='note'>آی‌پی شما درست ثبت شده. اگر مودم را ریست کردید و "
 #                "سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.</p>")
 #        home += body + ["<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>"]
-#        sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"),
+#        sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"), ip_manage_box(info),
 #                             doh_box(info), wg_box(info), ovpn_box(info)]
 #        sections["ping"] = [ping_box(info)]
 #        sections["buy"] = [trial_box(info), receipt_box(info), device_box(info)]
@@ -25191,6 +25354,14 @@ exit 0
 #        have = {r[1] for r in self.db.execute("PRAGMA table_info(ips)")}
 #        if have and "wg" not in have:
 #            self.db.execute("ALTER TABLE ips ADD COLUMN wg INTEGER NOT NULL DEFAULT 0")
+#        # The address history - the panel's too.
+#        self.db.execute(
+#            "CREATE TABLE IF NOT EXISTS ip_history ("
+#            " id INTEGER PRIMARY KEY,"
+#            " user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+#            " ip TEXT NOT NULL, action TEXT NOT NULL, by TEXT NOT NULL, at TEXT NOT NULL)")
+#        self.db.execute(
+#            "CREATE INDEX IF NOT EXISTS ip_history_user ON ip_history(user_id, at)")
 #        self.db.execute(
 #            "CREATE TABLE IF NOT EXISTS wg_devices ("
 #            " id INTEGER PRIMARY KEY,"
@@ -32426,12 +32597,13 @@ exit 0
 #    # Each device has an address for the DNS and a WireGuard config, so the
 #    # two are trimmed apart: the newest of each kind, up to the devices.
 #    for wg in (0, 1):
-#        ips = db.execute("SELECT id FROM ips WHERE user_id = ? AND wg = ?"
+#        ips = db.execute("SELECT id, ip FROM ips WHERE user_id = ? AND wg = ?"
 #                         " ORDER BY added_at DESC, id DESC", (uid, wg)).fetchall()
 #        if wg:
 #            continue            # configs are one per relay, not devices
 #        for row in ips[total:]:
 #            db.execute("DELETE FROM ips WHERE id = ?", (row[0],))
+#            ip_history_log(db, uid, "replaced", row[1], "system")
 #    return total
 #
 #
@@ -32458,6 +32630,119 @@ exit 0
 #        % (p, html.escape(price, quote=True), html.escape(limit, quote=True), MAX_DEVICES))
 #
 #
+#IP_HISTORY_DAYS = 90
+#IP_ACTION = {"add": "➕ ثبت", "remove": "➖ حذف", "replaced": "↺ جا داد به آی‌پی تازه"}
+#
+#
+#def acting_admin():
+#    """Who is doing this, for the address history: "admin:<username>"."""
+#    who = me()
+#    return "admin:%s" % ((who["username"] if who else owner_name()) or "owner")
+#
+#
+#def ip_by_label(by):
+#    if (by or "").startswith("admin:"):
+#        return "ادمین %s" % by[6:]
+#    return {"customer": "خود مشتری", "bot": "ربات", "system": "خودکار"}.get(by, by or "")
+#
+#
+#def ip_history_log(db, user_id, action, ip, by):
+#    """The panel's ip_history_log, inside the caller's transaction."""
+#    stamp = datetime.now(timezone.utc)
+#    db.execute("INSERT INTO ip_history (user_id, ip, action, by, at) VALUES (?, ?, ?, ?, ?)",
+#               (user_id, ip, action, by, stamp.isoformat(timespec="seconds")))
+#    db.execute("DELETE FROM ip_history WHERE at < ?",
+#               ((stamp - timedelta(days=IP_HISTORY_DAYS)).isoformat(timespec="seconds"),))
+#
+#
+#def admin_add_ip(uid, ip, by):
+#    """An address put on an account by an admin: the panel's register_ip
+#    without the daily limit - another account's address or a config's own is
+#    still refused, and past the account's devices the oldest makes way.
+#    (True, message) or (False, why)."""
+#    with STORE.lock:
+#        db = STORE.db
+#        try:
+#            db.execute("BEGIN IMMEDIATE")
+#            owner = db.execute("SELECT user_id, wg FROM ips WHERE ip = ?", (ip,)).fetchone()
+#            if owner and owner["user_id"] != uid:
+#                db.rollback()
+#                return False, "این آی‌پی به حساب دیگری (#%d) ثبت شده است" % owner["user_id"]
+#            if owner and owner["wg"]:
+#                db.rollback()
+#                return False, "این آدرسِ یکی از کانفیگ‌های همین مشتری است"
+#            user = db.execute("SELECT max_ips FROM users WHERE id = ?", (uid,)).fetchone()
+#            if user is None:
+#                db.rollback()
+#                return False, "کاربر پیدا نشد"
+#            existing = db.execute("SELECT id, ip FROM ips WHERE user_id = ? AND wg = 0"
+#                                  " ORDER BY added_at", (uid,)).fetchall()
+#            stamp = now()
+#            if any(r["ip"] == ip for r in existing):
+#                db.execute("UPDATE ips SET added_at = ? WHERE ip = ? AND user_id = ?",
+#                           (stamp, ip, uid))
+#            else:
+#                cap = user["max_ips"] or 1
+#                if len(existing) >= cap:
+#                    for old in existing[: len(existing) - cap + 1]:
+#                        db.execute("DELETE FROM ips WHERE id = ?", (old["id"],))
+#                        ip_history_log(db, uid, "replaced", old["ip"], by)
+#                db.execute("INSERT INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
+#                           (uid, ip, stamp))
+#                ip_history_log(db, uid, "add", ip, by)
+#            db.commit()
+#        except Exception:
+#            db.rollback()
+#            raise
+#    return True, "آی‌پی %s ثبت شد" % ip
+#
+#
+#def admin_remove_ip(uid, ip, by):
+#    with STORE.lock:
+#        db = STORE.db
+#        try:
+#            db.execute("BEGIN IMMEDIATE")
+#            cur = db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 0", (uid, ip))
+#            if cur.rowcount:
+#                ip_history_log(db, uid, "remove", ip, by)
+#            db.commit()
+#        except Exception:
+#            db.rollback()
+#            raise
+#    return (True, "آی‌پی %s حذف شد" % ip) if cur.rowcount else (False, "این آی‌پی روی این حساب نیست")
+#
+#
+#def ip_history_rows(uid, limit=15):
+#    return STORE.q("SELECT ip, action, by, at FROM ip_history WHERE user_id = ?"
+#                   " ORDER BY at DESC, id DESC LIMIT ?", (uid, limit))
+#
+#
+#def ips_manage(p, uid, ips):
+#    """In the devices drawer: each address with its delete and swap, one to
+#    add, and the address history."""
+#    out = []
+#    for ip in ips:
+#        e = html.escape(ip)
+#        out.append(
+#            "<form method='post' action='/%s/user-ip' class='iprow'>"
+#            "<input type='hidden' name='id' value='%d'><input type='hidden' name='ip' value='%s'>"
+#            "<code dir='ltr'>%s</code> <input name='new' dir='ltr' size='13' placeholder='آی‌پی جایگزین'>"
+#            "<button class='ghost' name='what' value='change'>عوض کن</button>"
+#            "<button class='del' name='what' value='del' title='حذف'"
+#            " onclick=\"return confirm('آی‌پی %s حذف شود؟')\">حذف</button></form>"
+#            % (p, uid, e, e, e))
+#    out.append("<form method='post' action='/%s/user-ip'><input type='hidden' name='id' value='%d'>"
+#               "<input name='new' dir='ltr' size='13' placeholder='آی‌پی تازه' required>"
+#               "<button class='ghost' name='what' value='add'>➕ افزودن</button></form>" % (p, uid))
+#    hist = ip_history_rows(uid)
+#    if hist:
+#        out.append("<details><summary>تاریخچهٔ آی‌پی‌ها</summary>%s</details>" % "".join(
+#            "<label><code dir='ltr'>%s</code> %s · %s · <small>%s</small></label>"
+#            % (html.escape(h["ip"]), IP_ACTION.get(h["action"], h["action"]),
+#               html.escape(ip_by_label(h["by"])), show_date(h["at"], True)) for h in hist))
+#    return "".join(out)
+#
+#
 #def devices_cell(p, r):
 #    """The users table's address, with the account's devices: how many of
 #    them it holds, every address, and a way to change the number."""
@@ -32477,15 +32762,14 @@ exit 0
 #               % (p, r["id"], profiles))
 #    # A device has an address for the DNS and a WireGuard config both: the
 #    # count beside it is the addresses'.
-#    return ("<details><summary title='دستگاه‌ها'>📱 %d/%d</summary>"
+#    return ("<details><summary title='دستگاه‌ها'>📱 %d/%d</summary>%s%s"
 #            "<form method='post' action='/%s/user-devices'>"
-#            "<input type='hidden' name='id' value='%d'>%s%s"
+#            "<input type='hidden' name='id' value='%d'>%s"
 #            "<label>تعداد دستگاه <input name='devices' value='%d' size='2' dir='ltr'></label>"
 #            "<button class='ghost'>ذخیره</button></form></details>"
-#            % (len(ips), total, p, r["id"],
-#               "".join("<label><code dir='ltr'>%s</code></label>" % html.escape(x)
-#                       for x in ips) or "<label class='muted'>آی‌پی ثبت نشده</label>",
-#               wg, total))
+#            % (len(ips), total,
+#               "" if ips else "<label class='muted'>آی‌پی ثبت نشده</label>",
+#               ips_manage(p, r["id"], ips), p, r["id"], wg, total))
 #
 #
 ## ---------------------------------------------------------------- WireGuard
@@ -34763,7 +35047,7 @@ exit 0
 #    "user-save": "users", "user-status": "users", "user-template": "users",
 #    "user-plan": "users", "user-reset": "users", "user-delete": "users",
 #    "users-purge": "users", "user-reserve-cancel": "users",
-#    "user-extend": "users", "user-quota": "users",
+#    "user-extend": "users", "user-quota": "users", "user-ip": "users",
 #    "users-extend-all": "users", "users-quota-all": "users",
 #    "user-relays": "users", "user-exit": "users", "user-devices": "users",
 #    "user-password-reset": "users", "user-unlink-telegram": "users", "wallet-adjust": "users",
@@ -39061,6 +39345,27 @@ exit 0
 #            log(INFO, "plan #%d given to user #%d by hand" % (pid, uid))
 #            emit("plan.activated", uid, dict(plan_event(uid), text=done))
 #            return self.redirect("users?m=%s" % done)
+#
+#        if rest == "user-ip":
+#            uid = int(one("id") or 0)
+#            what, old = one("what"), one("ip").strip()
+#            new = one("new").strip().translate(MONEY_DIGITS)
+#            by = acting_admin()
+#            if what == "del":
+#                ok, message = admin_remove_ip(uid, old, by)
+#            elif what in ("add", "change"):
+#                if not valid_ipv4(new):
+#                    return self.redirect("users?m=!آی‌پی تازه درست نیست")
+#                if what == "change" and new == old:
+#                    return self.redirect("users?m=!آی‌پی تازه با قبلی یکی است")
+#                ok, message = admin_add_ip(uid, new, by)
+#                if ok and what == "change" and STORE.one(
+#                        "SELECT 1 FROM ips WHERE user_id = ? AND ip = ? AND wg = 0", (uid, old)):
+#                    admin_remove_ip(uid, old, by)
+#                    message = "آی‌پی %s جای %s را گرفت" % (new, old)
+#            else:
+#                return self.redirect("users?m=!چه کاری؟")
+#            return self.redirect("users?m=%s%s" % ("" if ok else "!", message))
 #
 #        if rest in ("user-extend", "user-quota"):
 #            uid = int(one("id") or 0)
@@ -50450,6 +50755,7 @@ exit 0
 #"(۱۵ دقیقه بعد دوباره امتحان می‌شود)": "(tried again in 15 minutes)",
 #") اشاره نمی‌کند؛ الان:": "); it points at:",
 #") با رمز بکاپش باز می‌شود.": ") opens with its backup password.",
+#") ثبت شده است": ")",
 #") روی این سرور نیست، ولی": ") is not on this server, but",
 #"). با رمز بکاپ باز می‌شود؛ برای بازگردانی در صفحهٔ «تنظیمات» بفرستیدش.": "). It opens with the backup password; to restore, upload it on the “Settings” page.",
 #"+ دلخواه:": "+ custom:",
@@ -50702,9 +51008,16 @@ exit 0
 #"آی‌پی ایرانی مشتری": "Customer’s Iranian IP",
 #"آی‌پی اینترنت شما با آنچه ثبت شده فرق دارد. این دکمه آی‌پی فعلی را جایگزین می‌کند.": "Your internet IP is different from the registered one. This button replaces it with your current IP.",
 #"آی‌پی اینترنتی را که می‌خواهید سرویس رویش کار کند بفرستید.": "Send the IP of the internet connection you want the service to work on.",
+#"آی‌پی تازه": "new IP",
+#"آی‌پی تازه با قبلی یکی است": "The new IP is the same as the old one",
+#"آی‌پی تازه درست نیست": "The new IP is not valid",
+#"آی‌پی تازه نامعتبر است": "The new IP is not valid",
+#"آی‌پی تازه هم مثل دکمهٔ ثبت، در سقف تغییر روزانه حساب می‌شود.": "A new IP counts toward the daily change limit, like the register button.",
 #"آی‌پی ثبت نشده": "No IP registered",
 #"آی‌پی ثبت کردن لازم نیست و روی هر اینترنتی کار می‌کند.": "No address to register; it works on any connection.",
 #"آی‌پی ثبت‌شده": "Registered IP",
+#"آی‌پی ثبت‌شده‌ای ندارید.": "You have no registered IP.",
+#"آی‌پی جایگزین": "replacement IP",
 #"آی‌پی خانگی معمولاً ثابت نیست. اگر مودم را ریست کردید و سرویس قطع شد، دوباره به همین صفحه بیایید و ثبت کنید.": "A home IP is usually not fixed. If you reset your router and the service stops, come back to this page and register again.",
 #"آی‌پی خود سرور، توکن، نقش و آدرس پنل هم خودکارند. همین‌ها برای سرور خارجِ تازه هم به کار می‌رود.": "The server's own IP, the token, its role and the panel's address are automatic too. The same apply to a new server abroad.",
 #"آی‌پی درستی نیست": "is not a valid IP",
@@ -50869,6 +51182,8 @@ exit 0
 #"این Idempotency-Key قبلاً برای درخواست دیگری به کار رفته": "This Idempotency-Key was already used for another request",
 #"این PNG خراب است": "this PNG is damaged",
 #"این آدرس معتبر نیست": "This address is not valid",
+#"این آدرسِ یکی از کانفیگ‌های همین مشتری است": "This is the address of one of this customer's configs",
+#"این آی‌پی به حساب دیگری (#": "This IP is registered to another account (#",
 #"این آی‌پی به حساب دیگری ثبت شده است": "This IP is registered to another account",
 #"این آی‌پی خود همین سرور است": "This IP is this server itself",
 #"این آی‌پی درست نیست — چهار عدد با نقطه، مثل 5.123.45.67": "This IP is not valid — four numbers with dots, like 5.123.45.67",
@@ -51172,6 +51487,7 @@ exit 0
 #"تا ۳ روز دیگر تمام می‌شود.": "run out within 3 days.",
 #"تاریخ": "Date",
 #"تاریخ پایان": "End date",
+#"تاریخچهٔ آی‌پی‌ها": "IP history",
 #"تاریخ‌ها از این به بعد شمسی نشان داده می‌شوند": "Dates are shown in the Solar Hijri calendar from now on",
 #"تاریخ‌ها از این به بعد میلادی نشان داده می‌شوند": "Dates are shown in the Gregorian calendar from now on",
 #"تازه کردن": "Refresh",
@@ -51350,8 +51666,10 @@ exit 0
 #"ثبت‌نام کنید": "sign up",
 #"ثبت‌نام:": "Joined:",
 #"ثرون اند لیبرتی": "Throne and Liberty",
+#"جای": "replaced",
 #"جای پروفایل تازه نمانده است": "There is no room for a new profile",
 #"جای کانفیگ تازه نمانده است": "There is no room for another config",
+#"جایگزین کن": "Replace",
 #"جبران برای همه:": "Compensate everyone:",
 #"جدا کردن تلگرام": "Unlink Telegram",
 #"جدول روزانه": "Daily table",
@@ -51399,6 +51717,8 @@ exit 0
 #"حذف این پروفایل": "Delete this profile",
 #"حذف این کانفیگ": "Delete this config",
 #"حذف شد": "Deleted",
+#"حذف شود؟": "be removed?",
+#"حذف شود؟ روی آن اینترنت سرویس قطع می‌شود.": "be removed? The service stops working on that connection.",
 #"حذف قالب": "Delete template",
 #"حذف همیشگی": "Delete for good",
 #"حذف همیشگی این کاربر": "Delete this user for good",
@@ -51482,6 +51802,8 @@ exit 0
 #"خوب": "Good",
 #"خود آن است": "",
 #"خود تونل": "the tunnel itself",
+#"خود مشتری": "the customer",
+#"خودتان": "you",
 #"خودش قالب بسازد، تا": "Makes their own templates, up to",
 #"خودکار": "Automatic",
 #"خیلی کلی است - دامنهٔ کامل بدهید": "too broad - give a full domain",
@@ -51702,6 +52024,7 @@ exit 0
 #"را دوباره بنویسید — آدرس دیگری آنجا باعث می‌شود سرویس گاهی کار کند و گاهی نه.": "again — another address there makes the service work sometimes and sometimes not.",
 #"را می‌گیرد — وضعیتش همین‌جاست": "— its status is right here",
 #"را نصب کنید": "- install it",
+#"را گرفت": "",
 #"راست": "Rust",
 #"راه": "Path",
 #"راه نیفتاد:": "did not come up:",
@@ -52080,6 +52403,8 @@ exit 0
 #"عددی از ۱ تا ۶۵۵۳۵ است و پورت‌های رله را نمی‌گیرد": "is a number from 1 to 65535 and cannot take the relay's ports",
 #"عضویت اجباری در کانال (اختیاری)": "Channel to join first (optional)",
 #"عوض می‌شود": "changes",
+#"عوض کردن": "Swap",
+#"عوض کن": "Swap",
 #"عکس": "Picture",
 #"عکس (اختیاری؛ با عکس، نوشتن لازم نیست)": "Picture (optional; with a picture, no words are needed)",
 #"عکس (رسید و تیکت) در این فایل با کلید سرور دیگری رمزگذاری شده و این‌جا باز نمی‌شود. اگر از سرور دیگری آورده‌اید، فایل": "Pictures (receipts and tickets) in this file are encrypted with another server’s key and cannot be opened here. If you brought it from another server, the file",
@@ -52289,6 +52614,7 @@ exit 0
 #"مثلاً گیمینگ ماهانه": "e.g. Gaming monthly",
 #"محدودیت‌ها": "Limits",
 #"مدت باید عدد درستِ روز باشد، از ۱ تا ۳۶۵۰": "The length must be a whole number of days, from 1 to 3650",
+#"مدیریت آی‌پی‌ها": "Manage IPs",
 #"مرتب‌سازی:": "Sort:",
 #"مرحله انجام شده — قدم‌به‌قدم تا اولین فروش": "steps done - step by step to your first sale",
 #"مستقیم": "Direct",
@@ -52812,6 +53138,7 @@ exit 0
 #"چنین کاری نیست": "No such action",
 #"چه": "What",
 #"چه بخش‌هایی را ببیند": "Which parts they see",
+#"چه کاری؟": "Which action?",
 #"چیزی برای بازگردانی نیست": "Nothing to restore",
 #"چیزی نیست": "Nothing",
 #"کار آپدیت متوقف شد": "The upgrade job stopped",
@@ -53055,6 +53382,8 @@ exit 0
 #"‹ برگشت به نود": "‹ Back to nodes",
 #"‹ برگشت به کاربران": "‹ Back to users",
 #"↪ مستقیم": "↪ Direct",
+#"↺ جا داد به آی‌پی تازه": "↺ made way for a new address",
+#"↺ جایش را به آی‌پی تازه داد": "↺ made way for a new address",
 #"⏳ رزرو:": "⏳ Reserved:",
 #"⏳ مدت:": "⏳ Length:",
 #"⏳ پلن رزرو:": "⏳ Reserved plan:",
@@ -53113,10 +53442,15 @@ exit 0
 #"❌ رد": "❌ Reject",
 #"❌ لغو": "❌ Cancel",
 #"❓ راهنما": "❓ Help",
+#"➕ افزودن": "➕ Add",
 #"➕ تیکت تازه": "➕ New ticket",
+#"➕ ثبت": "➕ added",
+#"➕ ثبت شد": "➕ added",
 #"➕ حجم برای همه (": "➕ Data for everyone (",
 #"➕ روز برای همه (": "➕ Days for everyone (",
 #"➕ شارژ کیف پول": "➕ Top up wallet",
+#"➖ حذف": "➖ removed",
+#"➖ حذف شد": "➖ removed",
 #"🆕 ثبت‌نام امروز:": "🆕 Signed up today:",
 #"🆕 نسخهٔ تازه از گیت‌هاب": "🆕 New version from GitHub",
 #"🌍 DNS عمومی روشن است: هر کسی آدرس رله را بگذارد، بدون ثبت‌نام و ثبت آی‌پی سرویس می‌گیرد.": "🌍 Public DNS is on: anyone who sets the relay’s address gets the service, with no sign-up and no registered IP.",

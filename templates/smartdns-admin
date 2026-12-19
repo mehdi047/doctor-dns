@@ -324,6 +324,14 @@ class Store:
         have = {r[1] for r in self.db.execute("PRAGMA table_info(ips)")}
         if have and "wg" not in have:
             self.db.execute("ALTER TABLE ips ADD COLUMN wg INTEGER NOT NULL DEFAULT 0")
+        # The address history - the panel's too.
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS ip_history ("
+            " id INTEGER PRIMARY KEY,"
+            " user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+            " ip TEXT NOT NULL, action TEXT NOT NULL, by TEXT NOT NULL, at TEXT NOT NULL)")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS ip_history_user ON ip_history(user_id, at)")
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS wg_devices ("
             " id INTEGER PRIMARY KEY,"
@@ -7559,12 +7567,13 @@ def set_devices(db, uid, total, extra=None):
     # Each device has an address for the DNS and a WireGuard config, so the
     # two are trimmed apart: the newest of each kind, up to the devices.
     for wg in (0, 1):
-        ips = db.execute("SELECT id FROM ips WHERE user_id = ? AND wg = ?"
+        ips = db.execute("SELECT id, ip FROM ips WHERE user_id = ? AND wg = ?"
                          " ORDER BY added_at DESC, id DESC", (uid, wg)).fetchall()
         if wg:
             continue            # configs are one per relay, not devices
         for row in ips[total:]:
             db.execute("DELETE FROM ips WHERE id = ?", (row[0],))
+            ip_history_log(db, uid, "replaced", row[1], "system")
     return total
 
 
@@ -7591,6 +7600,119 @@ def devices_card(p):
         % (p, html.escape(price, quote=True), html.escape(limit, quote=True), MAX_DEVICES))
 
 
+IP_HISTORY_DAYS = 90
+IP_ACTION = {"add": "➕ ثبت", "remove": "➖ حذف", "replaced": "↺ جا داد به آی‌پی تازه"}
+
+
+def acting_admin():
+    """Who is doing this, for the address history: "admin:<username>"."""
+    who = me()
+    return "admin:%s" % ((who["username"] if who else owner_name()) or "owner")
+
+
+def ip_by_label(by):
+    if (by or "").startswith("admin:"):
+        return "ادمین %s" % by[6:]
+    return {"customer": "خود مشتری", "bot": "ربات", "system": "خودکار"}.get(by, by or "")
+
+
+def ip_history_log(db, user_id, action, ip, by):
+    """The panel's ip_history_log, inside the caller's transaction."""
+    stamp = datetime.now(timezone.utc)
+    db.execute("INSERT INTO ip_history (user_id, ip, action, by, at) VALUES (?, ?, ?, ?, ?)",
+               (user_id, ip, action, by, stamp.isoformat(timespec="seconds")))
+    db.execute("DELETE FROM ip_history WHERE at < ?",
+               ((stamp - timedelta(days=IP_HISTORY_DAYS)).isoformat(timespec="seconds"),))
+
+
+def admin_add_ip(uid, ip, by):
+    """An address put on an account by an admin: the panel's register_ip
+    without the daily limit - another account's address or a config's own is
+    still refused, and past the account's devices the oldest makes way.
+    (True, message) or (False, why)."""
+    with STORE.lock:
+        db = STORE.db
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            owner = db.execute("SELECT user_id, wg FROM ips WHERE ip = ?", (ip,)).fetchone()
+            if owner and owner["user_id"] != uid:
+                db.rollback()
+                return False, "این آی‌پی به حساب دیگری (#%d) ثبت شده است" % owner["user_id"]
+            if owner and owner["wg"]:
+                db.rollback()
+                return False, "این آدرسِ یکی از کانفیگ‌های همین مشتری است"
+            user = db.execute("SELECT max_ips FROM users WHERE id = ?", (uid,)).fetchone()
+            if user is None:
+                db.rollback()
+                return False, "کاربر پیدا نشد"
+            existing = db.execute("SELECT id, ip FROM ips WHERE user_id = ? AND wg = 0"
+                                  " ORDER BY added_at", (uid,)).fetchall()
+            stamp = now()
+            if any(r["ip"] == ip for r in existing):
+                db.execute("UPDATE ips SET added_at = ? WHERE ip = ? AND user_id = ?",
+                           (stamp, ip, uid))
+            else:
+                cap = user["max_ips"] or 1
+                if len(existing) >= cap:
+                    for old in existing[: len(existing) - cap + 1]:
+                        db.execute("DELETE FROM ips WHERE id = ?", (old["id"],))
+                        ip_history_log(db, uid, "replaced", old["ip"], by)
+                db.execute("INSERT INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
+                           (uid, ip, stamp))
+                ip_history_log(db, uid, "add", ip, by)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    return True, "آی‌پی %s ثبت شد" % ip
+
+
+def admin_remove_ip(uid, ip, by):
+    with STORE.lock:
+        db = STORE.db
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            cur = db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 0", (uid, ip))
+            if cur.rowcount:
+                ip_history_log(db, uid, "remove", ip, by)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    return (True, "آی‌پی %s حذف شد" % ip) if cur.rowcount else (False, "این آی‌پی روی این حساب نیست")
+
+
+def ip_history_rows(uid, limit=15):
+    return STORE.q("SELECT ip, action, by, at FROM ip_history WHERE user_id = ?"
+                   " ORDER BY at DESC, id DESC LIMIT ?", (uid, limit))
+
+
+def ips_manage(p, uid, ips):
+    """In the devices drawer: each address with its delete and swap, one to
+    add, and the address history."""
+    out = []
+    for ip in ips:
+        e = html.escape(ip)
+        out.append(
+            "<form method='post' action='/%s/user-ip' class='iprow'>"
+            "<input type='hidden' name='id' value='%d'><input type='hidden' name='ip' value='%s'>"
+            "<code dir='ltr'>%s</code> <input name='new' dir='ltr' size='13' placeholder='آی‌پی جایگزین'>"
+            "<button class='ghost' name='what' value='change'>عوض کن</button>"
+            "<button class='del' name='what' value='del' title='حذف'"
+            " onclick=\"return confirm('آی‌پی %s حذف شود؟')\">حذف</button></form>"
+            % (p, uid, e, e, e))
+    out.append("<form method='post' action='/%s/user-ip'><input type='hidden' name='id' value='%d'>"
+               "<input name='new' dir='ltr' size='13' placeholder='آی‌پی تازه' required>"
+               "<button class='ghost' name='what' value='add'>➕ افزودن</button></form>" % (p, uid))
+    hist = ip_history_rows(uid)
+    if hist:
+        out.append("<details><summary>تاریخچهٔ آی‌پی‌ها</summary>%s</details>" % "".join(
+            "<label><code dir='ltr'>%s</code> %s · %s · <small>%s</small></label>"
+            % (html.escape(h["ip"]), IP_ACTION.get(h["action"], h["action"]),
+               html.escape(ip_by_label(h["by"])), show_date(h["at"], True)) for h in hist))
+    return "".join(out)
+
+
 def devices_cell(p, r):
     """The users table's address, with the account's devices: how many of
     them it holds, every address, and a way to change the number."""
@@ -7610,15 +7732,14 @@ def devices_cell(p, r):
                % (p, r["id"], profiles))
     # A device has an address for the DNS and a WireGuard config both: the
     # count beside it is the addresses'.
-    return ("<details><summary title='دستگاه‌ها'>📱 %d/%d</summary>"
+    return ("<details><summary title='دستگاه‌ها'>📱 %d/%d</summary>%s%s"
             "<form method='post' action='/%s/user-devices'>"
-            "<input type='hidden' name='id' value='%d'>%s%s"
+            "<input type='hidden' name='id' value='%d'>%s"
             "<label>تعداد دستگاه <input name='devices' value='%d' size='2' dir='ltr'></label>"
             "<button class='ghost'>ذخیره</button></form></details>"
-            % (len(ips), total, p, r["id"],
-               "".join("<label><code dir='ltr'>%s</code></label>" % html.escape(x)
-                       for x in ips) or "<label class='muted'>آی‌پی ثبت نشده</label>",
-               wg, total))
+            % (len(ips), total,
+               "" if ips else "<label class='muted'>آی‌پی ثبت نشده</label>",
+               ips_manage(p, r["id"], ips), p, r["id"], wg, total))
 
 
 # ---------------------------------------------------------------- WireGuard
@@ -9896,7 +10017,7 @@ ACTION_SECTION = {
     "user-save": "users", "user-status": "users", "user-template": "users",
     "user-plan": "users", "user-reset": "users", "user-delete": "users",
     "users-purge": "users", "user-reserve-cancel": "users",
-    "user-extend": "users", "user-quota": "users",
+    "user-extend": "users", "user-quota": "users", "user-ip": "users",
     "users-extend-all": "users", "users-quota-all": "users",
     "user-relays": "users", "user-exit": "users", "user-devices": "users",
     "user-password-reset": "users", "user-unlink-telegram": "users", "wallet-adjust": "users",
@@ -14194,6 +14315,27 @@ class Admin(http.server.BaseHTTPRequestHandler):
             log(INFO, "plan #%d given to user #%d by hand" % (pid, uid))
             emit("plan.activated", uid, dict(plan_event(uid), text=done))
             return self.redirect("users?m=%s" % done)
+
+        if rest == "user-ip":
+            uid = int(one("id") or 0)
+            what, old = one("what"), one("ip").strip()
+            new = one("new").strip().translate(MONEY_DIGITS)
+            by = acting_admin()
+            if what == "del":
+                ok, message = admin_remove_ip(uid, old, by)
+            elif what in ("add", "change"):
+                if not valid_ipv4(new):
+                    return self.redirect("users?m=!آی‌پی تازه درست نیست")
+                if what == "change" and new == old:
+                    return self.redirect("users?m=!آی‌پی تازه با قبلی یکی است")
+                ok, message = admin_add_ip(uid, new, by)
+                if ok and what == "change" and STORE.one(
+                        "SELECT 1 FROM ips WHERE user_id = ? AND ip = ? AND wg = 0", (uid, old)):
+                    admin_remove_ip(uid, old, by)
+                    message = "آی‌پی %s جای %s را گرفت" % (new, old)
+            else:
+                return self.redirect("users?m=!چه کاری؟")
+            return self.redirect("users?m=%s%s" % ("" if ok else "!", message))
 
         if rest in ("user-extend", "user-quota"):
             uid = int(one("id") or 0)
