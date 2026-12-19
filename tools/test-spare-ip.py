@@ -126,6 +126,14 @@ inst = read("tools", "installer-logic.sh")
 check("a re-run keeps the spare address while it is on the machine",
       "ANSWER_IP=\"$(sed -n 's/^ANSWER_IP=//p' /etc/smart-dns/sync.env" in inst
       and "${ANSWER_IP:-$RELAY_IP}" in inst)
+# A first install has no sync.env yet: under set -e and pipefail, sed failing
+# on the missing file made the assignment fail, and the installer stopped
+# silently right after the nginx step.
+import re as _re
+reads = [l for l in inst.splitlines()
+         if _re.search(r'="\$\(sed [^)]*/etc/smart-dns/sync\.env[^)]*\| *head', l)]
+check("reading sync.env never stops a first install, where there is none yet",
+      reads and all("|| true" in l for l in reads), [l for l in reads if "|| true" not in l])
 
 print()
 if fails:
