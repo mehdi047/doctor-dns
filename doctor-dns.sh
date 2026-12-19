@@ -6464,6 +6464,9 @@ exit 0
 #    # allowance was set by hand.
 #    ("users", "plan_id", "INTEGER"),
 #    ("transactions", "plan_id", "INTEGER"),
+#    # Where the operator put the plan in the list the customer sees; none
+#    # yet is the old order, by template and then price.
+#    ("plans", "sort_order", "INTEGER"),
 #    # A discount on it: the code, and the plan's price before it.
 #    ("transactions", "code_id", "INTEGER"),
 #    ("transactions", "list_price", "INTEGER"),
@@ -7261,8 +7264,8 @@ exit 0
 #        return token
 #
 #    def plans_for_sale(self, seller=None):
-#        """The plans a customer may buy, grouped the way they are shown: by
-#        template, then cheapest first.
+#        """The plans a customer may buy, in the order the operator put them -
+#        else grouped by template, then cheapest first.
 #
 #        Each one carries the names of the games it covers. A customer asked to
 #        choose between "کامل" and "بازی" cannot tell what either one is; a
@@ -7273,7 +7276,7 @@ exit 0
 #            " p.devices, p.note, p.template_id, t.name AS template FROM plans p"
 #            " JOIN templates t ON t.id = p.template_id"
 #            " WHERE p.active = 1 AND p.is_trial = 0 AND COALESCE(p.owner_admin, 0) = ?"
-#            " ORDER BY t.id, p.price, p.id", (seller or 0,))]
+#            " ORDER BY COALESCE(p.sort_order, 1000000), t.id, p.price, p.id", (seller or 0,))]
 #        for row in rows:
 #            row["games"] = games_in_template(self, row.pop("template_id"))
 #        return rows
@@ -25097,6 +25100,9 @@ exit 0
 #
 #GB = 1024 ** 3
 #SESSION_HOURS = 12
+## Signed out after this many minutes with nothing done, on top of the cap
+## above; the owner can change it on the settings page, 0 for never.
+#IDLE_DEFAULT = 30
 ## Failed logins allowed from one address before it is made to wait. A password
 ## is the real defence, so this only has to make guessing slow rather than
 ## impossible.
@@ -25335,6 +25341,9 @@ exit 0
 #        for col in ("admin_id", "view_as"):
 #            if col not in have:
 #                self.db.execute("ALTER TABLE admin_sessions ADD COLUMN %s INTEGER" % col)
+#        # When the session last did something - for signing out one left idle.
+#        if "seen_at" not in have:
+#            self.db.execute("ALTER TABLE admin_sessions ADD COLUMN seen_at TEXT")
 #        for table in ("users", "plans", "templates"):
 #            have = {r[1] for r in self.db.execute("PRAGMA table_info(%s)" % table)}
 #            if have and "owner_admin" not in have:
@@ -25348,6 +25357,8 @@ exit 0
 #            self.db.execute("ALTER TABLE plans ADD COLUMN exit_pick TEXT")
 #        if have and "relay_exits" not in have:
 #            self.db.execute("ALTER TABLE plans ADD COLUMN relay_exits TEXT")
+#        if have and "sort_order" not in have:
+#            self.db.execute("ALTER TABLE plans ADD COLUMN sort_order INTEGER")
 #        # WireGuard configs, and their addresses in ips - the panel's too,
 #        # here as well so the users page opened before the panel has started
 #        # after an upgrade can tell them from typed addresses.
@@ -25893,6 +25904,23 @@ exit 0
 #            refresh_standby()
 #        except Exception as e:
 #            log(WARN, "standby's backup not made: %r" % e)
+#
+#
+#def idle_minutes():
+#    raw = setting("admin_idle_minutes", str(IDLE_DEFAULT))
+#    return int(raw) if raw.isdigit() and int(raw) <= 1440 else IDLE_DEFAULT
+#
+#
+#def idle_card(p):
+#    """The owner's: after how long with nothing done a signed-in admin is
+#    signed out."""
+#    return ("<div class='card'><h2>خروج خودکار</h2>"
+#            "<form method='post' action='/%s/admin-idle' class='row'>"
+#            "<label>بعد از <input name='minutes' value='%d' size='4' dir='ltr'> دقیقه بی‌کاری</label>"
+#            "<button class='ghost'>ذخیره</button></form>"
+#            "<p class='muted'>ادمینی که این مدت کاری نکند از پنل بیرون می‌رود و باید دوباره وارد "
+#            "شود. ۰ یعنی هرگز؛ در هر حال بعد از %d ساعت دوباره ورود لازم است. به‌روز شدن خودکار "
+#            "صفحهٔ خانه کار حساب نمی‌شود.</p></div>" % (p, idle_minutes(), SESSION_HOURS))
 #
 #
 #def local_names_card(p):
@@ -29676,7 +29704,8 @@ exit 0
 #                  logo_url="data:%s;base64,%s" % (setting("site_logo_type") or "image/png", logo)
 #                  if logo else "")
 #    rows = STORE.q("SELECT name, days, quota_bytes, price FROM plans WHERE active = 1"
-#                   " AND is_trial = 0 AND owner_admin IS NULL ORDER BY price LIMIT 12")
+#                   " AND is_trial = 0 AND owner_admin IS NULL ORDER BY COALESCE(sort_order, 1000000),"
+#                   " template_id, price, id LIMIT 12")
 #    cards = "".join(
 #        "<div class='dd-plan'><div class='dd-plan-name'>%s</div><div class='dd-plan-size'>%s"
 #        "</div><div class='dd-plan-days'>%d روز</div><div class='dd-plan-price'>%s تومان</div>"
@@ -29874,7 +29903,7 @@ exit 0
 #HOME_LIVE_SECONDS = 20
 #HOME_LIVE_JS = """<script>(function(){var ids=['live-sum','online','live-servers'],busy=false;
 #function pull(){if(busy||document.hidden)return;busy=true;
-#fetch(location.pathname,{credentials:'same-origin',cache:'no-store'}).then(function(r){
+#fetch(location.pathname,{credentials:'same-origin',cache:'no-store',headers:{'X-Live':'1'}}).then(function(r){
 #return r.ok&&!r.redirected?r.text():null}).then(function(t){busy=false;if(!t)return;
 #var doc=new DOMParser().parseFromString(t,'text/html');ids.forEach(function(id){
 #var a=document.getElementById(id),b=doc.getElementById(id);
@@ -32348,32 +32377,58 @@ exit 0
 #/* Narrower than that - a laptop, a tablet, a phone - a card per customer,
 #   side by side while they fit. */
 #@media (max-width:1400px){
-# html .card:has(>table.users),html .card:has(table.users){overflow:visible}
-# html table.users{display:block;width:100%;min-width:0;border:0;background:none}
-# html table.users>tbody{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));
+# html .card:has(>table.users:not(.vtable)),html .card:has(table.users:not(.vtable)){overflow:visible}
+# html table.users:not(.vtable){display:block;width:100%;min-width:0;border:0;background:none}
+# html table.users:not(.vtable)>tbody{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));
 #  gap:12px}
-# html table.users tr:has(>th){display:none}
-# html table.users tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 12px;
+# html table.users:not(.vtable) tr:has(>th){display:none}
+# html table.users:not(.vtable) tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 12px;
 #  padding:14px;border:1px solid var(--line);border-radius:12px;
 #  background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
-# html table.users td{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0;
+# html table.users:not(.vtable) td{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0;
 #  padding:0;border:0;white-space:normal;text-align:start;background:none}
-# html table.users td::before{content:attr(data-l);font-size:11px;font-weight:600;color:var(--muted)}
-# html table.users td[data-l='']::before{display:none}
-# html table.users td.who{grid-column:1 / -1;padding-bottom:10px;border-bottom:1px solid var(--line)}
-# html table.users td.who code{font-size:15px}
-# html table.users td.acts{grid-column:1 / -1;flex-direction:row;flex-wrap:wrap;align-items:center;
+# html table.users:not(.vtable) td::before{content:attr(data-l);font-size:11px;font-weight:600;color:var(--muted)}
+# html table.users:not(.vtable) td[data-l='']::before{display:none}
+# html table.users:not(.vtable) td.who{grid-column:1 / -1;padding-bottom:10px;border-bottom:1px solid var(--line)}
+# html table.users:not(.vtable) td.who code{font-size:15px}
+# html table.users:not(.vtable) td.acts{grid-column:1 / -1;flex-direction:row;flex-wrap:wrap;align-items:center;
 #  gap:8px;padding-top:10px;border-top:1px solid var(--line)}
-# html table.users td.acts::before{display:none}
-# html table.users td.acts>button,html table.users td.acts>form{flex:1}
-# html table.users td.acts>form>button{width:100%}
-# html table.users td.num{font-size:15px;font-weight:700}
-# html table.users .step{width:100%;display:flex}
-# html table.users .step input{flex:1;min-width:0}
-# html table.users td select,html table.users td .csel{width:100%;max-width:none}
-# html table.users td>form{margin:0}
-# html table.users td .pill{align-self:flex-start}
+# html table.users:not(.vtable) td.acts::before{display:none}
+# html table.users:not(.vtable) td.acts>button,html table.users:not(.vtable) td.acts>form{flex:1}
+# html table.users:not(.vtable) td.acts>form>button{width:100%}
+# html table.users:not(.vtable) td.num{font-size:15px;font-weight:700}
+# html table.users:not(.vtable) .step{width:100%;display:flex}
+# html table.users:not(.vtable) .step input{flex:1;min-width:0}
+# html table.users:not(.vtable) td select,html table.users:not(.vtable) td .csel{width:100%;max-width:none}
+# html table.users:not(.vtable) td>form{margin:0}
+# html table.users:not(.vtable) td .pill{align-self:flex-start}
 #}
+#/* Cards whatever the width, when the admin chose them. */
+#html .card:has(>table.users.vcards),html .card:has(table.users.vcards){overflow:visible}
+#html table.users.vcards{display:block;width:100%;min-width:0;border:0;background:none}
+#html table.users.vcards>tbody{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));
+# gap:12px}
+#html table.users.vcards tr:has(>th){display:none}
+#html table.users.vcards tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 12px;
+# padding:14px;border:1px solid var(--line);border-radius:12px;
+# background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
+#html table.users.vcards td{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0;
+# padding:0;border:0;white-space:normal;text-align:start;background:none}
+#html table.users.vcards td::before{content:attr(data-l);font-size:11px;font-weight:600;color:var(--muted)}
+#html table.users.vcards td[data-l='']::before{display:none}
+#html table.users.vcards td.who{grid-column:1 / -1;padding-bottom:10px;border-bottom:1px solid var(--line)}
+#html table.users.vcards td.who code{font-size:15px}
+#html table.users.vcards td.acts{grid-column:1 / -1;flex-direction:row;flex-wrap:wrap;align-items:center;
+# gap:8px;padding-top:10px;border-top:1px solid var(--line)}
+#html table.users.vcards td.acts::before{display:none}
+#html table.users.vcards td.acts>button,html table.users.vcards td.acts>form{flex:1}
+#html table.users.vcards td.acts>form>button{width:100%}
+#html table.users.vcards td.num{font-size:15px;font-weight:700}
+#html table.users.vcards .step{width:100%;display:flex}
+#html table.users.vcards .step input{flex:1;min-width:0}
+#html table.users.vcards td select,html table.users.vcards td .csel{width:100%;max-width:none}
+#html table.users.vcards td>form{margin:0}
+#html table.users.vcards td .pill{align-self:flex-start}
 #@media (max-width:640px){
 # html .card{padding:16px;border-radius:12px}
 # html .dcard{padding:16px 18px;gap:12px}
@@ -35304,6 +35359,7 @@ exit 0
 #    "user-ovpn-new": "users", "user-ovpn-del": "users", "ovpn-save": "settings",
 #    "receipt-decide": "receipts", "ticket-reply": "tickets", "ticket-status": "tickets",
 #    "plan-save": "plans", "plan-active": "plans", "plan-delete": "plans", "pay-save": "plans",
+#    "plan-move": "plans",
 #    "discount-save": "plans", "discount-active": "plans", "discount-delete": "plans",
 #    "devices-settings": "plans", "wallet-settings": "plans", "ref-settings": "plans",
 #    "template-new": "templates", "template-save": "templates", "template-delete": "templates",
@@ -35320,7 +35376,7 @@ exit 0
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
 #    "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
 #    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs",
-#    "local-names": "settings", "me-password": ANYONE, "view-as-stop": ANYONE}
+#    "local-names": "settings", "admin-idle": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
 ## Everything else - the owner's password, the panel's address, backups and
 ## restoring them, the standby, upgrading from GitHub, the admins - is the
 ## owner's alone.
@@ -35607,6 +35663,64 @@ exit 0
 #    return sent
 #
 #
+## The order plans are listed in: where the operator put them, else as
+## before - by template, then cheapest first. The panel sells them so.
+#PLAN_ORDER = "COALESCE(p.sort_order, 1000000), p.template_id, p.price, p.id"
+#
+#
+#def plan_move_buttons(p, pid):
+#    return "".join("<form method='post' action='/%s/plan-move'><input type='hidden' name='id'"
+#                   " value='%d'><input type='hidden' name='dir' value='%s'>"
+#                   "<button class='ghost' title='%s'>%s</button></form>"
+#                   % (p, pid, d, t, a) for d, t, a in (("up", "بالاتر", "⬆"),
+#                                                       ("down", "پایین‌تر", "⬇")))
+#
+#
+#def move_plan(pid, step):
+#    """One plan a place up (-1) or down (+1) among its owner's plans on sale -
+#    the order the customer panel and the bot list them in. Every one of them
+#    gets its number then, so the order stays put whatever is added later."""
+#    row = STORE.one("SELECT COALESCE(owner_admin, 0) o FROM plans WHERE id = ?", (pid,))
+#    if not row:
+#        return False
+#    ids = [r["id"] for r in STORE.q(
+#        "SELECT p.id FROM plans p WHERE COALESCE(p.owner_admin, 0) = ? AND p.active = 1"
+#        " AND p.is_trial = 0 ORDER BY " + PLAN_ORDER, (row["o"],))]
+#    if pid not in ids:
+#        return False
+#    i = ids.index(pid)
+#    j = i + step
+#    if 0 <= j < len(ids):
+#        ids[i], ids[j] = ids[j], ids[i]
+#    with STORE.lock:
+#        for n, x in enumerate(ids):
+#            STORE.db.execute("UPDATE plans SET sort_order = ? WHERE id = ?", (n + 1, x))
+#        STORE.db.commit()
+#    return True
+#
+#
+#USER_VIEWS = (("auto", "خودکار"), ("table", "جدول"), ("cards", "کارت"))
+#
+#
+#def users_layout_key():
+#    who = me()
+#    return "users_view:%s" % (who["id"] if who else "owner")
+#
+#
+#def users_layout():
+#    """How this admin wants the users page: a table, cards, or - by
+#    default - whichever fits the screen."""
+#    v = setting(users_layout_key(), "auto")
+#    return v if v in dict(USER_VIEWS) else "auto"
+#
+#
+#def users_layout_switch(p, view):
+#    return ("<div class='row uview'><span class='muted'>نمایش:</span> %s</div>" % "".join(
+#        "<form method='post' action='/%s/users-view' style='display:inline'>"
+#        "<input type='hidden' name='view' value='%s'><button class='%s'>%s</button></form>"
+#        % (p, k, "" if k == view else "ghost", label) for k, label in USER_VIEWS))
+#
+#
 #def user_search_box(p, q, sort="new"):
 #    """The users page's search and order, above the table. The order is
 #    kept in a cookie too, so the page comes back in it after a row is
@@ -35694,7 +35808,7 @@ exit 0
 #    if rest == "ticket-status" and not owns(
 #            "SELECT 1 FROM tickets t JOIN users u ON u.id = t.user_id WHERE t.id = ?", num("id")):
 #        return "این تیکت مال مشتری‌های شما نیست"
-#    if rest in ("plan-active", "plan-delete") or (rest == "plan-save" and num("id")):
+#    if rest in ("plan-active", "plan-delete", "plan-move") or (rest == "plan-save" and num("id")):
 #        if not STORE.one("SELECT 1 FROM plans WHERE id = ? AND owner_admin = ?",
 #                         (num("id"), s["id"])):
 #            return "این پلن مال شما نیست"
@@ -37114,11 +37228,24 @@ exit 0
 #        row = STORE.one("SELECT * FROM admin_sessions WHERE token = ?", (token,))
 #        if not row:
 #            return False
-#        if (parse_ts(row["expires_at"]) or datetime.now(timezone.utc)) \
-#                <= datetime.now(timezone.utc):
+#        stamp = datetime.now(timezone.utc)
+#        if (parse_ts(row["expires_at"]) or stamp) <= stamp:
 #            STORE.run("DELETE FROM admin_sessions WHERE token = ?", (token,))
 #            return False
 #        keys = row.keys()
+#        if "seen_at" in keys:
+#            seen = parse_ts(row["seen_at"])
+#            idle = idle_minutes()
+#            if idle and seen and stamp - seen > timedelta(minutes=idle):
+#                STORE.run("DELETE FROM admin_sessions WHERE token = ?", (token,))
+#                log(INFO, "admin session signed out after %d idle minutes" % idle)
+#                return False
+#            # The home page refreshing itself is not somebody doing
+#            # something; and once a minute is enough to write it.
+#            live = (self.headers.get("X-Live") or "") == "1"
+#            if not live and (seen is None or stamp - seen > timedelta(seconds=60)):
+#                STORE.run("UPDATE admin_sessions SET seen_at = ? WHERE token = ?",
+#                          (stamp.isoformat(timespec="seconds"), token))
 #        if "admin_id" in keys and row["admin_id"]:
 #            admin = STORE.one("SELECT * FROM admins WHERE id = ?", (row["admin_id"],))
 #            if not admin or admin["disabled"]:
@@ -37312,11 +37439,11 @@ exit 0
 #            if who is not False:
 #                token = secrets.token_urlsafe(32)
 #                STORE.run(
-#                    "INSERT OR REPLACE INTO admin_sessions (token, expires_at, admin_id)"
-#                    " VALUES (?, ?, ?)",
+#                    "INSERT OR REPLACE INTO admin_sessions (token, expires_at, admin_id, seen_at)"
+#                    " VALUES (?, ?, ?, ?)",
 #                    (token, (datetime.now(timezone.utc)
 #                             + timedelta(hours=SESSION_HOURS)).isoformat(
-#                                 timespec="seconds"), who))
+#                                 timespec="seconds"), who, now()))
 #                # Tidy up whatever has run out, so the table cannot grow
 #                # forever on a panel that is logged into daily.
 #                STORE.run("DELETE FROM admin_sessions WHERE expires_at <= ?",
@@ -37647,13 +37774,17 @@ exit 0
 #        # reseller's when the owner let them.
 #        route = s is None or bool(s["can_route"])
 #        relays = relay_list() if route else []
+#        p = CFG["ADMIN_PATH"]
 #        if not rows_only:
-#            out.append("<table class='users'><tr><th>نام کاربری</th><th>آی‌پی</th><th>مصرف</th>"
+#            view = users_layout()
+#            out.append(users_layout_switch(p, view))
+#            out.append("<table class='users%s'><tr><th>نام کاربری</th><th>آی‌پی</th><th>مصرف</th>"
 #                       "<th>کیف پول</th>"
 #                       "<th title='گیگابایت'>سهمیه GB</th><th title='مگابیت بر ثانیه'>سرعت Mb</th>"
 #                       "<th title='از امروز چند روز دیگر'>روز</th>"
 #                       "<th>قالب</th><th>پلن</th>%s%s<th>وضعیت</th><th></th></tr>"
-#                       % ("<th>DNS</th>" if len(relays) > 1 else "",
+#                       % ({"table": " vtable", "cards": " vcards"}.get(view, ""),
+#                          "<th>DNS</th>" if len(relays) > 1 else "",
 #                          "<th>سرور خارج</th>" if node_list() and route else ""))
 #        exits = bool(node_list()) and route
 #        p = CFG["ADMIN_PATH"]
@@ -37796,7 +37927,7 @@ exit 0
 #        rows = STORE.q("SELECT p.*, (SELECT count(*) FROM users u"
 #                       " WHERE u.plan_id = p.id) AS holders FROM plans p"
 #                       " WHERE COALESCE(p.owner_admin, 0) = ?"
-#                       " ORDER BY p.active DESC, p.template_id, p.price, p.id",
+#                       " ORDER BY p.active DESC, " + PLAN_ORDER,
 #                       (s["id"] if s else 0,))
 #        p = CFG["ADMIN_PATH"]
 #        # With more than one server, a tick for each: the ones the plan is
@@ -37826,7 +37957,7 @@ exit 0
 #                ask = html.escape(json.dumps("پلن «%s» حذف شود؟" % r["name"],
 #                                             ensure_ascii=False), quote=True)
 #                out.append(
-#                    "<tr%s>%s<td>%d</td><td class='acts'>"
+#                    "<tr%s>%s<td>%d</td><td class='acts'>%s"
 #                    "<form id='%s' method='post' action='/%s/plan-save'>"
 #                    "<input type='hidden' name='id' value='%d'></form>"
 #                    "<button form='%s'>ذخیره</button>"
@@ -37840,6 +37971,7 @@ exit 0
 #                    "<button class='del'>حذف</button></form></td></tr>"
 #                    % ("" if r["active"] else " class='off'",
 #                       plan_fields(form, tpls, dict(r), servers, exits), r["holders"],
+#                       plan_move_buttons(p, r["id"]) if r["active"] and not r["is_trial"] else "",
 #                       form, p, r["id"], form,
 #                       p, r["id"], 0 if r["active"] else 1,
 #                       "دیگر فروخته نشود؛ دارندگانش تا آخر دوره می‌مانند"
@@ -38654,6 +38786,8 @@ exit 0
 #            "تأیید می‌خواهد. بکاپی که ربات فرستاده (<code>.enc</code>) با رمز بکاپش "
 #            "باز می‌شود.</p>%s</div>" % (p, p, sealing_note(p)))
 #        out.append(backup_card(p))
+#        if is_owner():
+#            out.append(idle_card(p))
 #        out.append(local_names_card(p))
 #        out.append(github_card(p))
 #        out.append(public_dns_card(p))
@@ -39105,6 +39239,11 @@ exit 0
 #            return self.redirect("plans?m=%s" % (
 #                "پلن تست رایگان ساخته شد؛ مشتری‌ها با تلگرام وصل‌شده یک بار می‌گیرندش"
 #                if trial else "پلن ساخته شد و در پنل مشتری دیده می‌شود"))
+#
+#        if rest == "plan-move":
+#            ok = move_plan(int(one("id") or 0), -1 if one("dir") == "up" else 1)
+#            return self.redirect("plans?m=%s" % ("ترتیب پلن‌ها ذخیره شد" if ok
+#                                                 else "!جابه‌جا نشد"))
 #
 #        if rest == "plan-active":
 #            to = 1 if one("to") == "1" else 0
@@ -39673,6 +39812,12 @@ exit 0
 #            emit("plan.activated", uid, dict(plan_event(uid), text=done))
 #            return self.redirect("users?m=%s" % done)
 #
+#        if rest == "users-view":
+#            view = one("view")
+#            if view in dict(USER_VIEWS):
+#                put_setting(users_layout_key(), view)
+#            return self.redirect("users")
+#
 #        if rest == "users-remind":
 #            days = int(one("days") or 0) if one("days").isdigit() else 0
 #            if not 1 <= days <= 30:
@@ -40160,6 +40305,15 @@ exit 0
 #
 #        if rest == "restore":
 #            return self.take_upload()
+#
+#        if rest == "admin-idle":
+#            raw = one("minutes").strip().translate(MONEY_DIGITS)
+#            if not raw.isdigit() or int(raw) > 1440:
+#                return self.redirect("settings?m=!عددی بین ۰ تا ۱۴۴۰ دقیقه")
+#            put_setting("admin_idle_minutes", str(int(raw)))
+#            return self.redirect("settings?m=%s" % (
+#                "خروج خودکار خاموش شد" if raw == "0" or int(raw) == 0
+#                else "بعد از %d دقیقه بی‌کاری خروج خودکار" % int(raw)))
 #
 #        if rest == "local-names":
 #            names = []
@@ -51403,6 +51557,7 @@ exit 0
 #"ادمین متوقفش کرد (": "The admin stopped it (",
 #"ادمین مسدودش کرده": "Blocked by the admin",
 #"ادمینی با این نام کاربری هست": "An admin with this username exists",
+#"ادمینی که این مدت کاری نکند از پنل بیرون می‌رود و باید دوباره وارد شود. ۰ یعنی هرگز؛ در هر حال بعد از": "An admin who does nothing for this long is signed out and has to sign in again. 0 means never; either way, after",
 #"ادمین‌ها": "Admins",
 #"ادمین‌ها (": "Admins (",
 #"ادمین‌ها و فروشنده‌ها و دسترسی هر کدام": "Admins and sellers, and what each may do",
@@ -51699,6 +51854,7 @@ exit 0
 #"باطل شده": "Revoked",
 #"باطل کردن": "Revoke",
 #"باقی‌مانده": "Left",
+#"بالاتر": "Up",
 #"بایت": "bytes",
 #"بتسدا": "Bethesda",
 #"بتلفیلد": "Battlefield",
@@ -51776,6 +51932,7 @@ exit 0
 #"بستن تیکت": "Close ticket",
 #"بستن راهنما": "Close the guide",
 #"بسته": "Closed",
+#"بعد از": "After",
 #"بعد از افزودن، دستور یک‌خطی نصب در کارت همان سرور می‌آید: ۳۰ دقیقه اعتبار دارد، یک‌بار مصرف است و فقط از همان آی‌پی پذیرفته می‌شود.": "Once added, a one-line install command shows on that server's card: good for 30 minutes, once, and only from that IP.",
 #"بعد از جدا کردن، می‌توانید تلگرام تازه را وصل کنید.": "After unlinking, you can link a new Telegram.",
 #"بعد از دانلود: تنظیمات ← پروفایل دانلودشده ← نصب.": "After downloading: Settings ← Profile Downloaded ← Install.",
@@ -51861,6 +52018,7 @@ exit 0
 #"ترافیک ۳۰ روز": "Traffic, 30 days",
 #"تراکنش‌ها": "Transactions",
 #"ترتیب": "Order",
+#"ترتیب پلن‌ها ذخیره شد": "Plan order saved",
 #"ترراریا": "Terraria",
 #"ترنسپورت": "Transport",
 #"ترنسپورت:": "Transport:",
@@ -52024,12 +52182,14 @@ exit 0
 #"ثبت‌نام کنید": "sign up",
 #"ثبت‌نام:": "Joined:",
 #"ثرون اند لیبرتی": "Throne and Liberty",
+#"جابه‌جا نشد": "Could not move it",
 #"جای": "replaced",
 #"جای پروفایل تازه نمانده است": "There is no room for a new profile",
 #"جای کانفیگ تازه نمانده است": "There is no room for another config",
 #"جایگزین کن": "Replace",
 #"جبران برای همه:": "Compensate everyone:",
 #"جدا کردن تلگرام": "Unlink Telegram",
+#"جدول": "Table",
 #"جدول روزانه": "Daily table",
 #"جدیدترین ثبت‌نام": "Newest sign-up",
 #"جستجو": "Search",
@@ -52142,6 +52302,8 @@ exit 0
 #"خروج از حساب": "Sign out",
 #"خروج از خود رله (ایران)": "Leaving from the relay itself (Iran)",
 #"خروج از راه سرور خارج": "Going out through the server abroad",
+#"خروج خودکار": "Automatic sign-out",
+#"خروج خودکار خاموش شد": "Automatic sign-out is off",
 #"خروج کار می‌کند": "Going out works",
 #"خروجی": "exit",
 #"خرید": "Buy",
@@ -52312,6 +52474,8 @@ exit 0
 #"دقیقه اعتبار دارد و یک بار کار می‌کند)": "minutes and works once)",
 #"دقیقه اعتبار دارد.": "minutes.",
 #"دقیقه اعتبار دارد. اگر خودتان درخواست نکرده‌اید، این پیام را نادیده بگیرید.": "minutes. If you did not ask for this, ignore this message.",
+#"دقیقه بی‌کاری": "idle minutes",
+#"دقیقه بی‌کاری خروج خودکار": "idle minutes, automatic sign-out",
 #"دقیقه دیگر امتحان کنید.": "minutes.",
 #"دقیقه دیگر.": "minutes.",
 #"دقیقه پیش": "minutes ago",
@@ -52633,6 +52797,7 @@ exit 0
 #"ساده و مشترک — رمز ندارد": "Plain and shared — no encryption",
 #"ساده — رمز ندارد، نام سایت‌ها پیداست": "Plain — no encryption, site names are visible",
 #"ساعت": "Hour",
+#"ساعت دوباره ورود لازم است. به‌روز شدن خودکار صفحهٔ خانه کار حساب نمی‌شود.": "hours signing in again is required. The home page refreshing itself does not count as activity.",
 #"ساعت دیگر دوباره امتحان کنید": "hours, try again",
 #"ساعت پیش": "hours ago",
 #"ساعت یک بار گیت‌هاب doctor-dns را چک می‌کند. با زدن دکمه، نصب‌کننده از خود ریلیز دانلود می‌شود و فقط وقتی نصب می‌شود که هشش با هشی که گیت‌هاب منتشر کرده یکی باشد. اول همین سرور آپدیت می‌شود و بعد بقیهٔ سرورها یکی‌یکی. نسخهٔ قدیمی‌تر هیچ‌وقت نصب نمی‌شود.": "hours the panel checks doctor-dns on GitHub. With the button, the installer is downloaded from the release itself and installed only when its hash matches the one GitHub published. This server is upgraded first, then the others one by one. An older version is never installed.",
@@ -52767,6 +52932,7 @@ exit 0
 #"عدد مثبت به موجودی اضافه می‌کند و عدد منفی از آن کم می‌کند؛ موجودی کمتر از صفر نمی‌شود. به مشتری هم پیام می‌رود.": "A positive number adds to the balance and a negative one takes from it; the balance never goes below zero. The customer is told too.",
 #"عددها را درست بنویسید": "Write the numbers correctly",
 #"عددی از ۱ تا ۶۵۵۳۵ است و پورت‌های رله را نمی‌گیرد": "is a number from 1 to 65535 and cannot take the relay's ports",
+#"عددی بین ۰ تا ۱۴۴۰ دقیقه": "A number from 0 to 1440 minutes",
 #"عضویت اجباری در کانال (اختیاری)": "Channel to join first (optional)",
 #"عوض می‌شود": "changes",
 #"عوض کردن": "Swap",
@@ -53179,6 +53345,7 @@ exit 0
 #"نفر دیگر.": "more.",
 #"نفر)": "people)",
 #"نمایش لاگ کامل": "Show the full log",
+#"نمایش:": "View:",
 #"نمودار مصرف": "Usage chart",
 #"نمودارها": "Charts",
 #"نمونه": "Sample",
@@ -53386,6 +53553,7 @@ exit 0
 #"پاک کردن منقضی‌ها و تمام‌شده‌ها": "Delete the expired and the used up",
 #"پایان دوره": "Period ends",
 #"پایان دوره:": "Period ends:",
+#"پایین‌تر": "Down",
 #"پث آو اگزایل": "Path of Exile",
 #"پر شده است:": "is full:",
 #"پراکسی": "Proxy",
@@ -53540,6 +53708,7 @@ exit 0
 #"کاربران:": "Users:",
 #"کاربرها": "Users",
 #"کاربری با این آیدی تلگرام نیست": "No user with this Telegram ID",
+#"کارت": "Cards",
 #"کارت و روش‌هایی که مشتری با آن پرداخت می‌کند": "The card and the ways customers pay",
 #"کارمند است و مشتری مال خودش ندارد؛ همهٔ مشتری‌ها را در بخش‌هایی که برایش تیک خورده می‌بیند. هر کاری که کرده با نام کاربری‌اش در صفحهٔ": "Staff, with no customers of their own; they see every customer in the parts ticked for them. Everything they did is recorded with their username on the",
 #"کارهای دیگر": "More actions",

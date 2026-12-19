@@ -801,6 +801,9 @@ MIGRATIONS = [
     # allowance was set by hand.
     ("users", "plan_id", "INTEGER"),
     ("transactions", "plan_id", "INTEGER"),
+    # Where the operator put the plan in the list the customer sees; none
+    # yet is the old order, by template and then price.
+    ("plans", "sort_order", "INTEGER"),
     # A discount on it: the code, and the plan's price before it.
     ("transactions", "code_id", "INTEGER"),
     ("transactions", "list_price", "INTEGER"),
@@ -1598,8 +1601,8 @@ class Store:
         return token
 
     def plans_for_sale(self, seller=None):
-        """The plans a customer may buy, grouped the way they are shown: by
-        template, then cheapest first.
+        """The plans a customer may buy, in the order the operator put them -
+        else grouped by template, then cheapest first.
 
         Each one carries the names of the games it covers. A customer asked to
         choose between "کامل" and "بازی" cannot tell what either one is; a
@@ -1610,7 +1613,7 @@ class Store:
             " p.devices, p.note, p.template_id, t.name AS template FROM plans p"
             " JOIN templates t ON t.id = p.template_id"
             " WHERE p.active = 1 AND p.is_trial = 0 AND COALESCE(p.owner_admin, 0) = ?"
-            " ORDER BY t.id, p.price, p.id", (seller or 0,))]
+            " ORDER BY COALESCE(p.sort_order, 1000000), t.id, p.price, p.id", (seller or 0,))]
         for row in rows:
             row["games"] = games_in_template(self, row.pop("template_id"))
         return rows
