@@ -2560,7 +2560,7 @@ CUSTOM_PORT_RE = re.compile(
     r"^(\d{1,5})(?:-(\d{1,5}))?(?:=(?:((?:\d{1,3}\.){3}\d{1,3}):)?(\d{1,5}))?$")
 CUSTOM_PORTS_MAX = 20
 # The ports this relay serves on, or its tunnels' ends take.
-CUSTOM_NEVER = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 1119, 4070, 10010, 11000, 3478, 18119,
+CUSTOM_NEVER = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 1119, 4070, 3478, 18119,
                 18443, 18080, 18843, 14070, 11119}
 # The far end's own services, never a custom port's destination there (the
 # admin panel checks the same): a custom port is open on this relay.
@@ -2717,7 +2717,7 @@ def apply_answer_ip(raw):
         except OSError:
             continue
         for f in names:
-            if not f.endswith(".conf") or f == os.path.basename(QOS_DNS):
+            if not f.endswith(".conf"):
                 continue
             path = os.path.join(d, f)
             text = read_text(path) or ""
@@ -2741,65 +2741,34 @@ def apply_answer_ip(raw):
     return True
 
 
-QOS_NGINX = "/etc/nginx/smartdns-ea-qos.conf"
-QOS_DNS = "/etc/dnsmasq.d/smartdns-ea-qos.conf"
-QOS_NAME = "qoscoordinator.gameservices.ea.com"
-QOS_PORTS = (10010, 11000)
+LOCAL_MAP = "/etc/nginx/smartdns-local-names.map"
+LOCAL_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
 
-def qos_texts(ip, exit_ip):
-    """The relay's nginx forward and dnsmasq answer for EA's QoS coordinator."""
-    if not ip:
-        return ("# EA QoS coordinator forward - kept by smartdns-sync.\n",
-                "# EA QoS coordinator - kept by smartdns-sync; off.\n")
-    nginx = ["# EA QoS coordinator forward - kept by smartdns-sync (#10).", "server {"]
-    nginx += ["    listen %s:%d;" % (ip, p) for p in QOS_PORTS]
-    nginx += ["    proxy_connect_timeout 10s;", "    proxy_timeout 10m;",
-              "    proxy_pass %s:$server_port;" % exit_ip, "}", ""]
-    dns = ("# EA QoS coordinator - kept by smartdns-sync (#10): answered with the\n"
-           "# address that forwards its ports to the exit.\naddress=/%s/%s\n" % (QOS_NAME, ip))
-    return "\n".join(nginx), dns
+# EA FC's QoS coordinator forward, in 0.11.1 and 0.11.2 only: its files, if
+# this relay still has them.
+OLD_QOS_FILES = ("/etc/nginx/smartdns-ea-qos.conf", "/etc/dnsmasq.d/smartdns-ea-qos.conf")
 
 
-def apply_qos_ip(raw):
-    """Forward EA's QoS coordinator through the exit from the address the admin
-    panel gave it (#10), or stop. An address not on this machine is refused
-    and nothing changes; so is a relay whose nginx has no place for it."""
-    if raw is None or not os.path.exists(QOS_NGINX):
+def drop_ea_qos():
+    """Remove what the EA FC forward left: dnsmasq would go on answering
+    qoscoordinator.gameservices.ea.com with this relay, where nothing listens
+    any more. nginx no longer includes its file, so only the resolvers restart:
+    the main one, and the templates', whose link to the file goes with it."""
+    gone = [f for f in OLD_QOS_FILES if os.path.exists(f)]
+    if not gone:
         return False
-    want = str(raw or "").strip()
-    exit_ip = current_exit_ip()
-    if want and (not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", want) or want not in local_ipv4s()):
-        log(WARN, "EA QoS address %s is not on this machine - left as it was" % want)
-        return False
-    if want and not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", exit_ip or ""):
-        log(WARN, "EA QoS forward not set: the exit's address is not known")
-        return False
-    nginx, dns = qos_texts(want, exit_ip)
-    old_nginx = read_text(QOS_NGINX)
-    old_dns = read_text(QOS_DNS) or ""
-    if old_nginx == nginx and (old_dns == dns or (not want and not old_dns)):
-        return False
-    write_if_changed(QOS_NGINX, nginx)
-    if sh("nginx", "-t").returncode != 0:
-        write_if_changed(QOS_NGINX, old_nginx or "")
-        log(ERROR, "nginx refused the EA QoS forward - left as it was")
-        return False
-    sh("systemctl", "reload", "nginx")
-    if want or old_dns:
-        write_if_changed(QOS_DNS, dns)
+    for f in gone:
+        os.remove(f)
+    if OLD_QOS_FILES[1] in gone:
         sync_base_dir()
         sh("systemctl", "restart", "dnsmasq")
         for unit in (sh("systemctl", "list-units", "--plain", "--no-legend", "smartdns-dns@*")
                      .stdout or "").split("\n"):
             if unit.strip():
                 sh("systemctl", "restart", unit.split()[0])
-    log(INFO, "EA QoS coordinator %s" % ("forwarded from %s to %s" % (want, exit_ip) if want else "off"))
+    log(INFO, "EA QoS forward removed: %s" % ", ".join(gone))
     return True
-
-
-LOCAL_MAP = "/etc/nginx/smartdns-local-names.map"
-LOCAL_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
 
 def clean_local_names(raw):
@@ -4500,9 +4469,9 @@ def sync_once():
     except Exception as e:
         log_exception("spare address not applied: %s" % e)
     try:
-        apply_qos_ip(answer.get("qos_ip"))
+        drop_ea_qos()
     except Exception as e:
-        log_exception("EA QoS forward not applied: %s" % e)
+        log_exception("EA QoS leftovers not removed: %s" % e)
     try:
         apply_tunnel(answer.get("tunnel"))
     except Exception as e:

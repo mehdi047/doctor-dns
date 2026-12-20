@@ -2650,11 +2650,10 @@ if [ "$ROLE" = relay ] && [ ! -f /etc/nginx/smartdns-local-names.map ]; then
     printf '# The names that leave from this relay itself - kept by smartdns-sync.\n' \
         > /etc/nginx/smartdns-local-names.map
 fi
-# EA's QoS coordinator forward (#10) - smartdns-sync's, empty until the admin
-# panel gives it an address.
-if [ "$ROLE" = relay ] && [ ! -f /etc/nginx/smartdns-ea-qos.conf ]; then
-    note_file /etc/nginx/smartdns-ea-qos.conf
-    printf '# EA QoS coordinator forward - kept by smartdns-sync.\n' > /etc/nginx/smartdns-ea-qos.conf
+# EA FC's QoS coordinator forward (0.11.1-0.11.2) is gone: a relay that had
+# it drops its files, so dnsmasq stops answering that name with the relay.
+if [ "$ROLE" = relay ]; then
+    rm -f /etc/nginx/smartdns-ea-qos.conf /etc/dnsmasq.d/smartdns-ea-qos.conf
 fi
 if is_relay && ! grep -q ' 1;$' "$SNI_MAP" 2>/dev/null; then
     note_file "$SNI_MAP"
@@ -3163,7 +3162,6 @@ EOF
                     warn " 18119    the exit's own route to Battle.net"
                     warn "  1119    Battle.net's launcher"
                     warn "  4070    Spotify's access point"
-                    warn " 10010    EA's QoS coordinator (and 11000)"
                     warn "on a relay, 3478 is taken as well."
                     warn "pick anything else, and open it in your firewall."
                     printf '\n'
@@ -3201,7 +3199,6 @@ EOF
                 853|3478) if [ "$ROLE" = single ]; then die "port $ADMIN_PORT is taken on a single machine - DoT and STUN"; fi ;;
                 1119) die "port 1119 carries Battle.net's launcher" ;;
                 4070) die "port 4070 carries Spotify's access point" ;;
-                10010|11000) die "port $ADMIN_PORT carries EA's QoS coordinator" ;;
                 53|80|443) die "port $ADMIN_PORT is the service's own - pick
     another. 22, 53, 80, 443, 1119, 4070, 8443, 8445, 8446 and 18119 are all taken." ;;
                 "${TUNNEL_PORT:-none}") die "port $ADMIN_PORT carries the tunnel - pick another" ;;

@@ -299,7 +299,7 @@ check("the way to the exit is the file the installer and smartdns-sync keep",
 print("the exit lets the tunnel's own end in")
 exitng = read("templates", "exit-nginx.conf")
 check("the relays are allowed into every block that listens outward",
-      exitng.count("allow 127.0.0.1;") == 5 and exitng.count("include /etc/nginx/smartdns-relays.conf;") == 5)
+      exitng.count("allow 127.0.0.1;") == 4 and exitng.count("include /etc/nginx/smartdns-relays.conf;") == 4)
 check("and Spotify's access point is where 4070 goes",
       "listen 4070;" in exitng and "proxy_pass ap.spotify.com:4070;" in exitng)
 check("and Battle.net's 1119: the sign-in by its TLS name, Blizzard's names only",

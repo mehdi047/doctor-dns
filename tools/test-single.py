@@ -88,7 +88,7 @@ if BASH:
           "single begin" not in exit_conf and "/run/smartdns-usage" not in exit_conf
           and "8453" not in exit_conf and "listen 853" not in exit_conf)
     check("and lets only its relays and the tunnel in, from the file the admin panel keeps",
-          exit_conf.count("include /etc/nginx/smartdns-relays.conf;") == 5 and exit_conf.count("deny all;") == 5)
+          exit_conf.count("include /etc/nginx/smartdns-relays.conf;") == 4 and exit_conf.count("deny all;") == 4)
     check("and passes 443 on to $upstream", "proxy_pass $upstream;" in exit_conf)
     solo = render(SINGLE="1", RELAY_IP="203.0.113.2", HTTPS_TARGET="$sni_upstream")
     check("a single machine's nginx lets in anybody the gate lets through",

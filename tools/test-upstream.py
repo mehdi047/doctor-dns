@@ -204,7 +204,7 @@ check("and writes upstream.conf only when it is missing",
       'if [ -f /etc/dnsmasq.d/upstream.conf ]; then' in logic)
 nginx = read("templates/exit-nginx.conf")
 check("the exit's nginx has no resolver by name",
-      "resolver 1.1.1.1" not in nginx and nginx.count("resolver __RESOLVERS__ ") == 6)
+      "resolver 1.1.1.1" not in nginx and nginx.count("resolver __RESOLVERS__ ") == 5)
 check("the installer fills it from the pick, or the defaults",
       "s#__RESOLVERS__#${RESOLVERS:-1.1.1.1 9.9.9.9}#g" in logic
       and "/etc/smart-dns/upstream" in logic)
@@ -238,7 +238,7 @@ def run(args, **kw):
 admin.subprocess.run = run
 check("the exit's nginx gets the pick in every place, flags kept",
       admin.set_exit_resolvers(["9.9.9.9", "149.112.112.112"]) == ""
-      and open(admin.NGINX_CONF).read().count("resolver 9.9.9.9 149.112.112.112 ipv6=off;") == 5
+      and open(admin.NGINX_CONF).read().count("resolver 9.9.9.9 149.112.112.112 ipv6=off;") == 4
       and "resolver 9.9.9.9 149.112.112.112 ipv4=off;" in open(admin.NGINX_CONF).read()
       and "resolver_timeout 5s;" in open(admin.NGINX_CONF).read()
       and ("nginx", "-t") in calls and ("systemctl", "reload", "nginx") in calls)
