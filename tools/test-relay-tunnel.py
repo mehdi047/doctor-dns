@@ -376,6 +376,78 @@ check("a relay no longer served loses its tunnel when the panel starts",
       not os.path.exists(os.path.join(admin.RELAY_TUNNELS, "198.51.100.3"))
       and admin.relay_tunnel("198.51.100.3") == {})
 
+print("BackPack v2.1.0: encryption, splash, Stripe and the experimental transports")
+spec21 = {"transport": "tcpmux", "direction": "reverse", "port": 9100, "encryption": "stealth+",
+          "splash": True, "stripe": 8}
+relay_toml = sync.tunnel_toml_text(spec21, "203.0.113.9", "s3cret")
+exit_toml = admin.exit_tunnel_toml("198.51.100.2", dict(spec21), "s3cret", tmp)
+want = 'encryption = "stealth+"\nsplash = true\nspeed = "stripe"\nstripe_conns = 8\n'
+check("both ends write the same encryption, splash and Stripe, in their own table",
+      want in relay_toml and want in exit_toml and relay_toml.index("[server]") < relay_toml.index(want)
+      and exit_toml.index("[client]") < exit_toml.index(want), relay_toml + exit_toml)
+led = sync.tunnel_toml_text(dict(spec21, transport="ledger", encryption="", stripe=0,
+                                 splash=False), "203.0.113.9", "s3cret")
+check("Ledger is tcpmux with encryption = ledger, and tcpmux's mux tuning",
+      'transport = "tcpmux"' in led and 'encryption = "ledger"' in led and "ledger\"\n" in led
+      and 'transport = "ledger"' not in led)
+plain = sync.tunnel_toml_text({"transport": "tcp", "direction": "reverse", "port": 9100},
+                              "203.0.113.9", "s3cret")
+check("a tunnel without them writes none of their keys - v2.0.0 reads it as before",
+      "encryption" not in plain and "splash" not in plain and "speed" not in plain)
+bad = [("ws", {"encryption": "scrap"}), ("tcp", {"splash": True}), ("tide", {"stripe": 8}),
+       ("ws", {"stripe": 8}), ("kcp", {"encryption": "stealth"}), ("tcp", {"stripe": 5})]
+check("BackPack's own rules: scrap off ws, splash needs wss or an encryption, no Stripe on Tide or ws",
+      all(sync.bp21_problem(dict({"transport": tr, "direction": "reverse"}, **w))
+          and admin.bp21_problem(dict({"transport": tr, "direction": "reverse"}, **w))
+          for tr, w in bad)
+      and not sync.bp21_problem({"transport": "wss", "direction": "reverse", "splash": True})
+      and not sync.bp21_problem({"transport": "tcp", "direction": "reverse", "encryption": "scrap",
+                                 "stripe": 16}))
+check("the relay takes them from the panel, and refuses a mix BackPack would",
+      sync.clean_tunnel(dict(spec21, on=True)) == spec21
+      and sync.clean_tunnel({"on": True, "transport": "ws", "direction": "reverse", "port": 9100,
+                             "encryption": "scrap"}) is None)
+with open(sync.BACKPACK_BIN + ".version", "w") as fh:
+    fh.write("v2.0.0 abc\n")
+if os.path.exists(sync.PANEL_ENV_HERE):
+    os.unlink(sync.PANEL_ENV_HERE)          # a relay again, not a single machine
+sync.apply_tunnel(dict(spec21, on=True, exit="203.0.113.9"))
+check("a relay still on v2.0.0 does not start a tunnel it cannot run, and says why",
+      "2.1.0" in (sync.TUNNEL_REPORT["state"] or {}).get("error", ""), sync.TUNNEL_REPORT["state"])
+with open(sync.BACKPACK_BIN + ".version", "w") as fh:
+    fh.write("v2.1.0 40085b14\n")
+check("  and reports which BackPack it has",
+      sync.backpack_version(sync.BACKPACK_BIN) == (2, 1, 0)
+      and 'payload["backpack"] = "%d.%d.%d" % have' in open(os.path.join(ROOT, "templates", "smartdns-sync"), encoding="utf-8").read())
+psrc = open(os.path.join(ROOT, "templates", "smartdns-panel"), encoding="utf-8").read()
+check("the panel keeps it per relay", '"relay_backpack:" + who' in psrc)
+admin.STORE.run("DELETE FROM settings WHERE key = 'relay_backpack:198.51.100.2'")
+to = act(ip="198.51.100.2", on="1", direction="reverse", transport="tcpmux", port="9100",
+         encryption="stealth", stripe="8")
+check("the admin panel refuses them until the relay says it has v2.1.0",
+      to.startswith("nodes?m=!") and "2.1.0" in to, to)
+admin.STORE.run("INSERT INTO settings (key, value) VALUES ('relay_backpack:198.51.100.2', '2.1.0')")
+to = act(ip="198.51.100.2", on="1", direction="reverse", transport="tcpmux", port="9100",
+         encryption="stealth", stripe="8", splash="1")
+got = admin.relay_tunnel("198.51.100.2")
+check("  then saves them, and the exit's end has them",
+      not to.startswith("nodes?m=!") and got.get("encryption") == "stealth"
+      and got.get("stripe") == 8 and got.get("splash") is True
+      and 'encryption = "stealth"' in open(os.path.join(admin.RELAY_TUNNELS, "198.51.100.2",
+                                                         "tunnel.toml")).read(), to)
+check("  a mix BackPack refuses is refused here too",
+      act(ip="198.51.100.2", on="1", direction="reverse", transport="tide", port="9100",
+          stripe="8").startswith("nodes?m=!"))
+cell = admin.tunnel_cell("p", "198.51.100.2")
+check("the form offers them, with the four experimental transports, and shows them in the summary",
+      "name='encryption'" in cell and "name='stripe'" in cell and "value='chameleon'" in cell
+      and "Stripe ×8" in cell and "fieldset class='bp21'>" in cell)
+admin.STORE.run("DELETE FROM settings WHERE key = 'relay_backpack:198.51.100.2'")
+check("  greyed out, saying why, while one end is older",
+      "fieldset class='bp21' disabled" in admin.tunnel_cell("p", "198.51.100.2"))
+check("the quick setup offers none of the experimental transports",
+      "value='ledger'" not in admin.quick_tunnel_fields())
+
 shutil.rmtree(tmp, ignore_errors=True)
 print()
 print("%d FAILED: %s" % (len(fails), "; ".join(fails)) if fails else "all checks passed")

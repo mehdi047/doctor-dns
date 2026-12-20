@@ -12703,6 +12703,11 @@ exit 0
 #                    same = False
 #                if not same:
 #                    self.store.set_setting("relay_custom_tunnel:" + who, text)
+#            # Which BackPack the relay has: v2.1.0's options need it at both ends.
+#            have = str(body.get("backpack") or "")
+#            if re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}", have) \
+#                    and self.store.setting("relay_backpack:" + who) != have:
+#                self.store.set_setting("relay_backpack:" + who, have)
 #            # How the tunnel the admin panel set for this relay is going.
 #            state = body.get("tunnel_state")
 #            if isinstance(state, dict):
@@ -17341,8 +17346,9 @@ exit 0
 #BACKPACK_BIN = "/usr/local/lib/smart-dns/backpack"
 #EXIT_CONF = "/etc/nginx/smartdns-exit.conf"
 #TUNNEL_TRANSPORTS = {
+#    # The last four are BackPack v2.1.0's tcpmux with an encryption (BP21_TRANSPORTS).
 #    "reverse": ("stealth", "wss", "wssmux", "tcp", "tcpmux", "kcp", "pck", "quic", "ws",
-#                "wsmux", "xdi", "udp"),
+#                "wsmux", "xdi", "udp", "sudoku", "ledger", "tide", "chameleon"),
 #    "direct": ("stealth", "wss", "tcp", "ws"),
 #    # BackPack's layer-3 direct tunnel: the relay dials, and the two machines
 #    # share a small network the ports ride on. Carriers, not transports.
@@ -17455,6 +17461,76 @@ exit 0
 ## FEC has to be the same at both ends, and the two ends of a tunnel are
 ## upgraded minutes apart, so it stays off, as it was. Everything here may
 ## differ between the ends.
+## BackPack v2.1.0's wraps for the stream transports - both ends must have the
+## same, or the tunnel never comes up (docs/encryption.md, docs/speed.md):
+## an encryption, padding of the first records (splash), and Stripe, each
+## tunnel connection over several sockets. Sudoku, Ledger, Tide and Chameleon
+## are tcpmux with that encryption: transports to pick, written as tcpmux.
+#BP21_VERSION = (2, 1, 0)
+#BP21_TRANSPORTS = ("sudoku", "ledger", "tide", "chameleon")
+#BP21_ENCRYPTIONS = {
+#    "tcp": ("stealth", "stealth+", "scrap"), "tcpmux": ("stealth", "stealth+", "scrap"),
+#    "ws": ("stealth", "stealth+"), "wss": ("stealth", "stealth+"),
+#    "wsmux": ("stealth", "stealth+"), "wssmux": ("stealth", "stealth+")}
+#BP21_STRIPE = (4, 8, 16, 32)
+#
+#
+#def bp_transport(spec):
+#    """What BackPack is told the transport is."""
+#    return "tcpmux" if spec.get("transport") in BP21_TRANSPORTS else spec.get("transport")
+#
+#
+#def bp21_problem(spec):
+#    """Why this tunnel's v2.1.0 wraps do not go together - BackPack's own
+#    rules - or "" when they do, or there are none."""
+#    t, enc = spec.get("transport"), spec.get("encryption") or ""
+#    if enc and (t not in BP21_ENCRYPTIONS or enc not in BP21_ENCRYPTIONS[t]):
+#        return ("رمزگذاری %s روی %s نیست؛ stealth و stealth+ روی tcp، tcpmux و خانوادهٔ ws هستند "
+#                "و scrap فقط روی tcp و tcpmux" % (enc, t))
+#    if spec.get("splash") and not (t in ("wss", "wssmux") or enc or t in BP21_TRANSPORTS):
+#        return "Splash فقط روی wss و wssmux است، یا همراه یک رمزگذاری"
+#    if spec.get("stripe"):
+#        if spec["stripe"] not in BP21_STRIPE:
+#            return "تعداد سوکت‌های Stripe را از فهرست انتخاب کنید"
+#        if t not in ("tcp", "tcpmux", "sudoku", "ledger", "chameleon"):
+#            return "Stripe فقط روی tcp و tcpmux است (و Sudoku، Ledger و Chameleon)؛ Tide خودش چند سوکت دارد"
+#    if (enc or spec.get("splash") or spec.get("stripe") or t in BP21_TRANSPORTS) \
+#            and spec.get("direction") != "reverse":
+#        return "گزینه‌های تازهٔ BackPack فقط در حالت معکوس‌اند"
+#    return ""
+#
+#
+#def bp21_used(spec):
+#    return bool(spec.get("encryption") or spec.get("splash") or spec.get("stripe")
+#                or spec.get("transport") in BP21_TRANSPORTS)
+#
+#
+#def bp21_lines(spec):
+#    """Its lines, under transport and token, the same at both ends."""
+#    out = []
+#    enc = spec["transport"] if spec.get("transport") in BP21_TRANSPORTS \
+#        else spec.get("encryption") or ""
+#    if enc:
+#        out.append('encryption = "%s"\n' % enc)
+#    if spec.get("splash"):
+#        out.append("splash = true\n")
+#    if spec.get("stripe"):
+#        out.append('speed = "stripe"\nstripe_conns = %d\n' % spec["stripe"])
+#    return "".join(out)
+#
+#
+#def backpack_version(path):
+#    """The BackPack the installer put here, as (2, 1, 0) - from the line it
+#    writes beside the binary - or None."""
+#    try:
+#        with open(path + ".version", encoding="utf-8") as fh:
+#            word = fh.read().split()[0]
+#    except (OSError, IndexError):
+#        return None
+#    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", word)
+#    return tuple(int(x) for x in m.groups()) if m else None
+#
+#
 #KCP_TRANSPORTS = ("kcp", "xdi", "pck")
 #KCP_TUNING = ("kcp_mtu = 1250\nkcp_interval = 10\nkcp_resend = 2\nkcp_nodelay = 1\n"
 #              "kcp_nocongestion = 1\nkcp_sndwnd = 1024\nkcp_rcvwnd = 1024\n"
@@ -17564,8 +17640,10 @@ exit 0
 #    else:
 #        out.append('[direct]\nrole = "iran"\naddr = "%s:%d"\nports = [%s]\n%s'
 #                   % (exit_ip, spec["port"], ports, udp))
-#    out.append('transport = "%s"\ntoken = "%s"\n' % (spec["transport"], token))
-#    out.append(tunnel_tuning(spec, "server" if spec["direction"] == "reverse" else "direct"))
+#    out.append('transport = "%s"\ntoken = "%s"\n' % (bp_transport(spec), token))
+#    out.append(bp21_lines(spec))
+#    out.append(tunnel_tuning(dict(spec, transport=bp_transport(spec)),
+#                             "server" if spec["direction"] == "reverse" else "direct"))
 #    if spec["direction"] == "reverse":
 #        out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
 #    return "".join(out)
@@ -17614,6 +17692,18 @@ exit 0
 #    out = {"direction": direction, "transport": transport, "port": port}
 #    if preset:
 #        out["preset"] = preset
+#    # BackPack v2.1.0's wraps, as BackPack itself would take them.
+#    enc = spec.get("encryption") or ""
+#    try:
+#        stripe = int(spec.get("stripe") or 0)
+#    except (TypeError, ValueError):
+#        return None
+#    wraps = {k: v for k, v in (("encryption", enc if isinstance(enc, str) else "?"),
+#                                ("splash", spec.get("splash") is True),
+#                                ("stripe", stripe)) if v}
+#    if bp21_problem(dict(out, **wraps)):
+#        return None
+#    out.update(wraps)
 #    # The admin's own ports, carried beside the service's (the admin panel's
 #    # custom tunnel): only entries of the one shape, and never the tunnel's
 #    # own port or one this relay serves on itself.
@@ -18136,6 +18226,9 @@ exit 0
 #                           "اجرا کنید")
 #    elif spec and not os.path.exists(TUNNEL_UNIT_FILE):
 #        spec, error = {}, "سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید"
+#    elif spec and bp21_used(spec) and (backpack_version(BACKPACK_BIN) or (0,)) < BP21_VERSION:
+#        spec, error = {}, ("BackPack این رله قدیمی‌تر از 2.1.0 است و رمزگذاری و ترنسپورت‌های تازه "
+#                           "را ندارد؛ نصب‌کنندهٔ تازه را یک بار روی رله اجرا کنید")
 #    if not spec:
 #        if tunnel_engine_on() or os.path.exists(TUNNEL_TOML) or os.path.exists(TUNNEL_DROPIN):
 #            sh("systemctl", "disable", "--now", "smartdns-tunnel")
@@ -19495,6 +19588,11 @@ exit 0
 #        payload["tunnel_state"] = TUNNEL_REPORT["state"]
 #    if CUSTOM_REPORT["state"] is not None:
 #        payload["custom_tunnel"] = CUSTOM_REPORT["state"]
+#    # Which BackPack is here, for the admin panel to offer v2.1.0's options
+#    # only when both ends have it.
+#    have = backpack_version(BACKPACK_BIN)
+#    if have:
+#        payload["backpack"] = "%d.%d.%d" % have
 #    if TUNNEL_HEALTH["checked_at"] and tunnel_engine_on():
 #        payload["tunnel_health"] = dict(TUNNEL_HEALTH, down=TUNNEL_DOWN["down"])
 #    if WG_REPORT["state"] is not None:
@@ -27300,8 +27398,9 @@ exit 0
 #        changed = True
 #    return changed, ""
 #TUNNEL_TRANSPORTS = {
+#    # The last four are BackPack v2.1.0's tcpmux with an encryption (BP21_TRANSPORTS).
 #    "reverse": ("stealth", "wss", "wssmux", "tcp", "tcpmux", "kcp", "pck", "quic", "ws",
-#                "wsmux", "xdi", "udp"),
+#                "wsmux", "xdi", "udp", "sudoku", "ledger", "tide", "chameleon"),
 #    "direct": ("stealth", "wss", "tcp", "ws"),
 #    # BackPack's layer-3 direct tunnel: the relay dials, and the two machines
 #    # share a small network the ports ride on. Carriers, not transports.
@@ -27350,7 +27449,16 @@ exit 0
 #    "xdi": "داخل پینگ — برای جایی که فقط پینگ رد می‌شود",
 #    "sni": "مثل pck، که با نام یک سایت مجاز شروع می‌شود — فقط L3",
 #    "udp": "دیتاگرام خام — در آزمایش ما وصل نشد",
+#    "sudoku": "آزمایشی، BackPack 2.1 — رمزشده و نوشته‌شده به شکل متن معمولی",
+#    "ledger": "آزمایشی، BackPack 2.1 — شبیه ارسال لاگ با HTTP؛ بدون توکن مثل API جواب می‌دهد",
+#    "tide": "آزمایشی، BackPack 2.1 — مثل Ledger، رفت و برگشت روی اتصال‌های جدا",
+#    "chameleon": "آزمایشی، BackPack 2.1 — هر اتصال یک پوشش تازه",
 #}
+#ENCRYPTION_WORDS = (
+#    ("", "بدون رمزگذاری"),
+#    ("stealth", "stealth — رمزنگاری Noise، توکن هیچ‌وقت روی سیم نمی‌رود"),
+#    ("stealth+", "stealth+ — همان، با پوشاندن اندازهٔ پکت‌ها"),
+#    ("scrap", "scrap — شبیه آپلود HTTP؛ هر غریبه جواب nginx می‌گیرد (فقط tcp و tcpmux)"))
 ## The ports a tunnel may not take - the installer's list, on either machine.
 #TUNNEL_RESERVED = {22: "ssh", 53: "DNS", 80: "پراکسی", 443: "پراکسی", 853: "DoT",
 #                   8443: "API همگام‌سازی و پنل مشتری", 8445: "API ربات",
@@ -27701,6 +27809,76 @@ exit 0
 ## FEC has to be the same at both ends, and the two ends of a tunnel are
 ## upgraded minutes apart, so it stays off, as it was. Everything here may
 ## differ between the ends.
+## BackPack v2.1.0's wraps for the stream transports - both ends must have the
+## same, or the tunnel never comes up (docs/encryption.md, docs/speed.md):
+## an encryption, padding of the first records (splash), and Stripe, each
+## tunnel connection over several sockets. Sudoku, Ledger, Tide and Chameleon
+## are tcpmux with that encryption: transports to pick, written as tcpmux.
+#BP21_VERSION = (2, 1, 0)
+#BP21_TRANSPORTS = ("sudoku", "ledger", "tide", "chameleon")
+#BP21_ENCRYPTIONS = {
+#    "tcp": ("stealth", "stealth+", "scrap"), "tcpmux": ("stealth", "stealth+", "scrap"),
+#    "ws": ("stealth", "stealth+"), "wss": ("stealth", "stealth+"),
+#    "wsmux": ("stealth", "stealth+"), "wssmux": ("stealth", "stealth+")}
+#BP21_STRIPE = (4, 8, 16, 32)
+#
+#
+#def bp_transport(spec):
+#    """What BackPack is told the transport is."""
+#    return "tcpmux" if spec.get("transport") in BP21_TRANSPORTS else spec.get("transport")
+#
+#
+#def bp21_problem(spec):
+#    """Why this tunnel's v2.1.0 wraps do not go together - BackPack's own
+#    rules - or "" when they do, or there are none."""
+#    t, enc = spec.get("transport"), spec.get("encryption") or ""
+#    if enc and (t not in BP21_ENCRYPTIONS or enc not in BP21_ENCRYPTIONS[t]):
+#        return ("رمزگذاری %s روی %s نیست؛ stealth و stealth+ روی tcp، tcpmux و خانوادهٔ ws هستند "
+#                "و scrap فقط روی tcp و tcpmux" % (enc, t))
+#    if spec.get("splash") and not (t in ("wss", "wssmux") or enc or t in BP21_TRANSPORTS):
+#        return "Splash فقط روی wss و wssmux است، یا همراه یک رمزگذاری"
+#    if spec.get("stripe"):
+#        if spec["stripe"] not in BP21_STRIPE:
+#            return "تعداد سوکت‌های Stripe را از فهرست انتخاب کنید"
+#        if t not in ("tcp", "tcpmux", "sudoku", "ledger", "chameleon"):
+#            return "Stripe فقط روی tcp و tcpmux است (و Sudoku، Ledger و Chameleon)؛ Tide خودش چند سوکت دارد"
+#    if (enc or spec.get("splash") or spec.get("stripe") or t in BP21_TRANSPORTS) \
+#            and spec.get("direction") != "reverse":
+#        return "گزینه‌های تازهٔ BackPack فقط در حالت معکوس‌اند"
+#    return ""
+#
+#
+#def bp21_used(spec):
+#    return bool(spec.get("encryption") or spec.get("splash") or spec.get("stripe")
+#                or spec.get("transport") in BP21_TRANSPORTS)
+#
+#
+#def bp21_lines(spec):
+#    """Its lines, under transport and token, the same at both ends."""
+#    out = []
+#    enc = spec["transport"] if spec.get("transport") in BP21_TRANSPORTS \
+#        else spec.get("encryption") or ""
+#    if enc:
+#        out.append('encryption = "%s"\n' % enc)
+#    if spec.get("splash"):
+#        out.append("splash = true\n")
+#    if spec.get("stripe"):
+#        out.append('speed = "stripe"\nstripe_conns = %d\n' % spec["stripe"])
+#    return "".join(out)
+#
+#
+#def backpack_version(path):
+#    """The BackPack the installer put here, as (2, 1, 0) - from the line it
+#    writes beside the binary - or None."""
+#    try:
+#        with open(path + ".version", encoding="utf-8") as fh:
+#            word = fh.read().split()[0]
+#    except (OSError, IndexError):
+#        return None
+#    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", word)
+#    return tuple(int(x) for x in m.groups()) if m else None
+#
+#
 #KCP_TRANSPORTS = ("kcp", "xdi", "pck")
 #KCP_TUNING = ("kcp_mtu = 1250\nkcp_interval = 10\nkcp_resend = 2\nkcp_nodelay = 1\n"
 #              "kcp_nocongestion = 1\nkcp_sndwnd = 1024\nkcp_rcvwnd = 1024\n"
@@ -27803,6 +27981,15 @@ exit 0
 #        if (!s.options[j].disabled) { s.selectedIndex = j; break; }
 #  }
 #  fit(t); fit(p);
+#  var e = f.encryption;
+#  if (e) {
+#    for (var k = 0; k < e.options.length; k++) {
+#      var q = e.options[k], okk = q.dataset.t === "*" ||
+#        (" " + q.dataset.t + " ").indexOf(" " + t.value + " ") >= 0;
+#      q.hidden = q.disabled = !okk;
+#    }
+#    if (e.options[e.selectedIndex].disabled) e.selectedIndex = 0;
+#  }
 #}
 #tunnelPick(document.currentScript.previousElementSibling);
 #</script>"""
@@ -27829,8 +28016,10 @@ exit 0
 #                                "-days", "3650", "-subj", "/CN=localhost", "-keyout", k,
 #                                "-out", c], capture_output=True, timeout=60)
 #            out.append('tls_cert = "%s"\ntls_key = "%s"\n' % (c, k))
-#    out.append('transport = "%s"\ntoken = "%s"\n' % (spec["transport"], token))
-#    out.append(tunnel_tuning(spec, "client" if spec["direction"] == "reverse" else "direct"))
+#    out.append('transport = "%s"\ntoken = "%s"\n' % (bp_transport(spec), token))
+#    out.append(bp21_lines(spec))
+#    out.append(tunnel_tuning(dict(spec, transport=bp_transport(spec)),
+#                             "client" if spec["direction"] == "reverse" else "direct"))
 #    if spec["direction"] == "reverse":
 #        out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
 #    return "".join(out)
@@ -28089,6 +28278,12 @@ exit 0
 #        else:
 #            state = "<span class='warn'>%s</span>" % (
 #                "سرویس روی سرور خارج کار نمی‌کند" if not there else "سرویس روی رله کار نمی‌کند")
+#        if spec.get("encryption"):
+#            summary += "، " + spec["encryption"]
+#        if spec.get("splash"):
+#            summary += "، splash"
+#        if spec.get("stripe"):
+#            summary += "، Stripe ×%d" % spec["stripe"]
 #        if spec.get("custom"):
 #            summary += " + درگاه‌های اضافه: %s (%s)" % (", ".join(spec["custom"]),
 #                                                "TCP و UDP" if spec.get("custom_udp") else "TCP")
@@ -28106,7 +28301,7 @@ exit 0
 #        % (t, " ".join(d for d in TUNNEL_TRANSPORTS if t in TUNNEL_TRANSPORTS[d]),
 #           " selected" if t == spec.get("transport", "stealth") else "", t,
 #           TRANSPORT_WORDS.get(t, ""))
-#        for t in TUNNEL_TRANSPORTS["reverse"] + ("sni",))
+#        for t in TUNNEL_TRANSPORTS["reverse"] + ("sni",) if main or t not in BP21_TRANSPORTS)
 #    presets = "".join(
 #        "<option value='%s' data-d='%s'%s>%s</option>"
 #        % (k, " ".join(d for d in TUNNEL_TRANSPORTS if preset_ok(d, "kcp", k)),
@@ -28138,7 +28333,7 @@ exit 0
 #        "<div class='t-port'><label style='display:block'>درگاه: <input name='port' value='%s' "
 #        "dir='ltr' style='width:90px'></label></div>"
 #        "<div class='t-bp'>"
-#        "<label style='display:block'>پروفایل سرعت: <select name='preset'>%s</select></label>"
+#        "<label style='display:block'>پروفایل سرعت: <select name='preset'>%s</select></label>%s"
 #        "<p class='muted'>پروفایل‌ها همان‌های خود BackPack‌اند و روی هر دو سر تونل نوشته "
 #        "می‌شوند؛ «پیش‌فرض» یعنی تونل همان‌طور که تا حالا بود. مستقیم throughput ندارد و "
 #        "در حالت معکوس throughput فقط روی kcp است. با عوض کردن پروفایل، تونل یک بار "
@@ -28159,8 +28354,50 @@ exit 0
 #           # The old direct, only for a tunnel that already has it.
 #           "<option value='direct' selected>مستقیم قدیمی — دیگر انتخاب نمی‌شود</option>"
 #           if direction == "direct" else "", options,
-#           spec.get("port") or 8444, presets, custom_fields(spec),
+#           spec.get("port") or 8444, presets, bp21_fields(ip, spec) if main else "",
+#           custom_fields(spec),
 #           custom_ports_help() if main else "", TUNNEL_PICK))
+#
+#def bp21_ready(ip):
+#    """Whether both ends of relay `ip`'s tunnel have BackPack v2.1.0 - this
+#    exit by its own file, the relay as its sync last said - and the words
+#    for when they do not."""
+#    mine = backpack_version(BACKPACK_BIN)
+#    raw = setting("relay_backpack:" + ip) or ""
+#    theirs = tuple(int(x) for x in raw.split(".")) if re.fullmatch(r"\d+\.\d+\.\d+", raw) else None
+#    if mine and theirs and mine >= BP21_VERSION and theirs >= BP21_VERSION:
+#        return True, ""
+#    say = lambda v: "%d.%d.%d" % v if v else "نامعلوم"
+#    return False, ("این گزینه‌ها BackPack 2.1.0 را روی هر دو سر می‌خواهند — الان سرور خارج %s و "
+#                   "رله %s است؛ نصب‌کنندهٔ تازه را روی هر کدام که قدیمی است اجرا کنید"
+#                   % (say(mine), say(theirs)))
+#
+#
+#def bp21_fields(ip, spec):
+#    """The BackPack form's v2.1.0 part: encryption, splash, Stripe. Both ends
+#    must have the same, and both BackPack v2.1.0 - said under them, and
+#    checked again on save."""
+#    ready, why = bp21_ready(ip)
+#    enc = spec.get("encryption") or ""
+#    encs = "".join(
+#        "<option value='%s' data-t='%s'%s>%s</option>"
+#        % (k, " ".join(tr for tr, ks in BP21_ENCRYPTIONS.items() if k in ks) if k else "*",
+#           " selected" if k == enc else "", words) for k, words in ENCRYPTION_WORDS)
+#    stripes = "".join("<option value='%d'%s>Stripe — %d سوکت برای هر اتصال</option>"
+#                      % (n, " selected" if spec.get("stripe") == n else "", n) for n in BP21_STRIPE)
+#    return (
+#        "<fieldset class='bp21'%s><legend>BackPack 2.1</legend>"
+#        "<label style='display:block'>رمزگذاری: <select name='encryption'>%s</select></label>"
+#        "<label class='tick'><input type='checkbox' name='splash' value='1'%s> Splash — اندازهٔ "
+#        "چند بستهٔ اول هر اتصال را می‌پوشاند (روی wss، یا همراه رمزگذاری)</label>"
+#        "<label style='display:block'>سرعت: <select name='stripe'><option value='0'>عادی — یک "
+#        "سوکت</option>%s</select></label>"
+#        "<p class='muted'>Stripe هر اتصال تونل را روی چند سوکت می‌برد؛ برای مسیری که هر اتصال را "
+#        "جدا کند می‌کند یا بسته گم می‌کند. فقط tcp و tcpmux (و Sudoku، Ledger و Chameleon). "
+#        "رمزگذاری و Splash و Stripe روی هر دو سر یکسان نوشته می‌شوند.</p>%s</fieldset>"
+#        % ("" if ready else " disabled", encs, " checked" if spec.get("splash") else "",
+#           stripes, "" if ready else "<p class='warn'>%s</p>" % why))
+#
 #
 #def custom_choice(on):
 #    """The tunnel form's own-tunnel choice: none of our tunnels at either end."""
@@ -29505,7 +29742,7 @@ exit 0
 #        "<option value='%s' data-d='%s'%s>%s — %s</option>"
 #        % (t, " ".join(d for d in ("reverse", "l3") if t in TUNNEL_TRANSPORTS[d]),
 #           " selected" if t == "stealth" else "", t, TRANSPORT_WORDS.get(t, ""))
-#        for t in TUNNEL_TRANSPORTS["reverse"] + ("sni",))
+#        for t in TUNNEL_TRANSPORTS["reverse"] + ("sni",) if t not in BP21_TRANSPORTS)
 #    presets = "".join(
 #        "<option value='%s' data-d='%s'>%s</option>"
 #        % (k, " ".join(d for d in ("reverse", "l3") if preset_ok(d, "kcp", k)), PRESET_WORDS[k])
@@ -32678,6 +32915,8 @@ exit 0
 #form.tform:has(input[name=on][value='1']:checked) .t-bp,form.tform:has(input[name=on][value='1']:checked) .t-port,form.tform:has(input[name=on][value=ct]:checked) .t-ct,form.tform:has(input[name=on][value=ct]:checked) .t-port{display:block}
 #form.tform .tpick{margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--line)}
 #form.tform .t-ct{margin:0 0 6px}
+#form.tform fieldset.bp21{border:1px solid var(--line);border-radius:10px;padding:6px 10px;margin:8px 0}
+#form.tform fieldset.bp21[disabled]{opacity:.6}
 #.tcustom table{margin:6px 0}.tcustom td,.tcustom th{padding:4px 8px}
 #html table.users.vcards{display:block;width:100%;min-width:0;border:0;background:none}
 #html table.users.vcards>tbody{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));
@@ -41206,6 +41445,21 @@ exit 0
 #            spec = {"transport": transport, "direction": direction, "port": port,
 #                    "exit": exit_address()}
 #            spec.update(custom)
+#            # BackPack v2.1.0's wraps: as BackPack takes them, and only with
+#            # v2.1.0 at both ends.
+#            try:
+#                stripe = int(one("stripe") or 0)
+#            except ValueError:
+#                stripe = -1
+#            wraps = {k: v for k, v in (("encryption", one("encryption") or ""),
+#                                        ("splash", one("splash") == "1"),
+#                                        ("stripe", stripe)) if v}
+#            spec.update(wraps)
+#            why = bp21_problem(spec)
+#            if not why and bp21_used(spec):
+#                ready, why = bp21_ready(ip)
+#            if why:
+#                return self.redirect("nodes?m=!%s" % why)
 #            if one("preset"):
 #                spec["preset"] = one("preset")
 #            if taking:
@@ -52925,6 +53179,7 @@ exit 0
 #"API همگام‌سازی": "sync API",
 #"API همگام‌سازی و پنل مشتری": "Sync API and customer panel",
 #"BBR روشن (پیشنهادی)": "BBR on (recommended)",
+#"BackPack این رله قدیمی‌تر از 2.1.0 است و رمزگذاری و ترنسپورت‌های تازه را ندارد؛ نصب‌کنندهٔ تازه را یک بار روی رله اجرا کنید": "This relay's BackPack is older than 2.1.0 and lacks the new encryption and transports; run the new installer on the relay once",
 #"BackPack روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "BackPack is not installed on this relay; run the installer on the relay once more",
 #"BackPack یا سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر اجرا کنید": "BackPack or the tunnel service is not on this relay; run the installer once more",
 #"BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار دیگر روی همین سرور اجرا کنید": "BackPack or the tunnel service is not installed on this server; run the new version’s installer on this server once more",
@@ -52990,6 +53245,10 @@ exit 0
 #"SVG بیشتر از ۱۶ کیلوبایت است": "the SVG is over 16 KB",
 #"SYNC_SECRET در panel.env نیست": "SYNC_SECRET is missing from panel.env",
 #"Security ← DNS over HTTPS ← Max Protection ← Custom، و آدرس DoH.": "Security ← DNS over HTTPS ← Max Protection ← Custom, and the DoH address.",
+#"Splash فقط روی wss و wssmux است، یا همراه یک رمزگذاری": "Splash is only on wss and wssmux, or with an encryption",
+#"Splash — اندازهٔ چند بستهٔ اول هر اتصال را می‌پوشاند (روی wss، یا همراه رمزگذاری)": "Splash - hides the sizes of each connection's first packets (on wss, or with an encryption)",
+#"Stripe فقط روی tcp و tcpmux است (و Sudoku، Ledger و Chameleon)؛ Tide خودش چند سوکت دارد": "Stripe is only on tcp and tcpmux (and Sudoku, Ledger and Chameleon); Tide has several sockets of its own",
+#"Stripe هر اتصال تونل را روی چند سوکت می‌برد؛ برای مسیری که هر اتصال را جدا کند می‌کند یا بسته گم می‌کند. فقط tcp و tcpmux (و Sudoku، Ledger و Chameleon). رمزگذاری و Splash و Stripe روی هر دو سر یکسان نوشته می‌شوند.": "Stripe carries each tunnel connection over several sockets; for a path that slows each connection on its own or loses packets. Only tcp and tcpmux (and Sudoku, Ledger and Chameleon). Encryption, Splash and Stripe are written the same at both ends.",
 #"TCP و UDP": "TCP and UDP",
 #"Taboola و Outbrain": "Taboola and Outbrain",
 #"UDP در تونل دلخواه فقط در حالت معکوس است": "UDP in a custom tunnel is for reverse only",
@@ -53010,9 +53269,12 @@ exit 0
 #"nginx.conf خوانده نشد:": "nginx.conf could not be read:",
 #"openvpn روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "openvpn is not installed on this relay; run the installer on the relay once more",
 #"s Encrypt داده می‌شود و دانلود کنسول‌ها همان مدت مکث می‌کند) و از آن به بعد آدرس DoH و DoT مشتری‌ها با نام تازه نشان داده می‌شود. تا وقتی نام قبلی هنوز به رله اشاره کند، در همان گواهی می‌ماند و دستگاه‌هایی که با آن تنظیم شده‌اند از کار نمی‌افتند.": "s Encrypt, and console downloads pause for that long) and from then on customers are shown DoH and DoT addresses with the new name. While the old name still points at the relay it stays on the same certificate, so devices set up with it keep working.",
+#"scrap — شبیه آپلود HTTP؛ هر غریبه جواب nginx می‌گیرد (فقط tcp و tcpmux)": "scrap - looks like an HTTP upload; any stranger gets nginx's answer (tcp and tcpmux only)",
 #"status باید active یا suspended باشد": "status must be active or suspended",
 #"status یکی از open، answered، closed یا all است": "status is one of open, answered, closed or all",
 #"status یکی از pending، approved، rejected یا all است": "status is one of pending, approved, rejected or all",
+#"stealth — رمزنگاری Noise، توکن هیچ‌وقت روی سیم نمی‌رود": "stealth - Noise encryption, the token never on the wire",
+#"stealth+ — همان، با پوشاندن اندازهٔ پکت‌ها": "stealth+ - the same, with packet sizes masked",
 #"telegram_id باید عدد مثبت باشد": "telegram_id must be a positive number",
 #"throughput فقط روی kcp در حالت معکوس است": "throughput is on kcp in reverse only",
 #"throughput — دانلود سنگین؛ فقط kcp در حالت معکوس": "throughput - heavy downloads; kcp in reverse only",
@@ -53124,6 +53386,10 @@ exit 0
 #"آزاد کن": "Unblock",
 #"آزمایش از پنل doctor-dns": "Test from the doctor-dns panel",
 #"آزمایش و ذخیره": "Test and save",
+#"آزمایشی، BackPack 2.1 — رمزشده و نوشته‌شده به شکل متن معمولی": "Experimental, BackPack 2.1 - encrypted and written as ordinary text",
+#"آزمایشی، BackPack 2.1 — شبیه ارسال لاگ با HTTP؛ بدون توکن مثل API جواب می‌دهد": "Experimental, BackPack 2.1 - looks like log shipping over HTTP; answers as an API without the token",
+#"آزمایشی، BackPack 2.1 — مثل Ledger، رفت و برگشت روی اتصال‌های جدا": "Experimental, BackPack 2.1 - like Ledger, each direction on its own connections",
+#"آزمایشی، BackPack 2.1 — هر اتصال یک پوشش تازه": "Experimental, BackPack 2.1 - a new cover for every connection",
 #"آستتو کورسا": "Assetto Corsa",
 #"آفلاین — آخرین بار": "Offline — last seen",
 #"آلبیون آنلاین": "Albion Online",
@@ -53257,6 +53523,7 @@ exit 0
 #"است؛ از این به بعد با آن وارد شوید": "; sign in with it from now on",
 #"است؛ اول": "on; upgrade",
 #"است؛ ربات تلگرام بیشتر از ۵۰ مگ نمی‌فرستد": "; the Telegram bot does not send more than 50 MB",
+#"است؛ نصب‌کنندهٔ تازه را روی هر کدام که قدیمی است اجرا کنید": "; run the new installer on whichever is older",
 #"استار سیتیزن": "Star Citizen",
 #"استارکرفت": "StarCraft II",
 #"استامبل گایز": "Stumble Guys",
@@ -53470,6 +53737,7 @@ exit 0
 #"این کلید پیدا نشد یا قبلاً باطل شده": "Key not found, or already revoked",
 #"این گروه و همهٔ": "Delete this group and all",
 #"این گروه کسی با تلگرام ندارد": "Nobody in this group has Telegram",
+#"این گزینه‌ها BackPack 2.1.0 را روی هر دو سر می‌خواهند — الان سرور خارج": "These options need BackPack 2.1.0 at both ends - now the exit has",
 #"این گیت‌وی‌ها روی پورت‌های ۸۴۴۳ و ۷۸۵۳ هستند و رله فقط ۸۰ و ۴۴۳ را می‌برد؛ همیشه مستقیم می‌روند": "these gateways are on ports 8443 and 7853 and the relay only carries 80 and 443, so they always go direct",
 #"اینترنت آزاد، بدون فیلترشکن": "Open internet, no VPN",
 #"اینسرجنسی": "Insurgency",
@@ -53528,6 +53796,7 @@ exit 0
 #"بدون آیکون": "No icon",
 #"بدون تونل": "No tunnel",
 #"بدون دامنه: فقط DNS معمولی": "No domain: plain DNS only",
+#"بدون رمزگذاری": "No encryption",
 #"بدون محدودیت": "No limit",
 #"بدون هشدار": "no alerts",
 #"بدون پلن": "No plan",
@@ -53708,6 +53977,7 @@ exit 0
 #"تعداد روز درست نیست": "The number of days is not valid",
 #"تعداد روز ریست را با عدد بنویسید؛ خالی یعنی خاموش": "Write the reset days as a number; empty means off",
 #"تعداد روز منفی نمی‌شود": "The number of days cannot be negative",
+#"تعداد سوکت‌های Stripe را از فهرست انتخاب کنید": "Pick the number of Stripe sockets from the list",
 #"تعداد مشتری‌هایی که در هر ساعت (به وقت تهران) وصل بودند.": "Customers connected in each hour (Tehran time).",
 #"تعداد پلن‌ها": "How many plans",
 #"تغییر به دست مدیر": "Changed by the admin",
@@ -54358,6 +54628,8 @@ exit 0
 #"رمز:": "Password:",
 #"رمز، برای بکاپ تلگرام": "Password, for a Telegram backup",
 #"رمزشده، شبیه بایت‌های تصادفی — پیشنهادی": "Encrypted, looks like random bytes — recommended",
+#"رمزگذاری": "Encryption",
+#"رمزگذاری:": "Encryption:",
 #"روبلاکس": "Roblox",
 #"روز": "days",
 #"روز ·": "days ·",
@@ -54502,6 +54774,7 @@ exit 0
 #"سرعت کل ۲۴ ساعت اخیر": "Total speed, last 24 hours",
 #"سرعت ۲۴ ساعت": "Speed, 24 hours",
 #"سرعت ۲۴ ساعت اخیر": "Speed, last 24 hours",
+#"سرعت:": "Speed:",
 #"سرعت، ۱۰ دقیقهٔ اخیر": "Speed, last 10 minutes",
 #"سرور": "Server",
 #"سرور ایران": "Iran server",
@@ -54560,6 +54833,7 @@ exit 0
 #"سهمیه تمام شده": "Quota used up",
 #"سهمیهٔ شما تمام شد.": "Your quota is used up.",
 #"سه‌ماهه ۲۰۰ گیگ": "3 months 200 GB",
+#"سوکت برای هر اتصال": "sockets per connection",
 #"سی آو ثیوز": "Sea of Thieves",
 #"سیستم": "System",
 #"سیمز": "The Sims",
@@ -54606,6 +54880,7 @@ exit 0
 #"ظرفیت این کد تخفیف تمام شده": "This discount code has been used up",
 #"ظرفیت ثبت‌نام این فروشنده پر است": "This seller has no room for new sign-ups",
 #"ظرفیت ثبت‌نام این فروشنده پر است؛ با خودش تماس بگیرید": "This seller has no room for new sign-ups; contact them",
+#"عادی — یک سوکت": "Normal - one socket",
 #"عالی": "Excellent",
 #"عدد را درست بنویسید": "Write the number correctly",
 #"عدد سرعت درست نیست": "The speed number is not valid",
@@ -55045,6 +55320,7 @@ exit 0
 #"نویسه، چند خطی.": "characters, several lines.",
 #"نید فور اسپید": "Need for Speed",
 #"نیست": "is not",
+#"نیست؛ stealth و stealth+ روی tcp، tcpmux و خانوادهٔ ws هستند و scrap فقط روی tcp و tcpmux": "is not available; stealth and stealth+ are on tcp, tcpmux and the ws family, scrap only on tcp and tcpmux",
 #"نینتندو": "Nintendo",
 #"نیو ورلد": "New World",
 #"هارث‌استون": "Hearthstone",
@@ -55169,6 +55445,7 @@ exit 0
 #"هیچ‌کدام": "None",
 #"هیچ‌کدام تلگرام وصل ندارند": "None of them has Telegram linked",
 #"و دومی را": "and the second as",
+#"و رله": "and the relay",
 #"و هم": "and",
 #"وار ثاندر": "War Thunder",
 #"وارد شوید": "sign in",
@@ -55500,6 +55777,7 @@ exit 0
 #"گزارش روزانه": "Daily report",
 #"گزارش می‌دهد ولی": "reports, but for",
 #"گزارش نمی‌دهد": "is not reporting",
+#"گزینه‌های تازهٔ BackPack فقط در حالت معکوس‌اند": "BackPack's new options are reverse only",
 #"گنشین ایمپکت": "Genshin Impact",
 #"گواهی": "Certificate",
 #"گواهی OpenVPN ساخته نشد:": "The OpenVPN certificate was not made:",

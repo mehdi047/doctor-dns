@@ -2283,8 +2283,9 @@ TUNNEL_UNIT_FILE = "/etc/systemd/system/smartdns-tunnel.service"
 BACKPACK_BIN = "/usr/local/lib/smart-dns/backpack"
 EXIT_CONF = "/etc/nginx/smartdns-exit.conf"
 TUNNEL_TRANSPORTS = {
+    # The last four are BackPack v2.1.0's tcpmux with an encryption (BP21_TRANSPORTS).
     "reverse": ("stealth", "wss", "wssmux", "tcp", "tcpmux", "kcp", "pck", "quic", "ws",
-                "wsmux", "xdi", "udp"),
+                "wsmux", "xdi", "udp", "sudoku", "ledger", "tide", "chameleon"),
     "direct": ("stealth", "wss", "tcp", "ws"),
     # BackPack's layer-3 direct tunnel: the relay dials, and the two machines
     # share a small network the ports ride on. Carriers, not transports.
@@ -2397,6 +2398,76 @@ def tunnel_cert():
 # FEC has to be the same at both ends, and the two ends of a tunnel are
 # upgraded minutes apart, so it stays off, as it was. Everything here may
 # differ between the ends.
+# BackPack v2.1.0's wraps for the stream transports - both ends must have the
+# same, or the tunnel never comes up (docs/encryption.md, docs/speed.md):
+# an encryption, padding of the first records (splash), and Stripe, each
+# tunnel connection over several sockets. Sudoku, Ledger, Tide and Chameleon
+# are tcpmux with that encryption: transports to pick, written as tcpmux.
+BP21_VERSION = (2, 1, 0)
+BP21_TRANSPORTS = ("sudoku", "ledger", "tide", "chameleon")
+BP21_ENCRYPTIONS = {
+    "tcp": ("stealth", "stealth+", "scrap"), "tcpmux": ("stealth", "stealth+", "scrap"),
+    "ws": ("stealth", "stealth+"), "wss": ("stealth", "stealth+"),
+    "wsmux": ("stealth", "stealth+"), "wssmux": ("stealth", "stealth+")}
+BP21_STRIPE = (4, 8, 16, 32)
+
+
+def bp_transport(spec):
+    """What BackPack is told the transport is."""
+    return "tcpmux" if spec.get("transport") in BP21_TRANSPORTS else spec.get("transport")
+
+
+def bp21_problem(spec):
+    """Why this tunnel's v2.1.0 wraps do not go together - BackPack's own
+    rules - or "" when they do, or there are none."""
+    t, enc = spec.get("transport"), spec.get("encryption") or ""
+    if enc and (t not in BP21_ENCRYPTIONS or enc not in BP21_ENCRYPTIONS[t]):
+        return ("رمزگذاری %s روی %s نیست؛ stealth و stealth+ روی tcp، tcpmux و خانوادهٔ ws هستند "
+                "و scrap فقط روی tcp و tcpmux" % (enc, t))
+    if spec.get("splash") and not (t in ("wss", "wssmux") or enc or t in BP21_TRANSPORTS):
+        return "Splash فقط روی wss و wssmux است، یا همراه یک رمزگذاری"
+    if spec.get("stripe"):
+        if spec["stripe"] not in BP21_STRIPE:
+            return "تعداد سوکت‌های Stripe را از فهرست انتخاب کنید"
+        if t not in ("tcp", "tcpmux", "sudoku", "ledger", "chameleon"):
+            return "Stripe فقط روی tcp و tcpmux است (و Sudoku، Ledger و Chameleon)؛ Tide خودش چند سوکت دارد"
+    if (enc or spec.get("splash") or spec.get("stripe") or t in BP21_TRANSPORTS) \
+            and spec.get("direction") != "reverse":
+        return "گزینه‌های تازهٔ BackPack فقط در حالت معکوس‌اند"
+    return ""
+
+
+def bp21_used(spec):
+    return bool(spec.get("encryption") or spec.get("splash") or spec.get("stripe")
+                or spec.get("transport") in BP21_TRANSPORTS)
+
+
+def bp21_lines(spec):
+    """Its lines, under transport and token, the same at both ends."""
+    out = []
+    enc = spec["transport"] if spec.get("transport") in BP21_TRANSPORTS \
+        else spec.get("encryption") or ""
+    if enc:
+        out.append('encryption = "%s"\n' % enc)
+    if spec.get("splash"):
+        out.append("splash = true\n")
+    if spec.get("stripe"):
+        out.append('speed = "stripe"\nstripe_conns = %d\n' % spec["stripe"])
+    return "".join(out)
+
+
+def backpack_version(path):
+    """The BackPack the installer put here, as (2, 1, 0) - from the line it
+    writes beside the binary - or None."""
+    try:
+        with open(path + ".version", encoding="utf-8") as fh:
+            word = fh.read().split()[0]
+    except (OSError, IndexError):
+        return None
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", word)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
 KCP_TRANSPORTS = ("kcp", "xdi", "pck")
 KCP_TUNING = ("kcp_mtu = 1250\nkcp_interval = 10\nkcp_resend = 2\nkcp_nodelay = 1\n"
               "kcp_nocongestion = 1\nkcp_sndwnd = 1024\nkcp_rcvwnd = 1024\n"
@@ -2506,8 +2577,10 @@ def tunnel_toml_text(spec, exit_ip, secret, carried=None):
     else:
         out.append('[direct]\nrole = "iran"\naddr = "%s:%d"\nports = [%s]\n%s'
                    % (exit_ip, spec["port"], ports, udp))
-    out.append('transport = "%s"\ntoken = "%s"\n' % (spec["transport"], token))
-    out.append(tunnel_tuning(spec, "server" if spec["direction"] == "reverse" else "direct"))
+    out.append('transport = "%s"\ntoken = "%s"\n' % (bp_transport(spec), token))
+    out.append(bp21_lines(spec))
+    out.append(tunnel_tuning(dict(spec, transport=bp_transport(spec)),
+                             "server" if spec["direction"] == "reverse" else "direct"))
     if spec["direction"] == "reverse":
         out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
     return "".join(out)
@@ -2556,6 +2629,18 @@ def clean_tunnel(spec):
     out = {"direction": direction, "transport": transport, "port": port}
     if preset:
         out["preset"] = preset
+    # BackPack v2.1.0's wraps, as BackPack itself would take them.
+    enc = spec.get("encryption") or ""
+    try:
+        stripe = int(spec.get("stripe") or 0)
+    except (TypeError, ValueError):
+        return None
+    wraps = {k: v for k, v in (("encryption", enc if isinstance(enc, str) else "?"),
+                                ("splash", spec.get("splash") is True),
+                                ("stripe", stripe)) if v}
+    if bp21_problem(dict(out, **wraps)):
+        return None
+    out.update(wraps)
     # The admin's own ports, carried beside the service's (the admin panel's
     # custom tunnel): only entries of the one shape, and never the tunnel's
     # own port or one this relay serves on itself.
@@ -3078,6 +3163,9 @@ def apply_tunnel(raw):
                            "اجرا کنید")
     elif spec and not os.path.exists(TUNNEL_UNIT_FILE):
         spec, error = {}, "سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید"
+    elif spec and bp21_used(spec) and (backpack_version(BACKPACK_BIN) or (0,)) < BP21_VERSION:
+        spec, error = {}, ("BackPack این رله قدیمی‌تر از 2.1.0 است و رمزگذاری و ترنسپورت‌های تازه "
+                           "را ندارد؛ نصب‌کنندهٔ تازه را یک بار روی رله اجرا کنید")
     if not spec:
         if tunnel_engine_on() or os.path.exists(TUNNEL_TOML) or os.path.exists(TUNNEL_DROPIN):
             sh("systemctl", "disable", "--now", "smartdns-tunnel")
@@ -4437,6 +4525,11 @@ def sync_once():
         payload["tunnel_state"] = TUNNEL_REPORT["state"]
     if CUSTOM_REPORT["state"] is not None:
         payload["custom_tunnel"] = CUSTOM_REPORT["state"]
+    # Which BackPack is here, for the admin panel to offer v2.1.0's options
+    # only when both ends have it.
+    have = backpack_version(BACKPACK_BIN)
+    if have:
+        payload["backpack"] = "%d.%d.%d" % have
     if TUNNEL_HEALTH["checked_at"] and tunnel_engine_on():
         payload["tunnel_health"] = dict(TUNNEL_HEALTH, down=TUNNEL_DOWN["down"])
     if WG_REPORT["state"] is not None:
