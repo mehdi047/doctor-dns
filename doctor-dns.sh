@@ -436,9 +436,13 @@ enable_service() {
 # fetched from his own releases when asked for and checked against the hashes
 # pinned here - never copied into this project, and never a version nobody here
 # has tried.
-BACKPACK_VERSION="v2.0.0"
-BACKPACK_SHA_amd64="6e38749a1d749cbf11eb293457ddc94142a96659350acf6047fc7ef44a6115d3"
-BACKPACK_SHA_arm64="7f709943079b257856349ddbb370cdd1b386ea7059e11584d9ae1fcab40616fe"
+# v2.1.0 reads the same config as v2.0.0 - every key and transport written
+# here - and an updated end still pairs with a v2.0.0 one (it runs v2.0.0's
+# engine for that tunnel until the other end is updated too), so the two ends
+# may be upgraded minutes apart, as the installer does.
+BACKPACK_VERSION="v2.1.0"
+BACKPACK_SHA_amd64="40085b14211e496b8f54888d17414544af3ee45e5bf95bef5dcbb858af7c7a38"
+BACKPACK_SHA_arm64="fb133132e818f73be0c9fbb93f8b51ad445232b843ff5cf47868e35410acc4cc"
 # v2.0.0 removed the old [direct] stream tunnel and the udp and quic carriers
 # of the direct (l3) one - a file that still names one is refused at start, by
 # both ends. A machine with such a tunnel stays on v1.8.5 until it is asked
@@ -939,8 +943,8 @@ backpack_legacy_needed() {
     return 1
 }
 
-# Which BackPack this machine gets: v2.0.0, unless a tunnel here still uses
-# what v2.0.0 removed - then v1.8.5, which runs it, and the way out is said.
+# Which BackPack this machine gets: the current one, unless a tunnel here still
+# uses what v2.0.0 removed - then v1.8.5, which runs it, and the way out is said.
 backpack_pick() {
     if backpack_legacy_needed; then
         BACKPACK_VERSION="$BACKPACK_LEGACY_VERSION"
@@ -948,7 +952,7 @@ backpack_pick() {
         BACKPACK_SHA_arm64="$BACKPACK_LEGACY_SHA_arm64"
         warn "a tunnel here uses the old direct engine or the udp/quic direct carrier,"
         warn "which BackPack v2.0.0 removed - this machine stays on $BACKPACK_LEGACY_VERSION."
-        warn "To move to v2.0.0, pick another transport on both ends: on the exit"
+        warn "To move to v2.1.0, pick another transport on both ends: on the exit"
         warn "    sudo bash doctor-dns.sh --tunnel"
         warn "then on the relay, or on the relay's tunnel card in the admin panel."
     fi

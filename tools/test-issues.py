@@ -165,11 +165,12 @@ for name in ("ros.rockstargames.com", "cloud.rockstargames.com", "prod-locator-c
 check("  and the two are locked groups an operator can see",
       svc["bypass"]["rockstar"].get("locked") and svc["bypass"]["enlisted"].get("locked"))
 
-print("BackPack v2.0.0")
-check("the installer pins v2.0.0, with the hashes its release published",
-      'BACKPACK_VERSION="v2.0.0"' in inst
-      and "6e38749a1d749cbf11eb293457ddc94142a96659350acf6047fc7ef44a6115d3" in inst
-      and "7f709943079b257856349ddbb370cdd1b386ea7059e11584d9ae1fcab40616fe" in inst)
+print("BackPack v2.1.0")
+check("the installer pins v2.1.0, with the hashes its release published",
+      'BACKPACK_VERSION="v2.1.0"' in inst
+      and "40085b14211e496b8f54888d17414544af3ee45e5bf95bef5dcbb858af7c7a38" in inst
+      and "fb133132e818f73be0c9fbb93f8b51ad445232b843ff5cf47868e35410acc4cc" in inst
+      and "6e38749a1d749cbf11eb293457ddc94142a96659350acf6047fc7ef44a6115d3" not in inst)
 check("a machine whose tunnel v2.0.0 removed keeps v1.8.5, and is told the way out",
       'BACKPACK_LEGACY_VERSION="v1.8.5"' in inst and "backpack_pick" in inst
       and "grep -q '^\\[direct\\]'" in inst and 'carrier = "(udp|quic)"' in inst)
