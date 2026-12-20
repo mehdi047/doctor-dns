@@ -67,6 +67,9 @@ OPERATORS_FILE = "/var/lib/smart-dns/operators.json"
 
 GB = 1024 ** 3
 SESSION_HOURS = 12
+# Signed out after this many minutes with nothing done, on top of the cap
+# above; the owner can change it on the settings page, 0 for never.
+IDLE_DEFAULT = 30
 # Failed logins allowed from one address before it is made to wait. A password
 # is the real defence, so this only has to make guessing slow rather than
 # impossible.
@@ -305,6 +308,9 @@ class Store:
         for col in ("admin_id", "view_as"):
             if col not in have:
                 self.db.execute("ALTER TABLE admin_sessions ADD COLUMN %s INTEGER" % col)
+        # When the session last did something - for signing out one left idle.
+        if "seen_at" not in have:
+            self.db.execute("ALTER TABLE admin_sessions ADD COLUMN seen_at TEXT")
         for table in ("users", "plans", "templates"):
             have = {r[1] for r in self.db.execute("PRAGMA table_info(%s)" % table)}
             if have and "owner_admin" not in have:
@@ -318,12 +324,22 @@ class Store:
             self.db.execute("ALTER TABLE plans ADD COLUMN exit_pick TEXT")
         if have and "relay_exits" not in have:
             self.db.execute("ALTER TABLE plans ADD COLUMN relay_exits TEXT")
+        if have and "sort_order" not in have:
+            self.db.execute("ALTER TABLE plans ADD COLUMN sort_order INTEGER")
         # WireGuard configs, and their addresses in ips - the panel's too,
         # here as well so the users page opened before the panel has started
         # after an upgrade can tell them from typed addresses.
         have = {r[1] for r in self.db.execute("PRAGMA table_info(ips)")}
         if have and "wg" not in have:
             self.db.execute("ALTER TABLE ips ADD COLUMN wg INTEGER NOT NULL DEFAULT 0")
+        # The address history - the panel's too.
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS ip_history ("
+            " id INTEGER PRIMARY KEY,"
+            " user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+            " ip TEXT NOT NULL, action TEXT NOT NULL, by TEXT NOT NULL, at TEXT NOT NULL)")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS ip_history_user ON ip_history(user_id, at)")
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS wg_devices ("
             " id INTEGER PRIMARY KEY,"
@@ -855,6 +871,23 @@ def backup_loop():
             refresh_standby()
         except Exception as e:
             log(WARN, "standby's backup not made: %r" % e)
+
+
+def idle_minutes():
+    raw = setting("admin_idle_minutes", str(IDLE_DEFAULT))
+    return int(raw) if raw.isdigit() and int(raw) <= 1440 else IDLE_DEFAULT
+
+
+def idle_card(p):
+    """The owner's: after how long with nothing done a signed-in admin is
+    signed out."""
+    return ("<div class='card'><h2>خروج خودکار</h2>"
+            "<form method='post' action='/%s/admin-idle' class='row'>"
+            "<label>بعد از <input name='minutes' value='%d' size='4' dir='ltr'> دقیقه بی‌کاری</label>"
+            "<button class='ghost'>ذخیره</button></form>"
+            "<p class='muted'>ادمینی که این مدت کاری نکند از پنل بیرون می‌رود و باید دوباره وارد "
+            "شود. ۰ یعنی هرگز؛ در هر حال بعد از %d ساعت دوباره ورود لازم است. به‌روز شدن خودکار "
+            "صفحهٔ خانه کار حساب نمی‌شود.</p></div>" % (p, idle_minutes(), SESSION_HOURS))
 
 
 def local_names_card(p):
@@ -2715,11 +2748,37 @@ def apply_exit_tunnels():
         apply_exit_tunnel(ip)
 
 
+TUNNEL_HEALTH_STALE = 600
+
+
+def tunnel_health_line(ip):
+    """Whether the tunnel from this relay carries anything - from the
+    relay's own calls through it - or "" when it has not said lately."""
+    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_tunnel_health:" + ip,))
+    try:
+        h = json.loads(row["value"]) if row and row["value"] else None
+    except ValueError:
+        h = None
+    if not h:
+        return ""
+    at = parse_ts(h.get("at") or "")
+    if not at or (datetime.now(timezone.utc) - at).total_seconds() > TUNNEL_HEALTH_STALE:
+        return ("<div class='muted'>⚪ سلامت تونل: رله مدتی است گزارشی نفرستاده</div>")
+    if h.get("down"):
+        since = parse_ts(h.get("down_since") or "")
+        return ("<div class='bad'>🔴 تونل روشن است ولی چیزی رد نمی‌کند%s — مشتری‌های این رله فعلاً "
+                "مستقیم به سرور خارج می‌روند</div>"
+                % (" از %s" % show_date(h["down_since"], True) if since else ""))
+    return ("<div class='ok'>🟢 تونل رد می‌کند%s · آخرین بررسی %s</div>"
+            % (" (%d میلی‌ثانیه)" % h["ms"] if isinstance(h.get("ms"), int) else "",
+               show_date(h.get("checked_at") or h["at"], True)))
+
+
 def tunnel_cell(p, ip):
     """The relays card's tunnel column for one relay: one line for each exit
     it can have a tunnel to - this one, and every node."""
     here = exit_address()
-    return "".join(tunnel_block(p, ip, to) for to in [here] + node_list())
+    return tunnel_health_line(ip) + "".join(tunnel_block(p, ip, to) for to in [here] + node_list())
 
 
 CUSTOM_TUNNEL_STALE = 180
@@ -4666,7 +4725,8 @@ def site_preview(kind):
                   logo_url="data:%s;base64,%s" % (setting("site_logo_type") or "image/png", logo)
                   if logo else "")
     rows = STORE.q("SELECT name, days, quota_bytes, price FROM plans WHERE active = 1"
-                   " AND is_trial = 0 AND owner_admin IS NULL ORDER BY price LIMIT 12")
+                   " AND is_trial = 0 AND owner_admin IS NULL ORDER BY COALESCE(sort_order, 1000000),"
+                   " template_id, price, id LIMIT 12")
     cards = "".join(
         "<div class='dd-plan'><div class='dd-plan-name'>%s</div><div class='dd-plan-size'>%s"
         "</div><div class='dd-plan-days'>%d روز</div><div class='dd-plan-price'>%s تومان</div>"
@@ -4864,7 +4924,7 @@ def online_rows(extra="", args=()):
 HOME_LIVE_SECONDS = 20
 HOME_LIVE_JS = """<script>(function(){var ids=['live-sum','online','live-servers'],busy=false;
 function pull(){if(busy||document.hidden)return;busy=true;
-fetch(location.pathname,{credentials:'same-origin',cache:'no-store'}).then(function(r){
+fetch(location.pathname,{credentials:'same-origin',cache:'no-store',headers:{'X-Live':'1'}}).then(function(r){
 return r.ok&&!r.redirected?r.text():null}).then(function(t){busy=false;if(!t)return;
 var doc=new DOMParser().parseFromString(t,'text/html');ids.forEach(function(id){
 var a=document.getElementById(id),b=doc.getElementById(id);
@@ -6708,6 +6768,7 @@ ICON_PATHS.update({
                 "1.7 0 0 0-1.5 1z'/>",
     "list": "<path d='M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01'/>",
     "activity": "<path d='M22 12h-4l-3 9L9 3l-3 9H2'/>",
+    "chart": "<path d='M3 3v18h18'/><path d='M7 15v3M12 10v8M17 6v12'/>",
     "user-cog": "<circle cx='9' cy='7' r='4'/><path d='M3 21v-2a4 4 0 0 1 4-4h4'/>"
                 "<circle cx='18' cy='17' r='3'/><path d='M18 12.5v1.5M18 20v1.5M22.5 17H21M15 17h-1.5'/>",
     "user": "<circle cx='12' cy='8' r='4'/><path d='M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1'/>",
@@ -6720,7 +6781,7 @@ NAV_ICONS = {"": "home", "users": "users", "receipts": "receipt", "tickets": "ti
              "bot": "bot", "api": "code", "nodes": "server", "quick": "sparkles",
              "site": "image",
              "wireguard": "shield", "openvpn": "lock",
-             "settings": "settings", "logs": "list", "diagnose": "activity",
+             "settings": "settings", "logs": "list", "diagnose": "activity", "stats": "chart",
              "admins": "user-cog", "me": "user"}
 
 
@@ -7319,32 +7380,58 @@ table.users td.acts form{margin:0}
 /* Narrower than that - a laptop, a tablet, a phone - a card per customer,
    side by side while they fit. */
 @media (max-width:1400px){
- html .card:has(>table.users),html .card:has(table.users){overflow:visible}
- html table.users{display:block;width:100%;min-width:0;border:0;background:none}
- html table.users>tbody{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));
+ html .card:has(>table.users:not(.vtable)),html .card:has(table.users:not(.vtable)){overflow:visible}
+ html table.users:not(.vtable){display:block;width:100%;min-width:0;border:0;background:none}
+ html table.users:not(.vtable)>tbody{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));
   gap:12px}
- html table.users tr:has(>th){display:none}
- html table.users tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 12px;
+ html table.users:not(.vtable) tr:has(>th){display:none}
+ html table.users:not(.vtable) tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 12px;
   padding:14px;border:1px solid var(--line);border-radius:12px;
   background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
- html table.users td{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0;
+ html table.users:not(.vtable) td{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0;
   padding:0;border:0;white-space:normal;text-align:start;background:none}
- html table.users td::before{content:attr(data-l);font-size:11px;font-weight:600;color:var(--muted)}
- html table.users td[data-l='']::before{display:none}
- html table.users td.who{grid-column:1 / -1;padding-bottom:10px;border-bottom:1px solid var(--line)}
- html table.users td.who code{font-size:15px}
- html table.users td.acts{grid-column:1 / -1;flex-direction:row;flex-wrap:wrap;align-items:center;
+ html table.users:not(.vtable) td::before{content:attr(data-l);font-size:11px;font-weight:600;color:var(--muted)}
+ html table.users:not(.vtable) td[data-l='']::before{display:none}
+ html table.users:not(.vtable) td.who{grid-column:1 / -1;padding-bottom:10px;border-bottom:1px solid var(--line)}
+ html table.users:not(.vtable) td.who code{font-size:15px}
+ html table.users:not(.vtable) td.acts{grid-column:1 / -1;flex-direction:row;flex-wrap:wrap;align-items:center;
   gap:8px;padding-top:10px;border-top:1px solid var(--line)}
- html table.users td.acts::before{display:none}
- html table.users td.acts>button,html table.users td.acts>form{flex:1}
- html table.users td.acts>form>button{width:100%}
- html table.users td.num{font-size:15px;font-weight:700}
- html table.users .step{width:100%;display:flex}
- html table.users .step input{flex:1;min-width:0}
- html table.users td select,html table.users td .csel{width:100%;max-width:none}
- html table.users td>form{margin:0}
- html table.users td .pill{align-self:flex-start}
+ html table.users:not(.vtable) td.acts::before{display:none}
+ html table.users:not(.vtable) td.acts>button,html table.users:not(.vtable) td.acts>form{flex:1}
+ html table.users:not(.vtable) td.acts>form>button{width:100%}
+ html table.users:not(.vtable) td.num{font-size:15px;font-weight:700}
+ html table.users:not(.vtable) .step{width:100%;display:flex}
+ html table.users:not(.vtable) .step input{flex:1;min-width:0}
+ html table.users:not(.vtable) td select,html table.users:not(.vtable) td .csel{width:100%;max-width:none}
+ html table.users:not(.vtable) td>form{margin:0}
+ html table.users:not(.vtable) td .pill{align-self:flex-start}
 }
+/* Cards whatever the width, when the admin chose them. */
+html .card:has(>table.users.vcards),html .card:has(table.users.vcards){overflow:visible}
+html table.users.vcards{display:block;width:100%;min-width:0;border:0;background:none}
+html table.users.vcards>tbody{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));
+ gap:12px}
+html table.users.vcards tr:has(>th){display:none}
+html table.users.vcards tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 12px;
+ padding:14px;border:1px solid var(--line);border-radius:12px;
+ background:linear-gradient(180deg,var(--sheen),transparent 120px),var(--card)}
+html table.users.vcards td{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0;
+ padding:0;border:0;white-space:normal;text-align:start;background:none}
+html table.users.vcards td::before{content:attr(data-l);font-size:11px;font-weight:600;color:var(--muted)}
+html table.users.vcards td[data-l='']::before{display:none}
+html table.users.vcards td.who{grid-column:1 / -1;padding-bottom:10px;border-bottom:1px solid var(--line)}
+html table.users.vcards td.who code{font-size:15px}
+html table.users.vcards td.acts{grid-column:1 / -1;flex-direction:row;flex-wrap:wrap;align-items:center;
+ gap:8px;padding-top:10px;border-top:1px solid var(--line)}
+html table.users.vcards td.acts::before{display:none}
+html table.users.vcards td.acts>button,html table.users.vcards td.acts>form{flex:1}
+html table.users.vcards td.acts>form>button{width:100%}
+html table.users.vcards td.num{font-size:15px;font-weight:700}
+html table.users.vcards .step{width:100%;display:flex}
+html table.users.vcards .step input{flex:1;min-width:0}
+html table.users.vcards td select,html table.users.vcards td .csel{width:100%;max-width:none}
+html table.users.vcards td>form{margin:0}
+html table.users.vcards td .pill{align-self:flex-start}
 @media (max-width:640px){
  html .card{padding:16px;border-radius:12px}
  html .dcard{padding:16px 18px;gap:12px}
@@ -7569,12 +7656,13 @@ def set_devices(db, uid, total, extra=None):
     # Each device has an address for the DNS and a WireGuard config, so the
     # two are trimmed apart: the newest of each kind, up to the devices.
     for wg in (0, 1):
-        ips = db.execute("SELECT id FROM ips WHERE user_id = ? AND wg = ?"
+        ips = db.execute("SELECT id, ip FROM ips WHERE user_id = ? AND wg = ?"
                          " ORDER BY added_at DESC, id DESC", (uid, wg)).fetchall()
         if wg:
             continue            # configs are one per relay, not devices
         for row in ips[total:]:
             db.execute("DELETE FROM ips WHERE id = ?", (row[0],))
+            ip_history_log(db, uid, "replaced", row[1], "system")
     return total
 
 
@@ -7601,6 +7689,367 @@ def devices_card(p):
         % (p, html.escape(price, quote=True), html.escape(limit, quote=True), MAX_DEVICES))
 
 
+# ---------------------------------------------------------------- stats
+# The "stats and reports" page. Who was online and when, which games were
+# carried and which refused or failed, money by plan, who used the most -
+# the panel's own code counts the online time and names the games, loaded
+# from beside this program, so the page and the bot's API never disagree.
+PANEL_BIN = "/usr/local/bin/smartdns-panel"
+PANEL_MOD = [None]
+
+
+def panel_mod():
+    """The panel's code, loaded once - for its online and game counting."""
+    if PANEL_MOD[0] is None:
+        import importlib.machinery
+        import importlib.util
+        spec = importlib.util.spec_from_loader(
+            "smartdns_panel_code", importlib.machinery.SourceFileLoader(
+                "smartdns_panel_code", PANEL_BIN))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        PANEL_MOD[0] = mod
+    PANEL_MOD[0].GAMES[:] = GAMES
+    return PANEL_MOD[0]
+
+
+def tehran_day(ago=0):
+    return (datetime.now(TEHRAN) - timedelta(days=ago)).strftime("%Y-%m-%d")
+
+
+def stats_bars(rows, unit=""):
+    """[(label, value)] as a row of bars, the tallest full height."""
+    top = max([v for _, v in rows] or [0]) or 1
+    return ("<div class='sbars'>%s</div>" % "".join(
+        "<div title='%s: %s%s'><i style='height:%d%%'></i><small>%s</small></div>"
+        % (html.escape(lab), v, unit, max(2, int(100.0 * v / top)) if v else 0,
+           html.escape(lab)) for lab, v in rows))
+
+
+STATS_CSS = ("<style>.sbars{display:flex;align-items:flex-end;gap:3px;height:140px;"
+             "margin:10px 0 4px;direction:ltr}.sbars>div{flex:1;display:flex;flex-direction:column;"
+             "justify-content:flex-end;height:100%;text-align:center;min-width:0}"
+             ".sbars i{display:block;background:var(--accent,#3b82f6);border-radius:4px 4px 0 0;"
+             "min-height:0}.sbars small{font-size:10px;color:var(--muted,#888);white-space:nowrap;"
+             "overflow:hidden}.stiles{display:grid;grid-template-columns:repeat(auto-fit,"
+             "minmax(140px,1fr));gap:10px}.stiles>div{border:1px solid var(--line,#ddd);"
+             "border-radius:12px;padding:10px 12px}.stiles b{display:block;font-size:20px}"
+             "</style>")
+
+
+def stats_online_hours(day):
+    """Customers online in each Tehran hour of a day, from the five-minute
+    marks the relays leave (kept two days)."""
+    got = {r["h"]: r["n"] for r in STORE.q(
+        "SELECT substr(bucket, 12, 2) h, count(DISTINCT user_id) n FROM online_5m"
+        " WHERE bucket BETWEEN ? AND ? GROUP BY h", (day + "T00:00", day + "T23:59"))}
+    return [("%02d" % h, got.get("%02d" % h, 0)) for h in range(24)]
+
+
+def stats_revenue(days=30):
+    """Plans sold in the last days, by plan - by card or from the wallet."""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    return STORE.q(
+        "SELECT p.name name, count(*) n, SUM(t.amount) total FROM transactions t"
+        " JOIN plans p ON p.id = t.plan_id"
+        " WHERE t.status = 'approved' AND t.kind IN ('card', 'wallet')"
+        " AND COALESCE(t.decided_at, t.created_at) >= ?"
+        " GROUP BY p.id ORDER BY total DESC", (since,))
+
+
+def stats_received(days=30):
+    """Money actually paid in: approved receipts - a plan, a wallet top-up or
+    a device bought by card. What is spent from the wallet was counted when
+    it was topped up."""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    return STORE.one(
+        "SELECT COALESCE(SUM(amount), 0) s FROM transactions WHERE status = 'approved'"
+        " AND (kind IN ('card', 'topup') OR (kind = 'device' AND receipt_type IS NOT NULL))"
+        " AND COALESCE(decided_at, created_at) >= ?",
+        (since,))["s"]
+
+
+def stats_top_users(days=30, limit=10):
+    since = tehran_day(days - 1)
+    return STORE.q(
+        "SELECT u.*, SUM(g.up + g.down) b FROM usage g JOIN users u ON u.id = g.user_id"
+        " WHERE g.grain = '1d' AND g.bucket >= ? GROUP BY u.id ORDER BY b DESC LIMIT ?",
+        (since, limit))
+
+
+def stats_daily_active(days=14):
+    got = {r["day"]: r["n"] for r in STORE.q(
+        "SELECT day, count(*) n FROM online_daily WHERE day >= ? GROUP BY day",
+        (tehran_day(days - 1),))}
+    return [(tehran_day(a)[5:], got.get(tehran_day(a), 0)) for a in range(days - 1, -1, -1)]
+
+
+def stats_expiring(days=3):
+    now_t = datetime.now(timezone.utc)
+    return STORE.one(
+        "SELECT count(*) n FROM users WHERE status IN ('active', 'over_quota')"
+        " AND expires_at IS NOT NULL AND expires_at > ? AND expires_at <= ?",
+        (now_t.isoformat(timespec="seconds"),
+         (now_t + timedelta(days=days)).isoformat(timespec="seconds")))["n"]
+
+
+def games_table(rows, empty):
+    if not rows:
+        return "<p class='muted'>%s</p>" % empty
+    return ("<table><tr><th>بازی / سرویس</th><th>اتصال</th><th>مشتری</th><th>حجم</th></tr>%s</table>"
+            % "".join("<tr><td>%s</td><td>%d</td><td>%d</td><td dir='ltr'>%s</td></tr>"
+                      % (html.escape(g["label"]), g["conns"], g["users"], human(g["bytes"]))
+                      for g in rows))
+
+
+def stats_page(path):
+    """The whole page; ?day= picks the day the games and the top online are
+    counted for, ?u= shows one customer's activity instead."""
+    p = CFG["ADMIN_PATH"]
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+    uid = (q.get("u") or [""])[0]
+    if uid.isdigit():
+        return user_activity_card(p, int(uid))
+    day = (q.get("day") or [""])[0]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
+        day = tehran_day()
+    out = [STATS_CSS]
+    try:
+        mod = panel_mod()
+        mod.build_online(STORE)
+        peaks = mod.online_peaks(STORE, datetime.now(timezone.utc))
+        act = mod.activity_day(STORE, day, CATALOGUE)
+    except Exception as e:
+        log(ERROR, "stats: the panel's counting failed: %r" % e)
+        mod, peaks, act = None, None, None
+    online = len(online_rows())
+    money = stats_revenue()
+    tiles = [("آنلاین الان", online),
+             ("اوج امروز", "%d <small>%s</small>" % (peaks["today"]["peak"], peaks["today"]["at"] or "")
+              if peaks else "-"),
+             ("اوج دیروز", peaks["yesterday"]["peak"] if peaks else "-"),
+             ("فعال در این روز", act["active_users"] if act else "-"),
+             ("نزدیک به پایان (۳ روز)", "<a href='/%s/users?expiring=3'>%d</a>" % (p, stats_expiring())),
+             ("پرداختی ۳۰ روز", "%s <small>تومان</small>" % format(stats_received(), ","))]
+    out.append("<div class='card'><h2>خلاصه</h2><div class='stiles'>%s</div></div>" % "".join(
+        "<div><small class='muted'>%s</small><b>%s</b></div>" % (k, v) for k, v in tiles))
+    out.append("<div class='card'><h2>آنلاین در هر ساعت — %s</h2>%s"
+               "<p class='muted'>تعداد مشتری‌هایی که در هر ساعت (به وقت تهران) وصل بودند.</p></div>"
+               % (show_date(day), stats_bars(stats_online_hours(day))))
+    out.append("<div class='card'><h2>مشتری فعال در هر روز</h2>%s</div>"
+               % stats_bars(stats_daily_active()))
+    days = "".join("<option value='%s'%s>%s</option>" % (d, " selected" if d == day else "", show_date(d))
+                   for d in (tehran_day(a) for a in range(14)))
+    out.append("<div class='card'><h2>بازی‌ها و سرویس‌ها</h2>"
+               "<form method='get' action='/%s/stats'><label>روز <select name='day'"
+               " onchange='this.form.submit()'>%s</select></label></form>" % (p, days))
+    if act:
+        out.append("<h3>✅ رد شده از رله</h3>" + games_table(act["games_ok"], "چیزی ثبت نشده"))
+        out.append("<h3>⛔ رد شد (در قالب مشتری نبود)</h3>"
+                   + games_table(act["games_denied"], "چیزی رد نشده"))
+        out.append("<h3>⚠️ به سرور خارج نرسید</h3>"
+                   + games_table(act["games_failed"], "خطایی نبوده"))
+    else:
+        out.append("<p class='muted'>شمارش بازی‌ها الان در دسترس نیست.</p>")
+    out.append("</div>")
+    if act and act["top_users"]:
+        out.append("<div class='card'><h2>بیشترین زمان آنلاین — %s</h2><table><tr><th>مشتری</th>"
+                   "<th>دقیقه</th><th>دفعه</th><th>از</th><th>تا</th></tr>%s</table></div>"
+                   % (show_date(day), "".join(
+                       "<tr><td><a href='/%s/stats?u=%d'>%s</a></td><td>%d</td><td>%d</td>"
+                       "<td>%s</td><td>%s</td></tr>"
+                       % (p, r["id"], html.escape(r["label"]), r["minutes"], r["sessions"],
+                          r["first"] or "", r["last"] or "") for r in act["top_users"][:10])))
+    top = stats_top_users()
+    out.append("<div class='card'><h2>۱۰ مشتری پرمصرف — ۳۰ روز</h2>%s</div>" % (
+        "<table><tr><th>مشتری</th><th>مصرف</th></tr>%s</table>" % "".join(
+            "<tr><td><a href='/%s/stats?u=%d'>%s</a></td><td dir='ltr'>%s</td></tr>"
+            % (p, r["id"], html.escape(user_label(r)), human(r["b"] or 0)) for r in top)
+        if top else "<p class='muted'>هنوز مصرفی ثبت نشده.</p>"))
+    out.append("<div class='card'><h2>فروش هر پلن — ۳۰ روز</h2>%s</div>" % (
+        "<table><tr><th>پلن</th><th>تعداد</th><th>مبلغ (تومان)</th></tr>%s</table>" % "".join(
+            "<tr><td>%s</td><td>%d</td><td>%s</td></tr>"
+            % (html.escape(r["name"]), r["n"], format(r["total"] or 0, ",")) for r in money)
+        if money else "<p class='muted'>در این ۳۰ روز فروشی نبوده.</p>"))
+    return "".join(out)
+
+
+def stats_home_card(p):
+    """On the home page: money paid in, who is about to run out, and the way
+    to the whole stats page."""
+    soon = stats_expiring()
+    return ("<div class='card'><h2>آمار</h2><div class='stiles'>"
+            "<div><small class='muted'>پرداختی ۳۰ روز</small><b>%s <small>تومان</small></b></div>"
+            "<div><small class='muted'>نزدیک به پایان (۳ روز)</small><b><a href='/%s/users?expiring=3'>%d</a></b></div>"
+            "</div><p><a href='/%s/stats'>📈 آمار و گزارش کامل</a></p></div>"
+            % (format(stats_received(), ","), p, soon, p)) + STATS_CSS
+
+
+def user_label(r):
+    return (r["first_name"] or r["username"] or r["phone"]
+            or ("تلگرام %s" % r["telegram_id"] if r["telegram_id"] else "#%d" % r["id"]))
+
+
+ACT_VERDICT = {"ok": "✅", "sni_denied": "⛔", "exit_failed": "⚠️"}
+
+
+def user_activity_card(p, uid):
+    """One customer: online now or when last, how far setup got, the last
+    seven days, and each game's results."""
+    user = STORE.one("SELECT * FROM users WHERE id = ?", (uid,))
+    if not user:
+        return "<div class='card'><p class='muted'>کاربر پیدا نشد.</p></div>"
+    try:
+        view = panel_mod().activity_view(STORE, user, CATALOGUE)
+    except Exception as e:
+        log(ERROR, "stats: activity failed: %r" % e)
+        return "<div class='card'><p class='muted'>فعالیت الان در دسترس نیست.</p></div>"
+    setup = view["setup"]
+    out = [STATS_CSS, "<div class='card'><h2>فعالیت %s</h2>" % html.escape(user_label(user)),
+           "<p><a href='/%s/stats'>← آمار کل</a> · <a href='/%s/usage?u=%d'>نمودار مصرف</a></p>"
+           % (p, p, uid)]
+    rows = [("الان", "<span class='ok'>آنلاین</span>" if view["online"] else
+             "آفلاین — آخرین بار %s" % (show_date(view["last_seen"], True) if view["last_seen"] else "هرگز")),
+            ("سرور", html.escape(view["server"] or "-")),
+            ("آی‌پی ثبت‌شده", setup["ips"]),
+            ("آخرین DNS رسیده", show_date(setup["dns_seen_at"], True) if setup["dns_seen_at"] else "هنوز نه"),
+            ("آخرین بازی موفق", show_date(setup["game_ok_at"], True) if setup["game_ok_at"] else "هنوز نه"),
+            ("آخرین خطای رسیدن به خارج", show_date(setup["failed_at"], True) if setup["failed_at"] else "-")]
+    out.append("<table>%s</table>" % "".join("<tr><th>%s</th><td>%s</td></tr>" % r for r in rows))
+    out.append("<h3>هفت روز اخیر (دقیقهٔ آنلاین)</h3>")
+    out.append(stats_bars([(d["day"][5:], d["minutes"]) for d in reversed(view["days"])]))
+    out.append("<table><tr><th>روز</th><th>دقیقه</th><th>دفعه</th><th>از</th><th>تا</th><th>مصرف</th></tr>%s</table>"
+               % "".join("<tr><td>%s</td><td>%d</td><td>%d</td><td>%s</td><td>%s</td><td dir='ltr'>%s</td></tr>"
+                         % (show_date(d["day"]), d["minutes"], d["sessions"], d["first"] or "",
+                            d["last"] or "", human(d["bytes"])) for d in view["days"]))
+    out.append("<h3>بازی‌ها و سرویس‌ها — ۷ روز</h3>")
+    if view["games"]:
+        out.append("<table><tr><th>بازی / سرویس</th><th>✅ موفق</th><th>⛔ رد</th><th>⚠️ خطا</th>"
+                   "<th>حجم</th><th>آخرین</th></tr>%s</table>" % "".join(
+                       "<tr><td>%s</td><td>%d</td><td>%d</td><td>%d</td><td dir='ltr'>%s</td><td>%s</td></tr>"
+                       % (html.escape(g["label"]), g.get("ok", 0), g.get("sni_denied", 0),
+                          g.get("exit_failed", 0), human(g["bytes"]),
+                          show_date(g["last_at"], True) if g["last_at"] else "")
+                       for g in view["games"][:30]))
+    else:
+        out.append("<p class='muted'>در این هفت روز چیزی دیده نشده.</p>")
+    out.append("</div>")
+    return "".join(out)
+
+
+IP_HISTORY_DAYS = 90
+IP_ACTION = {"add": "➕ ثبت", "remove": "➖ حذف", "replaced": "↺ جا داد به آی‌پی تازه"}
+
+
+def acting_admin():
+    """Who is doing this, for the address history: "admin:<username>"."""
+    who = me()
+    return "admin:%s" % ((who["username"] if who else owner_name()) or "owner")
+
+
+def ip_by_label(by):
+    if (by or "").startswith("admin:"):
+        return "ادمین %s" % by[6:]
+    return {"customer": "خود مشتری", "bot": "ربات", "system": "خودکار"}.get(by, by or "")
+
+
+def ip_history_log(db, user_id, action, ip, by):
+    """The panel's ip_history_log, inside the caller's transaction."""
+    stamp = datetime.now(timezone.utc)
+    db.execute("INSERT INTO ip_history (user_id, ip, action, by, at) VALUES (?, ?, ?, ?, ?)",
+               (user_id, ip, action, by, stamp.isoformat(timespec="seconds")))
+    db.execute("DELETE FROM ip_history WHERE at < ?",
+               ((stamp - timedelta(days=IP_HISTORY_DAYS)).isoformat(timespec="seconds"),))
+
+
+def admin_add_ip(uid, ip, by):
+    """An address put on an account by an admin: the panel's register_ip
+    without the daily limit - another account's address or a config's own is
+    still refused, and past the account's devices the oldest makes way.
+    (True, message) or (False, why)."""
+    with STORE.lock:
+        db = STORE.db
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            owner = db.execute("SELECT user_id, wg FROM ips WHERE ip = ?", (ip,)).fetchone()
+            if owner and owner["user_id"] != uid:
+                db.rollback()
+                return False, "این آی‌پی به حساب دیگری (#%d) ثبت شده است" % owner["user_id"]
+            if owner and owner["wg"]:
+                db.rollback()
+                return False, "این آدرسِ یکی از کانفیگ‌های همین مشتری است"
+            user = db.execute("SELECT max_ips FROM users WHERE id = ?", (uid,)).fetchone()
+            if user is None:
+                db.rollback()
+                return False, "کاربر پیدا نشد"
+            existing = db.execute("SELECT id, ip FROM ips WHERE user_id = ? AND wg = 0"
+                                  " ORDER BY added_at", (uid,)).fetchall()
+            stamp = now()
+            if any(r["ip"] == ip for r in existing):
+                db.execute("UPDATE ips SET added_at = ? WHERE ip = ? AND user_id = ?",
+                           (stamp, ip, uid))
+            else:
+                cap = user["max_ips"] or 1
+                if len(existing) >= cap:
+                    for old in existing[: len(existing) - cap + 1]:
+                        db.execute("DELETE FROM ips WHERE id = ?", (old["id"],))
+                        ip_history_log(db, uid, "replaced", old["ip"], by)
+                db.execute("INSERT INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
+                           (uid, ip, stamp))
+                ip_history_log(db, uid, "add", ip, by)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    return True, "آی‌پی %s ثبت شد" % ip
+
+
+def admin_remove_ip(uid, ip, by):
+    with STORE.lock:
+        db = STORE.db
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            cur = db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 0", (uid, ip))
+            if cur.rowcount:
+                ip_history_log(db, uid, "remove", ip, by)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    return (True, "آی‌پی %s حذف شد" % ip) if cur.rowcount else (False, "این آی‌پی روی این حساب نیست")
+
+
+def ip_history_rows(uid, limit=15):
+    return STORE.q("SELECT ip, action, by, at FROM ip_history WHERE user_id = ?"
+                   " ORDER BY at DESC, id DESC LIMIT ?", (uid, limit))
+
+
+def ips_manage(p, uid, ips):
+    """In the devices drawer: each address with its delete and swap, one to
+    add, and the address history."""
+    out = []
+    for ip in ips:
+        e = html.escape(ip)
+        out.append(
+            "<form method='post' action='/%s/user-ip' class='iprow'>"
+            "<input type='hidden' name='id' value='%d'><input type='hidden' name='ip' value='%s'>"
+            "<code dir='ltr'>%s</code> <input name='new' dir='ltr' size='13' placeholder='آی‌پی جایگزین'>"
+            "<button class='ghost' name='what' value='change'>عوض کن</button>"
+            "<button class='del' name='what' value='del' title='حذف'"
+            " onclick=\"return confirm('آی‌پی %s حذف شود؟')\">حذف</button></form>"
+            % (p, uid, e, e, e))
+    out.append("<form method='post' action='/%s/user-ip'><input type='hidden' name='id' value='%d'>"
+               "<input name='new' dir='ltr' size='13' placeholder='آی‌پی تازه' required>"
+               "<button class='ghost' name='what' value='add'>➕ افزودن</button></form>" % (p, uid))
+    hist = ip_history_rows(uid)
+    if hist:
+        out.append("<details><summary>تاریخچهٔ آی‌پی‌ها</summary>%s</details>" % "".join(
+            "<label><code dir='ltr'>%s</code> %s · %s · <small>%s</small></label>"
+            % (html.escape(h["ip"]), IP_ACTION.get(h["action"], h["action"]),
+               html.escape(ip_by_label(h["by"])), show_date(h["at"], True)) for h in hist))
+    return "".join(out)
+
+
 def devices_cell(p, r):
     """The users table's address, with the account's devices: how many of
     them it holds, every address, and a way to change the number."""
@@ -7620,15 +8069,14 @@ def devices_cell(p, r):
                % (p, r["id"], profiles))
     # A device has an address for the DNS and a WireGuard config both: the
     # count beside it is the addresses'.
-    return ("<details><summary title='دستگاه‌ها'>📱 %d/%d</summary>"
+    return ("<details><summary title='دستگاه‌ها'>📱 %d/%d</summary>%s%s"
             "<form method='post' action='/%s/user-devices'>"
-            "<input type='hidden' name='id' value='%d'>%s%s"
+            "<input type='hidden' name='id' value='%d'>%s"
             "<label>تعداد دستگاه <input name='devices' value='%d' size='2' dir='ltr'></label>"
             "<button class='ghost'>ذخیره</button></form></details>"
-            % (len(ips), total, p, r["id"],
-               "".join("<label><code dir='ltr'>%s</code></label>" % html.escape(x)
-                       for x in ips) or "<label class='muted'>آی‌پی ثبت نشده</label>",
-               wg, total))
+            % (len(ips), total,
+               "" if ips else "<label class='muted'>آی‌پی ثبت نشده</label>",
+               ips_manage(p, r["id"], ips), p, r["id"], wg, total))
 
 
 # ---------------------------------------------------------------- WireGuard
@@ -8453,6 +8901,132 @@ def plan_event(uid):
             "expires_at": row["expires_at"], "quota_bytes": row["quota_bytes"]}
 
 
+# ------------------------------------------- more days, more gigabytes
+# The panel's api_admin_extend and api_admin_quota (#19, #25), word for word
+# in effect, for the users page and its buttons for everybody at once.
+WARNED_EXPIRING = 4     # the panel's bit: "your service ends soon" was sent
+
+
+def extend_user(uid, days, note="", revive=False):
+    """Days added to the account's current end. (True, message) or
+    (False, why). An ended account only with revive; a suspended one stays
+    suspended; a monthly allowance's reset moves with the end."""
+    user = STORE.one("SELECT * FROM users WHERE id = ?", (uid,))
+    if not user:
+        return False, "کاربر پیدا نشد"
+    if not 1 <= days <= 90:
+        return False, "تعداد روز باید از ۱ تا ۹۰ باشد"
+    stamp = datetime.now(timezone.utc)
+    end = parse_ts(user["expires_at"])
+    revived = False
+    if user["status"] == "expired" or (end and end <= stamp):
+        if not revive:
+            return False, "دورهٔ این حساب تمام شده؛ برای برگرداندنش تیک «برگرداندن» را بزنید"
+        new_end, revived = stamp + timedelta(days=days), True
+    elif not end:
+        return False, "این حساب تاریخ پایان ندارد"
+    else:
+        new_end = end + timedelta(days=days)
+    new_end_s = new_end.isoformat(timespec="seconds")
+    reset = parse_ts(user["quota_reset_at"]) if user["quota_mode"] == "monthly" else None
+    STORE.run("UPDATE users SET expires_at = ?, warned = warned & ?,"
+              " quota_reset_at = COALESCE(?, quota_reset_at),"
+              " status = CASE WHEN ? AND status = 'expired' THEN 'active' ELSE status END"
+              " WHERE id = ?",
+              (new_end_s, ~WARNED_EXPIRING,
+               (reset + timedelta(days=days)).isoformat(timespec="seconds") if reset else None,
+               1 if revived else 0, uid))
+    message = "%d روز به سرویس شما اضافه شد%s. پایان تازه: %s" % (
+        days, " (%s)" % note if note else "", show_date(new_end_s))
+    emit("plan.extended", uid, {"days": days, "revived": revived, "expires_at": new_end_s,
+                                "text": "🎁 " + message})
+    log(INFO, "user #%d +%d days%s" % (uid, days, " (revived)" if revived else ""))
+    return True, message
+
+
+def add_quota(uid, gb, note=""):
+    """Gigabytes added to the account's current allowance. (True, message)
+    or (False, why). Days, plan and usage are not touched; an account over
+    its allowance with some left again is active at once."""
+    user = STORE.one("SELECT * FROM users WHERE id = ?", (uid,))
+    if not user:
+        return False, "کاربر پیدا نشد"
+    if not 1 <= gb <= 1000:
+        return False, "حجم باید از ۱ تا ۱۰۰۰ گیگ باشد"
+    if not user["quota_bytes"]:
+        return False, "حجم این حساب نامحدود است"
+    end = parse_ts(user["expires_at"])
+    if user["status"] == "expired" or (end and end <= datetime.now(timezone.utc)):
+        return False, "دورهٔ این حساب تمام شده"
+    quota = user["quota_bytes"] + gb * GB
+    reactivated = user["status"] == "over_quota" and (user["used_bytes"] or 0) < quota
+    STORE.run("UPDATE users SET quota_bytes = ?, warned = warned & ?,"
+              " status = CASE WHEN ? THEN 'active' ELSE status END WHERE id = ?",
+              (quota, WARNED_EXPIRING, 1 if reactivated else 0, uid))
+    message = "%d گیگابایت به حجم شما اضافه شد%s." % (gb, " (%s)" % note if note else "")
+    emit("plan.quota_added", uid, {"gb": gb, "quota_bytes": quota,
+                                   "reactivated": reactivated, "text": "📦 " + message})
+    log(INFO, "user #%d +%d GB%s" % (uid, gb, " (active again)" if reactivated else ""))
+    return True, message
+
+
+def compensation_targets(kind):
+    """Who a button for everybody reaches: the accounts working now - active,
+    or over their allowance - whose period has not ended; for gigabytes, only
+    those with an allowance. A suspended account was not using the service."""
+    rows = STORE.q("SELECT id, expires_at, quota_bytes FROM users"
+                   " WHERE status IN ('active', 'over_quota') AND expires_at IS NOT NULL")
+    stamp = datetime.now(timezone.utc)
+    out = [r["id"] for r in rows if (parse_ts(r["expires_at"]) or stamp) > stamp]
+    if kind == "gb":
+        have = {r["id"] for r in rows if r["quota_bytes"]}
+        out = [i for i in out if i in have]
+    return out
+
+
+def compensation_card(p):
+    """Two buttons on the users page: days, or gigabytes, for every account
+    working now - after an outage, say."""
+    days_n, gb_n = len(compensation_targets("days")), len(compensation_targets("gb"))
+    return ("<div class='purge'><span class='muted'>جبران برای همه:</span>"
+            "<form method='post' action='/%s/users-extend-all' onsubmit=\"return confirm("
+            "'به همهٔ %d حساب فعال، این تعداد روز اضافه شود؟ پیام هم برایشان فرستاده می‌شود.')\">"
+            "<input name='days' size='3' dir='ltr' placeholder='روز' required>"
+            "<input name='note' placeholder='دلیل (اختیاری)' size='14'>"
+            "<button class='ghost'%s>➕ روز برای همه (%d)</button></form>"
+            "<form method='post' action='/%s/users-quota-all' onsubmit=\"return confirm("
+            "'به همهٔ %d حساب حجمی فعال، این مقدار گیگ اضافه شود؟ پیام هم برایشان فرستاده می‌شود.')\">"
+            "<input name='gb' size='3' dir='ltr' placeholder='گیگ' required>"
+            "<input name='note' placeholder='دلیل (اختیاری)' size='14'>"
+            "<button class='ghost'%s>➕ حجم برای همه (%d)</button></form>"
+            "<span class='muted'>فقط حساب‌های فعالی که دوره‌شان تمام نشده؛ حجم فقط برای "
+            "پلن‌های حجمی.</span></div>"
+            % (p, days_n, "" if days_n else " disabled", days_n,
+               p, gb_n, "" if gb_n else " disabled", gb_n))
+
+
+def more_cell(user):
+    """In the plan drawer: days, and for an allowance gigabytes, added to
+    what the account has - with a message to the customer's bot."""
+    p = CFG["ADMIN_PATH"]
+    out = ("<form method='post' action='/%s/user-extend'>"
+           "<input type='hidden' name='id' value='%d'>"
+           "<label>اضافه کردن روز</label>"
+           "<input name='days' size='3' dir='ltr' placeholder='۱ تا ۹۰' required> "
+           "<input name='note' placeholder='دلیل (اختیاری)' size='14'> "
+           "<label style='display:inline'><input type='checkbox' name='revive' value='1'>"
+           " برگرداندن اگر تمام شده</label> <button class='ghost'>اضافه کن</button></form>"
+           % (p, user["id"]))
+    if user["quota_bytes"]:
+        out += ("<form method='post' action='/%s/user-quota'>"
+                "<input type='hidden' name='id' value='%d'>"
+                "<label>اضافه کردن حجم (گیگ)</label>"
+                "<input name='gb' size='3' dir='ltr' placeholder='۱ تا ۱۰۰۰' required> "
+                "<input name='note' placeholder='دلیل (اختیاری)' size='14'> "
+                "<button class='ghost'>اضافه کن</button></form>" % (p, user["id"]))
+    return out
+
+
 # ------------------------------------------------------- wallet and invites
 # The panel's rules, word for word in effect - tools/test-wallet.py holds the
 # two to the same answers.
@@ -9163,6 +9737,79 @@ def run_diagnosis():
         DIAG["running"] = False
 
 
+def domain_owner(name):
+    """The catalogue's group that carries this name - the longest of its
+    domains the name is, or ends in - as (service key, service label, group
+    key, group label, domain), or None."""
+    best = None
+    for svc in catalogue_now():
+        for g in svc["groups"]:
+            for d in g["domains"]:
+                if (name == d or name.endswith("." + d)) and (best is None or len(d) > len(best[4])):
+                    best = (svc["key"], svc.get("label") or svc["key"], g["key"],
+                            g.get("label") or g["key"], d)
+    return best
+
+
+def domain_templates(owner):
+    """For each template, whether a name in this group goes through the relay."""
+    out = []
+    for t in STORE.q("SELECT id, name FROM templates ORDER BY is_default DESC, name"):
+        routed = bool(owner) and (owner[0], owner[2]) in STORE.template_groups(t["id"]) \
+            and owner[4] not in STORE.template_domains_off(t["id"])
+        out.append((t["name"], routed))
+    return out
+
+
+def run_domain_test(name, host):
+    """One name, from this server now and from every relay at its next sync -
+    the service check's way, its results in the same place."""
+    try:
+        job = {"id": secrets.token_hex(6), "asked_at": now(), "single": name,
+               "items": [["_one", name, name, host]], "hosts": [host]}
+        STORE.run("INSERT INTO settings (key, value) VALUES ('probe_job', ?)"
+                  " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (json.dumps(job),))
+        STORE.run("DELETE FROM probe_results")
+        results = probe_all(job["hosts"])
+        STORE.run("INSERT OR REPLACE INTO probe_results (source, job_id, at, data)"
+                  " VALUES ('exit', ?, ?, ?)", (job["id"], now(), json.dumps(results)))
+    except Exception as e:
+        log(WARN, "domain not checked: %r" % e)
+    finally:
+        DIAG["running"] = False
+
+
+def domain_test_card(p, job):
+    """Above the service check: one name, tried from the exit and from every
+    relay, and - for each template - whether it goes through the relay."""
+    out = ["<div class='card'><h2>تست یک دامنه</h2>"
+           "<form method='post' action='/%s/domain-test' class='row'>"
+           "<input name='domain' dir='ltr' placeholder='مثلاً api.example.com' required"
+           " value='%s'><button>تست</button></form>"
+           "<p class='muted'>از سرور خارج همین الان، و از هر رله در همگام‌سازی بعدی (حدود نیم "
+           "دقیقه) امتحان می‌شود؛ جواب‌ها پایین همین صفحه می‌آیند.</p>"
+           % (p, html.escape((job or {}).get("single") or "", quote=True))]
+    name = (job or {}).get("single")
+    if name:
+        owner = domain_owner(name)
+        if owner:
+            out.append("<p>«<code dir='ltr'>%s</code>» در گروه <b>%s، %s</b> است (دامنهٔ "
+                       "<code dir='ltr'>%s</code>).</p>"
+                       % (html.escape(name), html.escape(owner[1]), html.escape(owner[3]),
+                          html.escape(owner[4])))
+        else:
+            out.append("<p class='warn'>«<code dir='ltr'>%s</code>» در هیچ گروهی نیست؛ برای "
+                       "هیچ قالبی از رله نمی‌رود. برای فرستادنش از رله، آن را در «دامنه‌ها» "
+                       "اضافه کنید.</p>" % html.escape(name))
+        out.append("<table><tr><th>قالب</th><th>این دامنه</th></tr>%s</table>" % "".join(
+            "<tr><td>%s</td><td class='%s'>%s</td></tr>"
+            % (html.escape(t), "ok" if r else "muted",
+               "✓ از رله می‌رود" if r else "مستقیم (از رله نمی‌رود)")
+            for t, r in domain_templates(owner)))
+    out.append("</div>")
+    return "".join(out)
+
+
 def diagnose_page():
     p = CFG["ADMIN_PATH"]
     try:
@@ -9180,6 +9827,7 @@ def diagnose_page():
            "این‌جا نیستند.</p>"
            "<form method='post' action='/%s/diagnose-start'><button>%s</button></form>"
            % (p, "در حال تست…" if DIAG["running"] else "شروع تست")]
+    out.insert(0, domain_test_card(p, job))
     if not job:
         out.append("</div>")
         return "".join(out)
@@ -9571,7 +10219,7 @@ def plan_cell(user, plans):
     """Under the template: the plan this account is on, and a way to give
     it one by hand - for somebody who paid in cash, or a gift."""
     if not plans:
-        return ""
+        return "<details><summary class='muted'>روز و حجم</summary>%s</details>" % more_cell(user)
     held = next((x["name"] for x in plans if x["id"] == user["plan_id"]), "")
     opts = "".join("<option value='%d'>%s%s</option>"
                    % (x["id"], html.escape(x["name"]),
@@ -9599,10 +10247,10 @@ def plan_cell(user, plans):
             "<input type='hidden' name='id' value='%d'>"
             "<label>دادن پلن بدون رسید</label>"
             "<select name='plan_id' required><option value=''>انتخاب پلن…</option>"
-            "%s</select> <button class='ghost'>اعمال</button></form></details>"
+            "%s</select> <button class='ghost'>اعمال</button></form>%s</details>"
             % (html.escape(held) if held else "<span class='muted'>بدون پلن</span>",
                " <small class='reserved'>+%d رزرو</small>" % len(waiting) if waiting else "",
-               reserved, CFG["ADMIN_PATH"], user["id"], opts))
+               reserved, CFG["ADMIN_PATH"], user["id"], opts, more_cell(user)))
 
 
 # What one template in use costs every relay: its own resolver, measured at
@@ -9767,7 +10415,7 @@ ADMIN_SECTIONS = (("users", "کاربران"), ("receipts", "رسیدها و ک�
                   ("tickets", "تیکت‌ها"), ("plans", "پلن‌ها و پرداخت"),
                   ("templates", "قالب‌ها و دامنه‌ها"), ("bot", "ربات و API"),
                   ("nodes", "نود و سرورها"), ("settings", "تنظیمات"),
-                  ("logs", "لاگ و عیب‌یابی"))
+                  ("logs", "لاگ و عیب‌یابی"), ("stats", "آمار و گزارش"))
 PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
                 "users-rows": "users", "wg": "users", "wireguard": "settings",
                 "ovpn": "users", "openvpn": "settings",
@@ -9775,17 +10423,20 @@ PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
                 "plans": "plans", "pay": "plans", "tickets": "tickets",
                 "templates": "templates", "domains": "templates", "bot": "bot", "api": "bot",
                 "nodes": "nodes", "quick": "nodes", "server": "nodes", "settings": "settings", "logs": "logs",
-                "diagnose": "logs", "admins": OWNER, "restore": OWNER}
+                "diagnose": "logs", "stats": "stats", "admins": OWNER, "restore": OWNER}
 ACTION_SECTION = {
     "user-save": "users", "user-status": "users", "user-template": "users",
     "user-plan": "users", "user-reset": "users", "user-delete": "users",
     "users-purge": "users", "user-reserve-cancel": "users",
+    "user-extend": "users", "user-quota": "users", "user-ip": "users", "users-remind": "users",
+    "users-extend-all": "users", "users-quota-all": "users",
     "user-relays": "users", "user-exit": "users", "user-devices": "users",
     "user-password-reset": "users", "user-unlink-telegram": "users", "wallet-adjust": "users",
     "user-wg-new": "users", "user-wg-del": "users", "wg-save": "settings",
     "user-ovpn-new": "users", "user-ovpn-del": "users", "ovpn-save": "settings",
     "receipt-decide": "receipts", "ticket-reply": "tickets", "ticket-status": "tickets",
     "plan-save": "plans", "plan-active": "plans", "plan-delete": "plans", "pay-save": "plans",
+    "plan-move": "plans",
     "discount-save": "plans", "discount-active": "plans", "discount-delete": "plans",
     "devices-settings": "plans", "wallet-settings": "plans", "ref-settings": "plans",
     "template-new": "templates", "template-save": "templates", "template-delete": "templates",
@@ -9801,8 +10452,8 @@ ACTION_SECTION = {
     "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
     "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
     "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
-    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs",
-    "local-names": "settings", "me-password": ANYONE, "view-as-stop": ANYONE}
+    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
+    "local-names": "settings", "admin-idle": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
 # Everything else - the owner's password, the panel's address, backups and
 # restoring them, the standby, upgrading from GitHub, the admins - is the
 # owner's alone.
@@ -10027,6 +10678,126 @@ def users_view(handler):
     return out
 
 
+EXPIRING_CHOICES = (1, 3, 7, 14)
+REMIND_DEFAULT = "دورهٔ سرویس شما {days} تمام می‌شود. برای قطع نشدن، زودتر تمدید کنید."
+
+
+def expiring_days(path):
+    raw = (urllib.parse.parse_qs(urllib.parse.urlparse(path or "").query).get("expiring")
+           or [""])[0]
+    return int(raw) if raw.isdigit() and 1 <= int(raw) <= 30 else 0
+
+
+def expiring_cond(days, alias="u"):
+    """Accounts still running whose term ends within `days`: SQL and its
+    arguments."""
+    stamp = datetime.now(timezone.utc)
+    return ("%s.status IN ('active', 'over_quota') AND %s.expires_at IS NOT NULL"
+            " AND %s.expires_at > ? AND %s.expires_at <= ?" % ((alias,) * 4),
+            (stamp.isoformat(timespec="seconds"),
+             (stamp + timedelta(days=days)).isoformat(timespec="seconds")))
+
+
+def expiring_bar(p, days, found):
+    """Under the search: show only the accounts about to end, and - while
+    they are shown - a reminder for just them through the bot."""
+    links = " ".join("<a href='/%s/users?expiring=%d'%s>%d روز</a>"
+                     % (p, d, " class='on'" if d == days else "", d) for d in EXPIRING_CHOICES)
+    out = ["<div class='row'><span class='muted'>⏳ دوره‌شان تمام می‌شود تا:</span> %s%s</div>"
+           % (links, " <a href='/%s/users'>همه</a>" % p if days else "")]
+    if days and found and seller() is None:
+        out.append(
+            "<details class='card'><summary>🔔 یادآوری تمدید برای همین %d نفر</summary>"
+            "<form method='post' action='/%s/users-remind'"
+            " onsubmit=\"return confirm('پیام یادآوری برای %d نفر از راه ربات فرستاده شود؟')\">"
+            "<input type='hidden' name='days' value='%d'>"
+            "<label>متن پیام <textarea name='text' rows='2'>%s</textarea></label>"
+            "<p class='muted'>{days} جای «امروز» یا «۳ روز دیگر» را برای هر مشتری می‌گیرد."
+            " فقط به کسانی می‌رسد که تلگرامشان وصل است.</p>"
+            "<button>فرستادن</button></form></details>"
+            % (found, p, found, days, html.escape(REMIND_DEFAULT)))
+    return "".join(out)
+
+
+def remind_expiring(days, text):
+    """The "ending soon" message to each account ending within `days`, through
+    its bot. How many it was queued for."""
+    extra, args = mine()
+    cond, cargs = expiring_cond(days)
+    stamp = datetime.now(timezone.utc)
+    sent = 0
+    for u in STORE.q("SELECT u.id, u.expires_at, u.telegram_id FROM users u WHERE " + cond + extra,
+                     cargs + args):
+        if not u["telegram_id"]:
+            continue
+        due = parse_ts(u["expires_at"])
+        secs = (due - stamp).total_seconds() if due else 0
+        left = max(1, int(secs // 86400) + 1)
+        when = "امروز" if secs < 86400 else "%d روز دیگر" % left
+        emit("plan.expiring", u["id"], {"expires_at": u["expires_at"], "days_left": left,
+                                        "text": text.replace("{days}", when), "manual": True})
+        sent += 1
+    return sent
+
+
+# The order plans are listed in: where the operator put them, else as
+# before - by template, then cheapest first. The panel sells them so.
+PLAN_ORDER = "COALESCE(p.sort_order, 1000000), p.template_id, p.price, p.id"
+
+
+def plan_move_buttons(p, pid):
+    return "".join("<form method='post' action='/%s/plan-move'><input type='hidden' name='id'"
+                   " value='%d'><input type='hidden' name='dir' value='%s'>"
+                   "<button class='ghost' title='%s'>%s</button></form>"
+                   % (p, pid, d, t, a) for d, t, a in (("up", "بالاتر", "⬆"),
+                                                       ("down", "پایین‌تر", "⬇")))
+
+
+def move_plan(pid, step):
+    """One plan a place up (-1) or down (+1) among its owner's plans on sale -
+    the order the customer panel and the bot list them in. Every one of them
+    gets its number then, so the order stays put whatever is added later."""
+    row = STORE.one("SELECT COALESCE(owner_admin, 0) o FROM plans WHERE id = ?", (pid,))
+    if not row:
+        return False
+    ids = [r["id"] for r in STORE.q(
+        "SELECT p.id FROM plans p WHERE COALESCE(p.owner_admin, 0) = ? AND p.active = 1"
+        " AND p.is_trial = 0 ORDER BY " + PLAN_ORDER, (row["o"],))]
+    if pid not in ids:
+        return False
+    i = ids.index(pid)
+    j = i + step
+    if 0 <= j < len(ids):
+        ids[i], ids[j] = ids[j], ids[i]
+    with STORE.lock:
+        for n, x in enumerate(ids):
+            STORE.db.execute("UPDATE plans SET sort_order = ? WHERE id = ?", (n + 1, x))
+        STORE.db.commit()
+    return True
+
+
+USER_VIEWS = (("auto", "خودکار"), ("table", "جدول"), ("cards", "کارت"))
+
+
+def users_layout_key():
+    who = me()
+    return "users_view:%s" % (who["id"] if who else "owner")
+
+
+def users_layout():
+    """How this admin wants the users page: a table, cards, or - by
+    default - whichever fits the screen."""
+    v = setting(users_layout_key(), "auto")
+    return v if v in dict(USER_VIEWS) else "auto"
+
+
+def users_layout_switch(p, view):
+    return ("<div class='row uview'><span class='muted'>نمایش:</span> %s</div>" % "".join(
+        "<form method='post' action='/%s/users-view' style='display:inline'>"
+        "<input type='hidden' name='view' value='%s'><button class='%s'>%s</button></form>"
+        % (p, k, "" if k == view else "ghost", label) for k, label in USER_VIEWS))
+
+
 def user_search_box(p, q, sort="new"):
     """The users page's search and order, above the table. The order is
     kept in a cookie too, so the page comes back in it after a row is
@@ -10114,7 +10885,7 @@ def seller_refuses(rest, one):
     if rest == "ticket-status" and not owns(
             "SELECT 1 FROM tickets t JOIN users u ON u.id = t.user_id WHERE t.id = ?", num("id")):
         return "این تیکت مال مشتری‌های شما نیست"
-    if rest in ("plan-active", "plan-delete") or (rest == "plan-save" and num("id")):
+    if rest in ("plan-active", "plan-delete", "plan-move") or (rest == "plan-save" and num("id")):
         if not STORE.one("SELECT 1 FROM plans WHERE id = ? AND owner_admin = ?",
                          (num("id"), s["id"])):
             return "این پلن مال شما نیست"
@@ -10644,7 +11415,7 @@ def page(title, body, cfg, active="", msg=None, msg_kind="good"):
     # The sections in groups, each under a small heading; a group this admin
     # may see none of is left out, heading and all.
     groups = (
-        ("اصلی", (("", "خانه"), ("users", "کاربران"), ("receipts", "رسیدها"),
+        ("اصلی", (("", "خانه"), ("users", "کاربران"), ("stats", "آمار"), ("receipts", "رسیدها"),
                   ("tickets", "تیکت‌ها (%d)" % waiting if waiting else "تیکت‌ها"))),
         ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
                   ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
@@ -10712,6 +11483,7 @@ PAGE_SUBTITLES = {
     "wireguard": "کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن",
     "openvpn": "پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن",
     "diagnose": "کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند",
+    "stats": "آنلاین‌ها، بازی‌ها، فروش و پرمصرف‌ها",
     "bot": "ربات تلگرام، پیام همگانی و تنظیمات آن",
     "api": "کلیدهای API و وب‌هوک‌ها",
     "settings": "تنظیمات کلی پنل و DNS",
@@ -11533,11 +12305,24 @@ class Admin(http.server.BaseHTTPRequestHandler):
         row = STORE.one("SELECT * FROM admin_sessions WHERE token = ?", (token,))
         if not row:
             return False
-        if (parse_ts(row["expires_at"]) or datetime.now(timezone.utc)) \
-                <= datetime.now(timezone.utc):
+        stamp = datetime.now(timezone.utc)
+        if (parse_ts(row["expires_at"]) or stamp) <= stamp:
             STORE.run("DELETE FROM admin_sessions WHERE token = ?", (token,))
             return False
         keys = row.keys()
+        if "seen_at" in keys:
+            seen = parse_ts(row["seen_at"])
+            idle = idle_minutes()
+            if idle and seen and stamp - seen > timedelta(minutes=idle):
+                STORE.run("DELETE FROM admin_sessions WHERE token = ?", (token,))
+                log(INFO, "admin session signed out after %d idle minutes" % idle)
+                return False
+            # The home page refreshing itself is not somebody doing
+            # something; and once a minute is enough to write it.
+            live = (self.headers.get("X-Live") or "") == "1"
+            if not live and (seen is None or stamp - seen > timedelta(seconds=60)):
+                STORE.run("UPDATE admin_sessions SET seen_at = ? WHERE token = ?",
+                          (stamp.isoformat(timespec="seconds"), token))
         if "admin_id" in keys and row["admin_id"]:
             admin = STORE.one("SELECT * FROM admins WHERE id = ?", (row["admin_id"],))
             if not admin or admin["disabled"]:
@@ -11731,11 +12516,11 @@ class Admin(http.server.BaseHTTPRequestHandler):
             if who is not False:
                 token = secrets.token_urlsafe(32)
                 STORE.run(
-                    "INSERT OR REPLACE INTO admin_sessions (token, expires_at, admin_id)"
-                    " VALUES (?, ?, ?)",
+                    "INSERT OR REPLACE INTO admin_sessions (token, expires_at, admin_id, seen_at)"
+                    " VALUES (?, ?, ?, ?)",
                     (token, (datetime.now(timezone.utc)
                              + timedelta(hours=SESSION_HOURS)).isoformat(
-                                 timespec="seconds"), who))
+                                 timespec="seconds"), who, now()))
                 # Tidy up whatever has run out, so the table cannot grow
                 # forever on a panel that is logged into daily.
                 STORE.run("DELETE FROM admin_sessions WHERE expires_at <= ?",
@@ -11795,6 +12580,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                  "restore": ("بازگردانی", self.restore_page),
                  "logs": ("لاگ", self.logs),
                  "diagnose": ("عیب‌یابی", diagnose_page),
+                 "stats": ("آمار و گزارش", lambda: stats_page(self.path)),
                  "nodes": ("نود", nodes_page),
                  "quick": ("ساخت سریع", quick_page),
                  "site": ("سایت و ساب", lambda: site_admin_page(CFG["ADMIN_PATH"])),
@@ -11868,6 +12654,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
             # everybody's.
             return (seller_card(CFG["ADMIN_PATH"], s) + "".join(out)
                     + total_usage_card(CFG["ADMIN_PATH"], s["id"], "مصرف مشتری‌های من"))
+        if may("stats"):
+            out.append(stats_home_card(CFG["ADMIN_PATH"]))
         if me() is not None and not may("nodes"):
             return "".join(out)
         out.append(sellers_summary_card(CFG["ADMIN_PATH"]))
@@ -12004,6 +12792,12 @@ class Admin(http.server.BaseHTTPRequestHandler):
         q = (urllib.parse.parse_qs(urllib.parse.urlparse(path).query).get("q")
              or [""])[0].strip()[:64]
         find, find_args = user_search(q)
+        # Only those whose term ends within so many days: from the stats
+        # page's link, or the filter beside the search.
+        soon_days = expiring_days(path)
+        if soon_days:
+            cond, cargs = expiring_cond(soon_days)
+            find, find_args = find + " AND " + cond, find_args + cargs
         # The order asked for, else the one this browser picked last.
         asked = (urllib.parse.parse_qs(urllib.parse.urlparse(path).query).get("sort")
                  or [""])[0]
@@ -12017,7 +12811,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
         sort, order = user_order(asked)
         total = STORE.one("SELECT count(*) c FROM users u WHERE 1 = 1" + extra, args)["c"]
         found = STORE.one("SELECT count(*) c FROM users u WHERE 1 = 1" + extra + find,
-                          args + find_args)["c"] if q else total
+                          args + find_args)["c"] if q or soon_days else total
         given = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
 
         def number(key):
@@ -12039,27 +12833,35 @@ class Admin(http.server.BaseHTTPRequestHandler):
         out = []
         if not rows_only:
             out.append("<div class='card wide'><h2>کاربران (%s)</h2>"
-                       % ("%d از %d" % (found, total) if q else total))
+                       % ("%d از %d" % (found, total) if q or soon_days else total))
             if not total:
                 return "".join(out) + "<p class='muted'>هنوز کسی ثبت‌نام نکرده.</p></div>"
             out.append(purge_card(CFG["ADMIN_PATH"]))
+            if seller() is None:
+                out.append(compensation_card(CFG["ADMIN_PATH"]))
             out.append(user_search_box(CFG["ADMIN_PATH"], q, sort))
+            out.append(expiring_bar(CFG["ADMIN_PATH"], soon_days, found))
             if not rows:
-                return "".join(out) + ("<p class='muted'>کسی با «%s» پیدا نشد.</p></div>"
-                                       % html.escape(q))
+                return "".join(out) + ("<p class='muted'>%s</p></div>" % (
+                    "در این %d روز دورهٔ کسی تمام نمی‌شود." % soon_days if soon_days and not q
+                    else "کسی با «%s» پیدا نشد." % html.escape(q)))
             # Above the table: below it is wherever the last rows fetched end.
             out.append(USERS_HELP)
         # Where a customer goes out is the owner's to choose, or a
         # reseller's when the owner let them.
         route = s is None or bool(s["can_route"])
         relays = relay_list() if route else []
+        p = CFG["ADMIN_PATH"]
         if not rows_only:
-            out.append("<table class='users'><tr><th>نام کاربری</th><th>آی‌پی</th><th>مصرف</th>"
+            view = users_layout()
+            out.append(users_layout_switch(p, view))
+            out.append("<table class='users%s'><tr><th>نام کاربری</th><th>آی‌پی</th><th>مصرف</th>"
                        "<th>کیف پول</th>"
                        "<th title='گیگابایت'>سهمیه GB</th><th title='مگابیت بر ثانیه'>سرعت Mb</th>"
                        "<th title='از امروز چند روز دیگر'>روز</th>"
                        "<th>قالب</th><th>پلن</th>%s%s<th>وضعیت</th><th></th></tr>"
-                       % ("<th>DNS</th>" if len(relays) > 1 else "",
+                       % ({"table": " vtable", "cards": " vcards"}.get(view, ""),
+                          "<th>DNS</th>" if len(relays) > 1 else "",
                           "<th>سرور خارج</th>" if node_list() and route else ""))
         exits = bool(node_list()) and route
         p = CFG["ADMIN_PATH"]
@@ -12160,8 +12962,10 @@ class Admin(http.server.BaseHTTPRequestHandler):
                    *[html.escape(x) for x in joined_and_seen(r).split(" · ", 1)
                      + ([""] if " · " not in joined_and_seen(r) else [])],
                    html.escape(r["ip"] or "-"), operator_label(r["ip"]) + devices_cell(p, r),
-                   "<a href='/%s/usage?u=%d' title='نمودار مصرف'>%s</a>"
-                   % (p, r["id"], human(r["used_bytes"])),
+                   "<a href='/%s/usage?u=%d' title='نمودار مصرف'>%s</a>%s"
+                   % (p, r["id"], human(r["used_bytes"]),
+                      " <a href='/%s/stats?u=%d' title='فعالیت و بازی‌ها'>📈</a>" % (p, r["id"])
+                      if may("stats") else ""),
                    "<a href='/%s/wallet?u=%d' title='کیف پول و دعوت'>%s</a>"
                    % (p, r["id"], format(r["wallet"] or 0, ",")),
                    r["id"], p, r["id"], r["id"], r["id"], quota_gb,
@@ -12187,7 +12991,9 @@ class Admin(http.server.BaseHTTPRequestHandler):
             out.append("<div id='umore' class='umore' data-total='%d' data-next='%s'>%d از %d"
                        "</div>" % (found, html.escape(
                            "/%s/users-rows?%s" % (p, urllib.parse.urlencode(
-                               [("q", q), ("sort", sort), ("from", "")])), quote=True),
+                               [("q", q), ("sort", sort)]
+                               + ([("expiring", soon_days)] if soon_days else [])
+                               + [("from", "")])), quote=True),
                            len(rows), found))
         out.append(USERS_SCRIPT + "</div>")
         return "".join(out)
@@ -12198,7 +13004,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
         rows = STORE.q("SELECT p.*, (SELECT count(*) FROM users u"
                        " WHERE u.plan_id = p.id) AS holders FROM plans p"
                        " WHERE COALESCE(p.owner_admin, 0) = ?"
-                       " ORDER BY p.active DESC, p.template_id, p.price, p.id",
+                       " ORDER BY p.active DESC, " + PLAN_ORDER,
                        (s["id"] if s else 0,))
         p = CFG["ADMIN_PATH"]
         # With more than one server, a tick for each: the ones the plan is
@@ -12228,7 +13034,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 ask = html.escape(json.dumps("پلن «%s» حذف شود؟" % r["name"],
                                              ensure_ascii=False), quote=True)
                 out.append(
-                    "<tr%s>%s<td>%d</td><td class='acts'>"
+                    "<tr%s>%s<td>%d</td><td class='acts'>%s"
                     "<form id='%s' method='post' action='/%s/plan-save'>"
                     "<input type='hidden' name='id' value='%d'></form>"
                     "<button form='%s'>ذخیره</button>"
@@ -12242,6 +13048,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                     "<button class='del'>حذف</button></form></td></tr>"
                     % ("" if r["active"] else " class='off'",
                        plan_fields(form, tpls, dict(r), servers, exits), r["holders"],
+                       plan_move_buttons(p, r["id"]) if r["active"] and not r["is_trial"] else "",
                        form, p, r["id"], form,
                        p, r["id"], 0 if r["active"] else 1,
                        "دیگر فروخته نشود؛ دارندگانش تا آخر دوره می‌مانند"
@@ -13056,6 +13863,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
             "تأیید می‌خواهد. بکاپی که ربات فرستاده (<code>.enc</code>) با رمز بکاپش "
             "باز می‌شود.</p>%s</div>" % (p, p, sealing_note(p)))
         out.append(backup_card(p))
+        if is_owner():
+            out.append(idle_card(p))
         out.append(local_names_card(p))
         out.append(github_card(p))
         out.append(public_dns_card(p))
@@ -13508,6 +14317,11 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 "پلن تست رایگان ساخته شد؛ مشتری‌ها با تلگرام وصل‌شده یک بار می‌گیرندش"
                 if trial else "پلن ساخته شد و در پنل مشتری دیده می‌شود"))
 
+        if rest == "plan-move":
+            ok = move_plan(int(one("id") or 0), -1 if one("dir") == "up" else 1)
+            return self.redirect("plans?m=%s" % ("ترتیب پلن‌ها ذخیره شد" if ok
+                                                 else "!جابه‌جا نشد"))
+
         if rest == "plan-active":
             to = 1 if one("to") == "1" else 0
             row = STORE.one("SELECT is_trial FROM plans WHERE id = ?", (int(one("id") or 0),))
@@ -13597,6 +14411,18 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 return self.redirect("tickets?m=!این تیکت پیدا نشد")
             return self.redirect("tickets?t=%d&m=%s" % (
                 tid, "تیکت بسته شد" if to == "closed" else "تیکت دوباره باز شد"))
+
+        if rest == "domain-test":
+            name = one("domain").strip().lower().rstrip(".")
+            name = re.sub(r"^[a-z]+://", "", name).split("/", 1)[0]
+            if not re.fullmatch(r"([a-z0-9-]{1,63}\.)+[a-z]{2,63}", name):
+                return self.redirect("diagnose?m=!دامنه درست نیست")
+            if DIAG["running"]:
+                return self.redirect("diagnose?m=!تست قبلی هنوز تمام نشده")
+            host = PROBE_HOSTS.get(name, name) or name
+            DIAG["running"] = True
+            threading.Thread(target=run_domain_test, args=(name, host), daemon=True).start()
+            return self.redirect("diagnose?m=تست %s شروع شد" % name)
 
         if rest == "diagnose-start":
             if DIAG["running"]:
@@ -14075,6 +14901,72 @@ class Admin(http.server.BaseHTTPRequestHandler):
             emit("plan.activated", uid, dict(plan_event(uid), text=done))
             return self.redirect("users?m=%s" % done)
 
+        if rest == "users-view":
+            view = one("view")
+            if view in dict(USER_VIEWS):
+                put_setting(users_layout_key(), view)
+            return self.redirect("users")
+
+        if rest == "users-remind":
+            days = int(one("days") or 0) if one("days").isdigit() else 0
+            if not 1 <= days <= 30:
+                return self.redirect("users?m=!چند روز؟")
+            text = one("text").strip()[:1000] or REMIND_DEFAULT
+            if not bot_keys(seller_id()):
+                return self.redirect("users?expiring=%d&m=!رباتی به پنل وصل نیست" % days)
+            sent = remind_expiring(days, text)
+            log(INFO, "expiring reminder (%d days) to %d customers" % (days, sent))
+            return self.redirect("users?expiring=%d&m=%s" % (
+                days, "یادآوری برای %d نفر در صف فرستادن است" % sent if sent
+                else "!هیچ‌کدام تلگرام وصل ندارند"))
+
+        if rest == "user-ip":
+            uid = int(one("id") or 0)
+            what, old = one("what"), one("ip").strip()
+            new = one("new").strip().translate(MONEY_DIGITS)
+            by = acting_admin()
+            if what == "del":
+                ok, message = admin_remove_ip(uid, old, by)
+            elif what in ("add", "change"):
+                if not valid_ipv4(new):
+                    return self.redirect("users?m=!آی‌پی تازه درست نیست")
+                if what == "change" and new == old:
+                    return self.redirect("users?m=!آی‌پی تازه با قبلی یکی است")
+                ok, message = admin_add_ip(uid, new, by)
+                if ok and what == "change" and STORE.one(
+                        "SELECT 1 FROM ips WHERE user_id = ? AND ip = ? AND wg = 0", (uid, old)):
+                    admin_remove_ip(uid, old, by)
+                    message = "آی‌پی %s جای %s را گرفت" % (new, old)
+            else:
+                return self.redirect("users?m=!چه کاری؟")
+            return self.redirect("users?m=%s%s" % ("" if ok else "!", message))
+
+        if rest in ("user-extend", "user-quota"):
+            uid = int(one("id") or 0)
+            raw = (one("days") if rest == "user-extend" else one("gb")).strip().translate(MONEY_DIGITS)
+            if not raw.isdigit():
+                return self.redirect("users?m=!عدد را درست بنویسید")
+            note = one("note").strip()[:200]
+            ok, message = (extend_user(uid, int(raw), note, one("revive") == "1")
+                           if rest == "user-extend" else add_quota(uid, int(raw), note))
+            return self.redirect("users?m=%s%s" % ("" if ok else "!", message))
+
+        if rest in ("users-extend-all", "users-quota-all"):
+            gb = rest == "users-quota-all"
+            raw = (one("gb") if gb else one("days")).strip().translate(MONEY_DIGITS)
+            n = int(raw) if raw.isdigit() else 0
+            if not (1 <= n <= (1000 if gb else 90)):
+                return self.redirect("users?m=!%s" % ("حجم باید از ۱ تا ۱۰۰۰ گیگ باشد" if gb
+                                                      else "تعداد روز باید از ۱ تا ۹۰ باشد"))
+            note = one("note").strip()[:200]
+            done = 0
+            for uid in compensation_targets("gb" if gb else "days"):
+                ok, _ = add_quota(uid, n, note) if gb else extend_user(uid, n, note)
+                done += 1 if ok else 0
+            log(INFO, "%d %s given to %d accounts at once" % (n, "GB" if gb else "days", done))
+            return self.redirect("users?m=%s" % (
+                ("%d گیگ به %d حساب اضافه شد" if gb else "%d روز به %d حساب اضافه شد") % (n, done)))
+
         if rest == "user-status":
             uid = int(one("id") or 0)
             to = one("to")
@@ -14502,6 +15394,15 @@ class Admin(http.server.BaseHTTPRequestHandler):
 
         if rest == "restore":
             return self.take_upload()
+
+        if rest == "admin-idle":
+            raw = one("minutes").strip().translate(MONEY_DIGITS)
+            if not raw.isdigit() or int(raw) > 1440:
+                return self.redirect("settings?m=!عددی بین ۰ تا ۱۴۴۰ دقیقه")
+            put_setting("admin_idle_minutes", str(int(raw)))
+            return self.redirect("settings?m=%s" % (
+                "خروج خودکار خاموش شد" if raw == "0" or int(raw) == 0
+                else "بعد از %d دقیقه بی‌کاری خروج خودکار" % int(raw)))
 
         if rest == "local-names":
             names = []

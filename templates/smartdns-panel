@@ -352,6 +352,19 @@ CREATE TABLE IF NOT EXISTS ip_log (
 );
 CREATE INDEX IF NOT EXISTS ip_log_user ON ip_log(user_id, at);
 
+-- What happened to a customer's registered addresses, for them and for the
+-- admin to read: added, removed, by whom - the customer, an admin by name,
+-- a bot, or the service itself when an older address made way. Kept 90 days.
+CREATE TABLE IF NOT EXISTS ip_history (
+    id      INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ip      TEXT NOT NULL,
+    action  TEXT NOT NULL,
+    by      TEXT NOT NULL,
+    at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ip_history_user ON ip_history(user_id, at);
+
 -- Discount codes the admin hands out, and who used which: a percent or a
 -- sum off a plan, until a date, for so many uses, once a customer or not,
 -- on some plans or all of them.
@@ -788,6 +801,9 @@ MIGRATIONS = [
     # allowance was set by hand.
     ("users", "plan_id", "INTEGER"),
     ("transactions", "plan_id", "INTEGER"),
+    # Where the operator put the plan in the list the customer sees; none
+    # yet is the old order, by template and then price.
+    ("plans", "sort_order", "INTEGER"),
     # A discount on it: the code, and the plan's price before it.
     ("transactions", "code_id", "INTEGER"),
     ("transactions", "list_price", "INTEGER"),
@@ -1585,8 +1601,8 @@ class Store:
         return token
 
     def plans_for_sale(self, seller=None):
-        """The plans a customer may buy, grouped the way they are shown: by
-        template, then cheapest first.
+        """The plans a customer may buy, in the order the operator put them -
+        else grouped by template, then cheapest first.
 
         Each one carries the names of the games it covers. A customer asked to
         choose between "کامل" and "بازی" cannot tell what either one is; a
@@ -1597,7 +1613,7 @@ class Store:
             " p.devices, p.note, p.template_id, t.name AS template FROM plans p"
             " JOIN templates t ON t.id = p.template_id"
             " WHERE p.active = 1 AND p.is_trial = 0 AND COALESCE(p.owner_admin, 0) = ?"
-            " ORDER BY t.id, p.price, p.id", (seller or 0,))]
+            " ORDER BY COALESCE(p.sort_order, 1000000), t.id, p.price, p.id", (seller or 0,))]
         for row in rows:
             row["games"] = games_in_template(self, row.pop("template_id"))
         return rows
@@ -2468,10 +2484,11 @@ def set_devices(db, uid, total, extra=None):
                    (total, max(0, int(extra)), uid))
     # The registered addresses only: WireGuard configs are one per relay,
     # not devices, and stay.
-    ips = db.execute("SELECT id FROM ips WHERE user_id = ? AND wg = 0"
+    ips = db.execute("SELECT id, ip FROM ips WHERE user_id = ? AND wg = 0"
                      " ORDER BY added_at DESC, id DESC", (uid,)).fetchall()
     for row in ips[total:]:
         db.execute("DELETE FROM ips WHERE id = ?", (row[0],))
+        ip_history_log(db, uid, "replaced", row[1], "system")
     return total
 
 
@@ -2871,7 +2888,63 @@ def create_receipt(store, user, body):
             else "رسید فرستاده شد. پس از بررسی حسابتان شارژ می‌شود"}
 
 
-def register_ip(store, user_id, ip, limited=False):
+IP_HISTORY_DAYS = 90
+
+
+def ip_history_log(db, user_id, action, ip, by):
+    """One line of an account's address history - inside the caller's
+    transaction. `action`: add, remove or replaced; `by`: customer, bot,
+    system, or "admin:<name>"."""
+    stamp = datetime.now(timezone.utc)
+    db.execute("INSERT INTO ip_history (user_id, ip, action, by, at) VALUES (?, ?, ?, ?, ?)",
+               (user_id, ip, action, by, stamp.isoformat(timespec="seconds")))
+    db.execute("DELETE FROM ip_history WHERE at < ?",
+               ((stamp - timedelta(days=IP_HISTORY_DAYS)).isoformat(timespec="seconds"),))
+
+
+def ip_history(store, user_id, limit=30):
+    """The newest lines of an account's address history."""
+    return [dict(r) for r in store.q(
+        "SELECT ip, action, by, at FROM ip_history WHERE user_id = ?"
+        " ORDER BY at DESC, id DESC LIMIT ?", (user_id, limit))]
+
+
+def remove_ip(store, user_id, ip, by):
+    """Take a registered address off an account - never a config's own."""
+    with store.lock:
+        db = store.db
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            cur = db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 0",
+                             (user_id, ip))
+            if cur.rowcount:
+                ip_history_log(db, user_id, "remove", ip, by)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    if not cur.rowcount:
+        return refused("ip_not_found", "این آی‌پی روی این حساب نیست")
+    return {"ok": True, "message": "آی‌پی %s حذف شد" % ip}
+
+
+def change_ip(store, user_id, old, new, by, limited=False):
+    """One registered address swapped for another: the new one registered
+    first - held to the same rules - and the old one taken off after."""
+    if old == new:
+        return refused("same_ip", "آی‌پی تازه با قبلی یکی است")
+    if not store.one("SELECT 1 FROM ips WHERE user_id = ? AND ip = ? AND wg = 0",
+                     (user_id, old)):
+        return refused("ip_not_found", "این آی‌پی روی این حساب نیست")
+    res = register_ip(store, user_id, new, limited=limited, by=by)
+    if not res.get("ok"):
+        return res
+    if store.one("SELECT 1 FROM ips WHERE user_id = ? AND ip = ? AND wg = 0", (user_id, old)):
+        remove_ip(store, user_id, old, by)
+    return {"ok": True, "message": "آی‌پی %s جای %s را گرفت" % (new, old)}
+
+
+def register_ip(store, user_id, ip, limited=False, by="customer"):
     """Put an address on an account - the web panel's button and the API's
     call both land here. `limited`: the customer themselves, held to the
     admin's number of new addresses a day; the admin is not.
@@ -2927,9 +3000,11 @@ def register_ip(store, user_id, ip, limited=False):
                 for old in existing[: len(existing) - user["max_ips"] + 1]:
                     if old["ip"] != ip:
                         db.execute("DELETE FROM ips WHERE id = ?", (old["id"],))
+                        ip_history_log(db, user_id, "replaced", old["ip"], by)
             if new:
                 db.execute("INSERT INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
                            (user_id, ip, stamp))
+                ip_history_log(db, user_id, "add", ip, by)
             else:
                 db.execute("UPDATE ips SET added_at = ? WHERE ip = ? AND user_id = ?",
                            (stamp, ip, user_id))
@@ -6479,6 +6554,27 @@ def sub_info(store, token):
     return dict(dict(u), ok=True)
 
 
+def keep_tunnel_health(store, relay, health):
+    def stamp(v):
+        return str(v)[:32] if v and parse_ts(str(v)) else None
+    try:
+        ms = int(health.get("ms")) if health.get("ms") is not None else None
+    except (TypeError, ValueError):
+        ms = None
+    new = {"down": bool(health.get("down")), "ms": ms,
+           "checked_at": stamp(health.get("checked_at")),
+           "down_since": stamp(health.get("down_since")), "at": now()}
+    key = "relay_tunnel_health:" + relay
+    try:
+        old = json.loads(store.setting(key) or "{}")
+    except ValueError:
+        old = {}
+    last = parse_ts(old.get("at") or "")
+    if (old.get("down") != new["down"] or last is None
+            or datetime.now(timezone.utc) - last > timedelta(seconds=120)):
+        store.set_setting(key, json.dumps(new, sort_keys=True))
+
+
 def relay_tunnel(store, relay, relays, installer_tunnel):
     """What the admin panel set for this relay's tunnel, for its sync: None
     for the first relay while the exit's installer tunnels to it - that one
@@ -6980,6 +7076,12 @@ class API(http.server.BaseHTTPRequestHandler):
                                    "error": str(state.get("error") or "")[:400]}, sort_keys=True)
                 if self.store.setting("relay_tunnel_state:" + who) != text:
                     self.store.set_setting("relay_tunnel_state:" + who, text)
+            # Whether the relay's tunnel carries anything, as its own calls
+            # through it found - for the relays card. Written when it turns,
+            # else every two minutes.
+            health = body.get("tunnel_health")
+            if isinstance(health, dict):
+                keep_tunnel_health(self.store, who, health)
             state = body.get("doh_name")
             if isinstance(state, dict):
                 text = json.dumps({k: str(state.get(k) or "")[:400]
@@ -7148,6 +7250,10 @@ class API(http.server.BaseHTTPRequestHandler):
             return self.reply(200, sub_info(self.store, body.get("token")))
         if self.path == "/user-claim":
             return self.reply(200, self.do_user_claim(body))
+        if self.path == "/user-ip-remove":
+            return self.reply(200, self.do_user_ip(body, "remove"))
+        if self.path == "/user-ip-change":
+            return self.reply(200, self.do_user_ip(body, "change"))
         if self.path == "/user-signup":
             return self.reply(200, self.do_user_signup(body))
         if self.path == "/user-password-login":
@@ -7549,6 +7655,27 @@ class API(http.server.BaseHTTPRequestHandler):
             return {"ok": False, "message": "آی‌پی نامعتبر"}
         return self.do_claim_register(user["id"], ip)
 
+    def do_user_ip(self, body, what):
+        """The customer taking one of their addresses off, or swapping it for
+        another - a new one held to the admin's daily limit, like the button."""
+        user = self._session_user(body.get("session"))
+        if not user:
+            return {"ok": False, "message": "نشست معتبر نیست"}
+        if self._must_choose(user):
+            return self._must_choose(user)
+        old = str(body.get("ip") or "")
+        if not valid_ip(old):
+            return {"ok": False, "message": "آی‌پی نامعتبر"}
+        if what == "remove":
+            res = remove_ip(self.store, user["id"], old, "customer")
+        else:
+            new = str(body.get("new") or "")
+            if not valid_ip(new):
+                return {"ok": False, "message": "آی‌پی تازه نامعتبر است"}
+            res = change_ip(self.store, user["id"], old, new, "customer", limited=True)
+        res.pop("error", None)
+        return res
+
     def do_claim_register(self, user_id, ip):
         res = register_ip(self.store, user_id, ip, limited=True)
         res.pop("error", None)
@@ -7616,6 +7743,8 @@ class API(http.server.BaseHTTPRequestHandler):
                          "dns_seen_at": r["dns_seen_at"] if "dns_seen_at" in r.keys() else None}
                         for r in ips],
             "devices": user["max_ips"] or 1,
+            # What happened to the addresses, newest first.
+            "ip_history": ip_history(self.store, user["id"], 20),
             "device_offer": device_offer(self.store, user),
             # The wallet: whether it can be topped up, and its last moves.
             "wallet_on": wallet_on(self.store),
@@ -8599,7 +8728,7 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         if not public_ipv4(ip):
             return 400, refused("bad_ip", "آی‌پی نامعتبر است؛ آی‌پی عمومی اینترنت "
                                           "مشتری لازم است")
-        res = register_ip(self.store, user["id"], ip, limited=True)
+        res = register_ip(self.store, user["id"], ip, limited=True, by="bot")
         if not res["ok"]:
             return 409, res
         return 200, {"ok": True, "message": res["message"],
@@ -8609,11 +8738,10 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         user, err = self.customer(tg)
         if err:
             return err
-        cur = self.store.run("DELETE FROM ips WHERE user_id = ? AND ip = ?",
-                             (user["id"], ip))
-        if not cur.rowcount:
-            return 404, refused("ip_not_found", "این آی‌پی روی این حساب نیست")
-        return 200, {"ok": True, "message": "آی‌پی %s حذف شد" % ip,
+        res = remove_ip(self.store, user["id"], ip, "bot")
+        if not res.get("ok"):
+            return 404, res
+        return 200, {"ok": True, "message": res["message"],
                      "user": user_view(self.store, user, self.relays)}
 
     def api_add_receipt(self, body, tg):
