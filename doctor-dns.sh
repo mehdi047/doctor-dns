@@ -585,6 +585,9 @@ tunnel_preset_ok() {
 tunnel_tuning() {
     local side="$1" p="${TUNNEL_PRESET:-}" t="$TUNNEL_TRANSPORT" v iv ack
     if [ -z "$p" ]; then
+        # TCP_NODELAY at every end, preset or none: BackPack leaves it off by
+        # default, and Nagle then held small packets back for the next ACK.
+        [ "$side" != l3 ] && printf 'nodelay = true\n'
         case "$side:$t" in server:kcp|server:xdi|server:pck|client:kcp|client:xdi|client:pck)
             printf 'kcp_mtu = 1250\nkcp_interval = 10\nkcp_resend = 2\nkcp_nodelay = 1\n'
             printf 'kcp_nocongestion = 1\nkcp_sndwnd = 1024\nkcp_rcvwnd = 1024\nkcp_acknodelay = true\n' ;;
@@ -2607,6 +2610,24 @@ case "$ENABLE_BBR" in
         fi
         ;;
 esac
+# The queue the kernel was told to use, put on the main network card now:
+# net.core.default_qdisc reaches only an interface made after it is set, so
+# a running server kept its old one - pfifo_fast on the test relay, a plain
+# FIFO with no pacing or fair queueing, where a download filling the link
+# made everyone else's packets wait behind it (jitter). Taking the root
+# queue away makes the kernel put its default back, with the new choice;
+# at boot the setting comes first anyway.
+QDISC_DEV="$(ip route show default 2>/dev/null | awk '{print $5; exit}')"
+QDISC_WANT="$(sysctl -n net.core.default_qdisc 2>/dev/null)"
+if [ -n "$QDISC_DEV" ] && [ -n "$QDISC_WANT" ] && command -v tc >/dev/null 2>&1 \
+        && ! tc qdisc show dev "$QDISC_DEV" | grep -q "^qdisc $QDISC_WANT "; then
+    tc qdisc del dev "$QDISC_DEV" root >/dev/null 2>&1 || true
+    tc qdisc show dev "$QDISC_DEV" | grep -q "^qdisc $QDISC_WANT " \
+        || tc qdisc replace dev "$QDISC_DEV" root "$QDISC_WANT" >/dev/null 2>&1 || true
+    if tc qdisc show dev "$QDISC_DEV" | grep -q "^qdisc $QDISC_WANT "; then
+        info "$QDISC_DEV now queues with $QDISC_WANT"
+    fi
+fi
 info "congestion=$(sysctl -n net.ipv4.tcp_congestion_control) qdisc=$(sysctl -n net.core.default_qdisc)"
 
 # ---------------------------------------------------------------- nginx
@@ -3819,6 +3840,13 @@ exit 0
 #
 ## Find the real path MTU instead of stalling on a black-holed ICMP.
 #net.ipv4.tcp_mtu_probing = 1
+#
+## Keep only this much not-yet-sent data queued in each socket (the stock limit
+## is none). The rest waits in the application, where the newest - a game's
+## packet, the next page's request - is not stuck behind seconds of a download
+## already handed to the kernel. Throughput is unchanged: the window still
+## fills, it is just topped up as it drains.
+#net.ipv4.tcp_notsent_lowat = 131072
 #
 ## Saves one full RTT on connection setup where both ends support it.
 #net.ipv4.tcp_fastopen = 3
@@ -17874,12 +17902,18 @@ exit 0
 #def tunnel_tuning(spec, side):
 #    """The preset's lines for one end - server or client of a reverse tunnel,
 #    either end of a direct or a layer-3 one. With none picked, a KCP
-#    transport still gets its drive (KCP_TUNING) and nothing else changes.
+#    transport still gets its drive (KCP_TUNING), and every end TCP_NODELAY.
 #    Error correction comes with a preset only: it has to match at both ends,
 #    and a preset is written at both at once."""
 #    p, t = spec.get("preset") or "", spec["transport"]
 #    if not p:
-#        return KCP_TUNING if side in ("server", "client") and t in KCP_TRANSPORTS else ""
+#        # TCP_NODELAY at every end, preset or none: BackPack leaves it off by
+#        # default, and Nagle then held a game's or a handshake's small packets
+#        # back for the next ACK - a round trip of the long link, as jitter.
+#        if side not in ("server", "client", "direct"):
+#            return ""
+#        return "nodelay = true\n" + (KCP_TUNING if side != "direct" and t in KCP_TRANSPORTS
+#                                     else "")
 #    if side == "l3":
 #        q, b = PRESET_L3[p]
 #        return 'preset = "%s"\ntxqueuelen = %d\nsockbuf = %d\nqdisc = "fq_codel"\n' % (p, q, b)
@@ -28724,12 +28758,18 @@ exit 0
 #def tunnel_tuning(spec, side):
 #    """The preset's lines for one end - server or client of a reverse tunnel,
 #    either end of a direct or a layer-3 one. With none picked, a KCP
-#    transport still gets its drive (KCP_TUNING) and nothing else changes.
+#    transport still gets its drive (KCP_TUNING), and every end TCP_NODELAY.
 #    Error correction comes with a preset only: it has to match at both ends,
 #    and a preset is written at both at once."""
 #    p, t = spec.get("preset") or "", spec["transport"]
 #    if not p:
-#        return KCP_TUNING if side in ("server", "client") and t in KCP_TRANSPORTS else ""
+#        # TCP_NODELAY at every end, preset or none: BackPack leaves it off by
+#        # default, and Nagle then held a game's or a handshake's small packets
+#        # back for the next ACK - a round trip of the long link, as jitter.
+#        if side not in ("server", "client", "direct"):
+#            return ""
+#        return "nodelay = true\n" + (KCP_TUNING if side != "direct" and t in KCP_TRANSPORTS
+#                                     else "")
 #    if side == "l3":
 #        q, b = PRESET_L3[p]
 #        return 'preset = "%s"\ntxqueuelen = %d\nsockbuf = %d\nqdisc = "fq_codel"\n' % (p, q, b)

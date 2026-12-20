@@ -585,6 +585,9 @@ tunnel_preset_ok() {
 tunnel_tuning() {
     local side="$1" p="${TUNNEL_PRESET:-}" t="$TUNNEL_TRANSPORT" v iv ack
     if [ -z "$p" ]; then
+        # TCP_NODELAY at every end, preset or none: BackPack leaves it off by
+        # default, and Nagle then held small packets back for the next ACK.
+        [ "$side" != l3 ] && printf 'nodelay = true\n'
         case "$side:$t" in server:kcp|server:xdi|server:pck|client:kcp|client:xdi|client:pck)
             printf 'kcp_mtu = 1250\nkcp_interval = 10\nkcp_resend = 2\nkcp_nodelay = 1\n'
             printf 'kcp_nocongestion = 1\nkcp_sndwnd = 1024\nkcp_rcvwnd = 1024\nkcp_acknodelay = true\n' ;;
@@ -2607,6 +2610,24 @@ case "$ENABLE_BBR" in
         fi
         ;;
 esac
+# The queue the kernel was told to use, put on the main network card now:
+# net.core.default_qdisc reaches only an interface made after it is set, so
+# a running server kept its old one - pfifo_fast on the test relay, a plain
+# FIFO with no pacing or fair queueing, where a download filling the link
+# made everyone else's packets wait behind it (jitter). Taking the root
+# queue away makes the kernel put its default back, with the new choice;
+# at boot the setting comes first anyway.
+QDISC_DEV="$(ip route show default 2>/dev/null | awk '{print $5; exit}')"
+QDISC_WANT="$(sysctl -n net.core.default_qdisc 2>/dev/null)"
+if [ -n "$QDISC_DEV" ] && [ -n "$QDISC_WANT" ] && command -v tc >/dev/null 2>&1 \
+        && ! tc qdisc show dev "$QDISC_DEV" | grep -q "^qdisc $QDISC_WANT "; then
+    tc qdisc del dev "$QDISC_DEV" root >/dev/null 2>&1 || true
+    tc qdisc show dev "$QDISC_DEV" | grep -q "^qdisc $QDISC_WANT " \
+        || tc qdisc replace dev "$QDISC_DEV" root "$QDISC_WANT" >/dev/null 2>&1 || true
+    if tc qdisc show dev "$QDISC_DEV" | grep -q "^qdisc $QDISC_WANT "; then
+        info "$QDISC_DEV now queues with $QDISC_WANT"
+    fi
+fi
 info "congestion=$(sysctl -n net.ipv4.tcp_congestion_control) qdisc=$(sysctl -n net.core.default_qdisc)"
 
 # ---------------------------------------------------------------- nginx

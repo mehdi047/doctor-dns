@@ -2766,12 +2766,18 @@ def preset_ok(direction, transport, preset):
 def tunnel_tuning(spec, side):
     """The preset's lines for one end - server or client of a reverse tunnel,
     either end of a direct or a layer-3 one. With none picked, a KCP
-    transport still gets its drive (KCP_TUNING) and nothing else changes.
+    transport still gets its drive (KCP_TUNING), and every end TCP_NODELAY.
     Error correction comes with a preset only: it has to match at both ends,
     and a preset is written at both at once."""
     p, t = spec.get("preset") or "", spec["transport"]
     if not p:
-        return KCP_TUNING if side in ("server", "client") and t in KCP_TRANSPORTS else ""
+        # TCP_NODELAY at every end, preset or none: BackPack leaves it off by
+        # default, and Nagle then held a game's or a handshake's small packets
+        # back for the next ACK - a round trip of the long link, as jitter.
+        if side not in ("server", "client", "direct"):
+            return ""
+        return "nodelay = true\n" + (KCP_TUNING if side != "direct" and t in KCP_TRANSPORTS
+                                     else "")
     if side == "l3":
         q, b = PRESET_L3[p]
         return 'preset = "%s"\ntxqueuelen = %d\nsockbuf = %d\nqdisc = "fq_codel"\n' % (p, q, b)
