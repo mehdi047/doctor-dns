@@ -420,6 +420,22 @@ check("the panel notes when a relay was first sent a setting, not every sync",
       json.loads(pstore.setting("relay_tunnel_sent:198.51.100.2")) == first
       and json.loads(first["spec"]) == {"on": True, "transport": "tcp"})
 
+print("another program on the tunnel's ports")
+_real_run = sync.subprocess.run
+sync.subprocess.run = lambda *a, **k: type("R", (), {"returncode": 0, "stdout": (
+    'LISTEN 0 8192 127.0.0.1:18443 0.0.0.0:* users:(("ctunnel-engine",pid=11,fd=9))\n'
+    'LISTEN 0 8192 127.0.0.1:18843 0.0.0.0:* users:(("backpack",pid=22,fd=9))\n'
+    'LISTEN 0 8192 *:8444 *:* users:(("backpack",pid=22,fd=6))\n')})()
+sync.process_cgroup = lambda pid: {"11": "0::/system.slice/my-own-tunnel.service\n",
+                                   "22": "0::/system.slice/smartdns-tunnel.service\n"}[pid]
+check("a port held outside our tunnel's unit is named, with what holds it; ours are not",
+      sync.foreign_port_holders() == {18443: "ctunnel-engine"})
+sync.subprocess.run = _real_run
+ssrc = open(os.path.join(ROOT, "templates", "smartdns-sync"), encoding="utf-8").read()
+check("  and the relay tells the panel, in the tunnel's state",
+      "held = foreign_port_holders() if running else {}" in ssrc
+      and "دست برنامهٔ دیگری است" in ssrc)
+
 print("BackPack v2.1.0: encryption, splash, Stripe and the experimental transports")
 spec21 = {"transport": "tcpmux", "direction": "reverse", "port": 9100, "encryption": "stealth+",
           "splash": True, "stripe": 8}

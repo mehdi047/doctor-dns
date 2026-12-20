@@ -18218,6 +18218,36 @@ exit 0
 #    return carries
 #
 #
+#def process_cgroup(pid):
+#    try:
+#        with open("/proc/%s/cgroup" % pid, encoding="utf-8") as fh:
+#            return fh.read()
+#    except OSError:
+#        return None
+#
+#
+#def foreign_port_holders(ports=CUSTOM_LOCAL_PORTS, unit="smartdns-tunnel.service"):
+#    """The tunnel's local ports held by a program outside its own unit, as
+#    {port: name}. Our engine then cannot listen on them, logs it, and
+#    something else answers there: the panel said the tunnel was up while
+#    another tool carried everything (seen on the test pair, a C-Tunnel
+#    engine left running under another unit)."""
+#    out = {}
+#    try:
+#        text = subprocess.run(["ss", "-lntpH"], capture_output=True, text=True,
+#                              timeout=15).stdout
+#    except (OSError, subprocess.SubprocessError):
+#        return out
+#    for line in text.splitlines():
+#        m = re.search(r":(\d+)\s+\S+:\*?\S*\s+users:\(\(\"([^\"]+)\",pid=(\d+)", line)
+#        if not m or int(m.group(1)) not in ports:
+#            continue
+#        group = process_cgroup(m.group(3))
+#        if group is not None and "/" + unit not in group:
+#            out[int(m.group(1))] = m.group(2)
+#    return out
+#
+#
 #def apply_tunnel(raw):
 #    """Bring this relay's tunnel to what the admin panel set."""
 #    if raw is None or is_single():
@@ -18296,6 +18326,11 @@ exit 0
 #        error = error or "nginx راه تونل را نپذیرفت؛ رله مستقیم به سرور خارج می‌رود"
 #    if TUNNEL_DOWN["down"]:
 #        error = error or "تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به سرور خارج می‌رود"
+#    held = foreign_port_holders() if running else {}
+#    if held:
+#        error = error or ("درگاه %s روی رله دست برنامهٔ دیگری است (%s)، نه تونل ما؛ آن برنامه را "
+#                          "روی رله خاموش کنید" % ("، ".join(str(p) for p in sorted(held)),
+#                                                 "، ".join(sorted(set(held.values())))))
 #    set_sync_env({"TUNNEL": "ctunnel" if ctunnel else "backpack",
 #                  "TUNNEL_TRANSPORT": spec["transport"],
 #                  "TUNNEL_DIRECTION": spec["direction"], "TUNNEL_PORT": str(spec["port"]),
@@ -53265,6 +53300,7 @@ exit 0
 #") ثبت شده است": ")",
 #") روی این سرور نیست، ولی": ") is not on this server, but",
 #"). با رمز بکاپ باز می‌شود؛ برای بازگردانی در صفحهٔ «تنظیمات» بفرستیدش.": "). It opens with the backup password; to restore, upload it on the “Settings” page.",
+#")، نه تونل ما؛ آن برنامه را روی رله خاموش کنید": "), not our tunnel; stop that program on the relay",
 #"+ درگاه‌های اضافه:": "+ extra ports:",
 #"+ پروفایل تازه": "+ New profile",
 #"+ کانفیگ تازه": "+ New config",
@@ -54796,6 +54832,7 @@ exit 0
 #"روی این سرور وایرگارد نیست؛ سرور دیگری را انتخاب کنید": "That server has no WireGuard; choose another",
 #"روی خود سرور اجرا کنید": "Run it on the server itself",
 #"روی رله (گوش بدهد)": "On the relay (listen)",
+#"روی رله دست برنامهٔ دیگری است (": "on the relay is held by another program (",
 #"روی رله را تونل دلخواه به": "on the relay is taken by the custom tunnel to",
 #"روی رله مال": "on the relay is taken by",
 #"روی رله گرفته است:": "is taken on the relay:",
