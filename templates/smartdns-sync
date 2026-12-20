@@ -1621,6 +1621,127 @@ def gate_rules(portal=True):
             'iifname != "lo" ip saddr != @allowed tcp dport 443 redirect to :%d' % GATE_DOH_PORT]
 
 
+# ------------------------------------------------------------ port sharing
+# The admin panel's "port sharing": the operator's own service on this relay
+# - a VPN, say - on the same 443 and 80 as the customers. nginx tells them
+# apart by name (relay-nginx.conf): on 443 the name a TLS client asks for,
+# for anybody; on 80 the Host, for addresses not let in - those the gate sends
+# to the door on 5294, while a customer's 80 still goes to the exit whole.
+SHARE_TLS_MAP = "/etc/nginx/smartdns-share-tls.map"
+SHARE_GATE_MAP = "/etc/nginx/smartdns-share-gate.map"
+SHARE_HTTP_CONF = "/etc/nginx/smartdns-share-http.conf"
+SHARE_HOP_PORT = 5293
+SHARE_HTTP_PORT = 5294
+SHARE_CHAIN = "sharedoor"
+SHARE_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+# This relay's own ports, which a shared name may not be sent to.
+SHARE_NEVER = {22, 53, 80, 443, 853, 1119, 4070, 3478, 5293, 5294, 5297, 5298, 5299,
+               5335, 8054, 8055, 8402, 8443, 8445, 8446, 8453, 8454, 8853, 15353,
+               18080, 18443, 18843, 14070, 11119}
+SHARE_STATE = {"shares": None}
+
+
+def wanted_shares(raw):
+    """The panel's list, held to what this side accepts: [(kind, name, port)]."""
+    out, seen = [], set()
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        kind, name = item.get("kind"), str(item.get("name") or "").strip().lower()
+        port = item.get("port")
+        if kind not in ("tls", "http") or not SHARE_NAME.fullmatch(name):
+            continue
+        if not isinstance(port, int) or not 1 <= port <= 65535 or port in SHARE_NEVER:
+            continue
+        if (kind, name) in seen:
+            continue
+        seen.add((kind, name))
+        out.append((kind, name, port))
+    return out
+
+
+def share_texts(shares):
+    head = "# Port sharing - kept by smartdns-sync from the admin panel.\n"
+    tls = [(n, p) for k, n, p in shares if k == "tls"]
+    web = [(n, p) for k, n, p in shares if k == "http"]
+    http = head
+    if web:
+        http += ("map $host $share_http_to {\n    hostnames;\n%s"
+                 "    default 127.0.0.1:%d;\n}\n"
+                 "map $http_upgrade $share_http_conn {\n    default upgrade;\n    \"\" close;\n}\n"
+                 "server {\n    listen %d;\n"
+                 "    location / {\n"
+                 "        proxy_pass http://$share_http_to;\n"
+                 "        proxy_http_version 1.1;\n"
+                 "        proxy_set_header Host $http_host;\n"
+                 "        proxy_set_header Upgrade $http_upgrade;\n"
+                 "        proxy_set_header Connection $share_http_conn;\n"
+                 "        proxy_set_header X-Real-IP $remote_addr;\n"
+                 "        proxy_buffering off;\n        proxy_request_buffering off;\n"
+                 "        proxy_connect_timeout 5s;\n"
+                 "        proxy_read_timeout 10m;\n        proxy_send_timeout 10m;\n"
+                 "        proxy_intercept_errors on;\n        error_page 502 504 = @closed;\n"
+                 "    }\n"
+                 "    location @closed {\n        return 444;\n    }\n}\n"
+                 % ("".join("    %s 127.0.0.1:%d;\n" % (n, p) for n, p in web),
+                    PORTAL_PORT, SHARE_HTTP_PORT))
+    return {SHARE_TLS_MAP: head + "".join("%s 127.0.0.1:%d;\n" % (n, p) for n, p in tls),
+            SHARE_GATE_MAP: head + "".join("%s 127.0.0.1:%d;\n" % (n, SHARE_HOP_PORT)
+                                           for n, _ in tls),
+            SHARE_HTTP_CONF: http}
+
+
+def share_rules(shares):
+    """Addresses not let in reach the shared names only through these: with
+    the lock on, their 443 and 80 are otherwise shut, or the gate's."""
+    rules = []
+    if any(k == "tls" for k, _, _ in shares):
+        rules.append('iifname != "lo" ip saddr != @allowed tcp dport 443 redirect to :%d'
+                     % GATE_DOH_PORT)
+    if any(k == "http" for k, _, _ in shares):
+        rules.append('iifname != "lo" ip saddr != @allowed tcp dport 80 redirect to :%d'
+                     % SHARE_HTTP_PORT)
+    return rules
+
+
+def apply_shares(raw):
+    shares = wanted_shares(raw)
+    texts = share_texts(shares)
+    old = {path: read_text(path) for path in texts}
+    if any(old[p] != t for p, t in texts.items()):
+        for path, text in texts.items():
+            write_if_changed(path, text)
+        if sh("nginx", "-t").returncode != 0:
+            for path, text in old.items():
+                if text is None:
+                    os.unlink(path)
+                else:
+                    write_if_changed(path, text)
+            log(ERROR, "nginx refused the shared names - the old ones are kept")
+            return False
+        sh("systemctl", "reload", "nginx")
+        log(INFO, "port sharing: %s" % (", ".join("%s %s->%d" % s for s in shares) or "none"))
+    rules = share_rules(shares) if os.path.exists(ENFORCE_FILE) else []
+    listed = nft("list", "chain", "inet", "smartdns", SHARE_CHAIN)
+    if listed.returncode != 0:
+        if not rules:
+            SHARE_STATE["shares"] = shares
+            return True
+        nft("add", "chain", "inet", "smartdns", SHARE_CHAIN,
+            "{ type nat hook prerouting priority -120 ; policy accept ; }")
+        listed = nft("list", "chain", "inet", "smartdns", SHARE_CHAIN)
+    have = listed.stdout or ""
+    if have.count("redirect to") != len(rules) or any(
+            ("redirect to :%s" % r.rsplit(":", 1)[1]) not in have for r in rules):
+        nft("flush", "chain", "inet", "smartdns", SHARE_CHAIN)
+        for rule in rules:
+            r = nft("add", "rule", "inet", "smartdns", SHARE_CHAIN, *rule.split())
+            if r.returncode != 0:
+                log(WARN, "sharing rule refused: %s: %s" % (rule, (r.stderr or "").strip()))
+    SHARE_STATE["shares"] = shares
+    return True
+
+
 def apply_gate_dns():
     """Keep the way back open while the door is closed: its resolver, and the
     redirect of unregistered port 53 to it. Undone when the door opens, or
@@ -3518,6 +3639,102 @@ def nginx_swap(path, text):
     return True
 
 
+# ------------------------------------------------------------ exit's doors
+# The exit's 443 and 80 can be moved (the admin panel's "port sharing") so the
+# operator's own service - a VPN, say - can have them. Nothing else changes:
+# the relays and the tunnel still knock on 443 and 80, and nftables sends
+# exactly those - the relays' addresses, and this machine's own connections,
+# which is how the tunnel's end hands them over - on to nginx's new port.
+# Everybody else reaching 443 and 80 reaches the operator's service.
+EXIT_DOOR_FILES = {"https": "/etc/nginx/smartdns-exit-https.conf",
+                   "http": "/etc/nginx/smartdns-exit-http.conf",
+                   "http_default": "/etc/nginx/smartdns-exit-http-default.conf"}
+EXIT_PORTS_TABLE = "smartdns_exitports"
+EXIT_PORTS_STATE = {"nft": None}
+
+
+def exit_door_texts(https, http):
+    return {"https": "listen %d;\n" % https,
+            "http": "listen %d;\nlisten [::]:%d;\n" % (http, http),
+            "http_default": "listen %d default_server;\nlisten [::]:%d default_server;\n"
+                            % (http, http)}
+
+
+def exit_relay_ips():
+    """The addresses nginx lets in on the exit's doors - the relays, and
+    their ends of layer-3 tunnels - from the file it includes."""
+    try:
+        with open("/etc/nginx/smartdns-relays.conf", encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    return sorted(set(re.findall(r"^allow ((?:\d{1,3}\.){3}\d{1,3});", text, re.M)))
+
+
+def exit_ports_nft_text(https, http, relays):
+    """The table that sends the relays' 443 and 80 on to the moved doors -
+    None while they are where they always were."""
+    pre, out = [], []
+    for public, port in ((443, https), (80, http)):
+        if port != public:
+            pre.append("ip saddr @relays tcp dport %d redirect to :%d" % (public, port))
+            # The tunnel's end on this machine connects to itself.
+            out.append("fib daddr type local tcp dport %d redirect to :%d" % (public, port))
+    if not pre:
+        return None
+    return ("table ip %(t)s\ndelete table ip %(t)s\ntable ip %(t)s {\n"
+            "    set relays {\n        type ipv4_addr\n%(el)s    }\n"
+            "    chain pre {\n        type nat hook prerouting priority -105; policy accept;\n"
+            "%(pre)s    }\n"
+            "    chain out {\n        type nat hook output priority -105; policy accept;\n"
+            "%(out)s    }\n}\n"
+            % {"t": EXIT_PORTS_TABLE,
+               "el": ("        elements = { %s }\n" % ", ".join(relays)) if relays else "",
+               "pre": "".join("        %s\n" % r for r in pre),
+               "out": "".join("        %s\n" % r for r in out)})
+
+
+def apply_exit_ports(https, http):
+    """nginx on these ports, and the relays sent on to them. "" or why not."""
+    texts = exit_door_texts(https, http)
+    old = {}
+    for key, path in EXIT_DOOR_FILES.items():
+        try:
+            with open(path, encoding="utf-8") as fh:
+                old[key] = fh.read()
+        except OSError:
+            old[key] = None
+    if any(old[k] != texts[k] for k in texts):
+        for key, path in EXIT_DOOR_FILES.items():
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(texts[key])
+        test = subprocess.run(["nginx", "-t"], capture_output=True, text=True, timeout=30)
+        if test.returncode != 0:
+            for key, path in EXIT_DOOR_FILES.items():
+                if old[key] is None:
+                    os.unlink(path)
+                else:
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write(old[key])
+            return "nginx نپذیرفت: %s" % test.stderr.strip()[-200:]
+        subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, timeout=60)
+    want = exit_ports_nft_text(https, http, exit_relay_ips())
+    have = subprocess.run(["/usr/sbin/nft", "list", "table", "ip", EXIT_PORTS_TABLE],
+                          capture_output=True, text=True).returncode == 0
+    if want is None:
+        if have:
+            subprocess.run(["/usr/sbin/nft", "delete", "table", "ip", EXIT_PORTS_TABLE],
+                           capture_output=True)
+        EXIT_PORTS_STATE["nft"] = None
+        return ""
+    if want != EXIT_PORTS_STATE["nft"] or not have:
+        r = subprocess.run(["/usr/sbin/nft", "-f", "-"], input=want, capture_output=True, text=True)
+        if r.returncode != 0:
+            return "nftables نپذیرفت: %s" % r.stderr.strip()[-200:]
+        EXIT_PORTS_STATE["nft"] = want
+    return ""
+
+
 def apply_node_relays(raw, tunnels=None):
     """Let in exactly the relays the panel serves. An empty or unreadable
     list changes nothing: it would shut every relay out. A relay with a
@@ -3608,6 +3825,17 @@ def node_once():
         apply_node_relays(answer.get("relays"), answer.get("tunnels"))
     except Exception as e:
         log_exception("relays not applied: %s" % e)
+    try:
+        # The doors the admin panel moved 443 and 80 to, as on the main exit.
+        ports = answer.get("exit_ports") or {}
+        https, http = ports.get("https", 443), ports.get("http", 80)
+        if isinstance(https, int) and isinstance(http, int) \
+                and 1 <= https <= 65535 and 1 <= http <= 65535 and https != http:
+            err = apply_exit_ports(https, http)
+            if err:
+                log(WARN, "the exit's doors not moved: %s" % err)
+    except Exception as e:
+        log_exception("the exit's doors not applied: %s" % e)
     try:
         apply_node_resolvers(answer.get("upstream"))
     except Exception as e:
@@ -5326,6 +5554,11 @@ def sync_once():
         apply_local_names(answer.get("local_names"))
     except Exception as e:
         log_exception("names that leave from here not applied: %s" % e)
+    if not is_single():
+        try:
+            apply_shares(answer.get("shares"))
+        except Exception as e:
+            log_exception("port sharing not applied: %s" % e)
     try:
         # The names that leave from here are answered with this relay, like
         # the operator's own: nginx then sends them on from here, not to the exit.

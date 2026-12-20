@@ -92,7 +92,7 @@ stream = read("templates/relay-nginx.conf")
 stream = stream[stream.index("\nstream {"):]
 check("the relay's stream maps take long names", "map_hash_bucket_size 256;" in stream.split("log_format")[0])
 check("cdn.callofduty.com is carried on 80 by the exit",
-      "cdn\\.callofduty\\.com" in read("templates/exit-nginx.conf").split("listen 80;")[1].split("}")[0])
+      "cdn\\.callofduty\\.com" in read("templates/exit-nginx.conf").split("include /etc/nginx/smartdns-exit-http.conf;")[1].split("}")[0])
 
 print("smartdns bypass")
 cli = read("templates/smartdns")

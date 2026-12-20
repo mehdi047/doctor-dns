@@ -982,6 +982,24 @@ def resolver_spec(store):
     return out
 
 
+def share_spec(store):
+    """The admin panel's port sharing, for the relays: [{kind, name, port}]."""
+    try:
+        raw = json.loads(store.setting("port_shares") or "[]")
+    except ValueError:
+        return []
+    return [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) else []
+
+
+def exit_ports_spec(store):
+    """Where the admin panel put the exits' 443 and 80, for the nodes."""
+    out = {}
+    for key, default in (("https", 443), ("http", 80)):
+        value = store.setting("exit_%s_port" % key) or ""
+        out[key] = int(value) if value.isdigit() else default
+    return out
+
+
 def bench_wanted(store):
     """What the relays should time: the list, and the operator's own pick if
     it is not on it; "now" changes when the operator asks to time them again."""
@@ -7478,6 +7496,9 @@ class API(http.server.BaseHTTPRequestHandler):
                                     # unbound's TTLs and buffers, when it is
                                     # the servers' own resolver.
                                     "resolver": resolver_spec(self.store),
+                                    # The operator's own service sharing 443
+                                    # and 80 with the customers.
+                                    "shares": share_spec(self.store),
                                     # Whose DNS to keep for the support report.
                                     "qlog": qlog_wanted(self.store),
                                     # The name the admin panel gave DoH, if any.
@@ -7739,6 +7760,8 @@ class API(http.server.BaseHTTPRequestHandler):
         return 200, {"relays": list(self.relays),
                      "upstream": (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split(),
                      "resolver": resolver_spec(self.store),
+                     # Where 443 and 80 moved to, on every exit.
+                     "exit_ports": exit_ports_spec(self.store),
                      # The resolvers to time from here, as the relays do.
                      "bench": bench_wanted(self.store),
                      "upgrade": upgrade_order(self.store, who),

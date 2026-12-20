@@ -266,6 +266,39 @@ relay_allows() {
     chmod 644 "$RELAYS_CONF"
 }
 
+# The doors nginx.conf includes for the admin panel's port settings: the
+# exit's own 443 and 80, which it can move so the operator's own service has
+# them, and the relay's shared names. The admin panel's and smartdns-sync's
+# once written - an upgrade only puts back one that is missing. A single
+# machine's are always 443 and 80: its 443 is its customers'.
+door_includes() {
+    local f
+    if [ "$ROLE" = single ] || [ ! -s /etc/nginx/smartdns-exit-https.conf ]; then
+        note_file /etc/nginx/smartdns-exit-https.conf
+        printf 'listen 443;
+' > /etc/nginx/smartdns-exit-https.conf
+    fi
+    if [ "$ROLE" = single ] || [ ! -s /etc/nginx/smartdns-exit-http.conf ] \
+            || [ ! -s /etc/nginx/smartdns-exit-http-default.conf ]; then
+        note_file /etc/nginx/smartdns-exit-http.conf
+        note_file /etc/nginx/smartdns-exit-http-default.conf
+        printf 'listen 80;
+listen [::]:80;
+' > /etc/nginx/smartdns-exit-http.conf
+        printf 'listen 80 default_server;
+listen [::]:80 default_server;
+' \
+            > /etc/nginx/smartdns-exit-http-default.conf
+    fi
+    [ "$ROLE" = single ] && nft delete table ip smartdns_exitports >/dev/null 2>&1
+    for f in smartdns-share-tls.map smartdns-share-gate.map smartdns-share-http.conf; do
+        [ -f "/etc/nginx/$f" ] && continue
+        note_file "/etc/nginx/$f"
+        printf '# Port sharing - kept by smartdns-sync from the admin panel.\n' > "/etc/nginx/$f"
+    done
+    chmod 644 /etc/nginx/smartdns-exit-*.conf /etc/nginx/smartdns-share-* 2>/dev/null || true
+}
+
 # What nginx's DoH blocks include: the certificate, and the names that reach
 # the DoH server. Written here with the machine's own name; once the admin
 # panel has given DoH a name of its own and smartdns-sync has a certificate
@@ -297,6 +330,7 @@ relay_doh() {
         return 0
     fi
     doh_includes
+    door_includes
     if [ -z "$was" ]; then
         if [ "$ROLE" = single ]; then
             install_payload EXIT_NGINX /etc/nginx/nginx.conf || true
@@ -1789,6 +1823,8 @@ uninstall() {
     systemctl disable --now smartdns-tunnel.service >/dev/null 2>&1 || true
     systemctl disable --now smartdns-dns-gate.service >/dev/null 2>&1 || true
     nft delete chain inet smartdns gatedns >/dev/null 2>&1 || true
+    nft delete chain inet smartdns sharedoor >/dev/null 2>&1 || true
+    nft delete table ip smartdns_exitports >/dev/null 2>&1 || true
     for t in $(nft list tables 2>/dev/null | awk '$3 ~ /^smartdns_tunnel_/ {print $3}'); do
         nft delete table inet "$t" && info "removed the firewall table $t"
     done
@@ -2760,6 +2796,7 @@ if is_exit && [ ! -s /etc/smart-dns/resolver.key ]; then
     chmod 600 /etc/smart-dns/resolver.key
     note_file /etc/smart-dns/resolver.key; note_file /etc/smart-dns/resolver.crt
 fi
+door_includes
 if [ "$ROLE" = relay ]; then
     install_payload RELAY_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1 || true
 else
@@ -4306,8 +4343,10 @@ exit 0
 #    # domains deliberately: the relay's port 80 is open to the internet, and a
 #    # forward proxy that accepted any Host would be an open proxy.
 #    server {
-#        listen 80;
-#        listen [::]:80;
+#        # Port 80, or the one the admin panel moved this exit's door to so the
+#        # operator's own service can have 80 (smartdns-admin writes the file;
+#        # the relays and the tunnel still knock on 80 and are sent on to it).
+#        include /etc/nginx/smartdns-exit-http.conf;
 #        server_name ~^(.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$;
 #        # The relays this exit serves, one allow line each: written by the
 #        # installer and rewritten by the admin panel when a relay is added
@@ -4372,8 +4411,7 @@ exit 0
 #
 #    # Everything else keeps the old behaviour.
 #    server {
-#        listen 80 default_server;
-#        listen [::]:80 default_server;
+#        include /etc/nginx/smartdns-exit-http-default.conf;
 #        server_name _;
 #        return 301 https://$host$request_uri;
 #    }
@@ -4497,7 +4535,10 @@ exit 0
 #    # Only the Iran relay may use this proxy. Prevents open-proxy abuse.
 #    server {
 #        resolver __RESOLVERS__ ipv6=off;
-#        listen 443;
+#        # 443, or the port the admin panel moved it to (smartdns-exit-https.conf)
+#        # so the operator's own service - a VPN, say - can have 443: the relays
+#        # and the tunnel still come to 443 and nftables sends them on here.
+#        include /etc/nginx/smartdns-exit-https.conf;
 #        include /etc/nginx/smartdns-relays.conf;
 #        # The tunnel, when there is one: its end on this machine hands each
 #        # connection to nginx from loopback. Nothing else can arrive from here.
@@ -4613,7 +4654,13 @@ exit 0
 #    # And how it ended, last of all ($status: 200 carried, 502 or 503 no exit
 #    # reached), for the per-service connection results (#33).
 #    log_format usage '$remote_addr $server_port $ssl_preread_server_name $bytes_sent $bytes_received $upstream_addr $status';
-#    access_log /run/smartdns-usage usage buffer=32k flush=10s;
+#    # Not the operator's own service on a shared 443: none of the customers'
+#    # usage, and no customer's quota.
+#    map $gate_share $usage_logged {
+#        127.0.0.1:9 1;
+#        default     0;
+#    }
+#    access_log /run/smartdns-usage usage buffer=32k flush=10s if=$usage_logged;
 #
 #    # The way to the exit: the upstreams to_exit_https, _http, _spotify and
 #    # _blizzard. With a tunnel, its end on this machine comes first and the
@@ -4664,6 +4711,33 @@ exit 0
 #        1       $ssl_preread_server_name:443;
 #        default $sni_dest;
 #    }
+#    # Sharing 443 (the admin panel's "port sharing"): the names of the
+#    # operator's own service on this machine - a VPN, say - go to its port
+#    # here, for anybody; every other name as above. Kept by smartdns-sync.
+#    map $ssl_preread_server_name $share_out {
+#        include /etc/nginx/smartdns-share-tls.map;
+#        default $sni_out;
+#    }
+#    # The same names for an address not let in, which the gate (or, with no
+#    # gate, the sharing rule) sends to 5297: there they arrive with a PROXY
+#    # line in front, which the door on 5293 takes off again before handing
+#    # them on - the operator's service never sees it.
+#    map $ssl_preread_server_name $gate_share {
+#        include /etc/nginx/smartdns-share-gate.map;
+#        default 127.0.0.1:9;
+#    }
+#    map $ssl_preread_server_name $share_hop {
+#        include /etc/nginx/smartdns-share-tls.map;
+#        default 127.0.0.1:9;
+#    }
+#    server {
+#        listen 127.0.0.1:5293 proxy_protocol;
+#        access_log off;
+#        ssl_preread on;
+#        proxy_connect_timeout 5s;
+#        proxy_timeout 10m;
+#        proxy_pass $share_hop;
+#    }
 #
 #    # doh begin
 #    # Port 443 carries two things: every routed name a customer opens, which
@@ -4675,7 +4749,7 @@ exit 0
 #        # The DoH names this machine answers - its own, and any the admin
 #        # panel set - kept by the installer and smartdns-sync.
 #        include /etc/nginx/smartdns-doh-names.map;
-#        default       $sni_out;
+#        default       $share_out;
 #    }
 #    server {
 #        listen 443;
@@ -4714,7 +4788,7 @@ exit 0
 #        default "";
 #    }
 #    map $gate_doh_name $gate_target {
-#        ""      127.0.0.1:9;
+#        ""      $gate_share;
 #        default 127.0.0.1:8454;
 #    }
 #    server {
@@ -4722,7 +4796,7 @@ exit 0
 #        ssl_preread on;
 #        proxy_protocol on;
 #        proxy_connect_timeout 3s;
-#        proxy_timeout 1m;
+#        proxy_timeout 10m;
 #        proxy_pass $gate_target;
 #    }
 #    # doh end
@@ -4734,7 +4808,16 @@ exit 0
 #        ssl_preread on;
 #        proxy_connect_timeout 10s;
 #        proxy_timeout 10m;
-#        proxy_pass $sni_out;
+#        proxy_pass $share_out;
+#    }
+#    # The gate's door without DoH: only the shared names, as above.
+#    server {
+#        listen 5297;
+#        ssl_preread on;
+#        proxy_protocol on;
+#        proxy_connect_timeout 3s;
+#        proxy_timeout 10m;
+#        proxy_pass $gate_share;
 #    }
 #    # nodoh end
 #
@@ -4804,6 +4887,8 @@ exit 0
 #        default "/";
 #    }
 #
+#    include /etc/nginx/smartdns-share-http.conf;
+#
 #    # The DoH server, on loopback: the stream on 443 is the only way in, so
 #    # nothing reaches it that the gate has not already let through.
 #    server {
@@ -4866,6 +4951,13 @@ exit 0
 #    }
 #}
 ## doh end
+## nodoh begin
+#http {
+#    access_log off;
+#    server_tokens off;
+#    include /etc/nginx/smartdns-share-http.conf;
+#}
+## nodoh end
 #__END_RELAY_NGINX__
 
 #__BEGIN_TURNSERVER__
@@ -6875,6 +6967,24 @@ exit 0
 #        value = store.setting("resolver_" + key) or ""
 #        if value.isdigit():
 #            out[key] = int(value)
+#    return out
+#
+#
+#def share_spec(store):
+#    """The admin panel's port sharing, for the relays: [{kind, name, port}]."""
+#    try:
+#        raw = json.loads(store.setting("port_shares") or "[]")
+#    except ValueError:
+#        return []
+#    return [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) else []
+#
+#
+#def exit_ports_spec(store):
+#    """Where the admin panel put the exits' 443 and 80, for the nodes."""
+#    out = {}
+#    for key, default in (("https", 443), ("http", 80)):
+#        value = store.setting("exit_%s_port" % key) or ""
+#        out[key] = int(value) if value.isdigit() else default
 #    return out
 #
 #
@@ -13374,6 +13484,9 @@ exit 0
 #                                    # unbound's TTLs and buffers, when it is
 #                                    # the servers' own resolver.
 #                                    "resolver": resolver_spec(self.store),
+#                                    # The operator's own service sharing 443
+#                                    # and 80 with the customers.
+#                                    "shares": share_spec(self.store),
 #                                    # Whose DNS to keep for the support report.
 #                                    "qlog": qlog_wanted(self.store),
 #                                    # The name the admin panel gave DoH, if any.
@@ -13635,6 +13748,8 @@ exit 0
 #        return 200, {"relays": list(self.relays),
 #                     "upstream": (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split(),
 #                     "resolver": resolver_spec(self.store),
+#                     # Where 443 and 80 moved to, on every exit.
+#                     "exit_ports": exit_ports_spec(self.store),
 #                     # The resolvers to time from here, as the relays do.
 #                     "bench": bench_wanted(self.store),
 #                     "upgrade": upgrade_order(self.store, who),
@@ -17356,6 +17471,127 @@ exit 0
 #            'iifname != "lo" ip saddr != @allowed tcp dport 443 redirect to :%d' % GATE_DOH_PORT]
 #
 #
+## ------------------------------------------------------------ port sharing
+## The admin panel's "port sharing": the operator's own service on this relay
+## - a VPN, say - on the same 443 and 80 as the customers. nginx tells them
+## apart by name (relay-nginx.conf): on 443 the name a TLS client asks for,
+## for anybody; on 80 the Host, for addresses not let in - those the gate sends
+## to the door on 5294, while a customer's 80 still goes to the exit whole.
+#SHARE_TLS_MAP = "/etc/nginx/smartdns-share-tls.map"
+#SHARE_GATE_MAP = "/etc/nginx/smartdns-share-gate.map"
+#SHARE_HTTP_CONF = "/etc/nginx/smartdns-share-http.conf"
+#SHARE_HOP_PORT = 5293
+#SHARE_HTTP_PORT = 5294
+#SHARE_CHAIN = "sharedoor"
+#SHARE_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+## This relay's own ports, which a shared name may not be sent to.
+#SHARE_NEVER = {22, 53, 80, 443, 853, 1119, 4070, 3478, 5293, 5294, 5297, 5298, 5299,
+#               5335, 8054, 8055, 8402, 8443, 8445, 8446, 8453, 8454, 8853, 15353,
+#               18080, 18443, 18843, 14070, 11119}
+#SHARE_STATE = {"shares": None}
+#
+#
+#def wanted_shares(raw):
+#    """The panel's list, held to what this side accepts: [(kind, name, port)]."""
+#    out, seen = [], set()
+#    for item in raw if isinstance(raw, list) else []:
+#        if not isinstance(item, dict):
+#            continue
+#        kind, name = item.get("kind"), str(item.get("name") or "").strip().lower()
+#        port = item.get("port")
+#        if kind not in ("tls", "http") or not SHARE_NAME.fullmatch(name):
+#            continue
+#        if not isinstance(port, int) or not 1 <= port <= 65535 or port in SHARE_NEVER:
+#            continue
+#        if (kind, name) in seen:
+#            continue
+#        seen.add((kind, name))
+#        out.append((kind, name, port))
+#    return out
+#
+#
+#def share_texts(shares):
+#    head = "# Port sharing - kept by smartdns-sync from the admin panel.\n"
+#    tls = [(n, p) for k, n, p in shares if k == "tls"]
+#    web = [(n, p) for k, n, p in shares if k == "http"]
+#    http = head
+#    if web:
+#        http += ("map $host $share_http_to {\n    hostnames;\n%s"
+#                 "    default 127.0.0.1:%d;\n}\n"
+#                 "map $http_upgrade $share_http_conn {\n    default upgrade;\n    \"\" close;\n}\n"
+#                 "server {\n    listen %d;\n"
+#                 "    location / {\n"
+#                 "        proxy_pass http://$share_http_to;\n"
+#                 "        proxy_http_version 1.1;\n"
+#                 "        proxy_set_header Host $http_host;\n"
+#                 "        proxy_set_header Upgrade $http_upgrade;\n"
+#                 "        proxy_set_header Connection $share_http_conn;\n"
+#                 "        proxy_set_header X-Real-IP $remote_addr;\n"
+#                 "        proxy_buffering off;\n        proxy_request_buffering off;\n"
+#                 "        proxy_connect_timeout 5s;\n"
+#                 "        proxy_read_timeout 10m;\n        proxy_send_timeout 10m;\n"
+#                 "        proxy_intercept_errors on;\n        error_page 502 504 = @closed;\n"
+#                 "    }\n"
+#                 "    location @closed {\n        return 444;\n    }\n}\n"
+#                 % ("".join("    %s 127.0.0.1:%d;\n" % (n, p) for n, p in web),
+#                    PORTAL_PORT, SHARE_HTTP_PORT))
+#    return {SHARE_TLS_MAP: head + "".join("%s 127.0.0.1:%d;\n" % (n, p) for n, p in tls),
+#            SHARE_GATE_MAP: head + "".join("%s 127.0.0.1:%d;\n" % (n, SHARE_HOP_PORT)
+#                                           for n, _ in tls),
+#            SHARE_HTTP_CONF: http}
+#
+#
+#def share_rules(shares):
+#    """Addresses not let in reach the shared names only through these: with
+#    the lock on, their 443 and 80 are otherwise shut, or the gate's."""
+#    rules = []
+#    if any(k == "tls" for k, _, _ in shares):
+#        rules.append('iifname != "lo" ip saddr != @allowed tcp dport 443 redirect to :%d'
+#                     % GATE_DOH_PORT)
+#    if any(k == "http" for k, _, _ in shares):
+#        rules.append('iifname != "lo" ip saddr != @allowed tcp dport 80 redirect to :%d'
+#                     % SHARE_HTTP_PORT)
+#    return rules
+#
+#
+#def apply_shares(raw):
+#    shares = wanted_shares(raw)
+#    texts = share_texts(shares)
+#    old = {path: read_text(path) for path in texts}
+#    if any(old[p] != t for p, t in texts.items()):
+#        for path, text in texts.items():
+#            write_if_changed(path, text)
+#        if sh("nginx", "-t").returncode != 0:
+#            for path, text in old.items():
+#                if text is None:
+#                    os.unlink(path)
+#                else:
+#                    write_if_changed(path, text)
+#            log(ERROR, "nginx refused the shared names - the old ones are kept")
+#            return False
+#        sh("systemctl", "reload", "nginx")
+#        log(INFO, "port sharing: %s" % (", ".join("%s %s->%d" % s for s in shares) or "none"))
+#    rules = share_rules(shares) if os.path.exists(ENFORCE_FILE) else []
+#    listed = nft("list", "chain", "inet", "smartdns", SHARE_CHAIN)
+#    if listed.returncode != 0:
+#        if not rules:
+#            SHARE_STATE["shares"] = shares
+#            return True
+#        nft("add", "chain", "inet", "smartdns", SHARE_CHAIN,
+#            "{ type nat hook prerouting priority -120 ; policy accept ; }")
+#        listed = nft("list", "chain", "inet", "smartdns", SHARE_CHAIN)
+#    have = listed.stdout or ""
+#    if have.count("redirect to") != len(rules) or any(
+#            ("redirect to :%s" % r.rsplit(":", 1)[1]) not in have for r in rules):
+#        nft("flush", "chain", "inet", "smartdns", SHARE_CHAIN)
+#        for rule in rules:
+#            r = nft("add", "rule", "inet", "smartdns", SHARE_CHAIN, *rule.split())
+#            if r.returncode != 0:
+#                log(WARN, "sharing rule refused: %s: %s" % (rule, (r.stderr or "").strip()))
+#    SHARE_STATE["shares"] = shares
+#    return True
+#
+#
 #def apply_gate_dns():
 #    """Keep the way back open while the door is closed: its resolver, and the
 #    redirect of unregistered port 53 to it. Undone when the door opens, or
@@ -19253,6 +19489,102 @@ exit 0
 #    return True
 #
 #
+## ------------------------------------------------------------ exit's doors
+## The exit's 443 and 80 can be moved (the admin panel's "port sharing") so the
+## operator's own service - a VPN, say - can have them. Nothing else changes:
+## the relays and the tunnel still knock on 443 and 80, and nftables sends
+## exactly those - the relays' addresses, and this machine's own connections,
+## which is how the tunnel's end hands them over - on to nginx's new port.
+## Everybody else reaching 443 and 80 reaches the operator's service.
+#EXIT_DOOR_FILES = {"https": "/etc/nginx/smartdns-exit-https.conf",
+#                   "http": "/etc/nginx/smartdns-exit-http.conf",
+#                   "http_default": "/etc/nginx/smartdns-exit-http-default.conf"}
+#EXIT_PORTS_TABLE = "smartdns_exitports"
+#EXIT_PORTS_STATE = {"nft": None}
+#
+#
+#def exit_door_texts(https, http):
+#    return {"https": "listen %d;\n" % https,
+#            "http": "listen %d;\nlisten [::]:%d;\n" % (http, http),
+#            "http_default": "listen %d default_server;\nlisten [::]:%d default_server;\n"
+#                            % (http, http)}
+#
+#
+#def exit_relay_ips():
+#    """The addresses nginx lets in on the exit's doors - the relays, and
+#    their ends of layer-3 tunnels - from the file it includes."""
+#    try:
+#        with open("/etc/nginx/smartdns-relays.conf", encoding="utf-8") as fh:
+#            text = fh.read()
+#    except OSError:
+#        return []
+#    return sorted(set(re.findall(r"^allow ((?:\d{1,3}\.){3}\d{1,3});", text, re.M)))
+#
+#
+#def exit_ports_nft_text(https, http, relays):
+#    """The table that sends the relays' 443 and 80 on to the moved doors -
+#    None while they are where they always were."""
+#    pre, out = [], []
+#    for public, port in ((443, https), (80, http)):
+#        if port != public:
+#            pre.append("ip saddr @relays tcp dport %d redirect to :%d" % (public, port))
+#            # The tunnel's end on this machine connects to itself.
+#            out.append("fib daddr type local tcp dport %d redirect to :%d" % (public, port))
+#    if not pre:
+#        return None
+#    return ("table ip %(t)s\ndelete table ip %(t)s\ntable ip %(t)s {\n"
+#            "    set relays {\n        type ipv4_addr\n%(el)s    }\n"
+#            "    chain pre {\n        type nat hook prerouting priority -105; policy accept;\n"
+#            "%(pre)s    }\n"
+#            "    chain out {\n        type nat hook output priority -105; policy accept;\n"
+#            "%(out)s    }\n}\n"
+#            % {"t": EXIT_PORTS_TABLE,
+#               "el": ("        elements = { %s }\n" % ", ".join(relays)) if relays else "",
+#               "pre": "".join("        %s\n" % r for r in pre),
+#               "out": "".join("        %s\n" % r for r in out)})
+#
+#
+#def apply_exit_ports(https, http):
+#    """nginx on these ports, and the relays sent on to them. "" or why not."""
+#    texts = exit_door_texts(https, http)
+#    old = {}
+#    for key, path in EXIT_DOOR_FILES.items():
+#        try:
+#            with open(path, encoding="utf-8") as fh:
+#                old[key] = fh.read()
+#        except OSError:
+#            old[key] = None
+#    if any(old[k] != texts[k] for k in texts):
+#        for key, path in EXIT_DOOR_FILES.items():
+#            with open(path, "w", encoding="utf-8") as fh:
+#                fh.write(texts[key])
+#        test = subprocess.run(["nginx", "-t"], capture_output=True, text=True, timeout=30)
+#        if test.returncode != 0:
+#            for key, path in EXIT_DOOR_FILES.items():
+#                if old[key] is None:
+#                    os.unlink(path)
+#                else:
+#                    with open(path, "w", encoding="utf-8") as fh:
+#                        fh.write(old[key])
+#            return "nginx نپذیرفت: %s" % test.stderr.strip()[-200:]
+#        subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, timeout=60)
+#    want = exit_ports_nft_text(https, http, exit_relay_ips())
+#    have = subprocess.run(["/usr/sbin/nft", "list", "table", "ip", EXIT_PORTS_TABLE],
+#                          capture_output=True, text=True).returncode == 0
+#    if want is None:
+#        if have:
+#            subprocess.run(["/usr/sbin/nft", "delete", "table", "ip", EXIT_PORTS_TABLE],
+#                           capture_output=True)
+#        EXIT_PORTS_STATE["nft"] = None
+#        return ""
+#    if want != EXIT_PORTS_STATE["nft"] or not have:
+#        r = subprocess.run(["/usr/sbin/nft", "-f", "-"], input=want, capture_output=True, text=True)
+#        if r.returncode != 0:
+#            return "nftables نپذیرفت: %s" % r.stderr.strip()[-200:]
+#        EXIT_PORTS_STATE["nft"] = want
+#    return ""
+#
+#
 #def apply_node_relays(raw, tunnels=None):
 #    """Let in exactly the relays the panel serves. An empty or unreadable
 #    list changes nothing: it would shut every relay out. A relay with a
@@ -19343,6 +19675,17 @@ exit 0
 #        apply_node_relays(answer.get("relays"), answer.get("tunnels"))
 #    except Exception as e:
 #        log_exception("relays not applied: %s" % e)
+#    try:
+#        # The doors the admin panel moved 443 and 80 to, as on the main exit.
+#        ports = answer.get("exit_ports") or {}
+#        https, http = ports.get("https", 443), ports.get("http", 80)
+#        if isinstance(https, int) and isinstance(http, int) \
+#                and 1 <= https <= 65535 and 1 <= http <= 65535 and https != http:
+#            err = apply_exit_ports(https, http)
+#            if err:
+#                log(WARN, "the exit's doors not moved: %s" % err)
+#    except Exception as e:
+#        log_exception("the exit's doors not applied: %s" % e)
 #    try:
 #        apply_node_resolvers(answer.get("upstream"))
 #    except Exception as e:
@@ -21061,6 +21404,11 @@ exit 0
 #        apply_local_names(answer.get("local_names"))
 #    except Exception as e:
 #        log_exception("names that leave from here not applied: %s" % e)
+#    if not is_single():
+#        try:
+#            apply_shares(answer.get("shares"))
+#        except Exception as e:
+#            log_exception("port sharing not applied: %s" % e)
 #    try:
 #        # The names that leave from here are answered with this relay, like
 #        # the operator's own: nginx then sends them on from here, not to the exit.
@@ -28820,6 +29168,102 @@ exit 0
 #    return "%s.%s" % (secret, hashlib.sha256(der).hexdigest()) if secret else ""
 #
 #
+## ------------------------------------------------------------ exit's doors
+## The exit's 443 and 80 can be moved (the admin panel's "port sharing") so the
+## operator's own service - a VPN, say - can have them. Nothing else changes:
+## the relays and the tunnel still knock on 443 and 80, and nftables sends
+## exactly those - the relays' addresses, and this machine's own connections,
+## which is how the tunnel's end hands them over - on to nginx's new port.
+## Everybody else reaching 443 and 80 reaches the operator's service.
+#EXIT_DOOR_FILES = {"https": "/etc/nginx/smartdns-exit-https.conf",
+#                   "http": "/etc/nginx/smartdns-exit-http.conf",
+#                   "http_default": "/etc/nginx/smartdns-exit-http-default.conf"}
+#EXIT_PORTS_TABLE = "smartdns_exitports"
+#EXIT_PORTS_STATE = {"nft": None}
+#
+#
+#def exit_door_texts(https, http):
+#    return {"https": "listen %d;\n" % https,
+#            "http": "listen %d;\nlisten [::]:%d;\n" % (http, http),
+#            "http_default": "listen %d default_server;\nlisten [::]:%d default_server;\n"
+#                            % (http, http)}
+#
+#
+#def exit_relay_ips():
+#    """The addresses nginx lets in on the exit's doors - the relays, and
+#    their ends of layer-3 tunnels - from the file it includes."""
+#    try:
+#        with open("/etc/nginx/smartdns-relays.conf", encoding="utf-8") as fh:
+#            text = fh.read()
+#    except OSError:
+#        return []
+#    return sorted(set(re.findall(r"^allow ((?:\d{1,3}\.){3}\d{1,3});", text, re.M)))
+#
+#
+#def exit_ports_nft_text(https, http, relays):
+#    """The table that sends the relays' 443 and 80 on to the moved doors -
+#    None while they are where they always were."""
+#    pre, out = [], []
+#    for public, port in ((443, https), (80, http)):
+#        if port != public:
+#            pre.append("ip saddr @relays tcp dport %d redirect to :%d" % (public, port))
+#            # The tunnel's end on this machine connects to itself.
+#            out.append("fib daddr type local tcp dport %d redirect to :%d" % (public, port))
+#    if not pre:
+#        return None
+#    return ("table ip %(t)s\ndelete table ip %(t)s\ntable ip %(t)s {\n"
+#            "    set relays {\n        type ipv4_addr\n%(el)s    }\n"
+#            "    chain pre {\n        type nat hook prerouting priority -105; policy accept;\n"
+#            "%(pre)s    }\n"
+#            "    chain out {\n        type nat hook output priority -105; policy accept;\n"
+#            "%(out)s    }\n}\n"
+#            % {"t": EXIT_PORTS_TABLE,
+#               "el": ("        elements = { %s }\n" % ", ".join(relays)) if relays else "",
+#               "pre": "".join("        %s\n" % r for r in pre),
+#               "out": "".join("        %s\n" % r for r in out)})
+#
+#
+#def apply_exit_ports(https, http):
+#    """nginx on these ports, and the relays sent on to them. "" or why not."""
+#    texts = exit_door_texts(https, http)
+#    old = {}
+#    for key, path in EXIT_DOOR_FILES.items():
+#        try:
+#            with open(path, encoding="utf-8") as fh:
+#                old[key] = fh.read()
+#        except OSError:
+#            old[key] = None
+#    if any(old[k] != texts[k] for k in texts):
+#        for key, path in EXIT_DOOR_FILES.items():
+#            with open(path, "w", encoding="utf-8") as fh:
+#                fh.write(texts[key])
+#        test = subprocess.run(["nginx", "-t"], capture_output=True, text=True, timeout=30)
+#        if test.returncode != 0:
+#            for key, path in EXIT_DOOR_FILES.items():
+#                if old[key] is None:
+#                    os.unlink(path)
+#                else:
+#                    with open(path, "w", encoding="utf-8") as fh:
+#                        fh.write(old[key])
+#            return "nginx نپذیرفت: %s" % test.stderr.strip()[-200:]
+#        subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, timeout=60)
+#    want = exit_ports_nft_text(https, http, exit_relay_ips())
+#    have = subprocess.run(["/usr/sbin/nft", "list", "table", "ip", EXIT_PORTS_TABLE],
+#                          capture_output=True, text=True).returncode == 0
+#    if want is None:
+#        if have:
+#            subprocess.run(["/usr/sbin/nft", "delete", "table", "ip", EXIT_PORTS_TABLE],
+#                           capture_output=True)
+#        EXIT_PORTS_STATE["nft"] = None
+#        return ""
+#    if want != EXIT_PORTS_STATE["nft"] or not have:
+#        r = subprocess.run(["/usr/sbin/nft", "-f", "-"], input=want, capture_output=True, text=True)
+#        if r.returncode != 0:
+#            return "nftables نپذیرفت: %s" % r.stderr.strip()[-200:]
+#        EXIT_PORTS_STATE["nft"] = want
+#    return ""
+#
+#
 #def set_relays(ips):
 #    """Serve exactly these relays: nginx first, checked by nginx -t and put
 #    back if refused, then the panel's list - the panel restarts on it, which
@@ -28844,6 +29288,11 @@ exit 0
 #                fh.write(before)
 #        return "nginx نپذیرفت؛ چیزی عوض نشد: %s" % test.stderr.strip()[-200:]
 #    subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, timeout=60)
+#    try:
+#        # The moved doors take the new list of relays too.
+#        apply_exit_ports(*exit_ports())
+#    except Exception as e:
+#        log(WARN, "the exit's doors not given the new relays: %r" % e)
 #    lines = []
 #    try:
 #        with open(PANEL_ENV, encoding="utf-8") as fh:
@@ -29112,7 +29561,8 @@ exit 0
 #                   # The relay's own, on loopback or not: a listener on the
 #                   # same port on every address cannot start beside them.
 #                   5297: "DNS", 5298: "صفحهٔ رله", 8054: "DoT", 8055: "DoH",
-#                   8453: "DoH", 8454: "DoH", 8853: "DoT"}
+#                   8453: "DoH", 8454: "DoH", 8853: "DoT",
+#                   5293: "اشتراک پورت", 5294: "اشتراک پورت"}
 #
 #
 #def installer_tunnel():
@@ -32980,6 +33430,101 @@ exit 0
 #
 #TUNING_WORDS = {"min_ttl": "کمترین TTL", "max_ttl": "بیشترین TTL",
 #                "rcvbuf": "بافر دریافت", "sndbuf": "بافر ارسال"}
+#
+#
+#SHARE_NAME_RE = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+#
+#
+#def exit_ports():
+#    """Where the exit's 443 and 80 are: (https, http)."""
+#    out = []
+#    for key, default in (("https", 443), ("http", 80)):
+#        value = str(setting("exit_%s_port" % key) or "")
+#        out.append(int(value) if value.isdigit() else default)
+#    return tuple(out)
+#
+#
+#def port_listened(port):
+#    """Something already listens on this TCP port here."""
+#    try:
+#        r = subprocess.run(["ss", "-Htln", "sport = :%d" % port], capture_output=True,
+#                           text=True, timeout=10)
+#    except (OSError, subprocess.SubprocessError):
+#        return False
+#    return bool(r.stdout.strip())
+#
+#
+#def exit_port_problem(port, public, current):
+#    """Why the exit's 443 (or 80) cannot be moved to `port` - "" when it can."""
+#    admin = str((CFG or {}).get("ADMIN_PORT") or "")
+#    if port == current:
+#        return ""
+#    if admin == str(public):
+#        return ("پنل ادمین روی %d است؛ اول پورت پنل را عوض کنید، وگرنه بعد از آزاد شدن "
+#                "%d به پنل نمی‌رسید" % (public, public))
+#    if port == public:
+#        if port_listened(public):
+#            return ("روی %d سرویس دیگری گوش می‌دهد؛ اول آن را از %d بردارید" % (public, public))
+#        return ""
+#    if not 1024 <= port <= 65535:
+#        return "پورت باید از ۱۰۲۴ تا ۶۵۵۳۵ باشد"
+#    if port in RESERVED_PORTS or port in TUNNEL_RESERVED or str(port) == admin:
+#        return "پورت %d را خود سرویس دارد" % port
+#    if port_listened(port):
+#        return "روی پورت %d سرویس دیگری گوش می‌دهد" % port
+#    return ""
+#
+#
+#def ports_card(p):
+#    """Port sharing: the exit's 443 and 80 moved for the operator's own
+#    service, and the relays' 443 and 80 shared with it by name."""
+#    https, http = exit_ports()
+#    try:
+#        shares = json.loads(setting("port_shares") or "[]")
+#    except ValueError:
+#        shares = []
+#    lines = {"tls": [], "http": []}
+#    for s in shares if isinstance(shares, list) else []:
+#        if isinstance(s, dict) and s.get("kind") in lines:
+#            lines[s["kind"]].append("%s %s" % (s.get("name"), s.get("port")))
+#    moved = (https, http) != (443, 80)
+#    return (
+#        "<div class='card'><h2>اشتراک پورت ۴۴۳ و ۸۰ (برای VPN خودتان)</h2>"
+#        "<p class='muted'>اگر روی سرورها VPN یا سرویس دیگری هم دارید که ۴۴۳ یا ۸۰ "
+#        "می‌خواهد.</p>"
+#        "<h3>سرور خارج: آزاد کردن ۴۴۳ و ۸۰</h3>"
+#        "<p class='muted'>رله‌ها و تونل همچنان به ۴۴۳ و ۸۰ وصل می‌شوند و فایروال فقط "
+#        "آن‌ها را به این پورت‌ها می‌فرستد؛ هر کس دیگری به ۴۴۳ و ۸۰ سرور خارج برسد به "
+#        "سرویس خودتان می‌رسد. برای برگرداندن، ۴۴۳ و ۸۰ بنویسید. نودها هم همین را "
+#        "می‌گیرند.</p>"
+#        "<form method='post' action='/%s/exit-ports' class='row'>"
+#        "<label>به‌جای ۴۴۳</label><input name='https' value='%d' type='number' min='443'"
+#        " max='65535' dir='ltr' style='width:110px'>"
+#        "<label>به‌جای ۸۰</label><input name='http' value='%d' type='number' min='80'"
+#        " max='65535' dir='ltr' style='width:110px'>"
+#        "<button class='ghost'>ذخیره</button></form>%s"
+#        "<h3>رله‌ها: ۴۴۳ و ۸۰ شریکی</h3>"
+#        "<p class='muted'>۴۴۳ و ۸۰ رله مال مشتری‌هاست و آزاد نمی‌شود، ولی اسم‌هایی که "
+#        "این‌جا بنویسید به پورت سرویس خودتان روی همان رله می‌روند. هر خط یک اسم و یک "
+#        "پورت، مثل <code dir='ltr'>vpn.example.com 2083</code>. سرویس خودتان را روی آن "
+#        "پورت بالا بیاورید و اسم را به آی‌پی رله بدهید.</p>"
+#        "<form method='post' action='/%s/port-shares'>"
+#        "<div class='f'><label>۴۴۳ — با اسم TLS (VLESS، VMess و Trojan با TLS، Reality، "
+#        "WebSocket با TLS)</label><textarea name='tls' rows='3' dir='ltr'"
+#        " placeholder='vpn.example.com 2083'>%s</textarea>"
+#        "<p class='muted'>برای همه باز است، مشتری باشند یا نه. VPNهایی که روی ۴۴۳ اسم "
+#        "ندارند (OpenVPN با TCP، SSH) این‌طور کار نمی‌کنند. اسم جعلی Reality نباید از "
+#        "سایت‌هایی باشد که سرویس رد می‌کند، وگرنه آن سایت برای مشتری‌ها هم به VPN "
+#        "می‌رود.</p></div>"
+#        "<div class='f'><label>۸۰ — با Host (WebSocket بدون TLS)</label>"
+#        "<textarea name='http' rows='2' dir='ltr' placeholder='ws.example.com 8080'>%s"
+#        "</textarea><p class='muted'>فقط برای کسانی که مشتری DNS نیستند؛ ۸۰ مشتری‌ها "
+#        "همچنان کامل به سرور خارج می‌رود. قفل رله باید روشن باشد.</p></div>"
+#        "<button class='ghost'>ذخیره</button></form></div>"
+#        % (p, https, http,
+#           "<p class='ok'>الان: سرویس روی %d و %d؛ ۴۴۳ و ۸۰ آزاد است.</p>" % (https, http)
+#           if moved else "",
+#           p, html.escape("\n".join(lines["tls"])), html.escape("\n".join(lines["http"]))))
 #
 #
 #def tuning_form(p, own):
@@ -37967,6 +38512,7 @@ exit 0
 #    "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
 #    "dns-bench": "settings", "dns-upstream": "settings", "dns-tuning": "settings",
+#    "exit-ports": "settings", "port-shares": "settings",
 #    "doh-name": "settings",
 #    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
 #    "local-names": "settings", "admin-idle": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
@@ -41602,6 +42148,8 @@ exit 0
 #
 #        out.append(upstream_card())
 #        out.append(doh_name_card(p))
+#        if not one_server():
+#            out.append(ports_card(p))
 #
 #        out.append("<div class='card'><h2>آدرس این پنل</h2>"
 #                   "<p class='muted'>همین حالا: <code>https://%s:%s/%s/</code></p>"
@@ -43886,6 +44434,61 @@ exit 0
 #                % " و ".join("DNS خود سرورها" if ip == LOCAL_PICK
 #                             else "%s (%s)" % (ip, resolver_name(ip)) for ip in picks)))
 #
+#        if rest == "exit-ports":
+#            if one_server():
+#                return self.redirect("settings?m=!روی تک‌سرور ۴۴۳ و ۸۰ مال مشتری‌هاست")
+#            now_at, want = exit_ports(), []
+#            for (key, public), current in zip((("https", 443), ("http", 80)), now_at):
+#                raw = one(key).strip()
+#                if not raw.isdigit():
+#                    return self.redirect("settings?m=!پورت را با عدد بنویسید")
+#                port = int(raw)
+#                why = exit_port_problem(port, public, current)
+#                if why:
+#                    return self.redirect("settings?m=!%s" % why)
+#                want.append(port)
+#            if want[0] == want[1]:
+#                return self.redirect("settings?m=!دو پورت نمی‌توانند یکی باشند")
+#            put_setting("exit_https_port", want[0])
+#            put_setting("exit_http_port", want[1])
+#            err = apply_exit_ports(*want)
+#            if err:
+#                return self.redirect("settings?m=!%s" % err)
+#            return self.redirect("settings?m=%s" % (
+#                "۴۴۳ و ۸۰ سرور خارج دوباره مال سرویس است" if want == [443, 80] else
+#                "سرویس روی %d و %d سرور خارج رفت؛ ۴۴۳ و ۸۰ برای سرویس خودتان آزاد است. "
+#                "نودها ظرف یک دقیقه همین را می‌گیرند" % (want[0], want[1])))
+#
+#        if rest == "port-shares":
+#            shares, seen = [], set()
+#            reserved = {self_name for self_name in (setting("doh_name"), panel_host()) if self_name}
+#            for kind in ("tls", "http"):
+#                for n, line in enumerate((one(kind) or "").splitlines(), 1):
+#                    words = line.replace(":", " ").split()
+#                    if not words:
+#                        continue
+#                    if len(words) != 2 or not words[1].isdigit():
+#                        return self.redirect("settings?m=!«%s» درست نیست؛ هر خط: اسم و پورت، "
+#                                             "مثل vpn.example.com 2083" % line.strip()[:60])
+#                    name, port = words[0].lower().rstrip("."), int(words[1])
+#                    if not SHARE_NAME_RE.fullmatch(name):
+#                        return self.redirect("settings?m=!اسم «%s» درست نیست" % name[:60])
+#                    if name in reserved:
+#                        return self.redirect("settings?m=!«%s» اسم خود سرویس است" % name)
+#                    if not 1 <= port <= 65535 or port in TUNNEL_RESERVED:
+#                        return self.redirect("settings?m=!پورت %d را خود سرویس روی رله دارد"
+#                                             % port)
+#                    if (kind, name) in seen:
+#                        continue
+#                    seen.add((kind, name))
+#                    shares.append({"kind": kind, "name": name, "port": port})
+#            if len(shares) > 50:
+#                return self.redirect("settings?m=!بیش از ۵۰ اسم نمی‌شود")
+#            put_setting("port_shares", json.dumps(shares))
+#            return self.redirect("settings?m=%s" % (
+#                "اشتراک پورت ذخیره شد؛ رله‌ها ظرف یک دقیقه می‌گیرند" if shares
+#                else "اشتراک پورت خاموش شد"))
+#
 #        if rest == "dns-tuning":
 #            values = {}
 #            for key, (low, high, _) in TUNING_LIMITS.items():
@@ -44538,6 +45141,13 @@ exit 0
 #            apply_exit_tunnels()
 #        except Exception as e:
 #            log(WARN, "relay tunnels not checked: %r" % e)
+#        try:
+#            # nftables forgets on a reboot; nginx's files do not.
+#            err = apply_exit_ports(*exit_ports())
+#            if err:
+#                log(WARN, "the exit's doors: %s" % err)
+#        except Exception as e:
+#            log(WARN, "the exit's doors not applied: %r" % e)
 #    try:
 #        db_key()
 #    except Exception as e:
@@ -55476,6 +56086,7 @@ exit 0
 #". جدول هر بار که صفحه را باز کنید تازه می‌شود؛ تا یک دقیقه طول می‌کشد اسم تازه برسد.": ". The table refreshes every time you open the page; a new name takes up to a minute to arrive.",
 #". رله‌ها ظرف یک دقیقه خودشان امتحان و اعمال می‌کنند": ". The relays try it and apply it themselves within a minute",
 #". ستون هر رله می‌گوید آن DNS از خود رله جواب می‌دهد یا نه (هر ده دقیقه). دامنهٔ مسدود بر این مقدم است. هنگام افزودن قالب‌ها را انتخاب کنید؛ اگر همه تیک باشند، قالب‌های بعدی هم شامل می‌شوند. در صفحهٔ هر قالب هم می‌شود تیکش را برداشت.": ". Each relay’s column says whether that DNS answers from the relay itself (every ten minutes). A blocked domain wins over this. Pick the templates when you add one; with all of them ticked, templates made later are included too. On each template’s page you can untick it as well.",
+#". سرویس خودتان را روی آن پورت بالا بیاورید و اسم را به آی‌پی رله بدهید.": ". Run your service on that port and point the name at the relay's IP.",
 #". هر دو مال همین سرویس‌اند و یکسان جواب می‌دهند؛ اگر یکی در دسترس نبود، دستگاه سراغ دیگری می‌رود. DNS دیگری کنارشان نگذارید — سرویس گاهی کار می‌کند و گاهی نه.": ". Both belong to this service and answer the same; if one is unreachable, the device uses the other. Do not put another DNS next to them — the service would work sometimes and sometimes not.",
 #". پایان تازه:": ". New end:",
 #". پورت ۸۴۴۵ را اگر فایروال سرور یا دیتاسنتر دارد باز کنید.": ". Open port 8445 if the server or data center has a firewall.",
@@ -55588,9 +56199,11 @@ exit 0
 #"days باید عددی از ۱ تا ۹۰ باشد": "days must be a number from 1 to 90",
 #"dnsmasq نپذیرفت؛ همان قبلی ماند": "dnsmasq refused it; the previous one stayed",
 #"gb باید عددی از ۱ تا ۱۰۰۰ باشد": "gb must be a number from 1 to 1000",
+#"nftables نپذیرفت:": "nftables refused it:",
 #"nginx راه تونل را نپذیرفت؛ رله مستقیم به سرور خارج می‌رود": "nginx refused the tunnel path; the relay goes straight to the exit server",
 #"nginx راه مستقیم را نپذیرفت": "nginx refused the direct path",
 #"nginx نپذیرفت": "nginx refused it",
+#"nginx نپذیرفت:": "nginx refused it:",
 #"nginx نپذیرفت؛ چیزی عوض نشد:": "nginx refused it; nothing changed:",
 #"nginx پل C-Tunnel را نپذیرفت": "nginx refused the C-Tunnel bridge",
 #"nginx — سرور خارج": "nginx — exit server",
@@ -55629,6 +56242,7 @@ exit 0
 #"· دسترسی:": "· access:",
 #"» آی‌پی درستی نیست": "” is not a valid IP",
 #"» آی‌پی درستی نیست؛ مثل 1.1.1.1 یا 10.0.0.2#5353": "” is not a valid IP; like 1.1.1.1 or 10.0.0.2#5353",
+#"» اسم خود سرویس است": "» is the service's own name",
 #"» اعمال شد": "” applied",
 #"» باطل شود؟ رباتی که با آن کار می‌کند فوراً قطع می‌شود.": "” be revoked? A bot using it is cut off at once.",
 #"» برای همیشه حذف شود؟ آی‌پی‌ها و رسیدهایش هم پاک می‌شوند و برنمی‌گردند.": "” be deleted for good? Their IPs and receipts are deleted too and cannot be brought back.",
@@ -55640,6 +56254,7 @@ exit 0
 #"» درست نیست": "” is not right",
 #"» درست نیست (حداکثر": "” is not right (at most",
 #"» درست نیست؛ مثل 2083، 2000-2010، 8080=80 یا 2096=1.2.3.4:443 بنویسید": "” is not right; write it like 2083, 2000-2010, 8080=80 or 2096=1.2.3.4:443",
+#"» درست نیست؛ هر خط: اسم و پورت، مثل vpn.example.com 2083": "» is not right; each line: a name and a port, like vpn.example.com 2083",
 #"» رزرو شد؛ بعد از تمام شدن پلن فعلی خودکار فعال می‌شود": "” is reserved; it starts by itself when the current plan ends",
 #"» رمز تازه ساخته شود؟ از همهٔ دستگاه‌ها بیرون می‌آید.": "” get a new password? They will be signed out of every device.",
 #"» روی خود رله است، نه یک DNS": "” is on the relay itself, not a DNS server",
@@ -55670,6 +56285,7 @@ exit 0
 #"؛ مشتری‌هایش سرویس ندارند": "; their customers have no service",
 #"؛ هر هفته به‌روز می‌شود و فقط یک‌جا روشن یا خاموش می‌شود": "; updated weekly, and turned on or off only as a whole",
 #"؛ چیزی عوض نشد": "; nothing changed",
+#"؛ ۴۴۳ و ۸۰ آزاد است.": "; 443 and 80 are free.",
 #"آخرین": "Last",
 #"آخرین (UTC)": "Last (UTC)",
 #"آخرین DNS رسیده": "Last DNS received",
@@ -55869,6 +56485,7 @@ exit 0
 #"است، نه در دیتابیس — پس نسخهٔ پشتیبان هم رمزگذاری‌شده است. برای بازگردانی روی سرور دیگری این کلید را هم لازم دارید؛ کنار نسخهٔ پشتیبان ولی جدا از آن نگهش دارید. کلید گم شود، عکس‌ها برنمی‌گردند (بقیهٔ اطلاعات چرا).": ", not in the database — so the backup is encrypted too. To restore on another server you need this key as well; keep it next to the backup but apart from it. If the key is lost, the pictures cannot be recovered (the rest of the data can).",
 #"است؛ از این به بعد با آن وارد شوید": "; sign in with it from now on",
 #"است؛ اول": "on; upgrade",
+#"است؛ اول پورت پنل را عوض کنید، وگرنه بعد از آزاد شدن": "; change the panel's port first, or once it is freed you cannot reach the panel on",
 #"است؛ ربات تلگرام بیشتر از ۵۰ مگ نمی‌فرستد": "; the Telegram bot does not send more than 50 MB",
 #"است؛ نصب‌کنندهٔ تازه را روی هر کدام که قدیمی است اجرا کنید": "; run the new installer on whichever is older",
 #"استار سیتیزن": "Star Citizen",
@@ -55881,6 +56498,7 @@ exit 0
 #"استودیوها": "Studios",
 #"استیم": "Steam",
 #"اسم": "Name",
+#"اسم «": "The name «",
 #"اسم تونل حداکثر ۱۵ حرف انگلیسی، عدد یا - _ . است": "The tunnel name is at most 15 English letters, digits or - _ .",
 #"اسم تونل در اپ وایرگارد": "Tunnel name in the WireGuard app",
 #"اسم و آیکون تازه": "New name and icon",
@@ -55896,6 +56514,10 @@ exit 0
 #"اسکواد باسترز": "Squad Busters",
 #"اسکیپ فرام تارکوف": "Escape from Tarkov",
 #"اشتراک شما": "Your subscription",
+#"اشتراک پورت": "port sharing",
+#"اشتراک پورت خاموش شد": "Port sharing turned off",
+#"اشتراک پورت ذخیره شد؛ رله‌ها ظرف یک دقیقه می‌گیرند": "Port sharing saved; the relays take it within a minute",
+#"اشتراک پورت ۴۴۳ و ۸۰ (برای VPN خودتان)": "Sharing ports 443 and 80 (for your own VPN)",
 #"اصلی": "main",
 #"اضافه شد": "added",
 #"اضافه شد؛ دستور یک‌خطی نصبش در کارتش آماده است — روی خود آن سرور اجرا کنید": "added; its one-line install command is on its card - run it on that server",
@@ -55916,6 +56538,7 @@ exit 0
 #"الان نشد، چند دقیقه دیگر": "Not now, in a few minutes",
 #"الان پلن فعال دارید؛ تست رایگان برای وقتی است که پلنی ندارید": "You have an active plan right now; the free trial is for when you have no plan",
 #"الان کسی آنلاین نیست.": "Nobody is online right now.",
+#"الان: سرویس روی": "Now: the service is on",
 #"الدر اسکرولز آنلاین": "Elder Scrolls Online",
 #"الدن رینگ": "Elden Ring",
 #"الکترونیک و بردهای توسعه": "Electronics and dev boards",
@@ -55963,6 +56586,7 @@ exit 0
 #"اگر این حساب به تلگرام وصل باشد، کد شش‌رقمی به تلگرامتان فرستاده شد؛": "If this account is linked to Telegram, a six-digit code was sent to your Telegram;",
 #"اگر جای دیگری وارد حسابتان باشید، با تغییر رمز از آنجا خارج می‌شوید.": "If you are signed in to your account anywhere else, changing the password signs you out there.",
 #"اگر حسابتان به تلگرام وصل باشد، یک کد شش‌رقمی به تلگرامتان می‌فرستیم.": "If your account is linked to Telegram, we send a six-digit code to your Telegram.",
+#"اگر روی سرورها VPN یا سرویس دیگری هم دارید که ۴۴۳ یا ۸۰ می‌خواهد.": "If you also run a VPN or another service on the servers that needs 443 or 80.",
 #"اگر کانال بنویسید، هر مشتری اول باید عضو آن شود تا ربات برایش کار کند. ربات را در کانال": "With a channel here, every customer has to join it before the bot works for them. Make the bot an",
 #"ایج آو امپایرز": "Age of Empires",
 #"ایران": "Iran",
@@ -56198,6 +56822,7 @@ exit 0
 #"برای هر سرور یک کانفیگ. در برنامهٔ WireGuard هر کدام را جدا اضافه کنید: + ← Scan from QR code، یا فایلش را باز کنید. اگر یکی کار نکرد، دیگری را روشن کنید.": "One config for each server. Add each to the WireGuard app on its own: + → Scan from QR code, or open its file. If one does not work, turn the other on.",
 #"برای هر سرور یک کانفیگ؛ هر کدام را جدا در برنامهٔ WireGuard اضافه کنید. اگر یکی کار نکرد، دیگری را روشن کنید.": "One config for each server; add each to the WireGuard app on its own. If one does not work, turn the other on.",
 #"برای هر سرویسی که از سرور می‌رود، چند دامنه‌اش امتحان می‌شود: یک اتصال امن روی ۴۴۳ با گواهی خود سرویس. دو جا:": "For every service that goes through the server, a few of its domains are tested: a secure connection on 443 with the service’s own certificate. In two places:",
+#"برای همه باز است، مشتری باشند یا نه. VPNهایی که روی ۴۴۳ اسم ندارند (OpenVPN با TCP، SSH) این‌طور کار نمی‌کنند. اسم جعلی Reality نباید از سایت‌هایی باشد که سرویس رد می‌کند، وگرنه آن سایت برای مشتری‌ها هم به VPN می‌رود.": "Open to everyone, customers or not. VPNs with no name on 443 (OpenVPN over TCP, SSH) do not work this way. Reality's borrowed name must not be one of the sites the service routes, or that site goes to the VPN for customers too.",
 #"برای همهٔ سرورها کانفیگ دارید": "You have a config for every server",
 #"برای همهٔ قالب‌ها مسدود است (": "is blocked for every template (",
 #"برای پیدا کردن اینکه یک سرویس چه دامنه‌ای لازم دارد: مشتری را انتخاب کنید، دکمه را بزنید و از او بخواهید در همین مدت سرویسی را که کار نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت (اگر سرویس ایران را قبول نمی‌کند، همین دامنه‌ها را در صفحهٔ دامنه‌ها اضافه کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT و DoQ هم دیده می‌شوند، با علامت (DOH)، (DOT) یا (DOQ) جلویشان.": "To find which domain a service needs: pick the customer, press the button and ask them to open the service that does not work during that time. “via relay” means it went through the server, “direct” means it went directly (if the service does not accept Iran, add those domains on the domains page), “filtered” means Iran’s own filter. DoH, DoT and DoQ queries show too, marked (DOH), (DOT) or (DOQ).",
@@ -56205,6 +56830,7 @@ exit 0
 #"برای کانال خصوصی، لینک دعوت کانال را هم بنویسید (مثل https://t.me/+AbCd...)": "For a private channel, write its invitation link too (like https://t.me/+AbCd...)",
 #"برای کدام خریدها": "For which purchases",
 #"برای گرفتن کانفیگ وایرگارد به پشتیبانی پیام بدهید.": "Message support for a WireGuard config.",
+#"بردارید": "first",
 #"برداشتن": "Remove",
 #"برداشتن از فهرست": "Remove from list",
 #"برداشتن لوگو": "Remove the logo",
@@ -56257,9 +56883,12 @@ exit 0
 #"به سقف ماهانه‌اش رسید": "reached its monthly cap",
 #"به نسخهٔ": "to version",
 #"به همهٔ": "To all",
+#"به پنل نمی‌رسید": "",
 #"به کارت زیر واریز کنید:": "to the card below:",
 #"به کیف پول شما اضافه می‌شود.": "is added to your wallet.",
 #"به گروه دیگری رفت": "moved to another group",
+#"به‌جای ۴۴۳": "Instead of 443",
+#"به‌جای ۸۰": "Instead of 80",
 #"به‌روز": "updated",
 #"به‌روزرسانی": "Upgrade",
 #"بوم بیچ": "Boom Beach",
@@ -56274,6 +56903,7 @@ exit 0
 #"بگیرید.": "get it.",
 #"بیش از": "more than",
 #"بیش از ۳ دقیقه است گزارش نداده.": "has not reported for more than 3 minutes.",
+#"بیش از ۵۰ اسم نمی‌شود": "No more than 50 names",
 #"بیش از ۸۰٪ سهمیه‌تان مصرف شده —": "More than 80% of your quota is used —",
 #"بیش از ۹۵٪ سهمیه‌تان مصرف شده —": "More than 95% of your quota is used —",
 #"بیشتر": "more",
@@ -56821,6 +57451,7 @@ exit 0
 #"دو بار آمده": "given twice",
 #"دو رمز تازه یکی نیستند": "The two new passwords do not match",
 #"دو رمز یکی نیستند": "The two passwords do not match",
+#"دو پورت نمی‌توانند یکی باشند": "The two ports cannot be the same",
 #"دوباره": "Again",
 #"دوباره بفرستید": "Send it again",
 #"دوباره بفرستید یا «انصراف».": "Send it again, or “Cancel”.",
@@ -56884,6 +57515,8 @@ exit 0
 #"را بنویسید یا عکس بفرستید:": "- write it or send a picture:",
 #"را به آی‌پی": "to the IP",
 #"را تونل رلهٔ": "as the tunnel of relay",
+#"را خود سرویس دارد": "is the service's own",
+#"را خود سرویس روی رله دارد": "is the service's own on the relay",
 #"را دوباره بنویسید — آدرس دیگری آنجا باعث می‌شود سرویس گاهی کار کند و گاهی نه.": "again — another address there makes the service work sometimes and sometimes not.",
 #"را می‌گیرد — وضعیتش همین‌جاست": "— its status is right here",
 #"را نصب کنید": "- install it",
@@ -56978,8 +57611,10 @@ exit 0
 #"رله‌ها (": "Relays (",
 #"رله‌ها از سرورهای خارج دیگر بروند": "The relays go through the other exit servers",
 #"رله‌ها از سرورهای خارج دیگر می‌روند.": "The relays go through the other exit servers.",
+#"رله‌ها و تونل همچنان به ۴۴۳ و ۸۰ وصل می‌شوند و فایروال فقط آن‌ها را به این پورت‌ها می‌فرستد؛ هر کس دیگری به ۴۴۳ و ۸۰ سرور خارج برسد به سرویس خودتان می‌رسد. برای برگرداندن، ۴۴۳ و ۸۰ بنویسید. نودها هم همین را می‌گیرند.": "The relays and the tunnel still connect to 443 and 80, and the firewall sends only them on to these ports; anyone else reaching the exit's 443 and 80 reaches your own service. To undo it, enter 443 and 80. Nodes take the same.",
 #"رله‌ها و سرورهای دیگر": "Relays and other servers",
 #"رله‌ها و نودها ظرف یک دقیقه خودشان پنل تازه را پیدا می‌کنند و از آن به بعد فقط با آن حرف می‌زنند؛ این سرور اگر برگردد، دیگر کسی سراغش نمی‌آید.": "The relays and nodes find the new panel by themselves within a minute and from then on only talk to it; if this server comes back, nobody goes to it any more.",
+#"رله‌ها: ۴۴۳ و ۸۰ شریکی": "Relays: 443 and 80 shared",
 #"رله‌هایی که L2TP دارند": "Relays with L2TP",
 #"رله‌هایی که OpenVPN دارند": "Relays with OpenVPN",
 #"رله‌هایی که از آن می‌روند": "Relays that go through it",
@@ -57091,6 +57726,7 @@ exit 0
 #"روی این رله OpenVPN روشن نیست": "OpenVPN is not on for this relay",
 #"روی این رله وایرگارد آماده نیست": "WireGuard is not ready on that relay",
 #"روی این سرور وایرگارد نیست؛ سرور دیگری را انتخاب کنید": "That server has no WireGuard; choose another",
+#"روی تک‌سرور ۴۴۳ و ۸۰ مال مشتری‌هاست": "On a single server 443 and 80 belong to the customers",
 #"روی خود سرور اجرا کنید": "Run it on the server itself",
 #"روی رله (گوش بدهد)": "On the relay (listen)",
 #"روی رله دست برنامهٔ دیگری است (": "on the relay is held by another program (",
@@ -57106,6 +57742,7 @@ exit 0
 #"روی هر سرور بزنید تا نمودارهای خودش را ببینید. روز به وقت تهران.": "Click a server to see its own charts. Days in Tehran time.",
 #"روی همان اینترنت (مودم یا سیم‌کارت) یک سایت «آی‌پی من چیست» را باز کنید تا پیدایش کنید. مثال: 5.123.45.67": "On that same connection (router or SIM card) open a “what is my IP” website to find it. Example: 5.123.45.67",
 #"روی همان اینترنت‌هایی کار می‌کند که آی‌پی‌شان را ثبت کرده‌اید، مثل DNS.": "It works on the connections whose address you registered, as the DNS does.",
+#"روی پورت": "On port",
 #"رویدادهای اخیر": "Recent events",
 #"رک روم": "Rec Room",
 #"رکورد A دامنه به این سرور (": "The domain’s A record does not point at this server (",
@@ -57190,7 +57827,9 @@ exit 0
 #"سرور خارج اصلی": "Main exit server",
 #"سرور خارج این مشتری برای هر رله ذخیره شد": "This customer’s exit server saved for each relay",
 #"سرور خارج دیگری که رله‌ها از آن بیرون می‌روند": "Another server abroad the relays go out through",
+#"سرور خارج رفت؛ ۴۴۳ و ۸۰ برای سرویس خودتان آزاد است. نودها ظرف یک دقیقه همین را می‌گیرند": "on the exit; 443 and 80 are free for your own service. Nodes take the same within a minute",
 #"سرور خارج — پنل": "Exit server — panel",
+#"سرور خارج: آزاد کردن ۴۴۳ و ۸۰": "Exit server: free 443 and 80",
 #"سرور داخل ایران که مشتری DNS را رویش می‌گذارد": "The server in Iran customers set as their DNS",
 #"سرور دیگر به نسخهٔ": "other servers to",
 #"سرور سرویس": "Service server",
@@ -57211,7 +57850,10 @@ exit 0
 #"سرویس تا شارژ مجدد قطع است.": "The service is cut off until topped up again.",
 #"سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "The tunnel service is not on this relay; run the installer on the relay once more",
 #"سرویس تونل روی این سرور نیست؛ نصب‌کنندهٔ نسخهٔ تازه را دوباره اجرا کنید": "the tunnel service is not on this server; run the new installer again",
+#"سرویس دیگری گوش می‌دهد": "another service is listening",
+#"سرویس دیگری گوش می‌دهد؛ اول آن را از": "another service is listening; take it off",
 #"سرویس را برای اینترنت دیگری می‌خواهید؟ مثلاً الان با موبایل آمده‌اید ولی سرویس را برای اینترنت خانه لازم دارید. آی‌پی آن اینترنت را اینجا بنویسید؛ از صفحهٔ مودم یا یک سایت «آی‌پی من چیست» روی همان اینترنت پیدایش می‌کنید.": "Want the service for another internet connection? For example you came in on mobile data but need the service for your home internet. Write that connection’s IP here; you find it on the router’s page or a “what is my IP” site on that same connection.",
+#"سرویس روی": "The service moved to",
 #"سرویس روی رله کار نمی‌کند": "The service does not work on the relay",
 #"سرویس روی سرور خارج کار نمی‌کند": "The service does not work on the exit server",
 #"سرویس روی همین آی‌پی باز می‌شود.": "The service opens on this IP.",
@@ -57393,6 +58035,7 @@ exit 0
 #"فقط اولین خرید": "First purchase only",
 #"فقط این‌ها": "Only these",
 #"فقط برای این پلن‌ها (هیچ‌کدام = همه):": "Only for these plans (none = all):",
+#"فقط برای کسانی که مشتری DNS نیستند؛ ۸۰ مشتری‌ها همچنان کامل به سرور خارج می‌رود. قفل رله باید روشن باشد.": "Only for people who are not DNS customers; customers' 80 still goes whole to the exit. The relay's lock must be on.",
 #"فقط تعداد؛ اینکه چه اسمی پرسیده شد جایی نگه داشته نمی‌شود. روز به وقت تهران.": "Counts only; which names were asked is not kept anywhere. Days in Tehran time.",
 #"فقط حساب‌های فعالی که دوره‌شان تمام نشده؛ حجم فقط برای پلن‌های حجمی.": "Only active accounts whose period has not ended; data only for plans with an allowance.",
 #"فقط خروجی": "Outgoing only",
@@ -58020,6 +58663,7 @@ exit 0
 #"پلی‌استیشن": "PlayStation Network",
 #"پنل": "panel",
 #"پنل ادمین": "admin panel",
+#"پنل ادمین روی": "The admin panel is on",
 #"پنل ادمین — سرور خارج": "Admin panel — exit server",
 #"پنل به این آدرس ربات خبر می‌دهد: تأیید یا رد رسید، جواب تیکت، ۸۰٪ و ۹۵٪ حجم، تمام شدن حجم، نزدیک شدن و تمام شدن دوره. هر خبر یک متن فارسی آماده دارد که ربات می‌تواند عیناً برای مشتری بفرستد.": "The panel tells the bot at this address about: a receipt approved or rejected, a ticket reply, 80% and 95% of the quota, the quota running out, the period ending soon and ending. Each message has a ready text the bot can send to the customer as it is.",
 #"پنل تا چند ثانیهٔ دیگر روی آدرس تازه بالا می‌آید. اگر باز نشد، به احتمال زیاد فایروال یا security group سرور پورت را نمی‌گذارد رد شود؛ از روی خود سرور با": "The panel comes up on the new address within a few seconds. If it does not open, most likely the server’s firewall or security group is not letting the port through; from the server itself with",
@@ -58039,7 +58683,9 @@ exit 0
 #"پورت": "Port",
 #"پورت TCP": "TCP port",
 #"پورت UDP": "UDP port",
+#"پورت باید از ۱۰۲۴ تا ۶۵۵۳۵ باشد": "The port must be from 1024 to 65535",
 #"پورت باید عددی بین ۱ تا ۶۵۵۳۵ باشد": "The port must be a number from 1 to 65535",
+#"پورت را با عدد بنویسید": "Enter the port as a number",
 #"پورت را که عوض کنید، پنل روی پورت تازه بالا می‌آید — ولی اگر سرور فایروال یا security group دارد (روی AWS، Hetzner و مانندش) باید پورت تازه را": "When you change the port, the panel comes up on the new port — but if the server has a firewall or security group (on AWS, Hetzner and the like) you must open the new port",
 #"پورت وایرگارد عددی از ۱ تا ۶۵۵۳۵ است": "The WireGuard port is a number from 1 to 65535",
 #"پورت ۸۵۳ روی UDP. سریع‌تر از DoT روی اینترنت ناپایدار؛ برای برنامه‌ها و مودم‌هایی که DoQ دارند. مثل DoT، از روی آی‌پی ثبت‌شده کار می‌کند.": "Port 853 over UDP. Faster than DoT on an unsteady connection; for apps and routers that have DoQ. Like DoT, it works from the registered IP.",
@@ -58315,12 +58961,16 @@ exit 0
 #"۳۰۰ تای آخر؛ برای قدیمی‌ترها جستجو کنید.": "The last 300; search for older ones.",
 #"۳۷٫۶ گیگابایت": "37.6 GB",
 #"۴ گیگ": "4 GB",
+#"۴۴۳ و ۸۰ رله مال مشتری‌هاست و آزاد نمی‌شود، ولی اسم‌هایی که این‌جا بنویسید به پورت سرویس خودتان روی همان رله می‌روند. هر خط یک اسم و یک پورت، مثل": "A relay's 443 and 80 belong to the customers and are not freed, but the names you enter here go to your own service's port on that relay. One name and one port per line, like",
+#"۴۴۳ و ۸۰ سرور خارج دوباره مال سرویس است": "The exit's 443 and 80 are the service's again",
+#"۴۴۳ — با اسم TLS (VLESS، VMess و Trojan با TLS، Reality، WebSocket با TLS)": "443 - by TLS name (VLESS, VMess and Trojan over TLS, Reality, WebSocket over TLS)",
 #"۵ دقیقه": "5 minutes",
 #"۵۰ گیگابایت": "50 GB",
 #"۶ تا ۶۴ نویسه: حرف انگلیسی، عدد و نشانه‌هایی مثل ! @ # * - . ؛ یکی برای همهٔ مشتری‌ها. عوضش کنید، همه باید کلید تازه را در گوشی بگذارند": "6 to 64 characters: English letters, digits and signs like ! @ # * - . ; one for every customer. Change it and everyone has to put the new key on their phone",
 #"۷ روز": "7 days",
 #"۷ روز اخیر": "Last 7 days",
 #"۷ روز اخیر — دانلود / آپلود": "Last 7 days — download / upload",
+#"۸۰ — با Host (WebSocket بدون TLS)": "80 - by Host (WebSocket without TLS)",
 #"— {{days_left}} روز باقی مانده (تا {{expires}})": "- {{days_left}} days left (until {{expires}})",
 #"— آخرین اتصال:": "— last connected:",
 #"— آخرین گزارش همین الان": "- last report just now",

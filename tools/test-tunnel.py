@@ -258,7 +258,7 @@ check("  and the tunnel's end first", on.index("127.0.0.1:18443") < on.index("20
 check("without one, straight to the exit as before",
       "server 203.0.113.2:443;" in off and "server 203.0.113.2:80;" in off
       and "server 203.0.113.2:4070;" in off and "server 203.0.113.2:1119;" in off
-      and "proxy_pass $sni_out;" in off)
+      and "proxy_pass $share_out;" in off)
 check("  and no trace of the tunnel", "backup;" not in off and "18443" not in off)
 print("the relay's nginx with DNS over HTTPS")
 don, doff = render(True, doh=True), render(False, doh=True)
@@ -267,9 +267,9 @@ check("443 reads the name and nothing more",
 check("  the DoH names go to the DoH server - the file the installer and smartdns-sync keep",
       "include /etc/nginx/smartdns-doh-names.map;" in don)
 check("  every routed name goes where it always went, through the tunnel",
-      "default       $sni_out;" in don and "1       ${to_exit}_https;" in don)
+      "default       $share_out;" in don and "1       ${to_exit}_https;" in don)
 check("  or straight to the exit without one",
-      "default       $sni_out;" in doff and "server 203.0.113.2:443;" in doff
+      "default       $share_out;" in doff and "server 203.0.113.2:443;" in doff
       and "backup;" not in doff)
 check("  and the plain 443 block is gone, so 443 is not listened on twice",
       don.count("listen 443;") == 1 and doff.count("listen 443;") == 1)
@@ -281,7 +281,8 @@ check("the DoH server speaks HTTP/2, on loopback only - the gate is the way in",
       and "proxy_pass http://127.0.0.1:8055;" in don)
 check("without a certificate there is no trace of DoH",
       "8453" not in on and "853" not in on and "https_target" not in on
-      and "\nhttp {" not in on and on.count("listen 443;") == 1)
+      and "8454" not in on and on.count("listen 443;") == 1
+      and "include /etc/nginx/smartdns-share-http.conf;" in on)
 for name, text in (("with DoH", don), ("with DoH, no tunnel", doff)):
     check("%s: no placeholder left, braces balanced" % name,
           "__" not in text.replace("__MODULE_PATH__", "") and text.count("{") == text.count("}"))

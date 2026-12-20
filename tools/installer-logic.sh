@@ -266,6 +266,39 @@ relay_allows() {
     chmod 644 "$RELAYS_CONF"
 }
 
+# The doors nginx.conf includes for the admin panel's port settings: the
+# exit's own 443 and 80, which it can move so the operator's own service has
+# them, and the relay's shared names. The admin panel's and smartdns-sync's
+# once written - an upgrade only puts back one that is missing. A single
+# machine's are always 443 and 80: its 443 is its customers'.
+door_includes() {
+    local f
+    if [ "$ROLE" = single ] || [ ! -s /etc/nginx/smartdns-exit-https.conf ]; then
+        note_file /etc/nginx/smartdns-exit-https.conf
+        printf 'listen 443;
+' > /etc/nginx/smartdns-exit-https.conf
+    fi
+    if [ "$ROLE" = single ] || [ ! -s /etc/nginx/smartdns-exit-http.conf ] \
+            || [ ! -s /etc/nginx/smartdns-exit-http-default.conf ]; then
+        note_file /etc/nginx/smartdns-exit-http.conf
+        note_file /etc/nginx/smartdns-exit-http-default.conf
+        printf 'listen 80;
+listen [::]:80;
+' > /etc/nginx/smartdns-exit-http.conf
+        printf 'listen 80 default_server;
+listen [::]:80 default_server;
+' \
+            > /etc/nginx/smartdns-exit-http-default.conf
+    fi
+    [ "$ROLE" = single ] && nft delete table ip smartdns_exitports >/dev/null 2>&1
+    for f in smartdns-share-tls.map smartdns-share-gate.map smartdns-share-http.conf; do
+        [ -f "/etc/nginx/$f" ] && continue
+        note_file "/etc/nginx/$f"
+        printf '# Port sharing - kept by smartdns-sync from the admin panel.\n' > "/etc/nginx/$f"
+    done
+    chmod 644 /etc/nginx/smartdns-exit-*.conf /etc/nginx/smartdns-share-* 2>/dev/null || true
+}
+
 # What nginx's DoH blocks include: the certificate, and the names that reach
 # the DoH server. Written here with the machine's own name; once the admin
 # panel has given DoH a name of its own and smartdns-sync has a certificate
@@ -297,6 +330,7 @@ relay_doh() {
         return 0
     fi
     doh_includes
+    door_includes
     if [ -z "$was" ]; then
         if [ "$ROLE" = single ]; then
             install_payload EXIT_NGINX /etc/nginx/nginx.conf || true
@@ -1789,6 +1823,8 @@ uninstall() {
     systemctl disable --now smartdns-tunnel.service >/dev/null 2>&1 || true
     systemctl disable --now smartdns-dns-gate.service >/dev/null 2>&1 || true
     nft delete chain inet smartdns gatedns >/dev/null 2>&1 || true
+    nft delete chain inet smartdns sharedoor >/dev/null 2>&1 || true
+    nft delete table ip smartdns_exitports >/dev/null 2>&1 || true
     for t in $(nft list tables 2>/dev/null | awk '$3 ~ /^smartdns_tunnel_/ {print $3}'); do
         nft delete table inet "$t" && info "removed the firewall table $t"
     done
@@ -2760,6 +2796,7 @@ if is_exit && [ ! -s /etc/smart-dns/resolver.key ]; then
     chmod 600 /etc/smart-dns/resolver.key
     note_file /etc/smart-dns/resolver.key; note_file /etc/smart-dns/resolver.crt
 fi
+door_includes
 if [ "$ROLE" = relay ]; then
     install_payload RELAY_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1 || true
 else

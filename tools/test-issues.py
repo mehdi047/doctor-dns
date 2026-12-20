@@ -217,7 +217,7 @@ relay = read("templates/relay-nginx.conf")
 check("on 443 a listed name goes to its own address from here, resolved by public resolvers",
       "include /etc/nginx/smartdns-local-names.map;" in relay
       and "1       $ssl_preread_server_name:443;" in relay and "resolver 1.1.1.1 9.9.9.9" in relay
-      and "default       $sni_out;" in relay and "proxy_pass $sni_out;" in relay)
+      and "default       $share_out;" in relay and "proxy_pass $share_out;" in relay)
 ssrc = read("templates/smartdns-sync")
 check("and the names are answered with the relay, as the operator's own",
       "clean_local_names(answer.get(\"local_names\"))" in ssrc)
