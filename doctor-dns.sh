@@ -25191,8 +25191,44 @@ exit 0
 #    from aioquic.asyncio import QuicConnectionProtocol, serve as quic_serve
 #    from aioquic.quic.configuration import QuicConfiguration
 #    from aioquic.quic.events import StreamDataReceived
+#    from aioquic import tls as quic_tls
+#    from cryptography.hazmat.primitives.asymmetric import ec as quic_ec
 #except ImportError:             # python3-aioquic not installed: no DoQ
 #    QuicConnectionProtocol = None
+#
+#
+#def quic_ecdsa_curves():
+#    """Teach aioquic's server the ECDSA certificates it cannot sign with.
+#
+#    Ubuntu's aioquic (0.9.25) offers a signature for an ECDSA key on P-256
+#    only, though it signs with P-384 and P-521 well enough - and Let's
+#    Encrypt gives a relay a P-384 key, so every client was turned away with
+#    "No supported signature algorithm" before a single query. Only where
+#    aioquic itself has nothing to offer for the key: a later version that
+#    knows these curves is left to do it its own way."""
+#    if QuicConnectionProtocol is None:
+#        return False
+#    ctx = getattr(quic_tls, "Context", None)
+#    pick = getattr(ctx, "_signature_algorithms_for_private_key", None)
+#    algs = getattr(quic_tls, "SignatureAlgorithm", None)
+#    if pick is None or algs is None or getattr(pick, "doctor_dns", False):
+#        return False
+#    by_curve = {name: getattr(algs, alg) for name, alg in
+#                (("secp384r1", "ECDSA_SECP384R1_SHA384"), ("secp521r1", "ECDSA_SECP521R1_SHA512"))
+#                if hasattr(algs, alg)}
+#
+#    def picked(self):
+#        got = pick(self)
+#        key = getattr(self, "certificate_private_key", None)
+#        if not got and isinstance(key, quic_ec.EllipticCurvePrivateKey):
+#            alg = by_curve.get(key.curve.name)
+#            if alg is not None:
+#                got = [alg]
+#        return got
+#
+#    picked.doctor_dns = True
+#    ctx._signature_algorithms_for_private_key = picked
+#    return True
 #
 #STATE = "/var/lib/smart-dns/doh.json"
 #DOH_ADDR = ("127.0.0.1", 8055)
@@ -25937,6 +25973,7 @@ exit 0
 #    if QuicConnectionProtocol is None:
 #        log(INFO, "DoQ off: python3-aioquic is not installed")
 #        return
+#    quic_ecdsa_curves()
 #    try:
 #        asyncio.run(doq_serve())
 #    except Exception as e:

@@ -137,6 +137,29 @@ check("a renewed certificate is picked up: the server starts again on it",
 check("without python3-aioquic: DoQ off, DoH and DoT go on",
       "except ImportError" in src and 'DoQ off: python3-aioquic is not installed' in src)
 check("DoQ runs beside the other two", "threading.Thread(target=run_doq, daemon=True)" in src)
+check("a P-384 certificate - what Let's Encrypt gives a relay - signs: aioquic 0.9.25 "
+      "offers P-256 only", "quic_ecdsa_curves()" in src and '"ECDSA_SECP384R1_SHA384"' in src)
+# Its behaviour, with a stand-in aioquic: the curves aioquic lacks, and only those.
+class FakeAlgs:
+    ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384, ECDSA_SECP521R1_SHA512 = 0x403, 0x503, 0x603
+class FakeKey:
+    def __init__(self, curve):
+        self.curve = type("C", (), {"name": curve})()
+class FakeCtx:
+    def __init__(self, key):
+        self.certificate_private_key = key
+    def _signature_algorithms_for_private_key(self):
+        return [FakeAlgs.ECDSA_SECP256R1_SHA256] if self.certificate_private_key.curve.name \
+            == "secp256r1" else []
+saved = (doh.QuicConnectionProtocol, getattr(doh, "quic_tls", None), getattr(doh, "quic_ec", None))
+doh.QuicConnectionProtocol = object
+doh.quic_tls = type("T", (), {"Context": FakeCtx, "SignatureAlgorithm": FakeAlgs})
+doh.quic_ec = type("E", (), {"EllipticCurvePrivateKey": FakeKey})
+check("  taught once", doh.quic_ecdsa_curves() is True and doh.quic_ecdsa_curves() is False)
+pick = lambda curve: FakeCtx(FakeKey(curve))._signature_algorithms_for_private_key()
+check("  P-384 and P-521 now sign; P-256 as aioquic does it",
+      pick("secp384r1") == [0x503] and pick("secp521r1") == [0x603] and pick("secp256r1") == [0x403])
+doh.QuicConnectionProtocol, doh.quic_tls, doh.quic_ec = saved
 if doh.QuicConnectionProtocol is None:
     print("  --   (aioquic is not installed here: the QUIC handshake itself is checked on a relay)")
 
