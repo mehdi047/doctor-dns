@@ -2718,6 +2718,26 @@ def tunnel_cell(p, ip):
     return "".join(tunnel_block(p, ip, to) for to in [here] + node_list())
 
 
+CUSTOM_TUNNEL_STALE = 180
+
+
+def custom_tunnel_state(ip):
+    """How the operator's own tunnel to relay `ip` is going, as the relay last
+    tested it: carrying the sites, or not - the relay goes straight to the exit
+    until it does. Nothing of ours runs it, so the relay's word is all there is."""
+    try:
+        seen = json.loads(setting("relay_custom_tunnel:" + ip) or "{}")
+    except ValueError:
+        seen = {}
+    at = seen.get("at") if isinstance(seen, dict) else None
+    if not isinstance(at, (int, float)) or time.time() - at > CUSTOM_TUNNEL_STALE:
+        return "<span class='muted'>رله هنوز گزارشی از آن نداده است</span>"
+    if seen.get("carries"):
+        return "<span class='ok'>سایت‌ها از تونل شما می‌روند</span>"
+    return ("<span class='warn'>تونل شما هنوز چیزی نمی‌برد — رله فعلاً مستقیم به سرور خارج "
+            "می‌رود</span>")
+
+
 def tunnel_block(p, ip, to):
     """The tunnel from relay `ip` to exit `to`: what it is, how it is going,
     and a form to change it."""
@@ -2727,12 +2747,13 @@ def tunnel_block(p, ip, to):
     mine = installer_tunnel()
     if main and mine and ip == mine["relay"] and mine.get("engine") == "custom":
         return ("<div>%s<span class='muted'>تونل دلخواه خود ادمین — از نصب‌کننده؛ با "
-                "<code>--tunnel</code> عوض می‌شود</span></div>" % label)
+                "<code>--tunnel</code> عوض می‌شود</span> — %s</div>"
+                % (label, custom_tunnel_state(ip)))
     if main and mine and ip == mine["relay"]:
-        return ("<div>%s<span class='muted'>BackPack، %s، %s، درگاه %s — از نصب‌کننده؛ با "
+        return ("<div>%s<span class='muted'>%s، %s، %s، درگاه %s — از نصب‌کننده؛ با "
                 "<code>--tunnel</code> عوض می‌شود</span></div>"
-                % ((label,) + tuple(html.escape(mine[k]) for k in ("transport", "direction",
-                                                                    "port"))))
+                % ((label, "C-Tunnel" if mine.get("engine") == "ctunnel" else "BackPack")
+                   + tuple(html.escape(mine[k]) for k in ("transport", "direction", "port"))))
     spec = relay_tunnel(ip, to)
     key = "relay_tunnel_state:" + ip if main else "relay_tunnel_state:%s:%s" % (ip, to)
     row = STORE.one("SELECT value FROM settings WHERE key = ?", (key,))

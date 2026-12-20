@@ -131,6 +131,62 @@ tun = read("templates", "smartdns-tunnel")
 check("smartdns-tunnel status lists the ports and says whether they carry",
       'if [ "$(get TUNNEL)" = custom ]; then' in tun and "through your tunnel" in tun)
 
+print("a relay switched to your own tunnel stops ours, and says whether yours carries")
+import tempfile as _tf
+_d = _tf.mkdtemp()
+sync.TUNNEL_TOML = os.path.join(_d, "tunnel.toml")
+sync.TUNNEL_ENV = os.path.join(_d, "tunnel.env")
+sync.TUNNEL_DROPIN = os.path.join(_d, "engine.conf")
+sync.CTUNNEL_ENV = os.path.join(_d, "ddns.env")
+sync.is_single = lambda: False
+_ran, _active = [], {"on": True}
+
+
+class _R:
+    def __init__(self, rc):
+        self.returncode, self.stdout, self.stderr = rc, "", ""
+
+
+def _sh(*a):
+    _ran.append(a)
+    if a[:2] == ("systemctl", "is-active"):
+        return _R(0 if _active["on"] else 3)
+    if a[:2] == ("systemctl", "disable"):
+        _active["on"] = False
+    return _R(0)
+
+
+sync.sh = _sh
+open(sync.TUNNEL_TOML, "w").write('[reverse]\n')
+sync.custom_tunnel_carries = lambda: False
+check("BackPack still running after the switch is stopped, its config gone",
+      sync.check_custom_tunnel() is False
+      and ("systemctl", "disable", "--now", "smartdns-tunnel") in _ran
+      and not os.path.exists(sync.TUNNEL_TOML), str(_ran))
+check("  and the panel hears the tunnel carries nothing yet",
+      sync.CUSTOM_REPORT["state"] == {"carries": False})
+_ran.clear()
+sync.custom_tunnel_carries = lambda: True
+check("once yours carries, nothing of ours is touched and the panel hears so",
+      sync.check_custom_tunnel() is True and sync.CUSTOM_REPORT["state"] == {"carries": True}
+      and not [a for a in _ran if a[:2] == ("systemctl", "disable")], str(_ran))
+sync.CFG = {"TUNNEL": "backpack"}
+_ran.clear()
+check("a relay on BackPack is left alone and reports nothing of this",
+      sync.check_custom_tunnel() is None and not _ran and sync.CUSTOM_REPORT["state"] is None)
+sync.CFG = {"TUNNEL": "custom"}
+check("a closed local port is not a carrying tunnel",
+      load("templates/smartdns-sync", "sync2").custom_tunnel_carries() is False)
+ssrc = read("templates", "smartdns-sync")
+check("the report rides along with the sync", 'payload["custom_tunnel"] = CUSTOM_REPORT["state"]' in ssrc)
+psrc = read("templates", "smartdns-panel")
+check("the panel keeps it per relay", '"relay_custom_tunnel:" + who' in psrc)
+check("the admin panel shows it beside your own tunnel, not a bare label",
+      "custom_tunnel_state(ip)" in admin and "تونل شما هنوز چیزی نمی‌برد" in admin
+      and "سایت‌ها از تونل شما می‌روند" in admin)
+check("and names the installer's C-Tunnel as C-Tunnel, not BackPack",
+      '"C-Tunnel" if mine.get("engine") == "ctunnel" else "BackPack"' in admin)
+
 print()
 if fails:
     print("%d FAILED" % len(fails))
