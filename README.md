@@ -93,8 +93,8 @@ certificate naming no console host at all.
 | **Wallet and invitations** | customers top up a wallet by receipt and buy from it at once, with no slip; each has an invitation link, and a share of what the people they bring pay goes into their wallet - the percent, and whether every purchase or only the first, the operator's to set |
 | **Sellers** | an admin who buys the service from you and sells it on: only the customers who came by their own link or bot, their own plans, prices and card number, their own Telegram bot, the templates you allow; a cap on customers, traffic and days - past it, all their customers stop; disabled or deleted with everything of theirs in one button; a page of their own stats |
 | **Admins** | the owner signs in with a username chosen at install; other admins see only the parts ticked for them, and the owner can see the panel as any of them sees it |
-| **Customer panel** | sign up, register an address, see usage and the days left, buy a plan and send the slip, the wallet and the invitation link, each server's DNS, DoT and DoH with the operator's note, tickets, link Telegram and reset a forgotten password with a Telegram code |
-| **Encrypted DNS** | each relay and single server has its own DNS over HTTPS on 443 and DNS over TLS on 853 - its domain given at install, or later from the admin panel, which gets the certificate by itself - a personal address for each customer on each server, an iPhone profile and a Windows 11 command for each; like plain DNS it answers only a registered address |
+| **Customer panel** | sign up, register an address, see usage and the days left, buy a plan and send the slip, the wallet and the invitation link, each server's DNS, DoT, DoH and DoQ with the operator's note, tickets, link Telegram and reset a forgotten password with a Telegram code |
+| **Encrypted DNS** | each relay and single server has its own DNS over HTTPS on 443, DNS over TLS on 853 and DNS over QUIC on UDP 853 - its domain given at install, or later from the admin panel, which gets the certificate by itself - a personal address for each customer on each server, an iPhone profile and a Windows 11 command for each; like plain DNS it answers only a registered address |
 | **Servers for customers** | the order customers see the servers in, a note beside each ("for Irancell"), and hiding one from everybody while it is repaired; which servers each customer is shown, ticked per customer; and which servers each plan works on, ticked per plan - its customers get no service on the others |
 | **The panel comes up by itself** | an address not registered, or out of volume or days, that uses our DNS: its phone or console shows "sign in to network" and the customer panel opens - over plain DNS, DoT and DoH; any `http://` site shows it too |
 | **Usage dashboard** | the customer's speed now, 7 and 30 days against the period before, when the allowance runs out, daily download and upload, 24 hours of speed, busy hours, a connection check, and usage by service — kept as service, day and bytes for 30 days, never as a list of sites; the operator sees the same charts without the services |
@@ -196,7 +196,7 @@ Open these in the firewall (on a cloud provider, in its own firewall as well):
 | | |
 |---|---|
 | **tcp** | 22, 53, 80, 443, 853, 1119, 4070, 8443, and the admin panel's port (9443 by default) |
-| **udp** | 53, 3478 |
+| **udp** | 53, 853, 3478 |
 
 The sync API, which a two-server exit answers on 8443, is on **8449** here and
 on loopback only: its only relay is itself. Do not open it. On a cloud machine
@@ -351,6 +351,7 @@ can see, but a firewall rule you wrote yourself it cannot.
 | **80** tcp | forwarded abroad; also how certificates are proved | the same |
 | **443** tcp | the SNI proxy, and DNS over HTTPS on the relay's own name | the same |
 | **853** tcp | DNS over TLS, once the relay has a certificate | — |
+| **853** udp | DNS over QUIC, the same way (needs python3-aioquic, which the installer adds) | — |
 | **1119** tcp | Battle.net's launcher, carried to the exit | the same |
 | **4070** tcp | Spotify's access point, carried to the exit | the same |
 | **3478** udp | STUN, so a console can work out its own NAT | — |

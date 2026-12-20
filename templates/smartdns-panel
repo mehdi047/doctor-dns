@@ -5084,7 +5084,7 @@ def doh_view(store, user, relays=()):
     that knows only one; `servers` below has them all."""
     for s in customer_servers(store, user, relays):
         if s["dot"]:
-            return {"url": s["doh"], "dot_host": s["dot"]}
+            return {"url": s["doh"], "dot_host": s["dot"], "doq": s["doq"]}
     host = store.setting("doh_host")
     if not host:
         return None
@@ -5105,7 +5105,9 @@ def customer_servers(store, user, relays):
         out.append({"ip": ip, "n": n, "note": server_note(store, user, ip),
                     "single": store.setting("single:" + ip) == "1",
                     "dot": host or None,
-                    "doh": "https://%s/dns-query/%s" % (host, token) if host else None})
+                    "doh": "https://%s/dns-query/%s" % (host, token) if host else None,
+                    "doq": "quic://%s" % host
+                    if host and store.setting("doq:" + ip) == "1" else None})
     return out
 
 
@@ -7277,6 +7279,11 @@ class API(http.server.BaseHTTPRequestHandler):
                 self.store.set_setting("doh_host:" + who, doh_host)
             if doh_host and not self.store.setting("doh_host"):
                 self.store.set_setting("doh_host", doh_host)
+            # Whether it serves DNS over QUIC on that name: quic:// is offered
+            # for this relay only while it does.
+            doq = "1" if doh_host and body.get("doq") is True else "0"
+            if self.store.setting("doq:" + who) != doq:
+                self.store.set_setting("doq:" + who, doq)
             # Which resolvers the relay asks and how the admin's last pick
             # went there, for the settings page. Written only when it changes.
             # How the admin panel's name for DoH is going on this relay.

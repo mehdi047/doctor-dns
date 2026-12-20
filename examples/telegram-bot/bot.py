@@ -1064,6 +1064,9 @@ class Bot:
                       "",
                       "برای آیفون دکمهٔ «دریافت پروفایل آیفون📱» را بزنید. "
                       "آدرس DoH مخصوص حساب شماست؛ آن را به کسی ندهید."]
+            if doh.get("doq"):
+                lines += ["", "⚡ DNS over QUIC (DoQ) — برنامه‌ها و مودم‌هایی که دارند:",
+                          doh["doq"]]
             buttons.append({"text": "🔄 آدرس DoH تازه", "callback_data": "dohnew"})
             buttons.append({"text": B_IOS_PROFILE, "callback_data": "iosprofile"})
         if u.get("wg_on"):
@@ -1095,6 +1098,8 @@ class Bot:
                 with_doh = True
                 lines += ["DoT (اندروید ← DNS خصوصی): %s" % s["dot"],
                           "DoH (آیفون، ویندوز، مرورگر): %s" % s["doh"]]
+                if s.get("doq"):
+                    lines.append("DoQ (برنامه‌ها و مودم‌هایی که دارند): %s" % s["doq"])
         lines.append("")
         if with_doh:
             lines.append("برای آیفون دکمهٔ «دریافت پروفایل آیفون📱» را بزنید. "

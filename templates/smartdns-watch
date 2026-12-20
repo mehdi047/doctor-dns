@@ -215,9 +215,10 @@ class Watcher:
         customer by address; DoH by account, which is found by its label."""
         kind, key = event.get("kind"), str(event.get("key") or "")
         name, verdict = str(event.get("name") or ""), str(event.get("v") or "")
-        if not name or kind not in ("doh", "dot"):
+        if not name or kind not in ("doh", "dot", "doq"):
             return
-        if kind == "dot":
+        # DoQ, like DoT, names its customer by address.
+        if kind in ("dot", "doq"):
             ips = [key]
         else:
             ips = sorted(ip for ip, u in users.items() if u.get("label") == "u" + key)

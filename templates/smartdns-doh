@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""smartdns-doh - DNS over HTTPS and over TLS, for the relay's customers.
+"""smartdns-doh - DNS over HTTPS, over TLS and over QUIC, for the relay's customers.
 
 nginx holds TLS and HTTP/2 on both doors and hands this process plain
 requests on loopback:
@@ -10,6 +10,13 @@ requests on loopback:
 
   853  DoT. nginx ends TLS and passes the stream here on 127.0.0.1:8054 with
        a PROXY protocol line in front, which says who connected.
+
+  853/udp  DoQ (RFC 9250), served here directly: nginx speaks QUIC only for
+       HTTP/3. The same certificate as DoT, read from nginx's own include,
+       and the same rules - answered by address, like DoT, from the
+       template of the registered address it comes from. Needs
+       python3-aioquic; without it, or before there is a certificate, DoQ
+       is simply off and the rest goes on.
 
 Both are behind the same gate as port 53. An address that is not let in -
 never registered, or out of volume or days - reaches here only through the
@@ -45,12 +52,30 @@ import threading
 import time
 import urllib.parse
 
+try:
+    import asyncio
+    import concurrent.futures
+    from aioquic.asyncio import QuicConnectionProtocol, serve as quic_serve
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.events import StreamDataReceived
+except ImportError:             # python3-aioquic not installed: no DoQ
+    QuicConnectionProtocol = None
+
 STATE = "/var/lib/smart-dns/doh.json"
 DOH_ADDR = ("127.0.0.1", 8055)
 DOT_ADDR = ("127.0.0.1", 8054)
 MAIN_PORT = 53
 UPSTREAM_TIMEOUT = 4
 DOT_IDLE = 30
+# DNS over QUIC: its own port, UDP 853, beside DoT's TCP 853. The certificate
+# is whatever nginx's DoT block uses - the relay's name, or the one the admin
+# panel gave DoH - so the two never disagree. While DoQ is up the flag file
+# says so, for smartdns-sync to tell the panel, which offers the address.
+DOQ_ADDR = ("0.0.0.0", 853)
+DOQ_IDLE = 30
+DOQ_CERT_CONF = "/etc/nginx/smartdns-doh-cert.conf"
+DOQ_FLAG = "/run/smartdns-doq"
+DOQ_RECHECK = 60
 MAX_QUERY = 4096
 TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 # nginx on this machine: every DoH request arrives from here, after the gate
@@ -569,6 +594,30 @@ class DoHServer(http.server.ThreadingHTTPServer):
 PROXY_LINE = re.compile(rb"^PROXY (TCP4|TCP6|UNKNOWN) ?(\S*) ?(\S*) ?(\d*) ?(\d*)\r\n$")
 
 
+def answer_by_address(kind, ip, ok, port, query, state):
+    """One query that came in by DoT or DoQ, which name their customer by the
+    address they come from: answered from that address's template, held to
+    its rate, counted and reported - or, for an address not let in, from the
+    gate's resolver, the customer panel's names and this relay for the rest.
+    DoQ counts and is held with DoT: both are the same customer's address."""
+    if not ok:
+        return gate_answer(query, kind, ip)
+    if not LIMIT.allow("dot:" + ip, "%s, %s" % ("DoQ" if kind == "doq" else "DoT", ip)):
+        return refused(query)
+    STATS.count("dot", ip)
+    try:
+        reply = ask(query, port)
+    except (OSError, ConnectionError) as e:
+        # As on DoH: an answer that says so. The connection used to close
+        # here, and every other question on it went with it.
+        log(WARN, "resolver on %d did not answer: %s" % (port, e))
+        reply = servfail(query)
+    if state.logging("dot", ip):
+        keep_for_report("dot:" + ip, query, reply, state)
+    WATCH.note(kind, ip, query, reply, state)
+    return reply
+
+
 class DoT(socketserver.BaseRequestHandler):
     def read_proxy(self):
         line = b""
@@ -599,25 +648,8 @@ class DoT(socketserver.BaseRequestHandler):
                     return
                 query = read_exact(sock, size)
                 # An address not let in reaches here only through the gate's
-                # door (8853): it is answered from the gate's resolver - the
-                # customer panel's names, and this relay for everything else.
-                if not ok:
-                    reply = gate_answer(query, "dot", ip)
-                elif LIMIT.allow("dot:" + ip, "DoT, %s" % ip):
-                    STATS.count("dot", ip)
-                    try:
-                        reply = ask(query, port)
-                    except (OSError, ConnectionError) as e:
-                        # As on DoH: an answer that says so. The
-                        # connection used to close here, and every other
-                        # question on it went with it.
-                        log(WARN, "resolver on %d did not answer: %s" % (port, e))
-                        reply = servfail(query)
-                    if state.logging("dot", ip):
-                        keep_for_report("dot:" + ip, query, reply, state)
-                    WATCH.note("dot", ip, query, reply, state)
-                else:
-                    reply = refused(query)
+                # door (8853), and is answered from the gate's resolver.
+                reply = answer_by_address("dot", ip, ok, port, query, state)
                 sock.sendall(struct.pack("!H", len(reply)) + reply)
         except (OSError, ConnectionError):
             return
@@ -628,11 +660,163 @@ class DoTServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
 
 
+# ---------------------------------------------------------------- DoQ
+def peer_ip(addr):
+    """The client's IPv4 address from a socket address, mapped or not."""
+    ip = str((addr or ("",))[0] or "")
+    return ip[7:] if ip.startswith("::ffff:") else ip
+
+
+def doq_reply(ip, data, state=None):
+    """The framed answer to one DoQ stream - a two-byte length and the query,
+    as RFC 9250 sends it - or None for a stream that is not one. The address
+    is the connection's: DoQ comes here directly, not through nginx, so it
+    is the customer's own, and decides as DoT's PROXY line does."""
+    if len(data) < 2:
+        return None
+    size = struct.unpack("!H", data[:2])[0]
+    query = data[2:]
+    if size != len(query) or size < 12 or size > MAX_QUERY:
+        return None
+    state = state or STATE_NOW
+    reply = answer_by_address("doq", ip, state.is_allowed(ip), state.port_for(ip), query, state)
+    return struct.pack("!H", len(reply)) + reply
+
+
+def doq_cert(path=DOQ_CERT_CONF):
+    """(certificate, key) from nginx's DoT include, or None while there is none."""
+    cert = key = None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                m = re.match(r"\s*ssl_certificate(_key)?\s+([^;\s]+)\s*;", line)
+                if m:
+                    if m.group(1):
+                        key = m.group(2)
+                    else:
+                        cert = m.group(2)
+    except OSError:
+        return None
+    if cert and key and os.path.isfile(cert) and os.path.isfile(key):
+        return cert, key
+    return None
+
+
+def doq_flag(on, path=None):
+    path = path or DOQ_FLAG
+    try:
+        if on:
+            with open(path, "w") as fh:
+                fh.write("%d\n" % DOQ_ADDR[1])
+        elif os.path.exists(path):
+            os.remove(path)
+    except OSError as e:
+        log(WARN, "DoQ flag not written: %s" % e)
+
+
+if QuicConnectionProtocol is not None:
+    DOQ_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=32)
+
+    class DoQ(QuicConnectionProtocol):
+        """One QUIC connection: a query on each stream, each answered on it."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.peer = ""
+            self.pending = {}
+
+        def datagram_received(self, data, addr):
+            if not self.peer:
+                self.peer = peer_ip(addr)
+            super().datagram_received(data, addr)
+
+        def quic_event_received(self, event):
+            if not isinstance(event, StreamDataReceived):
+                return
+            sid = event.stream_id
+            data = self.pending.pop(sid, b"") + event.data
+            if len(data) > 2 + MAX_QUERY:
+                self.drop(sid)
+                return
+            if not event.end_stream:
+                self.pending[sid] = data
+                return
+            asyncio.ensure_future(self.respond(sid, data))
+
+        def drop(self, sid):
+            try:
+                self._quic.reset_stream(sid, 2)       # DOQ_PROTOCOL_ERROR
+            except Exception:
+                pass
+            self.transmit()
+
+        async def respond(self, sid, data):
+            loop = asyncio.get_running_loop()
+            try:
+                out = await loop.run_in_executor(DOQ_POOL, doq_reply, self.peer, data)
+            except Exception as e:
+                log(WARN, "DoQ query not answered: %r" % e)
+                out = None
+            if out is None:
+                self.drop(sid)
+                return
+            try:
+                self._quic.send_stream_data(sid, out, end_stream=True)
+            except Exception:
+                return              # the client went away meanwhile
+            self.transmit()
+
+    async def doq_serve():
+        """Serve DoQ while there is a certificate; start again on a renewed
+        one, and stop serving while there is none."""
+        server, using = None, None
+        while True:
+            pair = doq_cert()
+            stamp = None
+            if pair:
+                try:
+                    stamp = tuple(os.stat(p).st_mtime_ns for p in pair) + pair
+                except OSError:
+                    pair = None
+            if stamp != using:
+                if server is not None:
+                    server.close()
+                    server = None
+                    doq_flag(False)
+                if pair:
+                    config = QuicConfiguration(alpn_protocols=["doq"], is_client=False,
+                                               idle_timeout=DOQ_IDLE)
+                    try:
+                        config.load_cert_chain(pair[0], pair[1])
+                        server = await quic_serve(DOQ_ADDR[0], DOQ_ADDR[1],
+                                                  configuration=config, create_protocol=DoQ)
+                        doq_flag(True)
+                        log(INFO, "DoQ on udp %s:%d" % DOQ_ADDR)
+                    except Exception as e:
+                        server = None
+                        log(WARN, "DoQ not started: %s" % e)
+                using = stamp if server is not None else None
+            await asyncio.sleep(DOQ_RECHECK)
+
+
+def run_doq():
+    doq_flag(False)
+    if QuicConnectionProtocol is None:
+        log(INFO, "DoQ off: python3-aioquic is not installed")
+        return
+    try:
+        asyncio.run(doq_serve())
+    except Exception as e:
+        doq_flag(False)
+        log(ERROR, "DoQ stopped: %r" % e)
+
+
 def main():
     doh = DoHServer(DOH_ADDR, DoH)
     dot = DoTServer(DOT_ADDR, DoT)
     threading.Thread(target=dot.serve_forever, daemon=True).start()
     threading.Thread(target=flush_loop, daemon=True).start()
+    threading.Thread(target=run_doq, daemon=True).start()
     log(INFO, "DoH on %s:%d, DoT on %s:%d" % (DOH_ADDR + DOT_ADDR))
     doh.serve_forever()
 

@@ -307,7 +307,7 @@ relay_doh() {
         systemctl reload nginx 2>/dev/null || systemctl restart nginx
     fi
     touch /etc/smart-dns/doh
-    info "DNS over HTTPS on https://$DOH_HOST/dns-query, over TLS on $DOH_HOST:853"
+    info "DNS over HTTPS on https://$DOH_HOST/dns-query, over TLS on $DOH_HOST:853, over QUIC on quic://$DOH_HOST"
 }
 
 install_payload() {
@@ -1652,7 +1652,7 @@ uninstall() {
     # machine's own python3, curl, openssl or nftables.
     local purge="" purge_list="" pkg
     for pkg in nginx nginx-common nginx-core libnginx-mod-stream dnsmasq coturn certbot \
-               openvpn charon-systemd strongswan-swanctl xl2tpd \
+               openvpn charon-systemd strongswan-swanctl xl2tpd python3-aioquic \
                python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
         case " python3 curl openssl nftables $purge_list " in *" $pkg "*) continue ;; esac
         dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
@@ -2507,6 +2507,18 @@ if [ -n "$missing" ]; then
     info "installed:$missing"
 else
     info "all present"
+fi
+# DNS over QUIC, beside DoH and DoT: smartdns-doh serves it with aioquic,
+# from the distribution like everything above. Apart from the list, and
+# never a reason to stop: where the package is missing, DoQ stays off and
+# DoH and DoT go on exactly as before.
+if is_relay && ! dpkg-query -W -f='${Status}' python3-aioquic 2>/dev/null | grep -q "install ok installed"; then
+    if apt-get install -y -qq python3-aioquic >/dev/null 2>&1 \
+            || { apt-get update -qq && apt-get install -y -qq python3-aioquic >/dev/null 2>&1; }; then
+        info "installed: python3-aioquic (DNS over QUIC)"
+    else
+        warn "python3-aioquic is not available here - DNS over QUIC stays off; DoH and DoT work as before"
+    fi
 fi
 
 # ---------------------------------------------------------------- kernel
@@ -4923,6 +4935,8 @@ exit 0
 #        type filter hook input priority 10 ; policy accept ;
 #        ip saddr @allowed udp dport 53 update @up { ip saddr counter }
 #        ip saddr @allowed tcp dport { 53, 80, 443, 853, 1119, 4070 } update @up { ip saddr counter }
+#        # DNS over QUIC, the same customer's DNS as DoT on TCP 853.
+#        ip saddr @allowed udp dport 853 update @up { ip saddr counter }
 #        ip saddr @allowed udp dport 53 update @dns { ip saddr counter }
 #        ip saddr @allowed tcp dport 53 update @dns { ip saddr counter }
 #    }
@@ -4934,6 +4948,7 @@ exit 0
 #        type filter hook output priority 10 ; policy accept ;
 #        ip daddr @allowed udp sport 53 update @down { ip daddr counter }
 #        ip daddr @allowed tcp sport { 53, 80, 443, 853, 1119, 4070 } update @down { ip daddr counter }
+#        ip daddr @allowed udp sport 853 update @down { ip daddr counter }
 #    }
 #
 #    # Amplification defence. An open resolver is worth roughly its bandwidth
@@ -10768,7 +10783,7 @@ exit 0
 #    that knows only one; `servers` below has them all."""
 #    for s in customer_servers(store, user, relays):
 #        if s["dot"]:
-#            return {"url": s["doh"], "dot_host": s["dot"]}
+#            return {"url": s["doh"], "dot_host": s["dot"], "doq": s["doq"]}
 #    host = store.setting("doh_host")
 #    if not host:
 #        return None
@@ -10789,7 +10804,9 @@ exit 0
 #        out.append({"ip": ip, "n": n, "note": server_note(store, user, ip),
 #                    "single": store.setting("single:" + ip) == "1",
 #                    "dot": host or None,
-#                    "doh": "https://%s/dns-query/%s" % (host, token) if host else None})
+#                    "doh": "https://%s/dns-query/%s" % (host, token) if host else None,
+#                    "doq": "quic://%s" % host
+#                    if host and store.setting("doq:" + ip) == "1" else None})
 #    return out
 #
 #
@@ -12961,6 +12978,11 @@ exit 0
 #                self.store.set_setting("doh_host:" + who, doh_host)
 #            if doh_host and not self.store.setting("doh_host"):
 #                self.store.set_setting("doh_host", doh_host)
+#            # Whether it serves DNS over QUIC on that name: quic:// is offered
+#            # for this relay only while it does.
+#            doq = "1" if doh_host and body.get("doq") is True else "0"
+#            if self.store.setting("doq:" + who) != doq:
+#                self.store.set_setting("doq:" + who, doq)
 #            # Which resolvers the relay asks and how the admin's last pick
 #            # went there, for the settings page. Written only when it changes.
 #            # How the admin panel's name for DoH is going on this relay.
@@ -20230,6 +20252,9 @@ exit 0
 #               # The name a bot should give out for DoH and DoT, once this
 #               # relay has the certificate for it; empty until then.
 #               "doh_host": doh_public_name(),
+#               # Whether smartdns-doh serves DNS over QUIC here, with that
+#               # name's certificate - the panel offers quic:// only then.
+#               "doq": doq_on(),
 #               # How the admin panel's name for DoH is going here.
 #               "doh_name": doh_name_report(),
 #               # Upload and download apart, for the customer's charts. The
@@ -23005,6 +23030,14 @@ exit 0
 #    return (read_text(DOH_NAME_FILE) or "").strip()
 #
 #
+#DOQ_FLAG = "/run/smartdns-doq"
+#
+#
+#def doq_on():
+#    """Whether smartdns-doh has DNS over QUIC up on UDP 853 here."""
+#    return bool(doh_public_name()) and os.path.exists(DOQ_FLAG)
+#
+#
 #def doh_public_name():
 #    """The name customers are given for DoH and DoT: the admin panel's, once
 #    this relay has it working, and its own until then."""
@@ -23164,7 +23197,9 @@ exit 0
 #        ip, host, url = str(s.get("ip") or ""), str(s.get("dot") or ""), str(s.get("doh") or "")
 #        if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", ip) and \
 #                re.fullmatch(r"[a-z0-9.-]{3,253}", host) and url.startswith("https://%s/" % host):
+#            doq = str(s.get("doq") or "")
 #            out.append({"ip": ip, "dot": host, "doh": url, "n": int(s.get("n") or 0),
+#                        "doq": doq if doq == "quic://" + host else "",
 #                        "single": bool(s.get("single")),
 #                        "note": str(s.get("note") or "")[:120]})
 #    return out
@@ -23191,6 +23226,9 @@ exit 0
 #                   "کروم و فایرفاکس</p>" + copy_field(s["doh"], "DoH"))
 #        out.append("<p class='note' style='margin-bottom:2px'><b>DoT</b> — اندروید ← DNS "
 #                   "خصوصی</p>" + copy_field(s["dot"], "DoT (اندروید ← DNS خصوصی)"))
+#        if s["doq"]:
+#            out.append("<p class='note' style='margin-bottom:2px'><b>DoQ</b> — برنامه‌ها و "
+#                       "مودم‌هایی که DNS over QUIC دارند</p>" + copy_field(s["doq"], "DoQ"))
 #        out.append("<a class='btn ghost' href='/doh.mobileconfig?h=%s'>پروفایل آیفون این سرور</a>"
 #                   % urllib.parse.quote(s["dot"]))
 #        out.append("<details><summary class='note'>دستور ویندوز ۱۱</summary>%s</details>"
@@ -23426,6 +23464,11 @@ exit 0
 #        "<p class='note'>پورت ۸۵۳. برای Private DNS اندروید، و برنامه‌ها و مودم‌هایی "
 #        "که DoT دارند؛ بعضی‌ها آن را به شکل <code>tls://%s</code> می‌خواهند.</p>"
 #        % html.escape(host) +
+#        # DoQ, when this relay serves it: the same name, over QUIC.
+#        (("<h3>DoQ — DNS over QUIC</h3>" + copy_field("quic://" + host, "DoQ") +
+#          "<p class='note'>پورت ۸۵۳ روی UDP. سریع‌تر از DoT روی اینترنت ناپایدار؛ برای "
+#          "برنامه‌ها و مودم‌هایی که DoQ دارند. مثل DoT، از روی آی‌پی ثبت‌شده کار "
+#          "می‌کند.</p>") if doq_on() else "") +
 #        "<h3>آیفون و آیپد</h3>"
 #        "<a class='btn ghost' href='%s'>دریافت پروفایل</a>" % html.escape(profile) +
 #        "<p class='note'>بعد از دانلود: تنظیمات ← پروفایل دانلودشده ← نصب.</p>"
@@ -25089,7 +25132,7 @@ exit 0
 
 #__BEGIN_DOH__
 ##!/usr/bin/env python3
-#"""smartdns-doh - DNS over HTTPS and over TLS, for the relay's customers.
+#"""smartdns-doh - DNS over HTTPS, over TLS and over QUIC, for the relay's customers.
 #
 #nginx holds TLS and HTTP/2 on both doors and hands this process plain
 #requests on loopback:
@@ -25100,6 +25143,13 @@ exit 0
 #
 #  853  DoT. nginx ends TLS and passes the stream here on 127.0.0.1:8054 with
 #       a PROXY protocol line in front, which says who connected.
+#
+#  853/udp  DoQ (RFC 9250), served here directly: nginx speaks QUIC only for
+#       HTTP/3. The same certificate as DoT, read from nginx's own include,
+#       and the same rules - answered by address, like DoT, from the
+#       template of the registered address it comes from. Needs
+#       python3-aioquic; without it, or before there is a certificate, DoQ
+#       is simply off and the rest goes on.
 #
 #Both are behind the same gate as port 53. An address that is not let in -
 #never registered, or out of volume or days - reaches here only through the
@@ -25135,12 +25185,30 @@ exit 0
 #import time
 #import urllib.parse
 #
+#try:
+#    import asyncio
+#    import concurrent.futures
+#    from aioquic.asyncio import QuicConnectionProtocol, serve as quic_serve
+#    from aioquic.quic.configuration import QuicConfiguration
+#    from aioquic.quic.events import StreamDataReceived
+#except ImportError:             # python3-aioquic not installed: no DoQ
+#    QuicConnectionProtocol = None
+#
 #STATE = "/var/lib/smart-dns/doh.json"
 #DOH_ADDR = ("127.0.0.1", 8055)
 #DOT_ADDR = ("127.0.0.1", 8054)
 #MAIN_PORT = 53
 #UPSTREAM_TIMEOUT = 4
 #DOT_IDLE = 30
+## DNS over QUIC: its own port, UDP 853, beside DoT's TCP 853. The certificate
+## is whatever nginx's DoT block uses - the relay's name, or the one the admin
+## panel gave DoH - so the two never disagree. While DoQ is up the flag file
+## says so, for smartdns-sync to tell the panel, which offers the address.
+#DOQ_ADDR = ("0.0.0.0", 853)
+#DOQ_IDLE = 30
+#DOQ_CERT_CONF = "/etc/nginx/smartdns-doh-cert.conf"
+#DOQ_FLAG = "/run/smartdns-doq"
+#DOQ_RECHECK = 60
 #MAX_QUERY = 4096
 #TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 ## nginx on this machine: every DoH request arrives from here, after the gate
@@ -25659,6 +25727,30 @@ exit 0
 #PROXY_LINE = re.compile(rb"^PROXY (TCP4|TCP6|UNKNOWN) ?(\S*) ?(\S*) ?(\d*) ?(\d*)\r\n$")
 #
 #
+#def answer_by_address(kind, ip, ok, port, query, state):
+#    """One query that came in by DoT or DoQ, which name their customer by the
+#    address they come from: answered from that address's template, held to
+#    its rate, counted and reported - or, for an address not let in, from the
+#    gate's resolver, the customer panel's names and this relay for the rest.
+#    DoQ counts and is held with DoT: both are the same customer's address."""
+#    if not ok:
+#        return gate_answer(query, kind, ip)
+#    if not LIMIT.allow("dot:" + ip, "%s, %s" % ("DoQ" if kind == "doq" else "DoT", ip)):
+#        return refused(query)
+#    STATS.count("dot", ip)
+#    try:
+#        reply = ask(query, port)
+#    except (OSError, ConnectionError) as e:
+#        # As on DoH: an answer that says so. The connection used to close
+#        # here, and every other question on it went with it.
+#        log(WARN, "resolver on %d did not answer: %s" % (port, e))
+#        reply = servfail(query)
+#    if state.logging("dot", ip):
+#        keep_for_report("dot:" + ip, query, reply, state)
+#    WATCH.note(kind, ip, query, reply, state)
+#    return reply
+#
+#
 #class DoT(socketserver.BaseRequestHandler):
 #    def read_proxy(self):
 #        line = b""
@@ -25689,25 +25781,8 @@ exit 0
 #                    return
 #                query = read_exact(sock, size)
 #                # An address not let in reaches here only through the gate's
-#                # door (8853): it is answered from the gate's resolver - the
-#                # customer panel's names, and this relay for everything else.
-#                if not ok:
-#                    reply = gate_answer(query, "dot", ip)
-#                elif LIMIT.allow("dot:" + ip, "DoT, %s" % ip):
-#                    STATS.count("dot", ip)
-#                    try:
-#                        reply = ask(query, port)
-#                    except (OSError, ConnectionError) as e:
-#                        # As on DoH: an answer that says so. The
-#                        # connection used to close here, and every other
-#                        # question on it went with it.
-#                        log(WARN, "resolver on %d did not answer: %s" % (port, e))
-#                        reply = servfail(query)
-#                    if state.logging("dot", ip):
-#                        keep_for_report("dot:" + ip, query, reply, state)
-#                    WATCH.note("dot", ip, query, reply, state)
-#                else:
-#                    reply = refused(query)
+#                # door (8853), and is answered from the gate's resolver.
+#                reply = answer_by_address("dot", ip, ok, port, query, state)
 #                sock.sendall(struct.pack("!H", len(reply)) + reply)
 #        except (OSError, ConnectionError):
 #            return
@@ -25718,11 +25793,163 @@ exit 0
 #    allow_reuse_address = True
 #
 #
+## ---------------------------------------------------------------- DoQ
+#def peer_ip(addr):
+#    """The client's IPv4 address from a socket address, mapped or not."""
+#    ip = str((addr or ("",))[0] or "")
+#    return ip[7:] if ip.startswith("::ffff:") else ip
+#
+#
+#def doq_reply(ip, data, state=None):
+#    """The framed answer to one DoQ stream - a two-byte length and the query,
+#    as RFC 9250 sends it - or None for a stream that is not one. The address
+#    is the connection's: DoQ comes here directly, not through nginx, so it
+#    is the customer's own, and decides as DoT's PROXY line does."""
+#    if len(data) < 2:
+#        return None
+#    size = struct.unpack("!H", data[:2])[0]
+#    query = data[2:]
+#    if size != len(query) or size < 12 or size > MAX_QUERY:
+#        return None
+#    state = state or STATE_NOW
+#    reply = answer_by_address("doq", ip, state.is_allowed(ip), state.port_for(ip), query, state)
+#    return struct.pack("!H", len(reply)) + reply
+#
+#
+#def doq_cert(path=DOQ_CERT_CONF):
+#    """(certificate, key) from nginx's DoT include, or None while there is none."""
+#    cert = key = None
+#    try:
+#        with open(path, encoding="utf-8") as fh:
+#            for line in fh:
+#                m = re.match(r"\s*ssl_certificate(_key)?\s+([^;\s]+)\s*;", line)
+#                if m:
+#                    if m.group(1):
+#                        key = m.group(2)
+#                    else:
+#                        cert = m.group(2)
+#    except OSError:
+#        return None
+#    if cert and key and os.path.isfile(cert) and os.path.isfile(key):
+#        return cert, key
+#    return None
+#
+#
+#def doq_flag(on, path=None):
+#    path = path or DOQ_FLAG
+#    try:
+#        if on:
+#            with open(path, "w") as fh:
+#                fh.write("%d\n" % DOQ_ADDR[1])
+#        elif os.path.exists(path):
+#            os.remove(path)
+#    except OSError as e:
+#        log(WARN, "DoQ flag not written: %s" % e)
+#
+#
+#if QuicConnectionProtocol is not None:
+#    DOQ_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=32)
+#
+#    class DoQ(QuicConnectionProtocol):
+#        """One QUIC connection: a query on each stream, each answered on it."""
+#
+#        def __init__(self, *args, **kwargs):
+#            super().__init__(*args, **kwargs)
+#            self.peer = ""
+#            self.pending = {}
+#
+#        def datagram_received(self, data, addr):
+#            if not self.peer:
+#                self.peer = peer_ip(addr)
+#            super().datagram_received(data, addr)
+#
+#        def quic_event_received(self, event):
+#            if not isinstance(event, StreamDataReceived):
+#                return
+#            sid = event.stream_id
+#            data = self.pending.pop(sid, b"") + event.data
+#            if len(data) > 2 + MAX_QUERY:
+#                self.drop(sid)
+#                return
+#            if not event.end_stream:
+#                self.pending[sid] = data
+#                return
+#            asyncio.ensure_future(self.respond(sid, data))
+#
+#        def drop(self, sid):
+#            try:
+#                self._quic.reset_stream(sid, 2)       # DOQ_PROTOCOL_ERROR
+#            except Exception:
+#                pass
+#            self.transmit()
+#
+#        async def respond(self, sid, data):
+#            loop = asyncio.get_running_loop()
+#            try:
+#                out = await loop.run_in_executor(DOQ_POOL, doq_reply, self.peer, data)
+#            except Exception as e:
+#                log(WARN, "DoQ query not answered: %r" % e)
+#                out = None
+#            if out is None:
+#                self.drop(sid)
+#                return
+#            try:
+#                self._quic.send_stream_data(sid, out, end_stream=True)
+#            except Exception:
+#                return              # the client went away meanwhile
+#            self.transmit()
+#
+#    async def doq_serve():
+#        """Serve DoQ while there is a certificate; start again on a renewed
+#        one, and stop serving while there is none."""
+#        server, using = None, None
+#        while True:
+#            pair = doq_cert()
+#            stamp = None
+#            if pair:
+#                try:
+#                    stamp = tuple(os.stat(p).st_mtime_ns for p in pair) + pair
+#                except OSError:
+#                    pair = None
+#            if stamp != using:
+#                if server is not None:
+#                    server.close()
+#                    server = None
+#                    doq_flag(False)
+#                if pair:
+#                    config = QuicConfiguration(alpn_protocols=["doq"], is_client=False,
+#                                               idle_timeout=DOQ_IDLE)
+#                    try:
+#                        config.load_cert_chain(pair[0], pair[1])
+#                        server = await quic_serve(DOQ_ADDR[0], DOQ_ADDR[1],
+#                                                  configuration=config, create_protocol=DoQ)
+#                        doq_flag(True)
+#                        log(INFO, "DoQ on udp %s:%d" % DOQ_ADDR)
+#                    except Exception as e:
+#                        server = None
+#                        log(WARN, "DoQ not started: %s" % e)
+#                using = stamp if server is not None else None
+#            await asyncio.sleep(DOQ_RECHECK)
+#
+#
+#def run_doq():
+#    doq_flag(False)
+#    if QuicConnectionProtocol is None:
+#        log(INFO, "DoQ off: python3-aioquic is not installed")
+#        return
+#    try:
+#        asyncio.run(doq_serve())
+#    except Exception as e:
+#        doq_flag(False)
+#        log(ERROR, "DoQ stopped: %r" % e)
+#
+#
 #def main():
 #    doh = DoHServer(DOH_ADDR, DoH)
 #    dot = DoTServer(DOT_ADDR, DoT)
 #    threading.Thread(target=dot.serve_forever, daemon=True).start()
 #    threading.Thread(target=flush_loop, daemon=True).start()
+#    threading.Thread(target=run_doq, daemon=True).start()
 #    log(INFO, "DoH on %s:%d, DoT on %s:%d" % (DOH_ADDR + DOT_ADDR))
 #    doh.serve_forever()
 #
@@ -28230,7 +28457,7 @@ exit 0
 #    ("stealth+", "stealth+ — همان، با پوشاندن اندازهٔ پکت‌ها"),
 #    ("scrap", "scrap — شبیه آپلود HTTP؛ هر غریبه جواب nginx می‌گیرد (فقط tcp و tcpmux)"))
 ## The ports a tunnel may not take - the installer's list, on either machine.
-#TUNNEL_RESERVED = {22: "ssh", 53: "DNS", 80: "پراکسی", 443: "پراکسی", 853: "DoT",
+#TUNNEL_RESERVED = {22: "ssh", 53: "DNS", 80: "پراکسی", 443: "پراکسی", 853: "DoT و DoQ",
 #                   8443: "API همگام‌سازی و پنل مشتری", 8445: "API ربات",
 #                   8446: "راه گوگل روی IPv6", 18119: "Battle.net", 1119: "Battle.net",
 #                   4070: "Spotify", 8402: "گواهی", 3478: "STUN", 18443: "سر تونل روی رله",
@@ -28465,7 +28692,7 @@ exit 0
 #
 ## The relay's own UDP listeners; TUNNEL_RESERVED is its TCP ones.
 #RELAY_UDP_RESERVED = {53: "DNS", 3478: "STUN", 500: "L2TP/IPsec", 4500: "L2TP/IPsec",
-#                      1701: "L2TP"}
+#                      1701: "L2TP", 853: "DoQ"}
 #
 #
 #def vpn_ports(proto=None):
@@ -36441,8 +36668,8 @@ exit 0
 #           "انتخاب کنید، دکمه را بزنید و از او بخواهید در همین مدت سرویسی را که کار "
 #           "نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت "
 #           "(اگر سرویس ایران را قبول نمی‌کند، همین دامنه‌ها را در صفحهٔ دامنه‌ها اضافه "
-#           "کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT هم دیده می‌شوند، با علامت "
-#           "(DOH) یا (DOT) جلویشان.</p>"
+#           "کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT و DoQ هم دیده می‌شوند، با علامت "
+#           "(DOH)، (DOT) یا (DOQ) جلویشان.</p>"
 #           "<form method='post' action='/%s/watch-start' class='row'>"
 #           "<input name='target' dir='ltr' placeholder='نام کاربری یا آی‌پی (خالی = همه)'"
 #           " maxlength='40' style='min-width:220px'>"
@@ -44528,9 +44755,10 @@ exit 0
 #        customer by address; DoH by account, which is found by its label."""
 #        kind, key = event.get("kind"), str(event.get("key") or "")
 #        name, verdict = str(event.get("name") or ""), str(event.get("v") or "")
-#        if not name or kind not in ("doh", "dot"):
+#        if not name or kind not in ("doh", "dot", "doq"):
 #            return
-#        if kind == "dot":
+#        # DoQ, like DoT, names its customer by address.
+#        if kind in ("dot", "doq"):
 #            ips = [key]
 #        else:
 #            ips = sorted(ip for ip, u in users.items() if u.get("label") == "u" + key)
@@ -46965,6 +47193,9 @@ exit 0
 #                      "",
 #                      "برای آیفون دکمهٔ «دریافت پروفایل آیفون📱» را بزنید. "
 #                      "آدرس DoH مخصوص حساب شماست؛ آن را به کسی ندهید."]
+#            if doh.get("doq"):
+#                lines += ["", "⚡ DNS over QUIC (DoQ) — برنامه‌ها و مودم‌هایی که دارند:",
+#                          doh["doq"]]
 #            buttons.append({"text": "🔄 آدرس DoH تازه", "callback_data": "dohnew"})
 #            buttons.append({"text": B_IOS_PROFILE, "callback_data": "iosprofile"})
 #        if u.get("wg_on"):
@@ -46996,6 +47227,8 @@ exit 0
 #                with_doh = True
 #                lines += ["DoT (اندروید ← DNS خصوصی): %s" % s["dot"],
 #                          "DoH (آیفون، ویندوز، مرورگر): %s" % s["doh"]]
+#                if s.get("doq"):
+#                    lines.append("DoQ (برنامه‌ها و مودم‌هایی که دارند): %s" % s["doq"])
 #        lines.append("")
 #        if with_doh:
 #            lines.append("برای آیفون دکمهٔ «دریافت پروفایل آیفون📱» را بزنید. "
@@ -54283,8 +54516,10 @@ exit 0
 #"DNS پشتیبان": "Backup DNS",
 #"DNSهای این مشتری ذخیره شد": "This customer’s DNS servers saved",
 #"DoH (آیفون، ویندوز، مرورگر):": "DoH (iPhone, Windows, browser):",
+#"DoQ (برنامه‌ها و مودم‌هایی که دارند):": "DoQ (apps and routers that have it):",
 #"DoT (اندروید ← DNS خصوصی)": "DoT (Android → Private DNS)",
 #"DoT (اندروید ← DNS خصوصی):": "DoT (Android → Private DNS):",
+#"DoT و DoQ": "DoT and DoQ",
 #"EA FC (فیفا)": "EA Sports FC",
 #"EA — سرورهای بازی": "EA — game servers",
 #"English / فارسی": "English / فارسی",
@@ -54939,7 +55174,7 @@ exit 0
 #"برای هر سرویسی که از سرور می‌رود، چند دامنه‌اش امتحان می‌شود: یک اتصال امن روی ۴۴۳ با گواهی خود سرویس. دو جا:": "For every service that goes through the server, a few of its domains are tested: a secure connection on 443 with the service’s own certificate. In two places:",
 #"برای همهٔ سرورها کانفیگ دارید": "You have a config for every server",
 #"برای همهٔ قالب‌ها مسدود است (": "is blocked for every template (",
-#"برای پیدا کردن اینکه یک سرویس چه دامنه‌ای لازم دارد: مشتری را انتخاب کنید، دکمه را بزنید و از او بخواهید در همین مدت سرویسی را که کار نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت (اگر سرویس ایران را قبول نمی‌کند، همین دامنه‌ها را در صفحهٔ دامنه‌ها اضافه کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT هم دیده می‌شوند، با علامت (DOH) یا (DOT) جلویشان.": "To find which domain a service needs: pick the customer, press the button and ask them to open the service that does not work during that time. “via relay” means it went through the server, “direct” means it went directly (if the service does not accept Iran, add those domains on the domains page), “filtered” means Iran’s own filter. DoH and DoT queries show too, marked (DOH) or (DOT).",
+#"برای پیدا کردن اینکه یک سرویس چه دامنه‌ای لازم دارد: مشتری را انتخاب کنید، دکمه را بزنید و از او بخواهید در همین مدت سرویسی را که کار نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت (اگر سرویس ایران را قبول نمی‌کند، همین دامنه‌ها را در صفحهٔ دامنه‌ها اضافه کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT و DoQ هم دیده می‌شوند، با علامت (DOH)، (DOT) یا (DOQ) جلویشان.": "To find which domain a service needs: pick the customer, press the button and ask them to open the service that does not work during that time. “via relay” means it went through the server, “direct” means it went directly (if the service does not accept Iran, add those domains on the domains page), “filtered” means Iran’s own filter. DoH, DoT and DoQ queries show too, marked (DOH), (DOT) or (DOQ).",
 #"برای کار کردن، این‌ها هم باید روشن باشند:": "For it to work, these must be on too:",
 #"برای کانال خصوصی، لینک دعوت کانال را هم بنویسید (مثل https://t.me/+AbCd...)": "For a private channel, write its invitation link too (like https://t.me/+AbCd...)",
 #"برای کدام خریدها": "For which purchases",
@@ -56754,6 +56989,7 @@ exit 0
 #"پورت باید عددی بین ۱ تا ۶۵۵۳۵ باشد": "The port must be a number from 1 to 65535",
 #"پورت را که عوض کنید، پنل روی پورت تازه بالا می‌آید — ولی اگر سرور فایروال یا security group دارد (روی AWS، Hetzner و مانندش) باید پورت تازه را": "When you change the port, the panel comes up on the new port — but if the server has a firewall or security group (on AWS, Hetzner and the like) you must open the new port",
 #"پورت وایرگارد عددی از ۱ تا ۶۵۵۳۵ است": "The WireGuard port is a number from 1 to 65535",
+#"پورت ۸۵۳ روی UDP. سریع‌تر از DoT روی اینترنت ناپایدار؛ برای برنامه‌ها و مودم‌هایی که DoQ دارند. مثل DoT، از روی آی‌پی ثبت‌شده کار می‌کند.": "Port 853 over UDP. Faster than DoT on an unsteady connection; for apps and routers that have DoQ. Like DoT, it works from the registered IP.",
 #"پورت ۸۵۳. برای Private DNS اندروید، و برنامه‌ها و مودم‌هایی که DoT دارند؛ بعضی‌ها آن را به شکل": "Port 853. For Android’s Private DNS, and apps and routers that have DoT; some want it in the form",
 #"پورت‌ها — بدون شبکه": "ports — no network",
 #"پورت‌های رله (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳، ۴۰۷۰، ۱۱۱۹، ۵۲۹۹ تا ۵۹۹۹، ۲۰۰۰۰ تا ۲۰۹۹۹ و پورت‌های تونل) را نمی‌شود گرفت. UDP و TCP می‌توانند یک عدد باشند. پورت و آدرس در پروفایل‌های ساخته‌شده هم هست: بعد از عوض کردنشان، مشتری‌ها باید فایل را دوباره بگیرند. پروفایل‌ها را مشتری خودش از پنل یا ربات می‌گیرد، یا شما از «کاربران ← 📱 دستگاه‌ها».": "The relay's own ports (53, 80, 443, 853, 8443, 4070, 1119, 5299 to 5999, 20000 to 20999 and the tunnel ports) cannot be used. UDP and TCP may share a number. The port and address are written into profiles already made: after changing them, customers must fetch their files again. Customers get their profiles themselves from the panel or the bot, or you make them under Users → 📱 Devices.",
@@ -57036,6 +57272,7 @@ exit 0
 #"— برای هر رله یک پروفایل، با یک فایل UDP و یک فایل TCP.": "- one profile per relay, with a UDP file and a TCP file.",
 #"— برای هر رله یک کانفیگ، مثل یک آدرس DNS برای هر رله؛ روی": "— one config for each relay, as one DNS address for each; it works on",
 #"— بررسی:": "— checked:",
+#"— برنامه‌ها و مودم‌هایی که DNS over QUIC دارند": "— apps and routers that have DNS over QUIC",
 #"— بعد از تمام شدن پلن فعلی خودکار فعال می‌شود": "— starts by itself when the current plan ends",
 #"— تا چند دقیقهٔ دیگر آماده می‌شود": "— ready within a few minutes",
 #"— خالی بگذارید تا همین بماند)": "— leave empty to keep it)",
@@ -57091,6 +57328,7 @@ exit 0
 #"⚠️ پروفایل فرستاده نشد؛ کمی بعد دوباره بزنید، یا از پنل وب بگیریدش.": "⚠️ The profile was not sent; press again in a little while, or get it from the web panel.",
 #"⚠️ کانفیگ فرستاده نشد؛ کمی بعد دوباره بزنید، یا از پنل وب بگیریدش.": "⚠️ The config was not sent; try again shortly, or get it from the web panel.",
 #"⚠️ گواهی HTTPS": "⚠️ HTTPS certificate",
+#"⚡ DNS over QUIC (DoQ) — برنامه‌ها و مودم‌هایی که دارند:": "⚡ DNS over QUIC (DoQ) — apps and routers that have it:",
 #"⚪ سلامت تونل: رله مدتی است گزارشی نفرستاده": "⚪ Tunnel health: the relay has not reported for a while",
 #"⛔ تا فردا قطع (آی‌پی زیاد)": "⛔ off until tomorrow (too many addresses)",
 #"⛔ حجم فروشنده": "⛔ The traffic of seller",

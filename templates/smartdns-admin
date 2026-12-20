@@ -2238,7 +2238,7 @@ ENCRYPTION_WORDS = (
     ("stealth+", "stealth+ — همان، با پوشاندن اندازهٔ پکت‌ها"),
     ("scrap", "scrap — شبیه آپلود HTTP؛ هر غریبه جواب nginx می‌گیرد (فقط tcp و tcpmux)"))
 # The ports a tunnel may not take - the installer's list, on either machine.
-TUNNEL_RESERVED = {22: "ssh", 53: "DNS", 80: "پراکسی", 443: "پراکسی", 853: "DoT",
+TUNNEL_RESERVED = {22: "ssh", 53: "DNS", 80: "پراکسی", 443: "پراکسی", 853: "DoT و DoQ",
                    8443: "API همگام‌سازی و پنل مشتری", 8445: "API ربات",
                    8446: "راه گوگل روی IPv6", 18119: "Battle.net", 1119: "Battle.net",
                    4070: "Spotify", 8402: "گواهی", 3478: "STUN", 18443: "سر تونل روی رله",
@@ -2473,7 +2473,7 @@ CUSTOM_DEST_NEVER = {22: "ssh", 8443: "API همگام‌سازی", 8445: "API ر
 
 # The relay's own UDP listeners; TUNNEL_RESERVED is its TCP ones.
 RELAY_UDP_RESERVED = {53: "DNS", 3478: "STUN", 500: "L2TP/IPsec", 4500: "L2TP/IPsec",
-                      1701: "L2TP"}
+                      1701: "L2TP", 853: "DoQ"}
 
 
 def vpn_ports(proto=None):
@@ -10449,8 +10449,8 @@ def watch_card(pre):
            "انتخاب کنید، دکمه را بزنید و از او بخواهید در همین مدت سرویسی را که کار "
            "نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت "
            "(اگر سرویس ایران را قبول نمی‌کند، همین دامنه‌ها را در صفحهٔ دامنه‌ها اضافه "
-           "کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT هم دیده می‌شوند، با علامت "
-           "(DOH) یا (DOT) جلویشان.</p>"
+           "کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT و DoQ هم دیده می‌شوند، با علامت "
+           "(DOH)، (DOT) یا (DOQ) جلویشان.</p>"
            "<form method='post' action='/%s/watch-start' class='row'>"
            "<input name='target' dir='ltr' placeholder='نام کاربری یا آی‌پی (خالی = همه)'"
            " maxlength='40' style='min-width:220px'>"

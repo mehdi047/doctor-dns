@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""DNS over QUIC (RFC 9250), beside DoH and DoT on the relay.
+
+smartdns-doh serves it on UDP 853 itself - nginx speaks QUIC only for HTTP/3 -
+with the certificate nginx's DoT block uses, and the same rules as DoT: the
+address a query comes from picks the template, an address not let in gets
+the gate's answers, the rate and the counts are the address's with DoT's.
+The relay tells the panel while DoQ is up; only then is quic:// offered, on
+the customer page, in the API and in the bot. Without python3-aioquic, DoQ is
+off and nothing else changes.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import struct
+import sys
+import tempfile
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+fails = []
+
+
+def check(label, cond, detail=""):
+    print(("  ok   " if cond else "  FAIL ") + label + ((" - " + str(detail)) if detail and not cond else ""))
+    if not cond:
+        fails.append(label)
+
+
+def load(path, mod):
+    spec = importlib.util.spec_from_loader(
+        mod, importlib.machinery.SourceFileLoader(mod, os.path.join(ROOT, path)))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def read(path):
+    return open(os.path.join(ROOT, path), encoding="utf-8").read()
+
+
+doh = load("templates/smartdns-doh", "doh")
+doh.log = lambda *a: None
+tmp = tempfile.mkdtemp()
+
+CUSTOMER, STRANGER = "203.0.113.5", "198.51.100.77"
+state_path = os.path.join(tmp, "doh.json")
+with open(state_path, "w", encoding="utf-8") as fh:
+    json.dump({"tokens": {}, "ips": {CUSTOMER: 5301}, "allowed": [CUSTOMER],
+               "enforcing": True, "self": ["192.0.2.1"]}, fh)
+state = doh.State(state_path)
+asked = []
+
+
+def fake_ask(query, port):
+    asked.append(port)
+    # an answer: the query with QR set, one A record for the relay
+    return (query[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + query[12:]
+            + b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + bytes([192, 0, 2, 1]))
+
+
+doh.ask = fake_ask
+
+
+def query(name="chatgpt.com", qid=0):
+    q = struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+    for part in name.split("."):
+        q += bytes([len(part)]) + part.encode()
+    return q + b"\x00\x00\x01\x00\x01"
+
+
+def framed(q):
+    return struct.pack("!H", len(q)) + q
+
+
+print("a query on a stream")
+out = doh.doq_reply(CUSTOMER, framed(query()), state)
+check("a registered address is answered, framed as RFC 9250 sends it",
+      out is not None and struct.unpack("!H", out[:2])[0] == len(out) - 2 and out[4] & 0x80)
+check("  from its own template's resolver, as DoT", asked[-1:] == [5301])
+check("  the message ID kept at zero", out[2:4] == b"\x00\x00")
+check("  counted with DoT, by address - the same customer",
+      doh.STATS.take()["dot"].get(CUSTOMER) == 1)
+gate = []
+doh.gate_answer = lambda q, kind, who: gate.append((kind, who)) or doh.refused(q)
+before = len(asked)
+out = doh.doq_reply(STRANGER, framed(query()), state)
+check("an address not let in gets the gate's answer, never a resolver's",
+      gate == [("doq", STRANGER)] and len(asked) == before and out is not None)
+for label, data in (("nothing", b""), ("a length that is not the query's", b"\x00\x40" + query()),
+                    ("too short to be DNS", framed(b"\x00" * 6)),
+                    ("too big", framed(b"\x00" * (doh.MAX_QUERY + 1)))):
+    check("not a query (%s): the stream is dropped" % label, doh.doq_reply(CUSTOMER, data, state) is None)
+seen = []
+doh.LIMIT = doh.Limiter(rate=0.0001, burst=1)
+doh.doq_reply(CUSTOMER, framed(query()), state)
+out = doh.doq_reply(CUSTOMER, framed(query()), state)
+check("held to the address's rate, the same bucket as DoT's",
+      out is not None and out[2 + 3] & 0x0F == 5)
+doh.LIMIT = doh.Limiter()
+notes = []
+doh.WATCH.note = lambda kind, key, q, r, st: notes.append((kind, key))
+doh.doq_reply(CUSTOMER, framed(query()), state)
+check("shown in smartdns-watch as DoQ, by address", notes[-1:] == [("doq", CUSTOMER)])
+watch = read("templates/smartdns-watch")
+check("  which smartdns-watch takes, by address like DoT",
+      'kind not in ("doh", "dot", "doq")' in watch and 'if kind in ("dot", "doq"):' in watch)
+check("the connection's own address: a mapped one read as IPv4",
+      doh.peer_ip(("::ffff:203.0.113.5", 4433, 0, 0)) == CUSTOMER
+      and doh.peer_ip(("203.0.113.5", 4433)) == CUSTOMER and doh.peer_ip(None) == "")
+
+print("the certificate and the flag")
+cert, key = os.path.join(tmp, "full.pem"), os.path.join(tmp, "key.pem")
+conf = os.path.join(tmp, "cert.conf")
+with open(conf, "w") as fh:
+    fh.write("ssl_certificate     %s;\nssl_certificate_key %s;\n" % (cert, key))
+check("no certificate yet: no DoQ", doh.doq_cert(conf) is None)
+for p in (cert, key):
+    open(p, "w").close()
+check("the certificate nginx's DoT block uses", doh.doq_cert(conf) == (cert, key))
+check("no include at all: no DoQ", doh.doq_cert(os.path.join(tmp, "none")) is None)
+flag = os.path.join(tmp, "doq")
+doh.doq_flag(True, flag)
+check("up: the flag says so, for smartdns-sync", open(flag).read().strip() == "853")
+doh.doq_flag(False, flag)
+check("down: gone", not os.path.exists(flag))
+src = read("templates/smartdns-doh")
+check("ALPN doq, UDP 853, idle like DoT",
+      'alpn_protocols=["doq"]' in src and 'DOQ_ADDR = ("0.0.0.0", 853)' in src)
+check("a renewed certificate is picked up: the server starts again on it",
+      "st_mtime_ns" in src and "server.close()" in src)
+check("without python3-aioquic: DoQ off, DoH and DoT go on",
+      "except ImportError" in src and 'DoQ off: python3-aioquic is not installed' in src)
+check("DoQ runs beside the other two", "threading.Thread(target=run_doq, daemon=True)" in src)
+if doh.QuicConnectionProtocol is None:
+    print("  --   (aioquic is not installed here: the QUIC handshake itself is checked on a relay)")
+
+print("the relay tells the panel")
+sync = load("templates/smartdns-sync", "sync")
+sync.DOQ_FLAG = flag
+sync.doh_public_name = lambda: "dns.example.com"
+check("no flag: not on", sync.doq_on() is False)
+open(flag, "w").close()
+check("the flag and a name: on", sync.doq_on() is True)
+sync.doh_public_name = lambda: ""
+check("a flag with no name to offer: not on", sync.doq_on() is False)
+ssrc = read("templates/smartdns-sync")
+check("  said in every sync", '"doq": doq_on(),' in ssrc)
+
+print("the panel offers it")
+panel = load("templates/smartdns-panel", "panel")
+panel.log = lambda *a: None
+store = panel.Store(os.path.join(tmp, "panel.db"))
+now = panel.now()
+store.run("INSERT INTO templates (name, is_default, created_at) VALUES ('t', 1, ?)", (now,))
+store.run("INSERT INTO users (username, created_at, status, max_ips, expires_at, template_id)"
+          " VALUES ('ali', ?, 'active', 1, '2099-01-01T00:00:00+00:00', 1)", (now,))
+user = store.one("SELECT * FROM users WHERE id = 1")
+R1, R2 = "198.51.100.1", "198.51.100.2"
+store.set_setting("doh_host:" + R1, "a.example.com")
+store.set_setting("doh_host:" + R2, "b.example.com")
+store.set_setting("doq:" + R1, "1")
+store.set_setting("doq:" + R2, "0")
+servers = {s["ip"]: s for s in panel.customer_servers(store, user, [R1, R2])}
+check("quic:// for a relay that serves it", servers[R1]["doq"] == "quic://a.example.com")
+check("none for one that does not", servers[R2]["doq"] is None)
+check("the bot's view carries it", panel.doh_view(store, user, [R1, R2]).get("doq")
+      == "quic://a.example.com")
+psrc = read("templates/smartdns-panel")
+check("  set from the relay's word, and only with a name",
+      'doq = "1" if doh_host and body.get("doq") is True else "0"' in psrc)
+
+print("the customer page")
+info = {"servers": [{"ip": R1, "dot": "a.example.com", "doh": "https://a.example.com/dns-query/x",
+                     "doq": "quic://a.example.com", "n": 1},
+                    {"ip": R2, "dot": "b.example.com", "doh": "https://b.example.com/dns-query/x",
+                     "doq": "quic://evil.example.org", "n": 2}]}
+got = sync.servers_doh(info)
+check("the address the panel gave, for that server's own name only",
+      got[0]["doq"] == "quic://a.example.com" and got[1]["doq"] == "")
+box = sync.servers_doh_box(info, got)
+check("  shown with the server's DoH and DoT", "quic://a.example.com" in box
+      and "evil.example.org" not in box and box.count("DNS over QUIC") == 1)
+check("one relay's page: offered while it serves DoQ",
+      "if doq_on() else" in ssrc and '"quic://" + host' in ssrc)
+
+print("the bot")
+bot = read("examples/telegram-bot/bot.py")
+check("in the account's DNS and in each server's lines",
+      'if doh.get("doq"):' in bot and 'if s.get("doq"):' in bot)
+
+print("the machine")
+nft = read("templates/nftables-smartdns.conf")
+check("billed like DoT: UDP 853 in both directions",
+      "ip saddr @allowed udp dport 853 update @up" in nft
+      and "ip daddr @allowed udp sport 853 update @down" in nft)
+admin = read("templates/smartdns-admin")
+check("UDP 853 kept from a relay's tunnels", '1701: "L2TP", 853: "DoQ"}' in admin)
+logic = read("tools/installer-logic.sh")
+check("the installer adds python3-aioquic on a relay, and goes on without it",
+      "apt-get install -y -qq python3-aioquic" in logic
+      and "DNS over QUIC stays off; DoH and DoT work as before" in logic)
+check("  and uninstall can take it away", "xl2tpd python3-aioquic \\\n" in logic)
+
+print()
+if fails:
+    print("%d FAILED: %s" % (len(fails), "; ".join(fails)))
+    sys.exit(1)
+print("all passed")

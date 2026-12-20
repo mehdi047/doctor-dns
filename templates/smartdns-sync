@@ -4840,6 +4840,9 @@ def sync_once():
                # The name a bot should give out for DoH and DoT, once this
                # relay has the certificate for it; empty until then.
                "doh_host": doh_public_name(),
+               # Whether smartdns-doh serves DNS over QUIC here, with that
+               # name's certificate - the panel offers quic:// only then.
+               "doq": doq_on(),
                # How the admin panel's name for DoH is going here.
                "doh_name": doh_name_report(),
                # Upload and download apart, for the customer's charts. The
@@ -7615,6 +7618,14 @@ def active_doh_name():
     return (read_text(DOH_NAME_FILE) or "").strip()
 
 
+DOQ_FLAG = "/run/smartdns-doq"
+
+
+def doq_on():
+    """Whether smartdns-doh has DNS over QUIC up on UDP 853 here."""
+    return bool(doh_public_name()) and os.path.exists(DOQ_FLAG)
+
+
 def doh_public_name():
     """The name customers are given for DoH and DoT: the admin panel's, once
     this relay has it working, and its own until then."""
@@ -7774,7 +7785,9 @@ def servers_doh(info):
         ip, host, url = str(s.get("ip") or ""), str(s.get("dot") or ""), str(s.get("doh") or "")
         if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", ip) and \
                 re.fullmatch(r"[a-z0-9.-]{3,253}", host) and url.startswith("https://%s/" % host):
+            doq = str(s.get("doq") or "")
             out.append({"ip": ip, "dot": host, "doh": url, "n": int(s.get("n") or 0),
+                        "doq": doq if doq == "quic://" + host else "",
                         "single": bool(s.get("single")),
                         "note": str(s.get("note") or "")[:120]})
     return out
@@ -7801,6 +7814,9 @@ def servers_doh_box(info, servers):
                    "کروم و فایرفاکس</p>" + copy_field(s["doh"], "DoH"))
         out.append("<p class='note' style='margin-bottom:2px'><b>DoT</b> — اندروید ← DNS "
                    "خصوصی</p>" + copy_field(s["dot"], "DoT (اندروید ← DNS خصوصی)"))
+        if s["doq"]:
+            out.append("<p class='note' style='margin-bottom:2px'><b>DoQ</b> — برنامه‌ها و "
+                       "مودم‌هایی که DNS over QUIC دارند</p>" + copy_field(s["doq"], "DoQ"))
         out.append("<a class='btn ghost' href='/doh.mobileconfig?h=%s'>پروفایل آیفون این سرور</a>"
                    % urllib.parse.quote(s["dot"]))
         out.append("<details><summary class='note'>دستور ویندوز ۱۱</summary>%s</details>"
@@ -8036,6 +8052,11 @@ def doh_box(info, profile="/doh.mobileconfig", setup=False):
         "<p class='note'>پورت ۸۵۳. برای Private DNS اندروید، و برنامه‌ها و مودم‌هایی "
         "که DoT دارند؛ بعضی‌ها آن را به شکل <code>tls://%s</code> می‌خواهند.</p>"
         % html.escape(host) +
+        # DoQ, when this relay serves it: the same name, over QUIC.
+        (("<h3>DoQ — DNS over QUIC</h3>" + copy_field("quic://" + host, "DoQ") +
+          "<p class='note'>پورت ۸۵۳ روی UDP. سریع‌تر از DoT روی اینترنت ناپایدار؛ برای "
+          "برنامه‌ها و مودم‌هایی که DoQ دارند. مثل DoT، از روی آی‌پی ثبت‌شده کار "
+          "می‌کند.</p>") if doq_on() else "") +
         "<h3>آیفون و آیپد</h3>"
         "<a class='btn ghost' href='%s'>دریافت پروفایل</a>" % html.escape(profile) +
         "<p class='note'>بعد از دانلود: تنظیمات ← پروفایل دانلودشده ← نصب.</p>"

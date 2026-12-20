@@ -307,7 +307,7 @@ relay_doh() {
         systemctl reload nginx 2>/dev/null || systemctl restart nginx
     fi
     touch /etc/smart-dns/doh
-    info "DNS over HTTPS on https://$DOH_HOST/dns-query, over TLS on $DOH_HOST:853"
+    info "DNS over HTTPS on https://$DOH_HOST/dns-query, over TLS on $DOH_HOST:853, over QUIC on quic://$DOH_HOST"
 }
 
 install_payload() {
@@ -1652,7 +1652,7 @@ uninstall() {
     # machine's own python3, curl, openssl or nftables.
     local purge="" purge_list="" pkg
     for pkg in nginx nginx-common nginx-core libnginx-mod-stream dnsmasq coturn certbot \
-               openvpn charon-systemd strongswan-swanctl xl2tpd \
+               openvpn charon-systemd strongswan-swanctl xl2tpd python3-aioquic \
                python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
         case " python3 curl openssl nftables $purge_list " in *" $pkg "*) continue ;; esac
         dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
@@ -2507,6 +2507,18 @@ if [ -n "$missing" ]; then
     info "installed:$missing"
 else
     info "all present"
+fi
+# DNS over QUIC, beside DoH and DoT: smartdns-doh serves it with aioquic,
+# from the distribution like everything above. Apart from the list, and
+# never a reason to stop: where the package is missing, DoQ stays off and
+# DoH and DoT go on exactly as before.
+if is_relay && ! dpkg-query -W -f='${Status}' python3-aioquic 2>/dev/null | grep -q "install ok installed"; then
+    if apt-get install -y -qq python3-aioquic >/dev/null 2>&1 \
+            || { apt-get update -qq && apt-get install -y -qq python3-aioquic >/dev/null 2>&1; }; then
+        info "installed: python3-aioquic (DNS over QUIC)"
+    else
+        warn "python3-aioquic is not available here - DNS over QUIC stays off; DoH and DoT work as before"
+    fi
 fi
 
 # ---------------------------------------------------------------- kernel
