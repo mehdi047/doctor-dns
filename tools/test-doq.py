@@ -223,7 +223,7 @@ check("billed like DoT: UDP 853 in both directions",
       "ip saddr @allowed udp dport 853 update @up" in nft
       and "ip daddr @allowed udp sport 853 update @down" in nft)
 admin = read("templates/smartdns-admin")
-check("UDP 853 kept from a relay's tunnels", '1701: "L2TP", 853: "DoQ"}' in admin)
+check("UDP 853 kept from a relay's tunnels", '1701: "L2TP", 853: "DoQ"' in admin)
 logic = read("tools/installer-logic.sh")
 check("the installer adds python3-aioquic on a relay, and goes on without it",
       "apt-get install -y -qq python3-aioquic" in logic

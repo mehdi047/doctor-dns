@@ -20037,18 +20037,20 @@ exit 0
 #    return out
 #
 #
-#def ovpn_police(peer_ips, seen, stamp=None):
+#def ovpn_police(peer_ips, seen, stamp=None, sides=None):
 #    """A bound profile connected from an address that is not its customer's:
 #    the session cut off and that address kept off OpenVPN for a while.
-#    Returns the addresses newly kept off."""
+#    Returns the addresses newly kept off. `sides`: the listeners running -
+#    a listener that is off has no socket to cut anyone off through."""
 #    stamp = stamp or time.time()
+#    sides = [p for p in OVPN_SIDES if sides is None or p in sides]
 #    for ip in [ip for ip, until in OVPN_DENY.items() if until <= stamp]:
 #        del OVPN_DENY[ip]
 #    caught = []
 #    for cn, st in seen.items():
 #        ep = st.get("ep") or ""
 #        if cn in peer_ips and ep and ep not in peer_ips[cn]:
-#            for proto in OVPN_SIDES:
+#            for proto in sides:
 #                ovpn_kill(proto, [cn])
 #            if ep in OVPN_DENY:
 #                continue
@@ -20264,6 +20266,15 @@ exit 0
 #                                    "error": "قفل فوروارد OpenVPN بار نشد: %s"
 #                                             % locked.stderr.strip()[:200]}
 #            return
+#        # The table was made anew - each time a customer registers another
+#        # address - so the addresses still kept off go back in, as
+#        # WireGuard's do. Without this a profile caught on someone else's
+#        # address could connect again the moment anybody's address changed.
+#        stamp = time.time()
+#        for ip, until in OVPN_DENY.items():
+#            if bind and until > stamp:
+#                nft("add", "element", "inet", OVPN_TABLE, "deny",
+#                    "{ %s timeout %ds }" % (ip, int(until - stamp) + 1))
 #    errors, ports = [], {}
 #    for proto in OVPN_SIDES:
 #        port = wanted[proto]
@@ -20287,7 +20298,7 @@ exit 0
 #    seen = ovpn_seen()
 #    if bind:
 #        try:
-#            ovpn_police(peer_ips, seen)
+#            ovpn_police(peer_ips, seen, sides=ports)
 #        except Exception as e:
 #            log(WARN, "OpenVPN profiles not checked against their addresses: %s" % e)
 #    OVPN_REPORT["state"] = {"on": not errors, "pki": have, "ports": ports,
@@ -28891,7 +28902,11 @@ exit 0
 #                   4070: "Spotify", 8402: "گواهی", 3478: "STUN", 18443: "سر تونل روی رله",
 #                   18080: "سر تونل روی رله", 18843: "سر تونل روی رله",
 #                   14070: "سر تونل روی رله", 11119: "سر تونل روی رله",
-#                   5335: "unbound", 8653: "ورودی unbound", 15353: "ورودی unbound روی رله"}
+#                   5335: "unbound", 8653: "ورودی unbound", 15353: "ورودی unbound روی رله",
+#                   # The relay's own, on loopback or not: a listener on the
+#                   # same port on every address cannot start beside them.
+#                   5297: "DNS", 5298: "صفحهٔ رله", 8054: "DoT", 8055: "DoH",
+#                   8453: "DoH", 8454: "DoH", 8853: "DoT"}
 #
 #
 #def installer_tunnel():
@@ -29121,7 +29136,7 @@ exit 0
 #
 ## The relay's own UDP listeners; TUNNEL_RESERVED is its TCP ones.
 #RELAY_UDP_RESERVED = {53: "DNS", 3478: "STUN", 500: "L2TP/IPsec", 4500: "L2TP/IPsec",
-#                      1701: "L2TP", 853: "DoQ"}
+#                      1701: "L2TP", 853: "DoQ", 5335: "unbound"}
 #
 #
 #def vpn_ports(proto=None):
@@ -56843,6 +56858,7 @@ exit 0
 #"صفحهٔ اول، برای کسی که وارد نشده": "The front page, for someone not signed in",
 #"صفحهٔ ثبت‌نام": "The sign-up page",
 #"صفحهٔ دامنه‌ها": "domains page",
+#"صفحهٔ رله": "the relay's page",
 #"صفحهٔ ساب": "Sub page",
 #"صفحهٔ فروش": "Sales page",
 #"صفحهٔ ورود": "The sign-in page",

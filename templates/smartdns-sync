@@ -4443,18 +4443,20 @@ def ovpn_peer_ips(raw):
     return out
 
 
-def ovpn_police(peer_ips, seen, stamp=None):
+def ovpn_police(peer_ips, seen, stamp=None, sides=None):
     """A bound profile connected from an address that is not its customer's:
     the session cut off and that address kept off OpenVPN for a while.
-    Returns the addresses newly kept off."""
+    Returns the addresses newly kept off. `sides`: the listeners running -
+    a listener that is off has no socket to cut anyone off through."""
     stamp = stamp or time.time()
+    sides = [p for p in OVPN_SIDES if sides is None or p in sides]
     for ip in [ip for ip, until in OVPN_DENY.items() if until <= stamp]:
         del OVPN_DENY[ip]
     caught = []
     for cn, st in seen.items():
         ep = st.get("ep") or ""
         if cn in peer_ips and ep and ep not in peer_ips[cn]:
-            for proto in OVPN_SIDES:
+            for proto in sides:
                 ovpn_kill(proto, [cn])
             if ep in OVPN_DENY:
                 continue
@@ -4670,6 +4672,15 @@ def apply_ovpn(raw):
                                     "error": "قفل فوروارد OpenVPN بار نشد: %s"
                                              % locked.stderr.strip()[:200]}
             return
+        # The table was made anew - each time a customer registers another
+        # address - so the addresses still kept off go back in, as
+        # WireGuard's do. Without this a profile caught on someone else's
+        # address could connect again the moment anybody's address changed.
+        stamp = time.time()
+        for ip, until in OVPN_DENY.items():
+            if bind and until > stamp:
+                nft("add", "element", "inet", OVPN_TABLE, "deny",
+                    "{ %s timeout %ds }" % (ip, int(until - stamp) + 1))
     errors, ports = [], {}
     for proto in OVPN_SIDES:
         port = wanted[proto]
@@ -4693,7 +4704,7 @@ def apply_ovpn(raw):
     seen = ovpn_seen()
     if bind:
         try:
-            ovpn_police(peer_ips, seen)
+            ovpn_police(peer_ips, seen, sides=ports)
         except Exception as e:
             log(WARN, "OpenVPN profiles not checked against their addresses: %s" % e)
     OVPN_REPORT["state"] = {"on": not errors, "pki": have, "ports": ports,
