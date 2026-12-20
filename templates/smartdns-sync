@@ -4708,7 +4708,10 @@ def l2tp_down():
     for unit in L2TP_UNITS:
         if sh("systemctl", "is-active", unit).returncode == 0 or \
                 sh("systemctl", "is-enabled", unit).returncode == 0:
-            sh("systemctl", "disable", "--now", unit)
+            # Two steps: xl2tpd is an old init script, which disable --now
+            # disables without stopping.
+            sh("systemctl", "stop", unit)
+            sh("systemctl", "disable", unit)
     for path in (L2TP_SWANCTL, L2TP_NFT):
         if os.path.exists(path):
             os.unlink(path)

@@ -1753,7 +1753,8 @@ uninstall() {
     rm -f /etc/nftables.d/43-smartdns-ovpn.conf
     # L2TP/IPsec: its config, its accounts in chap-secrets, its lock.
     if [ -f /etc/swanctl/conf.d/smartdns-l2tp.conf ]; then
-        systemctl disable --now xl2tpd strongswan >/dev/null 2>&1 || true
+        systemctl stop xl2tpd strongswan >/dev/null 2>&1 || true
+        systemctl disable xl2tpd strongswan >/dev/null 2>&1 || true
         info "removed L2TP/IPsec"
     fi
     rm -f /etc/swanctl/conf.d/smartdns-l2tp.conf /etc/ppp/options.smartdns-l2tp \
@@ -20059,7 +20060,10 @@ exit 0
 #    for unit in L2TP_UNITS:
 #        if sh("systemctl", "is-active", unit).returncode == 0 or \
 #                sh("systemctl", "is-enabled", unit).returncode == 0:
-#            sh("systemctl", "disable", "--now", unit)
+#            # Two steps: xl2tpd is an old init script, which disable --now
+#            # disables without stopping.
+#            sh("systemctl", "stop", unit)
+#            sh("systemctl", "disable", unit)
 #    for path in (L2TP_SWANCTL, L2TP_NFT):
 #        if os.path.exists(path):
 #            os.unlink(path)

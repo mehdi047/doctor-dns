@@ -1753,7 +1753,8 @@ uninstall() {
     rm -f /etc/nftables.d/43-smartdns-ovpn.conf
     # L2TP/IPsec: its config, its accounts in chap-secrets, its lock.
     if [ -f /etc/swanctl/conf.d/smartdns-l2tp.conf ]; then
-        systemctl disable --now xl2tpd strongswan >/dev/null 2>&1 || true
+        systemctl stop xl2tpd strongswan >/dev/null 2>&1 || true
+        systemctl disable xl2tpd strongswan >/dev/null 2>&1 || true
         info "removed L2TP/IPsec"
     fi
     rm -f /etc/swanctl/conf.d/smartdns-l2tp.conf /etc/ppp/options.smartdns-l2tp \

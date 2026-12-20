@@ -187,8 +187,8 @@ def fake_sh(*args):
         return R(0 if args[2] in active else 3)
     if args[:2] == ("systemctl", "restart"):
         active.add(args[2])
-    if args[:3] == ("systemctl", "disable", "--now"):
-        active.discard(args[3])
+    if args[:2] == ("systemctl", "stop"):
+        active.discard(args[2])
     return R()
 
 
@@ -242,7 +242,8 @@ with contextlib.redirect_stdout(io.StringIO()):
     sync.apply_l2tp({"on": False})
 ran = [" ".join(map(str, c)) for c in calls]
 check("off: both stopped, the lock and our accounts gone, the rest kept",
-      "systemctl disable --now strongswan" in ran and "systemctl disable --now xl2tpd" in ran
+      "systemctl stop strongswan" in ran and "systemctl stop xl2tpd" in ran
+      and "systemctl disable xl2tpd" in ran
       and not os.path.exists(sync.L2TP_NFT) and not os.path.exists(sync.L2TP_SWANCTL)
       and open(sync.L2TP_SECRETS).read() == '"bob" * "x" *\n', ran)
 with contextlib.redirect_stdout(io.StringIO()):
