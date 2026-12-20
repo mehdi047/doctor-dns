@@ -159,7 +159,7 @@ check("and what the admin set", panel.relay_tunnel(store, "198.51.100.2", relays
           "exit": "203.0.113.9"})
 src = read("templates/smartdns-panel")
 check("  sent with every sync, and the relay's report kept",
-      '"tunnel": relay_tunnel(self.store, who, self.relays,' in src
+      '"tunnel": tunnel_sent(self.store, who, relay_tunnel(' in src
       and '"relay_tunnel_state:" + who' in src)
 
 print("the relay's sync")
@@ -300,9 +300,21 @@ class Rec:
 Rec.one = admin.Admin.__dict__["one"]
 
 
+def delivered(ip, ago=60):
+    """The relay has fetched what it is sent now, `ago` seconds back."""
+    admin.STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+                    " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    ("relay_tunnel_sent:" + ip,
+                     json.dumps({"spec": admin.tunnel_wire(ip), "at": int(admin.time.time()) - ago})))
+
+
 def act(**form):
+    """Saved in the form, then fetched by the relay - this end follows it."""
     r = Rec()
     admin.Admin.action(r, "relay-tunnel", {k: [v] for k, v in form.items()})
+    if form.get("ip") and admin.handover_pending(form["ip"]):
+        delivered(form["ip"])
+        admin.handover_tick()
     return r.to
 
 
@@ -375,6 +387,38 @@ admin.apply_exit_tunnels()
 check("a relay no longer served loses its tunnel when the panel starts",
       not os.path.exists(os.path.join(admin.RELAY_TUNNELS, "198.51.100.3"))
       and admin.relay_tunnel("198.51.100.3") == {})
+
+print("a changed tunnel: this exit's end follows the relay's")
+exits.clear()
+r = Rec()
+admin.Admin.action(r, "relay-tunnel", {k: [v] for k, v in dict(
+    ip="198.51.100.2", on="1", direction="reverse", transport="tcp", port="9200").items()})
+check("saved, but this end is left as it runs until the relay has the new setting",
+      admin.handover_pending("198.51.100.2") and not [c for c in exits if "restart" in c]
+      and "منتظر رله" in admin.tunnel_cell("p", "198.51.100.2"), exits)
+admin.apply_exit_tunnels()
+check("  a restart of the panel leaves it so too",
+      admin.handover_pending("198.51.100.2") and not [c for c in exits if "restart" in c])
+delivered("198.51.100.2", ago=2)
+admin.handover_tick()
+check("  the relay just fetched it: a few seconds more, for its end to come up",
+      admin.handover_pending("198.51.100.2"))
+delivered("198.51.100.2", ago=60)
+admin.handover_tick()
+check("  then this end follows, and nothing is waiting any more",
+      not admin.handover_pending("198.51.100.2")
+      and ("systemctl", "restart", "smartdns-tunnel@198.51.100.2.service") in exits
+      and 'transport = "tcp"' in open(os.path.join(admin.RELAY_TUNNELS, "198.51.100.2",
+                                                    "tunnel.toml")).read(), exits)
+psrc = open(os.path.join(ROOT, "templates", "smartdns-panel"), encoding="utf-8").read()
+panel_mod = load("panel2", "templates/smartdns-panel")
+pstore = panel_mod.Store(os.path.join(tmp, "p2.db"))
+panel_mod.tunnel_sent(pstore, "198.51.100.2", {"on": True, "transport": "tcp"})
+first = json.loads(pstore.setting("relay_tunnel_sent:198.51.100.2"))
+panel_mod.tunnel_sent(pstore, "198.51.100.2", {"on": True, "transport": "tcp"})
+check("the panel notes when a relay was first sent a setting, not every sync",
+      json.loads(pstore.setting("relay_tunnel_sent:198.51.100.2")) == first
+      and json.loads(first["spec"]) == {"on": True, "transport": "tcp"})
 
 print("BackPack v2.1.0: encryption, splash, Stripe and the experimental transports")
 spec21 = {"transport": "tcpmux", "direction": "reverse", "port": 9100, "encryption": "stealth+",

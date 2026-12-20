@@ -2055,6 +2055,7 @@
 "منتظر جواب شما": "Waiting for your reply",
 "منتظر جواب پشتیبانی": "Waiting for support’s reply",
 "منتظر رله — بعد از نصب، تا یک دقیقه خودش برپا می‌شود": "Waiting for the relay - after install it sets itself up within a minute",
+"منتظر رله: تنظیم تازه هنوز به رله نرسیده؛ سرور خارج بعد از آن سر خودش را عوض می‌کند": "Waiting for the relay: the new setting has not reached it yet; the exit changes its end after that",
 "منتظر نتیجه": "Waiting for the result",
 "منتظر نصب": "waiting for install",
 "منتظر همگام‌سازی بعدی": "Waiting for the next sync",

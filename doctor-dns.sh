@@ -12228,6 +12228,23 @@ exit 0
 #    return dict(spec, on=True)
 #
 #
+#def tunnel_sent(store, relay, tun):
+#    """Note what this relay is being sent for its tunnel, and since when -
+#    the admin panel changes this exit's end only once the relay has the new
+#    setting: changed first, it cut the tunnel the relay was to fetch it
+#    through, on a pair whose direct path is filtered."""
+#    if tun is not None:
+#        text = json.dumps(tun, sort_keys=True)
+#        try:
+#            old = json.loads(store.setting("relay_tunnel_sent:" + relay) or "{}")
+#        except ValueError:
+#            old = {}
+#        if not isinstance(old, dict) or old.get("spec") != text:
+#            store.set_setting("relay_tunnel_sent:" + relay,
+#                              json.dumps({"spec": text, "at": int(time.time())}))
+#    return tun
+#
+#
 #def probe_job(store):
 #    """The admin panel's current service check, for the relays: which hosts."""
 #    try:
@@ -12830,8 +12847,8 @@ exit 0
 #                                    "probe": probe_job(self.store),
 #                                    # This relay's tunnel, when the admin
 #                                    # panel is the one to say.
-#                                    "tunnel": relay_tunnel(self.store, who, self.relays,
-#                                                           self.tunnel),
+#                                    "tunnel": tunnel_sent(self.store, who, relay_tunnel(
+#                                        self.store, who, self.relays, self.tunnel)),
 #                                    # The spare address to answer with, while
 #                                    # the relay's own is filtered (#16); ""
 #                                    # for its own.
@@ -27504,10 +27521,21 @@ exit 0
 #
 #def release_installer_tunnel():
 #    """The installer's tunnel to the first relay, handed to the admin panel:
-#    its end here stopped and gone, panel.env saying none, and the panel
-#    restarted so the relay's next sync takes its tunnel from the panel like
-#    any other relay's. The installer run again keeps it so - it reads the
-#    same panel.env."""
+#    panel.env saying none, and the panel restarted so the relay's next sync
+#    takes its tunnel from the panel like any other relay's. Its end here keeps
+#    running - the relay may reach the panel only through it - until the relay
+#    has the new setting (handover_tick). The installer run again keeps it so:
+#    it reads the same panel.env."""
+#    for key in INSTALLER_TUNNEL_KEYS:
+#        set_env_list(key, ["off"] if key == "TUNNEL" else [])
+#    STORE.run("INSERT INTO settings (key, value) VALUES ('installer_tunnel_teardown', '1')"
+#              " ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+#    systemctl("restart", "smartdns-panel")
+#    log(INFO, "the installer's tunnel is the admin panel's now")
+#
+#
+#def teardown_installer_tunnel():
+#    """The installer's end of its tunnel, here: stopped and gone."""
 #    def run(*a):
 #        return subprocess.run(list(a), capture_output=True, timeout=60)
 #    env_path = os.path.join(CTUNNEL_DIR, "tunnels", "ddns.env")
@@ -27523,10 +27551,63 @@ exit 0
 #        os.unlink(INSTALLER_TUNNEL_NFT)
 #    shutil.rmtree(INSTALLER_TUNNEL_DIR, ignore_errors=True)
 #    run("nft", "delete", "table", "inet", "smartdns_tunnel")
-#    for key in INSTALLER_TUNNEL_KEYS:
-#        set_env_list(key, ["off"] if key == "TUNNEL" else [])
-#    systemctl("restart", "smartdns-panel")
-#    log(INFO, "the installer's tunnel is the admin panel's now")
+#    STORE.run("DELETE FROM settings WHERE key = 'installer_tunnel_teardown'")
+#    log(INFO, "the installer's end of the tunnel stopped - the panel's runs now")
+#
+#
+## A relay's tunnel changed in this panel: this exit's end follows only once
+## the relay has the new setting - the panel noted when it first sent it
+## (relay_tunnel_sent) - and a little after, for the relay to put its own end
+## up. Changed first, this end cut the tunnel, and a relay whose direct path to
+## the panel is filtered never heard of the new one: neither end then carried.
+#HANDOVER_WAIT = 15
+#
+#
+#def tunnel_wire(ip):
+#    """What the panel sends relay `ip` for its tunnel, as it sends it."""
+#    spec = relay_tunnel(ip)
+#    return json.dumps(dict(spec, on=True) if spec else {"on": False}, sort_keys=True)
+#
+#
+#def queue_exit_tunnel(ip):
+#    """This exit's end of relay `ip`'s tunnel, to follow the relay's."""
+#    STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+#              " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+#              ("relay_tunnel_pending:" + ip, tunnel_wire(ip)))
+#    handover_tick()
+#
+#
+#def handover_pending(ip):
+#    return bool(setting("relay_tunnel_pending:" + ip))
+#
+#
+#def handover_tick(now=None):
+#    """Each queued end whose relay has had its setting long enough: up."""
+#    now = time.time() if now is None else now
+#    for r in STORE.q("SELECT key, value FROM settings WHERE key LIKE 'relay_tunnel_pending:%'"):
+#        ip = r["key"].split(":", 1)[1]
+#        try:
+#            sent = json.loads(setting("relay_tunnel_sent:" + ip) or "{}")
+#        except ValueError:
+#            sent = {}
+#        if not isinstance(sent, dict) or sent.get("spec") != r["value"] \
+#                or now - (sent.get("at") or now) < HANDOVER_WAIT:
+#            continue
+#        if setting("installer_tunnel_teardown"):
+#            teardown_installer_tunnel()
+#        why = apply_exit_tunnel(ip)
+#        STORE.run("DELETE FROM settings WHERE key = ?", (r["key"],))
+#        log(WARN if why else INFO, "tunnel to relay %s: %s" % (
+#            ip, why or "the relay has its new setting - this end follows"))
+#
+#
+#def handover_loop():
+#    while True:
+#        time.sleep(5)
+#        try:
+#            handover_tick()
+#        except Exception as e:
+#            log(WARN, "tunnel handover: %r" % e)
 #
 #
 #def relay_tunnel(ip, to=None):
@@ -28033,6 +28114,23 @@ exit 0
 #    return "smartdns_tunnel_" + ip.replace(".", "_")
 #
 #
+#def exit_tunnel_problem(ip):
+#    """Why this exit cannot run its end of relay `ip`'s tunnel as set - said
+#    at once, before it is queued - or ""."""
+#    spec = relay_tunnel(ip)
+#    if not spec or spec.get("engine") == "custom":
+#        return ""
+#    if spec.get("engine") == "ctunnel":
+#        return "" if os.path.exists(TUNNEL_INSTANCE_UNIT) else \
+#            "سرویس تونل روی این سرور نیست؛ نصب‌کنندهٔ نسخهٔ تازه را دوباره اجرا کنید"
+#    if not os.access(BACKPACK_BIN, os.X_OK) or not os.path.exists(TUNNEL_INSTANCE_UNIT):
+#        return ("BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار "
+#                "دیگر روی همین سرور اجرا کنید")
+#    if not read_env(PANEL_ENV).get("SYNC_SECRET"):
+#        return "SYNC_SECRET در panel.env نیست"
+#    return ""
+#
+#
 #def apply_exit_tunnel(ip):
 #    """This exit's end of the tunnel to one relay, as the panel has it set:
 #    running, or gone. "" or why not."""
@@ -28113,6 +28211,8 @@ exit 0
 #                STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel:" + ip,))
 #                apply_exit_tunnel(ip)
 #            continue
+#        if handover_pending(ip):
+#            continue                # left as it runs until the relay has the new one
 #        try:
 #            why = apply_exit_tunnel(ip)
 #            if why and relay_tunnel(ip):
@@ -28319,6 +28419,9 @@ exit 0
 #            ("<label style='display:block'><input type='radio' name='on' value='ct'%s> "
 #             "تونل C-Tunnel</label>%s" % (" checked" if ct else "", custom_choice(custom)))
 #            if main else ""))
+#    if handover_pending(ip):
+#        summary += (" — <span class='warn'>منتظر رله: تنظیم تازه هنوز به رله نرسیده؛ سرور خارج "
+#                    "بعد از آن سر خودش را عوض می‌کند</span>")
 #    return (
 #        "<details%s><summary>%s%s</summary>%s"
 #        "<form method='post' action='/%s/relay-tunnel' class='tform' style='margin-top:8px' "
@@ -41396,7 +41499,7 @@ exit 0
 #                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 #                          ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
 #                STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel_state:" + ip,))
-#                why = apply_exit_tunnel(ip)
+#                why = exit_tunnel_problem(ip) or queue_exit_tunnel(ip)
 #                if why:
 #                    return self.redirect("nodes?m=!%s" % why)
 #                return self.redirect("nodes?m=تونل C-Tunnel رلهٔ %s ذخیره شد؛ رله تا یک دقیقه "
@@ -41411,7 +41514,7 @@ exit 0
 #                          ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
 #                for key in ("relay_tunnel_state:", "relay_custom_tunnel:"):
 #                    STORE.run("DELETE FROM settings WHERE key = ?", (key + ip,))
-#                why = apply_exit_tunnel(ip)
+#                why = exit_tunnel_problem(ip) or queue_exit_tunnel(ip)
 #                if why:
 #                    return self.redirect("nodes?m=!%s" % why)
 #                return self.redirect("nodes?m=تونل اختصاصی رلهٔ %s ذخیره شد؛ تونل‌های ما روی هر دو "
@@ -41421,7 +41524,7 @@ exit 0
 #                if taking:
 #                    release_installer_tunnel()
 #                STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel:" + ip,))
-#                apply_exit_tunnel(ip)
+#                queue_exit_tunnel(ip)
 #                return self.redirect("nodes?m=تونل رلهٔ %s خاموش شد؛ رله تا یک دقیقه دیگر "
 #                                     "مستقیم وصل می‌شود" % ip)
 #            direction, transport = one("direction"), one("transport")
@@ -41468,7 +41571,7 @@ exit 0
 #                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 #                      ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
 #            STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel_state:" + ip,))
-#            why = apply_exit_tunnel(ip)
+#            why = exit_tunnel_problem(ip) or queue_exit_tunnel(ip)
 #            if why:
 #                return self.redirect("nodes?m=!%s" % why)
 #            return self.redirect("nodes?m=تونل رلهٔ %s ذخیره شد؛ رله تا یک دقیقه دیگر سر خودش "
@@ -42287,6 +42390,7 @@ exit 0
 #        log(WARN, "owner's username not moved to admin.env: %r" % e)
 #    SEALED_CHECK.append(lambda: count_sealed(STORE.db))
 #    threading.Thread(target=bench_loop, daemon=True).start()
+#    threading.Thread(target=handover_loop, daemon=True).start()
 #    threading.Thread(target=backup_loop, daemon=True).start()
 #    threading.Thread(target=update_check_loop, daemon=True).start()
 #    try:
@@ -55195,6 +55299,7 @@ exit 0
 #"منتظر جواب شما": "Waiting for your reply",
 #"منتظر جواب پشتیبانی": "Waiting for support’s reply",
 #"منتظر رله — بعد از نصب، تا یک دقیقه خودش برپا می‌شود": "Waiting for the relay - after install it sets itself up within a minute",
+#"منتظر رله: تنظیم تازه هنوز به رله نرسیده؛ سرور خارج بعد از آن سر خودش را عوض می‌کند": "Waiting for the relay: the new setting has not reached it yet; the exit changes its end after that",
 #"منتظر نتیجه": "Waiting for the result",
 #"منتظر نصب": "waiting for install",
 #"منتظر همگام‌سازی بعدی": "Waiting for the next sync",

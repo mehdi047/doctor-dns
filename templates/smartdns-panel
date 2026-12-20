@@ -6593,6 +6593,23 @@ def relay_tunnel(store, relay, relays, installer_tunnel):
     return dict(spec, on=True)
 
 
+def tunnel_sent(store, relay, tun):
+    """Note what this relay is being sent for its tunnel, and since when -
+    the admin panel changes this exit's end only once the relay has the new
+    setting: changed first, it cut the tunnel the relay was to fetch it
+    through, on a pair whose direct path is filtered."""
+    if tun is not None:
+        text = json.dumps(tun, sort_keys=True)
+        try:
+            old = json.loads(store.setting("relay_tunnel_sent:" + relay) or "{}")
+        except ValueError:
+            old = {}
+        if not isinstance(old, dict) or old.get("spec") != text:
+            store.set_setting("relay_tunnel_sent:" + relay,
+                              json.dumps({"spec": text, "at": int(time.time())}))
+    return tun
+
+
 def probe_job(store):
     """The admin panel's current service check, for the relays: which hosts."""
     try:
@@ -7195,8 +7212,8 @@ class API(http.server.BaseHTTPRequestHandler):
                                     "probe": probe_job(self.store),
                                     # This relay's tunnel, when the admin
                                     # panel is the one to say.
-                                    "tunnel": relay_tunnel(self.store, who, self.relays,
-                                                           self.tunnel),
+                                    "tunnel": tunnel_sent(self.store, who, relay_tunnel(
+                                        self.store, who, self.relays, self.tunnel)),
                                     # The spare address to answer with, while
                                     # the relay's own is filtered (#16); ""
                                     # for its own.

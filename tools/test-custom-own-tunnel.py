@@ -263,12 +263,19 @@ mine = adm.installer_tunnel()
 check("the form opens on the installer's tunnel as it runs",
       adm.installer_spec(mine) == {"transport": "tcp", "direction": "reverse", "port": 8444}
       and adm.installer_spec({"engine": "custom"})["engine"] == "custom")
+adm.STORE = adm.Store(os.path.join(tmp, "p.db"))          # the panel made its tables
 adm.release_installer_tunnel()
 env = open(adm.PANEL_ENV).read().split("\n")
-check("handing it over stops the installer's unit on the exit and takes its config away",
+check("handing it over leaves the installer's end running - the relay may reach the panel only through it",
+      ("systemctl", "disable", "--now", "smartdns-tunnel.service") not in _cmds
+      and os.path.exists(adm.INSTALLER_TUNNEL_DIR) and adm.setting("installer_tunnel_teardown"),
+      str(_cmds))
+adm.teardown_installer_tunnel()
+check("  until the relay has its new setting: then stopped, its config gone",
       ("systemctl", "disable", "--now", "smartdns-tunnel.service") in _cmds
       and not os.path.exists(adm.INSTALLER_TUNNEL_DIR)
-      and not os.path.exists(adm.INSTALLER_TUNNEL_NFT), str(_cmds))
+      and not os.path.exists(adm.INSTALLER_TUNNEL_NFT)
+      and not adm.setting("installer_tunnel_teardown"), str(_cmds))
 check("  panel.env says no installer tunnel, the rest of it kept",
       "TUNNEL=off" in env and "TUNNEL_PORT=" in env and "SYNC_SECRET=s" in env
       and adm.installer_tunnel() is None, str(env))
