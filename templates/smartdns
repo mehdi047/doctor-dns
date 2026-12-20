@@ -104,7 +104,7 @@ case "${1:-}" in
     fi
     name="$(head -c 5 /dev/urandom | od -An -tx1 | tr -d ' \n' || true).example.com"
     t=$(dig @127.0.0.1 +time=5 +tries=1 "$name" A 2>/dev/null | sed -n 's/^;; Query time: \([0-9]*\) msec/\1/p' || true)
-    echo "a fresh name   : ${t:+${t} ms}${t:-no answer}"
+    if [ -n "$t" ]; then echo "a fresh name   : $t ms"; else echo "a fresh name   : no answer"; fi
     seen=$(dig +short +time=5 +tries=1 @127.0.0.1 whoami.akamai.net A 2>/dev/null | tail -1 || true)
     echo "the world sees : ${seen:-?}  (the address the name servers see asking)"
     if [ -f /etc/unbound/smartdns-tuning.conf ]; then
