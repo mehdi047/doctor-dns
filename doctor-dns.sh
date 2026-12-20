@@ -2014,7 +2014,13 @@ if [ -n "${TAKE_OVER:-}" ]; then
     DDNS_BACKUP_PASS="$RESTORE_PASS" openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
         -in "$RESTORE" -pass env:DDNS_BACKUP_PASS -out "$tmpr/b.tgz" 2>/dev/null \
         || { rm -rf "$tmpr"; die "that password does not open the backup"; }
-    tar -xzf "$tmpr/b.tgz" -C "$tmpr" 2>/dev/null || { rm -rf "$tmpr"; die "the backup is damaged"; }
+    tar -xzf "$tmpr/b.tgz" -C "$tmpr" --no-same-owner --no-same-permissions 2>/dev/null \
+        || { rm -rf "$tmpr"; die "the backup is damaged"; }
+    # Plain files only: a link in it would make what is copied below some
+    # other file on this machine.
+    if [ -n "$(find "$tmpr" -mindepth 1 ! -type f ! -type d -print -quit)" ]; then
+        rm -rf "$tmpr"; die "the backup holds something that is not a plain file - not ours"
+    fi
     for f in panel.db panel.env sync.key sync.crt; do
         [ -f "$tmpr/$f" ] || { rm -rf "$tmpr"; die "the backup has no $f - not a whole panel"; }
     done
@@ -27420,6 +27426,43 @@ exit 0
 #            self.db.close()
 #
 #
+#SQLITE_MAGIC = b"SQLite format 3\x00"
+## What a restore may bring, and how big: a panel's database is tens of
+## megabytes, never this. More is a file made to fill the memory as it opens.
+#BUNDLE_TAKES = {"panel.db": 512 * 1024 * 1024, "db.key": 256}
+#
+#
+#def backup_kind(blob):
+#    """"sqlite", "bundle" (the bot's encrypted one) - or None for anything
+#    else: a script, a picture, an archive. Decided by the first bytes, before
+#    the file is written anywhere."""
+#    if blob.startswith(SQLITE_MAGIC):
+#        return "sqlite"
+#    if blob.startswith(b"Salted__"):
+#        return "bundle"
+#    return None
+#
+#
+#def disarm_backup(path):
+#    """What a database brought from elsewhere must not carry in: triggers and
+#    views - code that would run on this machine's every write and read - and
+#    the admin panel's sign-ins, with which whoever made the file would walk
+#    in as the owner. The panel and the admin panel make their own triggers
+#    again as they start; whoever was signed in signs in again."""
+#    db = sqlite3.connect(path)
+#    try:
+#        db.execute("PRAGMA trusted_schema = OFF")
+#        for kind, name in db.execute("SELECT type, name FROM sqlite_master"
+#                                     " WHERE type IN ('trigger', 'view')").fetchall():
+#            db.execute('DROP %s IF EXISTS "%s"' % (kind.upper(), name.replace('"', '""')))
+#        if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+#                      " AND name = 'admin_sessions'").fetchone():
+#            db.execute("DELETE FROM admin_sessions")
+#        db.commit()
+#    finally:
+#        db.close()
+#
+#
 #def inspect_backup(path):
 #    """Check a file really is one of our backups, and say what is in it.
 #
@@ -27427,8 +27470,13 @@ exit 0
 #    Opening as sqlite is not enough: somebody's unrelated database would pass
 #    that and then replace every customer with nothing.
 #    """
+#    with open(path, "rb") as fh:
+#        if fh.read(len(SQLITE_MAGIC)) != SQLITE_MAGIC:
+#            raise ValueError("not a database")
 #    db = sqlite3.connect(path)
 #    try:
+#        # Nothing in the file's own schema runs while it is looked at.
+#        db.execute("PRAGMA trusted_schema = OFF")
 #        status = db.execute("PRAGMA integrity_check").fetchone()[0]
 #        if status != "ok":
 #            raise ValueError("integrity check failed: %s" % status)
@@ -27440,6 +27488,14 @@ exit 0
 #                             % ", ".join(sorted(missing)))
 #        out = {t: db.execute("SELECT count(*) FROM " + t).fetchone()[0]
 #               for t in ("users", "ips", "templates", "transactions")}
+#        # Who could sign in with it, for the page that asks before the swap:
+#        # a file from someone else could bring an admin, or an API key with
+#        # admin rights, that is theirs.
+#        out["admins"] = (db.execute("SELECT username FROM admins ORDER BY id").fetchall()
+#                         if "admins" in have else [])
+#        out["admins"] = [str(r[0])[:64] for r in out["admins"]]
+#        out["admin_keys"] = (db.execute("SELECT count(*) FROM api_tokens WHERE scope = 'admin'")
+#                             .fetchone()[0] if "api_tokens" in have else 0)
 #        # Whether its pictures open with this machine's key: a backup from
 #        # another machine needs that machine's key file as well.
 #        out["sealed"] = count_sealed(db)
@@ -27567,9 +27623,18 @@ exit 0
 #    if r.returncode != 0:
 #        raise ValueError("رمز درست نیست، یا این فایل بکاپ پنل نیست")
 #    try:
+#        out = {}
 #        with tarfile.open(fileobj=io.BytesIO(r.stdout), mode="r:gz") as tar:
-#            return {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
-#    except (tarfile.TarError, OSError) as e:
+#            # Read, never unpacked onto the disk - so no name in it can reach
+#            # outside - and only what a restore uses, each within its size.
+#            for m in tar.getmembers():
+#                if m.name not in BUNDLE_TAKES or not m.isfile():
+#                    continue
+#                if m.size > BUNDLE_TAKES[m.name]:
+#                    raise ValueError("%s در این بکاپ بیش از اندازه بزرگ است" % m.name)
+#                out[m.name] = tar.extractfile(m).read(BUNDLE_TAKES[m.name] + 1)
+#        return out
+#    except (tarfile.TarError, OSError, EOFError) as e:
 #        raise ValueError("فایل باز شد ولی خراب است: %s" % e)
 #
 #
@@ -39700,6 +39765,13 @@ exit 0
 #            return self.redirect("settings?m=!فایل خالی بود")
 #        if len(blob) >= MAX_UPLOAD:
 #            return self.redirect("settings?m=!فایل خیلی بزرگ است")
+#        # Our backups only - a database, or the bot's encrypted bundle - told
+#        # by their first bytes before anything is written. A script, an
+#        # archive or anything else stops here.
+#        if backup_kind(blob) is None:
+#            log(WARN, "restore refused: not a backup (%r...)" % blob[:16])
+#            return self.redirect("settings?m=!این فایل بکاپ پنل نیست؛ فقط فایل .db یا "
+#                                 "بکاپ رمزدار ربات پذیرفته می‌شود")
 #        # A bundle the bot sent: opened with its password, its database
 #        # restored as any other, and its sealing key kept for when it is.
 #        key = None
@@ -39719,13 +39791,21 @@ exit 0
 #            if "panel.db" not in files:
 #                return self.redirect("settings?m=!دیتابیس در این بکاپ نیست")
 #            blob, key = files["panel.db"], files.get("db.key")
+#            if backup_kind(blob) != "sqlite":
+#                return self.redirect("settings?m=!دیتابیس این بکاپ سالم نیست")
+#            # The sealing key as this panel writes it: 32 bytes in hex.
+#            if key is not None and not re.fullmatch(rb"[0-9a-f]{64}\s*", key):
+#                return self.redirect("settings?m=!کلید رمزگذاری این بکاپ درست نیست")
 #
 #        path = os.path.join(os.path.dirname(DB),
 #                            ".restore-%s.db" % secrets.token_hex(6))
-#        with open(path, "wb") as fh:
+#        # Readable by this process alone, executable by nobody.
+#        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+#        with os.fdopen(fd, "wb") as fh:
 #            fh.write(blob)
 #        try:
 #            counts = inspect_backup(path)
+#            disarm_backup(path)
 #        except Exception as e:
 #            os.unlink(path)
 #            return self.redirect("settings?m=!این فایل نسخهٔ پشتیبان سالمی نیست: %s" % e)
@@ -39766,6 +39846,16 @@ exit 0
 #                "فایل با کلید سرور دیگری رمزگذاری شده و این‌جا باز نمی‌شود. اگر از سرور "
 #                "دیگری آورده‌اید، فایل <code>%s</code> همان سرور را هم این‌جا بگذارید. "
 #                "بقیهٔ اطلاعات بی‌مشکل برمی‌گردد.</div>" % (c["sealed"], KEY_FILE))
+#        if c.get("admins") or c.get("admin_keys"):
+#            body.append(
+#                "<div class='msg err' style='margin-top:18px'>با این فایل این‌ها هم می‌توانند "
+#                "وارد پنل شوند: %s%s. اگر فایل را خودتان از همین سرویس نگرفته‌اید و این‌ها را "
+#                "نمی‌شناسید، بازنگردانید.</div>" % (
+#                    "ادمین‌ها: <b dir='ltr'>%s</b>" % html.escape("، ".join(c["admins"]))
+#                    if c.get("admins") else "",
+#                    ("%s%d کلید API با دسترسی ادمین" % ("؛ " if c.get("admins") else "",
+#                                                       c["admin_keys"]))
+#                    if c.get("admin_keys") else ""))
 #        body.append(
 #            "<div class='msg err' style='margin-top:18px'>بازگردانی، دیتابیس "
 #            "فعلی را کامل جایگزین می‌کند. از وضعیت فعلی قبلش یک نسخه کنار "
@@ -55381,6 +55471,7 @@ exit 0
 #"+ پروفایل تازه": "+ New profile",
 #"+ کانفیگ تازه": "+ New config",
 #". Server، Account، Password و Secret را از بالا بگذارید و": ". Enter Server, Account, Password and Secret from above and",
+#". اگر فایل را خودتان از همین سرویس نگرفته‌اید و این‌ها را نمی‌شناسید، بازنگردانید.": ". If you did not take this file from this service yourself and do not know these, do not restore it.",
 #". با موجودی کیف پول، پلن را از بخش «خرید یا تمدید» بدون رسید و فوری بخرید.": ". With your wallet balance, buy a plan instantly and with no receipt from “Buy or renew”.",
 #". جدول هر بار که صفحه را باز کنید تازه می‌شود؛ تا یک دقیقه طول می‌کشد اسم تازه برسد.": ". The table refreshes every time you open the page; a new name takes up to a minute to arrive.",
 #". رله‌ها ظرف یک دقیقه خودشان امتحان و اعمال می‌کنند": ". The relays try it and apply it themselves within a minute",
@@ -55736,6 +55827,7 @@ exit 0
 #"ادمین‌ها": "Admins",
 #"ادمین‌ها (": "Admins (",
 #"ادمین‌ها و فروشنده‌ها و دسترسی هر کدام": "Admins and sellers, and what each may do",
+#"ادمین‌ها:": "Admins:",
 #"ارزان‌ترین قیمت (تومان)": "The cheapest price (toman)",
 #"ارسال آزمایشی": "Send test",
 #"ارسال پیام آزمایشی": "Send a test message",
@@ -55948,6 +56040,7 @@ exit 0
 #"این عکس روی این سرور باز نمی‌شود": "This picture cannot be opened on this server",
 #"این عکس پیدا نشد": "Picture not found",
 #"این فایل SVG نیست": "this file is not an SVG",
+#"این فایل بکاپ پنل نیست؛ فقط فایل .db یا بکاپ رمزدار ربات پذیرفته می‌شود": "This file is not a panel backup; only a .db file or the bot's encrypted backup is accepted",
 #"این فایل جایگزین دیتابیس فعلی شود؟": "Replace the current database with this file?",
 #"این فایل نسخهٔ پشتیبان سالمی نیست:": "This file is not a sound backup:",
 #"این فروشنده غیرفعال است": "This seller is disabled",
@@ -56019,6 +56112,7 @@ exit 0
 #"با اجازهٔ خود مشتری؛ هر اسم یک ساعت بعد از آخرین بار پاک می‌شود. «مستقیم» یعنی از رله رد نشد؛ ستون «چرا» می‌گوید به خاطر قالبش است یا اسم در فهرست نیست.": "With the customer’s own permission; each name is deleted an hour after it was last seen. “Direct” means it did not go through the relay; the “Why” column says whether that is because of their template or because the name is not in the list.",
 #"با اولین ورود باید رمز خودش را انتخاب کند؛ بعد از آن این رمز دیگر کار نمی‌کند.": "On first sign-in they must choose their own password; after that this one no longer works.",
 #"با این آدرس، دکمهٔ «اتصال به تلگرام» در پنل مشتری ربات را مستقیم باز می‌کند و کد اتصال را خودش می‌فرستد (": "With this address, the “Link to Telegram” button in the customer panel opens the bot directly and sends the link code itself (",
+#"با این فایل این‌ها هم می‌توانند وارد پنل شوند:": "With this file these can sign in to the panel too:",
 #"با بستن": "Blocking",
 #"با تأیید، خودکار فعال می‌شود": "Activated automatically on approval",
 #"با تأیید، پلنی که مشتری انتخاب کرده خودکار روی حسابش می‌نشیند: قالب، حجم، مدت و سرعتش. رسیدِ بدون پلن فقط ثبت می‌شود و سهمیه و زمان را خودتان در صفحهٔ کاربران می‌گذارید. عکس رسید بعد از تصمیم پاک می‌شود.": "On approval, the plan the customer chose is put on their account automatically: its template, quota, length and speed. A receipt without a plan is only recorded, and you set the quota and time yourself on the users page. The receipt picture is deleted after the decision.",
@@ -56609,6 +56703,7 @@ exit 0
 #"در انتظار همگام‌سازی": "Waiting for sync",
 #"در انتظار پلن": "Waiting for a plan",
 #"در این": "Nobody's term ends in these",
+#"در این بکاپ بیش از اندازه بزرگ است": "in this backup is too big",
 #"در این هفت روز چیزی دیده نشده.": "Nothing seen in the last seven days.",
 #"در این ۳۰ روز فروشی نبوده.": "No sales in the last 30 days.",
 #"در برنامهٔ WireGuard: + ← Scan from QR code": "In the WireGuard app: + → Scan from QR code",
@@ -56754,6 +56849,7 @@ exit 0
 #"دوره‌شان تا ۷ روز دیگر تمام می‌شود": "Their period ends within 7 days",
 #"دوره‌شان تمام شده": "Their period has ended",
 #"دیابلو": "Diablo",
+#"دیتابیس این بکاپ سالم نیست": "The database in this backup is not sound",
 #"دیتابیس در این بکاپ نیست": "The database is not in this backup",
 #"دیتاگرام خام — در آزمایش ما وصل نشد": "Raw datagram — did not connect in our test",
 #"دیدن به‌جای او": "View as",
@@ -58072,11 +58168,13 @@ exit 0
 #"کلید": "Key",
 #"کلید API": "API key",
 #"کلید API «": "API key “",
+#"کلید API با دسترسی ادمین": "API keys with admin rights",
 #"کلید API معتبر نیست": "The API key is not valid",
 #"کلید «": "Key “",
 #"کلید باطل شد؛ رباتی که با آن کار می‌کرد قطع شد": "Key revoked; the bot that used it has been cut off",
 #"کلید تازه": "New key",
 #"کلید رله هنوز نرسیده؛ یک دقیقه بعد صفحه را تازه کنید.": "The relay's key has not arrived yet; refresh in a minute.",
+#"کلید رمزگذاری این بکاپ درست نیست": "The sealing key in this backup is not right",
 #"کلید رمزگذاری عکس‌ها": "Picture encryption key",
 #"کلید رمزگذاری عکس‌ها (": "Picture encryption key (",
 #"کلید مشترک": "Pre-shared key",

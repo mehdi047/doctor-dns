@@ -2014,7 +2014,13 @@ if [ -n "${TAKE_OVER:-}" ]; then
     DDNS_BACKUP_PASS="$RESTORE_PASS" openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
         -in "$RESTORE" -pass env:DDNS_BACKUP_PASS -out "$tmpr/b.tgz" 2>/dev/null \
         || { rm -rf "$tmpr"; die "that password does not open the backup"; }
-    tar -xzf "$tmpr/b.tgz" -C "$tmpr" 2>/dev/null || { rm -rf "$tmpr"; die "the backup is damaged"; }
+    tar -xzf "$tmpr/b.tgz" -C "$tmpr" --no-same-owner --no-same-permissions 2>/dev/null \
+        || { rm -rf "$tmpr"; die "the backup is damaged"; }
+    # Plain files only: a link in it would make what is copied below some
+    # other file on this machine.
+    if [ -n "$(find "$tmpr" -mindepth 1 ! -type f ! -type d -print -quit)" ]; then
+        rm -rf "$tmpr"; die "the backup holds something that is not a plain file - not ours"
+    fi
     for f in panel.db panel.env sync.key sync.crt; do
         [ -f "$tmpr/$f" ] || { rm -rf "$tmpr"; die "the backup has no $f - not a whole panel"; }
     done

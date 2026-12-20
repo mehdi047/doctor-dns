@@ -622,6 +622,43 @@ class Store:
             self.db.close()
 
 
+SQLITE_MAGIC = b"SQLite format 3\x00"
+# What a restore may bring, and how big: a panel's database is tens of
+# megabytes, never this. More is a file made to fill the memory as it opens.
+BUNDLE_TAKES = {"panel.db": 512 * 1024 * 1024, "db.key": 256}
+
+
+def backup_kind(blob):
+    """"sqlite", "bundle" (the bot's encrypted one) - or None for anything
+    else: a script, a picture, an archive. Decided by the first bytes, before
+    the file is written anywhere."""
+    if blob.startswith(SQLITE_MAGIC):
+        return "sqlite"
+    if blob.startswith(b"Salted__"):
+        return "bundle"
+    return None
+
+
+def disarm_backup(path):
+    """What a database brought from elsewhere must not carry in: triggers and
+    views - code that would run on this machine's every write and read - and
+    the admin panel's sign-ins, with which whoever made the file would walk
+    in as the owner. The panel and the admin panel make their own triggers
+    again as they start; whoever was signed in signs in again."""
+    db = sqlite3.connect(path)
+    try:
+        db.execute("PRAGMA trusted_schema = OFF")
+        for kind, name in db.execute("SELECT type, name FROM sqlite_master"
+                                     " WHERE type IN ('trigger', 'view')").fetchall():
+            db.execute('DROP %s IF EXISTS "%s"' % (kind.upper(), name.replace('"', '""')))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                      " AND name = 'admin_sessions'").fetchone():
+            db.execute("DELETE FROM admin_sessions")
+        db.commit()
+    finally:
+        db.close()
+
+
 def inspect_backup(path):
     """Check a file really is one of our backups, and say what is in it.
 
@@ -629,8 +666,13 @@ def inspect_backup(path):
     Opening as sqlite is not enough: somebody's unrelated database would pass
     that and then replace every customer with nothing.
     """
+    with open(path, "rb") as fh:
+        if fh.read(len(SQLITE_MAGIC)) != SQLITE_MAGIC:
+            raise ValueError("not a database")
     db = sqlite3.connect(path)
     try:
+        # Nothing in the file's own schema runs while it is looked at.
+        db.execute("PRAGMA trusted_schema = OFF")
         status = db.execute("PRAGMA integrity_check").fetchone()[0]
         if status != "ok":
             raise ValueError("integrity check failed: %s" % status)
@@ -642,6 +684,14 @@ def inspect_backup(path):
                              % ", ".join(sorted(missing)))
         out = {t: db.execute("SELECT count(*) FROM " + t).fetchone()[0]
                for t in ("users", "ips", "templates", "transactions")}
+        # Who could sign in with it, for the page that asks before the swap:
+        # a file from someone else could bring an admin, or an API key with
+        # admin rights, that is theirs.
+        out["admins"] = (db.execute("SELECT username FROM admins ORDER BY id").fetchall()
+                         if "admins" in have else [])
+        out["admins"] = [str(r[0])[:64] for r in out["admins"]]
+        out["admin_keys"] = (db.execute("SELECT count(*) FROM api_tokens WHERE scope = 'admin'")
+                             .fetchone()[0] if "api_tokens" in have else 0)
         # Whether its pictures open with this machine's key: a backup from
         # another machine needs that machine's key file as well.
         out["sealed"] = count_sealed(db)
@@ -769,9 +819,18 @@ def open_bundle(blob, password):
     if r.returncode != 0:
         raise ValueError("رمز درست نیست، یا این فایل بکاپ پنل نیست")
     try:
+        out = {}
         with tarfile.open(fileobj=io.BytesIO(r.stdout), mode="r:gz") as tar:
-            return {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
-    except (tarfile.TarError, OSError) as e:
+            # Read, never unpacked onto the disk - so no name in it can reach
+            # outside - and only what a restore uses, each within its size.
+            for m in tar.getmembers():
+                if m.name not in BUNDLE_TAKES or not m.isfile():
+                    continue
+                if m.size > BUNDLE_TAKES[m.name]:
+                    raise ValueError("%s در این بکاپ بیش از اندازه بزرگ است" % m.name)
+                out[m.name] = tar.extractfile(m).read(BUNDLE_TAKES[m.name] + 1)
+        return out
+    except (tarfile.TarError, OSError, EOFError) as e:
         raise ValueError("فایل باز شد ولی خراب است: %s" % e)
 
 
@@ -12902,6 +12961,13 @@ class Admin(http.server.BaseHTTPRequestHandler):
             return self.redirect("settings?m=!فایل خالی بود")
         if len(blob) >= MAX_UPLOAD:
             return self.redirect("settings?m=!فایل خیلی بزرگ است")
+        # Our backups only - a database, or the bot's encrypted bundle - told
+        # by their first bytes before anything is written. A script, an
+        # archive or anything else stops here.
+        if backup_kind(blob) is None:
+            log(WARN, "restore refused: not a backup (%r...)" % blob[:16])
+            return self.redirect("settings?m=!این فایل بکاپ پنل نیست؛ فقط فایل .db یا "
+                                 "بکاپ رمزدار ربات پذیرفته می‌شود")
         # A bundle the bot sent: opened with its password, its database
         # restored as any other, and its sealing key kept for when it is.
         key = None
@@ -12921,13 +12987,21 @@ class Admin(http.server.BaseHTTPRequestHandler):
             if "panel.db" not in files:
                 return self.redirect("settings?m=!دیتابیس در این بکاپ نیست")
             blob, key = files["panel.db"], files.get("db.key")
+            if backup_kind(blob) != "sqlite":
+                return self.redirect("settings?m=!دیتابیس این بکاپ سالم نیست")
+            # The sealing key as this panel writes it: 32 bytes in hex.
+            if key is not None and not re.fullmatch(rb"[0-9a-f]{64}\s*", key):
+                return self.redirect("settings?m=!کلید رمزگذاری این بکاپ درست نیست")
 
         path = os.path.join(os.path.dirname(DB),
                             ".restore-%s.db" % secrets.token_hex(6))
-        with open(path, "wb") as fh:
+        # Readable by this process alone, executable by nobody.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
             fh.write(blob)
         try:
             counts = inspect_backup(path)
+            disarm_backup(path)
         except Exception as e:
             os.unlink(path)
             return self.redirect("settings?m=!این فایل نسخهٔ پشتیبان سالمی نیست: %s" % e)
@@ -12968,6 +13042,16 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 "فایل با کلید سرور دیگری رمزگذاری شده و این‌جا باز نمی‌شود. اگر از سرور "
                 "دیگری آورده‌اید، فایل <code>%s</code> همان سرور را هم این‌جا بگذارید. "
                 "بقیهٔ اطلاعات بی‌مشکل برمی‌گردد.</div>" % (c["sealed"], KEY_FILE))
+        if c.get("admins") or c.get("admin_keys"):
+            body.append(
+                "<div class='msg err' style='margin-top:18px'>با این فایل این‌ها هم می‌توانند "
+                "وارد پنل شوند: %s%s. اگر فایل را خودتان از همین سرویس نگرفته‌اید و این‌ها را "
+                "نمی‌شناسید، بازنگردانید.</div>" % (
+                    "ادمین‌ها: <b dir='ltr'>%s</b>" % html.escape("، ".join(c["admins"]))
+                    if c.get("admins") else "",
+                    ("%s%d کلید API با دسترسی ادمین" % ("؛ " if c.get("admins") else "",
+                                                       c["admin_keys"]))
+                    if c.get("admin_keys") else ""))
         body.append(
             "<div class='msg err' style='margin-top:18px'>بازگردانی، دیتابیس "
             "فعلی را کامل جایگزین می‌کند. از وضعیت فعلی قبلش یک نسخه کنار "
