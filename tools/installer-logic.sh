@@ -1652,7 +1652,7 @@ uninstall() {
     # machine's own python3, curl, openssl or nftables.
     local purge="" purge_list="" pkg
     for pkg in nginx nginx-common nginx-core libnginx-mod-stream dnsmasq coturn certbot \
-               openvpn charon-systemd strongswan-swanctl xl2tpd python3-aioquic \
+               openvpn charon-systemd strongswan-swanctl xl2tpd python3-aioquic unbound \
                python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
         case " python3 curl openssl nftables $purge_list " in *" $pkg "*) continue ;; esac
         dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
@@ -1770,6 +1770,14 @@ uninstall() {
     fi
     nft delete table inet smartdns_l2tp >/dev/null 2>&1 || true
     rm -f /etc/nftables.d/44-smartdns-l2tp.conf
+    # The servers' own resolver: our unbound config; unbound itself goes
+    # with the packages, if the admin wants.
+    if [ -f /etc/unbound/unbound.conf.d/smartdns.conf ]; then
+        systemctl stop unbound >/dev/null 2>&1 || true
+        systemctl disable unbound >/dev/null 2>&1 || true
+        rm -f /etc/unbound/unbound.conf.d/smartdns.conf /etc/unbound/smartdns-tuning.conf
+        info "removed the servers' own resolver (unbound)"
+    fi
     rm -rf /etc/smart-dns/wg
     # The tunnels the admin panel set: one per relay on an exit, or a relay's
     # own when this installer did not make it. Not on the list of services.
@@ -2735,6 +2743,17 @@ if is_exit && [ -f /etc/smart-dns/upstream ]; then
         | grep -Ex '([0-9]{1,3}\.){3}[0-9]{1,3}( ([0-9]{1,3}\.){3}[0-9]{1,3})?' || true)"
 fi
 if [ "$ROLE" = exit ] || [ "$ROLE" = node ]; then relay_allows; fi
+# The certificate of the door to this machine's unbound, which the relays'
+# own resolver comes in by (exit-nginx.conf names it). Its own, made once:
+# the relay's nginx only wraps the DNS in TLS, inside the tunnel.
+if is_exit && [ ! -s /etc/smart-dns/resolver.key ]; then
+    mkdir -p /etc/smart-dns; chmod 700 /etc/smart-dns
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=resolver.doctor-dns.invalid" \
+        -keyout /etc/smart-dns/resolver.key -out /etc/smart-dns/resolver.crt >/dev/null 2>&1 \
+        || die "could not make the resolver door's certificate"
+    chmod 600 /etc/smart-dns/resolver.key
+    note_file /etc/smart-dns/resolver.key; note_file /etc/smart-dns/resolver.crt
+fi
 if [ "$ROLE" = relay ]; then
     install_payload RELAY_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1 || true
 else
@@ -2742,6 +2761,120 @@ else
 fi
 nginx -t || die "nginx rejected the config; the previous one is in $BACKUP_DIR"
 enable_service nginx nginx
+
+# ---------------------------------------------------------------- unbound
+# The servers' own resolver, for when the admin panel picks it instead of a
+# public one. On an exit (and a single machine, and a node) unbound finds
+# every answer itself, from the root down, and runs all the time - it is
+# small. On a relay it is only a cache in front of the exit's, reached
+# through the tunnel, and smartdns-sync starts it when the admin panel
+# picks it. Recursion from the relay itself does not work from Iran: the
+# world's name servers time out or come back altered, and some turn an
+# Iranian asker away. The configs are written before the package, so it
+# never starts on its own defaults - port 53, which dnsmasq has. Never a
+# reason to stop: without unbound, the public resolvers go on as before.
+step "unbound: the servers' own resolver"
+UNBOUND_CONF=/etc/unbound/unbound.conf.d/smartdns.conf
+UNBOUND_TUNING=/etc/unbound/smartdns-tuning.conf
+mkdir -p /etc/unbound/unbound.conf.d
+if [ ! -f "$UNBOUND_TUNING" ]; then
+    note_file "$UNBOUND_TUNING"
+    printf '%s\n' "# written by doctor dns from the admin panel's settings - do not edit" \
+        "cache-min-ttl: 0" "cache-max-ttl: 86400" > "$UNBOUND_TUNING"
+fi
+note_file "$UNBOUND_CONF"
+tmp="$(mktemp)"
+if is_exit; then
+    cat > "$tmp" <<'UNBOUND'
+# written by doctor dns (the installer) - do not edit
+# This machine's own resolver: every answer found from the root down, for the
+# relays (through nginx's door on 8653) and, on a single machine, its dnsmasq.
+server:
+    interface: 127.0.0.1
+    port: 5335
+    access-control: 127.0.0.0/8 allow
+    do-ip6: no
+    qname-minimisation: yes
+    prefetch: yes
+    serve-expired: yes
+    serve-expired-ttl: 3600
+    serve-expired-client-timeout: 1800
+    hide-identity: yes
+    hide-version: yes
+    msg-cache-size: 16m
+    rrset-cache-size: 32m
+    num-threads: 1
+    include: "/etc/unbound/smartdns-tuning.conf"
+UNBOUND
+else
+    cat > "$tmp" <<'UNBOUND'
+# written by doctor dns (smartdns-sync) - do not edit
+# The relay's cache in front of the exit's unbound, which finds the answers.
+server:
+    interface: 127.0.0.1
+    port: 5335
+    access-control: 127.0.0.0/8 allow
+    do-ip6: no
+    do-not-query-localhost: no
+    tcp-upstream: yes
+    module-config: "iterator"
+    prefetch: yes
+    serve-expired: yes
+    serve-expired-ttl: 3600
+    serve-expired-client-timeout: 1800
+    hide-identity: yes
+    hide-version: yes
+    msg-cache-size: 16m
+    rrset-cache-size: 32m
+    num-threads: 1
+    include: "/etc/unbound/smartdns-tuning.conf"
+forward-zone:
+    name: "."
+    forward-addr: 127.0.0.1@15353
+UNBOUND
+fi
+UNBOUND_CHANGED=""
+if cmp -s "$tmp" "$UNBOUND_CONF"; then rm -f "$tmp"
+else mv "$tmp" "$UNBOUND_CONF"; chmod 644 "$UNBOUND_CONF"; UNBOUND_CHANGED=1; fi
+if ! dpkg-query -W -f='${Status}' unbound 2>/dev/null | grep -q "install ok installed"; then
+    if DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unbound >/dev/null 2>&1 \
+            || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unbound >/dev/null 2>&1; }; then
+        info "installed: unbound"
+        UNBOUND_CHANGED=1
+    else
+        warn "unbound is not available here - the servers' own resolver stays off; the public ones work as before"
+    fi
+fi
+if command -v unbound-checkconf >/dev/null 2>&1; then
+    # It must never take the machine's own resolver: Ubuntu's hook for that.
+    systemctl disable --now unbound-resolvconf.service >/dev/null 2>&1 || true
+    # The DNSSEC root key, which unbound makes on its first start - the
+    # check below needs it first.
+    [ -s /var/lib/unbound/root.key ] || /usr/libexec/unbound-helper root_trust_anchor_update >/dev/null 2>&1 || true
+    if ! unbound-checkconf >/dev/null 2>&1; then
+        warn "unbound rejected its config - the servers' own resolver stays off: $(unbound-checkconf 2>&1 | tail -1)"
+        systemctl disable --now unbound >/dev/null 2>&1 || true
+    elif is_exit; then
+        systemctl enable unbound >/dev/null 2>&1 || true
+        if [ -n "$UNBOUND_CHANGED" ] || ! systemctl is-active --quiet unbound; then
+            systemctl restart unbound >/dev/null 2>&1 || true
+        fi
+        if systemctl is-active --quiet unbound; then
+            info "unbound runs: this machine's own resolver, on 127.0.0.1:5335"
+        else
+            warn "unbound did not start - the servers' own resolver stays off"
+        fi
+    elif grep -q '^server=127\.0\.0\.1#5335$' /etc/dnsmasq.d/upstream.conf 2>/dev/null; then
+        # The admin panel picked it: running, on the config above.
+        systemctl enable unbound >/dev/null 2>&1 || true
+        [ -z "$UNBOUND_CHANGED" ] || systemctl restart unbound >/dev/null 2>&1 || true
+        info "unbound runs: the relay's cache in front of the exit's resolver"
+    else
+        # Off until the admin panel picks it; smartdns-sync starts it then.
+        systemctl disable --now unbound >/dev/null 2>&1 || true
+        info "unbound ready, off until the admin panel picks the servers' own resolver"
+    fi
+fi
 
 # ---------------------------------------------------------------- relay only
 if is_relay; then

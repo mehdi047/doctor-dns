@@ -1906,7 +1906,7 @@ def bench_ips():
     ips = [ip for _, a, b, _ in RESOLVERS for ip in (a, b)]
     row = STORE.one("SELECT value FROM settings WHERE key = 'dns_upstream'")
     for ip in ((row["value"] if row and row["value"] else "") or "").split():
-        if ip not in ips:
+        if ip != LOCAL_PICK and ip not in ips:
             ips.append(ip)
     return ips
 
@@ -2243,7 +2243,8 @@ TUNNEL_RESERVED = {22: "ssh", 53: "DNS", 80: "پراکسی", 443: "پراکسی"
                    8446: "راه گوگل روی IPv6", 18119: "Battle.net", 1119: "Battle.net",
                    4070: "Spotify", 8402: "گواهی", 3478: "STUN", 18443: "سر تونل روی رله",
                    18080: "سر تونل روی رله", 18843: "سر تونل روی رله",
-                   14070: "سر تونل روی رله", 11119: "سر تونل روی رله"}
+                   14070: "سر تونل روی رله", 11119: "سر تونل روی رله",
+                   5335: "unbound", 8653: "ورودی unbound", 15353: "ورودی unbound روی رله"}
 
 
 def installer_tunnel():
@@ -5819,9 +5820,82 @@ def resolver_name(ip):
     return "دلخواه"
 
 
+# The servers' own resolver, as a pick in the card below: unbound on this
+# machine finds every answer itself, from the root down, and the relays ask
+# it through the tunnel (smartdns-sync says how). Only ever the first pick,
+# with a public one after it - where a relay turns while its own does not
+# answer, and what this machine's nginx asks.
+LOCAL_PICK = "local"
+LOCAL_FALLBACK = "1.1.1.1"
+UNBOUND_TUNING = "/etc/unbound/smartdns-tuning.conf"
+# (lowest, highest, default) - the same as smartdns-sync's. The buffers stop
+# at 32 MB, the kernel's ceiling here: more is cut to it anyway, and a higher
+# ceiling would lengthen every queue on the machine.
+TUNING_LIMITS = {"min_ttl": (0, 3600, 0), "max_ttl": (60, 604800, 86400),
+                 "rcvbuf": (0, 32, 0), "sndbuf": (0, 32, 0)}
+
+
+def resolver_tuning():
+    out = {}
+    for key, (low, high, default) in TUNING_LIMITS.items():
+        try:
+            value = int(setting("resolver_" + key, str(default)))
+        except ValueError:
+            value = default
+        out[key] = min(high, max(low, value))
+    out["max_ttl"] = max(out["max_ttl"], out["min_ttl"], 60)
+    return out
+
+
+def unbound_tuning_text(t):
+    lines = ["# written by doctor dns from the admin panel's settings - do not edit",
+             "cache-min-ttl: %d" % t["min_ttl"], "cache-max-ttl: %d" % t["max_ttl"]]
+    if t["rcvbuf"]:
+        lines.append("so-rcvbuf: %dm" % t["rcvbuf"])
+    if t["sndbuf"]:
+        lines.append("so-sndbuf: %dm" % t["sndbuf"])
+    return "\n".join(lines) + "\n"
+
+
+def unbound_here():
+    """Whether this machine's unbound runs, and how long it takes to find a
+    name nobody has cached - (active, ms or None)."""
+    try:
+        active = subprocess.run(["systemctl", "is-active", "unbound"], capture_output=True,
+                                text=True, timeout=10).stdout.strip() == "active"
+    except (OSError, subprocess.SubprocessError):
+        return False, None
+    if not active:
+        return False, None
+    return True, dns_probe("127.0.0.1#5335", name="%s.example.com" % secrets.token_hex(5),
+                           timeout=3.0, any_answer=True)
+
+
+def apply_unbound_tuning():
+    """This machine's unbound on the admin panel's TTLs and buffers; "" or
+    why not. The relays and nodes take the same in their next sync."""
+    text = unbound_tuning_text(resolver_tuning())
+    try:
+        with open(UNBOUND_TUNING) as fh:
+            if fh.read() == text:
+                return ""
+    except OSError:
+        pass
+    if not os.path.isdir(os.path.dirname(UNBOUND_TUNING)):
+        return "unbound روی این سرور نصب نیست؛ نصب‌کننده را دوباره اجرا کنید"
+    with open(UNBOUND_TUNING + ".tmp", "w") as fh:
+        fh.write(text)
+    os.replace(UNBOUND_TUNING + ".tmp", UNBOUND_TUNING)
+    if unbound_here()[0]:
+        subprocess.run(["systemctl", "restart", "unbound"], capture_output=True, timeout=60)
+    return ""
+
+
 def set_exit_resolvers(picks):
     """Point this machine's nginx at the picked resolvers; "" or why not.
     Checked with nginx -t before the reload, and put back if it fails."""
+    # The servers' own resolver is for the relays; nginx asks the public one.
+    picks = [ip for ip in picks if ip != LOCAL_PICK] or [LOCAL_FALLBACK]
     try:
         with open(NGINX_CONF) as fh:
             text = fh.read()
@@ -5927,12 +6001,17 @@ def upstream_card():
     p = CFG["ADMIN_PATH"]
     row = STORE.one("SELECT value FROM settings WHERE key = 'dns_upstream'")
     picks = ((row["value"] if row and row["value"] else DEFAULT_UPSTREAM).split() + [""])[:2]
-    known = {ip for _, a, b, _ in RESOLVERS for ip in (a, b)}
-    timings, label_ms = bench_table(picks)
+    known = {ip for _, a, b, _ in RESOLVERS for ip in (a, b)} | {LOCAL_PICK}
+    timings, label_ms = bench_table([ip for ip in picks if ip != LOCAL_PICK])
+    own = picks[0] == LOCAL_PICK
+    active, own_ms = unbound_here()
 
     def select(name, current):
         opts = ["<option value=''%s>— هیچ —</option>" % ("" if current else " selected")
-                ] if name == "backup" else []
+                ] if name == "backup" else [
+            "<option value='%s'%s>DNS خود سرورها (unbound)%s</option>"
+            % (LOCAL_PICK, " selected" if current == LOCAL_PICK else "",
+               " — " + ms_text(own_ms) if own_ms is not None else "")]
         for prov, a, b, _ in RESOLVERS:
             opts.append("<optgroup label='%s'>%s</optgroup>" % (html.escape(prov), "".join(
                 "<option value='%s'%s>%s%s</option>"
@@ -5954,10 +6033,23 @@ def upstream_card():
            "می‌پرسد. پیش از ذخیره از همین سرور آزموده می‌شوند، و هر رله هم پیش از "
            "اعمال، خودش از ایران امتحان می‌کند — اگر جواب ندهد همان قبلی را "
            "نگه می‌دارد.</p>",
+           "<p class='muted'><b>DNS خود سرورها:</b> unbound روی همین سرور خارج هر جواب "
+           "را خودش از ریشه پیدا می‌کند — بی‌واسطهٔ گوگل و Cloudflare — و رله‌ها از "
+           "داخل تونل از آن می‌پرسند. سرویس‌ها آدرس سرور خارج را می‌بینند، نه ایران را، "
+           "پس آن‌هایی که در DNS ایرانی‌ها را رد می‌کنند این‌جا رد نمی‌کنند. اگر جواب "
+           "ندهد هر رله خودکار سراغ پشتیبان می‌رود و وقتی برگشت، برمی‌گردد. با آن "
+           "پشتیبان لازم است.</p>",
+           "<p class='muted'>unbound خود سرور خارج: %s</p>" % (
+               "<span class='ok'>روشن</span>%s" % (
+                   " — اسم تازه در %s" % ms_text(own_ms) if own_ms is not None
+                   else " <span class='warn'>ولی جواب نداد</span>")
+               if active else "<span class='warn'>خاموش یا نصب‌نشده — نصب‌کننده را دوباره "
+               "اجرا کنید</span>"),
            "<form method='post' action='/%s/dns-upstream'>" % p,
            "<div class='f'><label>اصلی</label>%s</div>" % select("primary", picks[0]),
            "<div class='f'><label>پشتیبان</label>%s</div>" % select("backup", picks[1]),
-           "<button class='ghost'>آزمایش و ذخیره</button></form>"]
+           "<button class='ghost'>آزمایش و ذخیره</button></form>",
+           tuning_form(p, own)]
     notes = ["<li><b>%s</b> (%s، %s): %s</li>" % (html.escape(n), a, b, html.escape(w))
              for n, a, b, w in RESOLVERS if w]
     out.append("<ul class='muted'>%s</ul>" % "".join(notes))
@@ -5991,11 +6083,21 @@ def upstream_card():
         for ip, st in states:
             applied = st.get("applied") or []
             tested = st.get("tested") or {}
+            local = st.get("local") if isinstance(st.get("local"), dict) else {}
             used = "، ".join("<code>%s</code>%s" % (
                 html.escape(ip), " <span class='muted'>%sms</span>" % tested[ip]
                 if isinstance(tested.get(ip), int) else "") for ip in applied) or "-"
+            if applied == ["127.0.0.1#5335"]:
+                used = "DNS خود سرورها%s" % (
+                    " <span class='muted'>%sms</span>" % local["ms"]
+                    if isinstance(local.get("ms"), int) else "")
             wanted = [x for x in picks if x]
-            if st.get("error"):
+            if own and applied == ["127.0.0.1#5335"] and not st.get("error"):
+                state = "<span class='ok'>اعمال شد</span>"
+            elif own and ip in nodes and not st.get("error"):
+                # A node only carries the relays' questions to its unbound.
+                state = "<span class='ok'>اعمال شد</span>"
+            elif st.get("error"):
                 state = "<span class='warn'>%s</span>" % html.escape(st["error"])
             elif applied == wanted:
                 state = "<span class='ok'>اعمال شد</span>"
@@ -6006,6 +6108,33 @@ def upstream_card():
         out.append("</table>")
     out.append("</div>")
     return "".join(out)
+
+
+TUNING_WORDS = {"min_ttl": "کمترین TTL", "max_ttl": "بیشترین TTL",
+                "rcvbuf": "بافر دریافت", "sndbuf": "بافر ارسال"}
+
+
+def tuning_form(p, own):
+    """unbound's TTLs and buffers, for every unbound the servers run."""
+    t = resolver_tuning()
+    rows = []
+    for key, unit, note in (
+            ("min_ttl", "ثانیه", "جواب‌ها دست‌کم این‌قدر نگه داشته می‌شوند، حتی اگر "
+             "صاحب اسم کمتر گفته باشد. بالا بردنش سؤال‌های تکراری را کم می‌کند ولی "
+             "اگر سرویسی آدرسش را عوض کند، تا این مدت آدرس کهنه داده می‌شود؛ ۰ یعنی "
+             "همان که صاحب اسم گفته."),
+            ("max_ttl", "ثانیه", "هیچ جوابی بیش از این نگه داشته نمی‌شود. ۸۶۴۰۰ یک روز است."),
+            ("rcvbuf", "مگابایت", "بافر سوکت unbound برای جواب‌هایی که می‌رسد؛ ۰ یعنی "
+             "پیش‌فرض سیستم. بیش از ۳۲ نمی‌شود، سقف کرنل روی سرورها."),
+            ("sndbuf", "مگابایت", "همان، برای سؤال‌هایی که می‌فرستد.")):
+        low, high, _ = TUNING_LIMITS[key]
+        rows.append("<div class='f'><label>%s (%s)</label><input name='%s' value='%d'"
+                    " type='number' min='%d' max='%d' dir='ltr'><p class='muted'>%s</p></div>"
+                    % (TUNING_WORDS[key], unit, key, t[key], low, high, note))
+    return ("<details%s><summary>تنظیمات unbound (TTL و بافر)</summary>"
+            "<form method='post' action='/%s/dns-tuning'>%s"
+            "<button class='ghost'>ذخیره</button></form></details>"
+            % (" open" if own else "", p, "".join(rows)))
 
 
 CATALOGUE = []
@@ -10968,7 +11097,8 @@ ACTION_SECTION = {
     "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "relay-spare": "nodes", "cap-save": "nodes",
     "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
     "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
-    "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
+    "dns-bench": "settings", "dns-upstream": "settings", "dns-tuning": "settings",
+    "doh-name": "settings",
     "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
     "local-names": "settings", "admin-idle": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
 # Everything else - the owner's password, the panel's address, backups and
@@ -16680,6 +16810,9 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 v = (one(k + "_custom") or one(k)).strip()
                 if not v:
                     continue
+                if v == LOCAL_PICK and k == "primary":
+                    picks.append(LOCAL_PICK)
+                    continue
                 try:
                     ip = ipaddress.IPv4Address(v)
                 except ValueError:
@@ -16690,7 +16823,15 @@ class Admin(http.server.BaseHTTPRequestHandler):
                     picks.append(str(ip))
             if not picks:
                 return self.redirect("settings?m=!دست‌کم یک DNS لازم است")
-            dead = [ip for ip in picks if dns_probe(ip) is None]
+            if picks == [LOCAL_PICK]:
+                # Where the relays turn while their own does not answer.
+                picks.append(LOCAL_FALLBACK)
+            if picks[0] == LOCAL_PICK:
+                active, ms = unbound_here()
+                if not active or ms is None:
+                    return self.redirect("settings?m=!unbound این سرور %s؛ چیزی عوض نشد" % (
+                        "جواب نداد" if active else "روشن نیست — نصب‌کننده را دوباره اجرا کنید"))
+            dead = [ip for ip in picks if ip != LOCAL_PICK and dns_probe(ip) is None]
             if dead:
                 return self.redirect("settings?m=!%s از این سرور جواب نداد؛ چیزی عوض نشد"
                                      % "، ".join(dead))
@@ -16702,7 +16843,25 @@ class Admin(http.server.BaseHTTPRequestHandler):
                       (" ".join(picks),))
             return self.redirect("settings?m=%s" % (
                 "DNS بالادستی: %s. رله‌ها ظرف یک دقیقه خودشان امتحان و اعمال می‌کنند"
-                % " و ".join("%s (%s)" % (ip, resolver_name(ip)) for ip in picks)))
+                % " و ".join("DNS خود سرورها" if ip == LOCAL_PICK
+                             else "%s (%s)" % (ip, resolver_name(ip)) for ip in picks)))
+
+        if rest == "dns-tuning":
+            values = {}
+            for key, (low, high, _) in TUNING_LIMITS.items():
+                raw = one(key).strip()
+                if not raw.isdigit() or not low <= int(raw) <= high:
+                    return self.redirect("settings?m=!%s باید عددی از %d تا %d باشد"
+                                         % (TUNING_WORDS[key], low, high))
+                values[key] = int(raw)
+            if values["max_ttl"] < values["min_ttl"]:
+                return self.redirect("settings?m=!بیشترین TTL از کمترین کمتر است")
+            for key, value in values.items():
+                put_setting("resolver_" + key, value)
+            err = apply_unbound_tuning()
+            return self.redirect("settings?m=%s" % (
+                "!" + err if err else "تنظیمات unbound ذخیره شد؛ رله‌ها و نودها ظرف یک "
+                "دقیقه می‌گیرند"))
 
         if rest == "discount-save":
             code = re.sub(r"\s", "", one("code")).upper()

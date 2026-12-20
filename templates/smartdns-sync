@@ -1768,6 +1768,12 @@ def upstream_text(servers):
 def wanted_upstream(raw):
     out = []
     for s in raw if isinstance(raw, list) else []:
+        # The servers' own resolver - unbound on the exit, reached through the
+        # tunnel - may only be the first pick; the public one after it is
+        # where the relay turns while it does not answer.
+        if str(s) == LOCAL_PICK and not out:
+            out.append(LOCAL_PICK)
+            continue
         try:
             ip = ipaddress.IPv4Address(str(s))
         except ValueError:
@@ -1777,12 +1783,18 @@ def wanted_upstream(raw):
     return out[:2]
 
 
-def apply_upstream(raw):
+def apply_upstream(raw, tuning=None):
     """Point the resolvers at what the panel picked; True when that changed
     something and every resolver on this machine needs a restart."""
     want = wanted_upstream(raw)
     if not want:
         return False
+    if want[0] == LOCAL_PICK:
+        return apply_local_upstream(want[1:] or [LOCAL_FALLBACK], tuning)
+    if LOCAL["using"] or LOCAL["ok"] is not None:
+        LOCAL.update(ok=None, fails=0, ms=None, error="", using=False)
+        if not is_single():
+            unbound_down()
     if want == current_upstream():
         if UPSTREAM["want"] != want:
             UPSTREAM.update(want=want, error="", at=time.time())
@@ -1799,6 +1811,15 @@ def apply_upstream(raw):
     use = [s for s in want if tested[s] is not None]
     UPSTREAM["error"] = ("" if use == want else
                          "%s از این رله جواب نداد؛ بدون آن اعمال شد" % want[1])
+    if not write_upstream(use):
+        UPSTREAM["error"] = "dnsmasq نپذیرفت؛ همان قبلی ماند"
+        return False
+    return True
+
+
+def write_upstream(use):
+    """dnsmasq's upstream file as `use`, restarted on it; False, and the old
+    one back, when dnsmasq refuses it."""
     try:
         with open(UPSTREAM_CONF) as fh:
             old = fh.read()
@@ -1815,10 +1836,189 @@ def apply_upstream(raw):
         else:
             with open(UPSTREAM_CONF, "w") as fh:
                 fh.write(old)
-        UPSTREAM["error"] = "dnsmasq نپذیرفت؛ همان قبلی ماند"
         return False
     sh("systemctl", "restart", "dnsmasq")
     log(INFO, "resolvers now %s" % " ".join(use))
+    return True
+
+
+# ---------------------------------------------------------------- own resolver
+# The servers' own resolver, when the admin panel picks it: unbound on the
+# exit finds every answer itself, from the root down - no Google, no
+# Cloudflare - and the authoritative servers see the exit's address, not an
+# Iranian one, so nothing that turns Iran away in its DNS does so here.
+# Recursion from the relay itself was tried first and does not work from
+# Iran: lookups to the world's name servers time out or come back altered,
+# and Tencent's answer 0.0.0.1 to an Iranian asker.
+#
+# The relay's dnsmasq asks a small unbound here (cache only), which asks the
+# exit over TCP: through nginx on 127.0.0.1:15353, which wraps it in TLS
+# under a name only our servers use and sends it the way every other
+# connection to the exit goes - through the tunnel, straight when it is
+# down. The exit's nginx hands that name to its unbound. A single machine
+# is abroad already: its own unbound answers directly.
+#
+# Checked every sync with a name no cache has, so the whole way is tested;
+# twice in a row unanswered and the relay turns to the public resolver
+# picked after it, and back the moment its own answers again.
+LOCAL_PICK = "local"
+LOCAL_FALLBACK = "1.1.1.1"
+LOCAL_DNS = "127.0.0.1#5335"
+RESOLVER_DOOR_PORT = 15353
+UNBOUND_BIN = "/usr/sbin/unbound"
+UNBOUND_CONF = "/etc/unbound/unbound.conf.d/smartdns.conf"
+UNBOUND_TUNING = "/etc/unbound/smartdns-tuning.conf"
+LOCAL = {"ok": None, "fails": 0, "ms": None, "error": "", "using": False}
+# The admin panel's knobs, and what each may be: (lowest, highest, default).
+# The buffers stop at 32 MB, the kernel's own ceiling here (sysctl-tuning):
+# a bigger number is cut to it anyway, and a bigger ceiling would lengthen
+# every queue on the machine - more ping and jitter, not less.
+TUNING_LIMITS = {"min_ttl": (0, 3600, 0), "max_ttl": (60, 604800, 86400),
+                 "rcvbuf": (0, 32, 0), "sndbuf": (0, 32, 0)}
+
+
+def resolver_tuning(raw):
+    """The admin panel's TTLs (seconds) and buffers (MB, 0 = unbound's own),
+    each held to its range."""
+    raw = raw if isinstance(raw, dict) else {}
+    out = {}
+    for key, (low, high, default) in TUNING_LIMITS.items():
+        try:
+            value = int(raw.get(key, default))
+        except (TypeError, ValueError):
+            value = default
+        out[key] = min(high, max(low, value))
+    out["max_ttl"] = max(out["max_ttl"], out["min_ttl"], 60)
+    return out
+
+
+def unbound_tuning_text(raw):
+    t = resolver_tuning(raw)
+    lines = ["# written by doctor dns from the admin panel's settings - do not edit",
+             # A floor above a name's own TTL keeps an answer past the time
+             # its owner said it may change - kept short by default.
+             "cache-min-ttl: %d" % t["min_ttl"],
+             "cache-max-ttl: %d" % t["max_ttl"]]
+    if t["rcvbuf"]:
+        lines.append("so-rcvbuf: %dm" % t["rcvbuf"])
+    if t["sndbuf"]:
+        lines.append("so-sndbuf: %dm" % t["sndbuf"])
+    return "\n".join(lines) + "\n"
+
+
+def unbound_conf_text():
+    """The relay's unbound: a cache in front of the exit's, nothing more."""
+    return "\n".join([
+        "# written by doctor dns (smartdns-sync) - do not edit",
+        "# The relay's cache in front of the exit's unbound, which finds the answers.",
+        "server:",
+        "    interface: 127.0.0.1",
+        "    port: 5335",
+        "    access-control: 127.0.0.0/8 allow",
+        "    do-ip6: no",
+        "    do-not-query-localhost: no",
+        "    tcp-upstream: yes",
+        '    module-config: "iterator"',
+        "    prefetch: yes",
+        "    serve-expired: yes",
+        "    serve-expired-ttl: 3600",
+        "    serve-expired-client-timeout: 1800",
+        "    hide-identity: yes",
+        "    hide-version: yes",
+        "    msg-cache-size: 16m",
+        "    rrset-cache-size: 32m",
+        "    num-threads: 1",
+        '    include: "%s"' % UNBOUND_TUNING,
+        "forward-zone:",
+        '    name: "."',
+        "    forward-addr: 127.0.0.1@%d" % RESOLVER_DOOR_PORT,
+        ""])
+
+
+def unbound_active():
+    return sh("systemctl", "is-active", "unbound").stdout.strip() == "active"
+
+
+def apply_resolver_tuning(raw):
+    """The admin panel's TTLs and buffers, on an unbound this machine runs;
+    restarted when they changed. A node's or a single machine's, and the
+    relay's while it uses its own."""
+    if not os.path.exists(UNBOUND_CONF) or not os.path.exists(UNBOUND_BIN):
+        return False
+    if not write_if_changed(UNBOUND_TUNING, unbound_tuning_text(raw)):
+        return False
+    if unbound_active():
+        sh("systemctl", "restart", "unbound")
+        log(INFO, "unbound: the admin panel's TTLs and buffers applied")
+    return True
+
+
+def unbound_up(tuning):
+    """The relay's unbound running, as unbound_conf_text says; "" or why not."""
+    if not os.path.exists(UNBOUND_BIN):
+        return "unbound روی این رله نصب نیست؛ نصب‌کننده را دوباره اجرا کنید"
+    os.makedirs(os.path.dirname(UNBOUND_CONF), exist_ok=True)
+    old = read_text(UNBOUND_CONF)
+    changed = write_if_changed(UNBOUND_TUNING, unbound_tuning_text(tuning))
+    changed = write_if_changed(UNBOUND_CONF, unbound_conf_text()) or changed
+    active = unbound_active()
+    if not changed and active:
+        return ""
+    test = sh("unbound-checkconf")
+    if test.returncode != 0:
+        if old is not None:
+            write_if_changed(UNBOUND_CONF, old)
+        return "unbound نپذیرفت: %s" % (test.stdout + test.stderr).strip()[-200:]
+    sh("systemctl", "enable", "unbound")
+    sh("systemctl", "restart", "unbound")
+    log(INFO, "unbound: the relay's cache in front of the exit's resolver")
+    return ""
+
+
+def unbound_down():
+    """The relay's unbound off, when the admin panel picked public resolvers."""
+    if os.path.exists(UNBOUND_BIN) and os.path.exists(UNBOUND_CONF):
+        if unbound_active():
+            sh("systemctl", "stop", "unbound")
+            log(INFO, "unbound: off - the public resolvers again")
+        sh("systemctl", "disable", "unbound")
+
+
+def local_probe():
+    """How long the whole way takes to answer a name nobody has cached."""
+    return dns_probe(LOCAL_DNS, name="%s.example.com" % os.urandom(5).hex(),
+                     timeout=3.0, any_answer=True)
+
+
+def apply_local_upstream(public, tuning):
+    """dnsmasq on the servers' own resolver while it answers, on `public`
+    while it does not; True when dnsmasq was restarted on a change."""
+    if is_single():
+        # Abroad already: the installer runs unbound as a full resolver here.
+        why = "" if os.path.exists(UNBOUND_BIN) else "unbound روی این سرور نصب نیست"
+        apply_resolver_tuning(tuning)
+    else:
+        why = unbound_up(tuning)
+    ms = local_probe() if not why else None
+    if ms is not None:
+        LOCAL.update(ok=True, fails=0, ms=ms, error="")
+    else:
+        LOCAL.update(ok=False, fails=LOCAL["fails"] + 1, ms=None,
+                     error=why or "از سرور خارج جواب نیامد")
+    use_local = ms is not None or (LOCAL["using"] and LOCAL["fails"] < 2)
+    LOCAL["using"] = use_local
+    use = [LOCAL_DNS] if use_local else public
+    UPSTREAM.update(want=[LOCAL_PICK] + public, tested={LOCAL_PICK: ms}, at=time.time(),
+                    error="" if use_local else "DNS خود سرورها جواب نداد (%s)؛ تا برگردد %s"
+                    % (LOCAL["error"], "، ".join(public)))
+    if use == current_upstream():
+        return False
+    if not write_upstream(use):
+        UPSTREAM["error"] = "dnsmasq نپذیرفت؛ همان قبلی ماند"
+        return False
+    log(INFO if use_local else WARN, "resolver: %s" % (
+        "the servers' own, unbound on the exit" if use_local
+        else "public (%s) - the servers' own did not answer: %s" % (" ".join(public), LOCAL["error"])))
     return True
 
 
@@ -1870,7 +2070,11 @@ def maybe_bench(wanted):
 
 def upstream_report():
     return {"want": UPSTREAM["want"], "applied": current_upstream(),
-            "tested": UPSTREAM["tested"], "error": UPSTREAM["error"]}
+            "tested": UPSTREAM["tested"], "error": UPSTREAM["error"],
+            # The servers' own resolver: whether dnsmasq asks it now, and how
+            # long the last check took through the whole way.
+            "local": {"using": LOCAL["using"], "ms": LOCAL["ms"], "error": LOCAL["error"]}
+            if LOCAL["ok"] is not None else None}
 
 
 # ---------------------------------------------------------------- DNS seen
@@ -3403,6 +3607,11 @@ def node_once():
         apply_node_resolvers(answer.get("upstream"))
     except Exception as e:
         log_exception("resolvers not applied: %s" % e)
+    try:
+        # The unbound relays reach through this node, with the panel's TTLs.
+        apply_resolver_tuning(answer.get("resolver"))
+    except Exception as e:
+        log_exception("unbound's settings not applied: %s" % e)
     # How fast each resolver answers this node, for the admin panel's card.
     maybe_bench(answer.get("bench"))
     try:
@@ -5089,7 +5298,7 @@ def sync_once():
     except Exception as e:
         log(WARN, "resolvers not timed: %s" % e)
     try:
-        new_upstream = apply_upstream(answer.get("upstream"))
+        new_upstream = apply_upstream(answer.get("upstream"), answer.get("resolver"))
         # A single machine joined to another panel is its own exit as well:
         # its nginx asks the same resolvers, as a node's does.
         if is_single() and not os.path.exists(PANEL_ENV_HERE):

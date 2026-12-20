@@ -98,7 +98,7 @@ check("sed accepts the expression either way", rc1 == 0 and rc2 == 0)
 check("no IPv6 hop is left", "8446" not in gone and "ipv4=off" not in gone, gs)
 check("no Google rule is left", r"google\.com" not in gs, gs)
 check("what remains sends everything to $target:443 - the old behaviour",
-      re.search(r"map \$target \$upstream \{\s*default  \$target:443;\s*\}", gs) is not None, gs)
+      re.search(r"map \$target \$upstream \{\s*default  \$target:443;\s*(#[^\n]*\s*)*resolver\.doctor-dns\.invalid  127\.0\.0\.1:8653;\s*\}", gs) is not None, gs)
 check("the braces still balance", gone.count("{") == gone.count("}"),
       "%d/%d" % (gone.count("{"), gone.count("}")))
 check("and so do they with the block in", conf.count("{") == conf.count("}"))

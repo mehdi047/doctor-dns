@@ -955,12 +955,23 @@ BENCH_RESOLVERS = ["1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2", "1.1.1.3", "1.0.0
                    "208.67.222.222", "208.67.220.220", "94.140.14.14", "94.140.15.15"]
 
 
+def resolver_spec(store):
+    """unbound's TTLs and buffers as the admin panel set them, for every
+    unbound the servers run - the relays and nodes hold them to their range."""
+    out = {}
+    for key in ("min_ttl", "max_ttl", "rcvbuf", "sndbuf"):
+        value = store.setting("resolver_" + key) or ""
+        if value.isdigit():
+            out[key] = int(value)
+    return out
+
+
 def bench_wanted(store):
     """What the relays should time: the list, and the operator's own pick if
     it is not on it; "now" changes when the operator asks to time them again."""
     ips = list(BENCH_RESOLVERS)
     for ip in (store.setting("dns_upstream") or "").split():
-        if ip not in ips:
+        if valid_ip(ip) and ip not in ips:
             ips.append(ip)
     return {"ips": ips, "now": store.setting("bench_now") or ""}
 
@@ -7448,6 +7459,9 @@ class API(http.server.BaseHTTPRequestHandler):
                                     # the relay checks them before it takes them.
                                     "upstream": (self.store.setting("dns_upstream")
                                                  or DEFAULT_UPSTREAM).split(),
+                                    # unbound's TTLs and buffers, when it is
+                                    # the servers' own resolver.
+                                    "resolver": resolver_spec(self.store),
                                     # Whose DNS to keep for the support report.
                                     "qlog": qlog_wanted(self.store),
                                     # The name the admin panel gave DoH, if any.
@@ -7708,6 +7722,7 @@ class API(http.server.BaseHTTPRequestHandler):
                         self.store.set_setting(key, "1" if up else "0")
         return 200, {"relays": list(self.relays),
                      "upstream": (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split(),
+                     "resolver": resolver_spec(self.store),
                      # The resolvers to time from here, as the relays do.
                      "bench": bench_wanted(self.store),
                      "upgrade": upgrade_order(self.store, who),

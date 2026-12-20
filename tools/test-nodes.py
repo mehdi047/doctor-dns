@@ -147,7 +147,7 @@ code, reply = api.do_node({"node": "93.184.216.20", "host": {"cpu": 12.5},
                            "resolvers": {"using": "8.8.8.8 1.1.1.1", "error": ""}})
 check("a node is told the relays to let in, the resolvers to ask and to time",
       code == 200 and reply == {"relays": list(relays), "upstream": ["8.8.8.8", "1.1.1.1"],
-                                "bench": panel.bench_wanted(store),
+                                "resolver": {}, "bench": panel.bench_wanted(store),
                                 "tunnels": {}, "upgrade": None, "upgrade_ack": False,
                                 "panel": {"host": panel.exit_self(), "standby": ""},
                                 "standby": None}, reply)

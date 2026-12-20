@@ -228,7 +228,7 @@ logic = read("tools/installer-logic.sh")
 check("the installer adds python3-aioquic on a relay, and goes on without it",
       "apt-get install -y -qq python3-aioquic" in logic
       and "DNS over QUIC stays off; DoH and DoT work as before" in logic)
-check("  and uninstall can take it away", "xl2tpd python3-aioquic \\\n" in logic)
+check("  and uninstall can take it away", "xl2tpd python3-aioquic unbound \\\n" in logic)
 
 print()
 if fails:

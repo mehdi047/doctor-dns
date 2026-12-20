@@ -1652,7 +1652,7 @@ uninstall() {
     # machine's own python3, curl, openssl or nftables.
     local purge="" purge_list="" pkg
     for pkg in nginx nginx-common nginx-core libnginx-mod-stream dnsmasq coturn certbot \
-               openvpn charon-systemd strongswan-swanctl xl2tpd python3-aioquic \
+               openvpn charon-systemd strongswan-swanctl xl2tpd python3-aioquic unbound \
                python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
         case " python3 curl openssl nftables $purge_list " in *" $pkg "*) continue ;; esac
         dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
@@ -1770,6 +1770,14 @@ uninstall() {
     fi
     nft delete table inet smartdns_l2tp >/dev/null 2>&1 || true
     rm -f /etc/nftables.d/44-smartdns-l2tp.conf
+    # The servers' own resolver: our unbound config; unbound itself goes
+    # with the packages, if the admin wants.
+    if [ -f /etc/unbound/unbound.conf.d/smartdns.conf ]; then
+        systemctl stop unbound >/dev/null 2>&1 || true
+        systemctl disable unbound >/dev/null 2>&1 || true
+        rm -f /etc/unbound/unbound.conf.d/smartdns.conf /etc/unbound/smartdns-tuning.conf
+        info "removed the servers' own resolver (unbound)"
+    fi
     rm -rf /etc/smart-dns/wg
     # The tunnels the admin panel set: one per relay on an exit, or a relay's
     # own when this installer did not make it. Not on the list of services.
@@ -2735,6 +2743,17 @@ if is_exit && [ -f /etc/smart-dns/upstream ]; then
         | grep -Ex '([0-9]{1,3}\.){3}[0-9]{1,3}( ([0-9]{1,3}\.){3}[0-9]{1,3})?' || true)"
 fi
 if [ "$ROLE" = exit ] || [ "$ROLE" = node ]; then relay_allows; fi
+# The certificate of the door to this machine's unbound, which the relays'
+# own resolver comes in by (exit-nginx.conf names it). Its own, made once:
+# the relay's nginx only wraps the DNS in TLS, inside the tunnel.
+if is_exit && [ ! -s /etc/smart-dns/resolver.key ]; then
+    mkdir -p /etc/smart-dns; chmod 700 /etc/smart-dns
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=resolver.doctor-dns.invalid" \
+        -keyout /etc/smart-dns/resolver.key -out /etc/smart-dns/resolver.crt >/dev/null 2>&1 \
+        || die "could not make the resolver door's certificate"
+    chmod 600 /etc/smart-dns/resolver.key
+    note_file /etc/smart-dns/resolver.key; note_file /etc/smart-dns/resolver.crt
+fi
 if [ "$ROLE" = relay ]; then
     install_payload RELAY_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1 || true
 else
@@ -2742,6 +2761,120 @@ else
 fi
 nginx -t || die "nginx rejected the config; the previous one is in $BACKUP_DIR"
 enable_service nginx nginx
+
+# ---------------------------------------------------------------- unbound
+# The servers' own resolver, for when the admin panel picks it instead of a
+# public one. On an exit (and a single machine, and a node) unbound finds
+# every answer itself, from the root down, and runs all the time - it is
+# small. On a relay it is only a cache in front of the exit's, reached
+# through the tunnel, and smartdns-sync starts it when the admin panel
+# picks it. Recursion from the relay itself does not work from Iran: the
+# world's name servers time out or come back altered, and some turn an
+# Iranian asker away. The configs are written before the package, so it
+# never starts on its own defaults - port 53, which dnsmasq has. Never a
+# reason to stop: without unbound, the public resolvers go on as before.
+step "unbound: the servers' own resolver"
+UNBOUND_CONF=/etc/unbound/unbound.conf.d/smartdns.conf
+UNBOUND_TUNING=/etc/unbound/smartdns-tuning.conf
+mkdir -p /etc/unbound/unbound.conf.d
+if [ ! -f "$UNBOUND_TUNING" ]; then
+    note_file "$UNBOUND_TUNING"
+    printf '%s\n' "# written by doctor dns from the admin panel's settings - do not edit" \
+        "cache-min-ttl: 0" "cache-max-ttl: 86400" > "$UNBOUND_TUNING"
+fi
+note_file "$UNBOUND_CONF"
+tmp="$(mktemp)"
+if is_exit; then
+    cat > "$tmp" <<'UNBOUND'
+# written by doctor dns (the installer) - do not edit
+# This machine's own resolver: every answer found from the root down, for the
+# relays (through nginx's door on 8653) and, on a single machine, its dnsmasq.
+server:
+    interface: 127.0.0.1
+    port: 5335
+    access-control: 127.0.0.0/8 allow
+    do-ip6: no
+    qname-minimisation: yes
+    prefetch: yes
+    serve-expired: yes
+    serve-expired-ttl: 3600
+    serve-expired-client-timeout: 1800
+    hide-identity: yes
+    hide-version: yes
+    msg-cache-size: 16m
+    rrset-cache-size: 32m
+    num-threads: 1
+    include: "/etc/unbound/smartdns-tuning.conf"
+UNBOUND
+else
+    cat > "$tmp" <<'UNBOUND'
+# written by doctor dns (smartdns-sync) - do not edit
+# The relay's cache in front of the exit's unbound, which finds the answers.
+server:
+    interface: 127.0.0.1
+    port: 5335
+    access-control: 127.0.0.0/8 allow
+    do-ip6: no
+    do-not-query-localhost: no
+    tcp-upstream: yes
+    module-config: "iterator"
+    prefetch: yes
+    serve-expired: yes
+    serve-expired-ttl: 3600
+    serve-expired-client-timeout: 1800
+    hide-identity: yes
+    hide-version: yes
+    msg-cache-size: 16m
+    rrset-cache-size: 32m
+    num-threads: 1
+    include: "/etc/unbound/smartdns-tuning.conf"
+forward-zone:
+    name: "."
+    forward-addr: 127.0.0.1@15353
+UNBOUND
+fi
+UNBOUND_CHANGED=""
+if cmp -s "$tmp" "$UNBOUND_CONF"; then rm -f "$tmp"
+else mv "$tmp" "$UNBOUND_CONF"; chmod 644 "$UNBOUND_CONF"; UNBOUND_CHANGED=1; fi
+if ! dpkg-query -W -f='${Status}' unbound 2>/dev/null | grep -q "install ok installed"; then
+    if DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unbound >/dev/null 2>&1 \
+            || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unbound >/dev/null 2>&1; }; then
+        info "installed: unbound"
+        UNBOUND_CHANGED=1
+    else
+        warn "unbound is not available here - the servers' own resolver stays off; the public ones work as before"
+    fi
+fi
+if command -v unbound-checkconf >/dev/null 2>&1; then
+    # It must never take the machine's own resolver: Ubuntu's hook for that.
+    systemctl disable --now unbound-resolvconf.service >/dev/null 2>&1 || true
+    # The DNSSEC root key, which unbound makes on its first start - the
+    # check below needs it first.
+    [ -s /var/lib/unbound/root.key ] || /usr/libexec/unbound-helper root_trust_anchor_update >/dev/null 2>&1 || true
+    if ! unbound-checkconf >/dev/null 2>&1; then
+        warn "unbound rejected its config - the servers' own resolver stays off: $(unbound-checkconf 2>&1 | tail -1)"
+        systemctl disable --now unbound >/dev/null 2>&1 || true
+    elif is_exit; then
+        systemctl enable unbound >/dev/null 2>&1 || true
+        if [ -n "$UNBOUND_CHANGED" ] || ! systemctl is-active --quiet unbound; then
+            systemctl restart unbound >/dev/null 2>&1 || true
+        fi
+        if systemctl is-active --quiet unbound; then
+            info "unbound runs: this machine's own resolver, on 127.0.0.1:5335"
+        else
+            warn "unbound did not start - the servers' own resolver stays off"
+        fi
+    elif grep -q '^server=127\.0\.0\.1#5335$' /etc/dnsmasq.d/upstream.conf 2>/dev/null; then
+        # The admin panel picked it: running, on the config above.
+        systemctl enable unbound >/dev/null 2>&1 || true
+        [ -z "$UNBOUND_CHANGED" ] || systemctl restart unbound >/dev/null 2>&1 || true
+        info "unbound runs: the relay's cache in front of the exit's resolver"
+    else
+        # Off until the admin panel picks it; smartdns-sync starts it then.
+        systemctl disable --now unbound >/dev/null 2>&1 || true
+        info "unbound ready, off until the admin panel picks the servers' own resolver"
+    fi
+fi
 
 # ---------------------------------------------------------------- relay only
 if is_relay; then
@@ -4270,6 +4403,10 @@ exit 0
 #    # resolve, so those sessions are still dropped rather than looped.
 #    map $target $upstream {
 #        default  $target:443;
+#        # The servers' own resolver: a relay's unbound asking this machine's
+#        # (the door below). A name of our own under .invalid, which no
+#        # resolver anywhere answers - nobody else's connection carries it.
+#        resolver.doctor-dns.invalid  127.0.0.1:8653;
 #        # google-v6 begin
 #        # Google's own names go to the hop below, which reaches them over IPv6.
 #        # Google refuses Gemini, AI Studio, NotebookLM and Labs to some exits'
@@ -4337,6 +4474,19 @@ exit 0
 #    }
 #    # doh end
 #    # single end
+#
+#    # The door to this machine's unbound, for the relays' (the map above):
+#    # TLS ends here, with a certificate of its own, and the DNS goes on to
+#    # unbound over TCP. Reached only through 443, which only relays reach.
+#    server {
+#        listen 127.0.0.1:8653 ssl;
+#        ssl_certificate     /etc/smart-dns/resolver.crt;
+#        ssl_certificate_key /etc/smart-dns/resolver.key;
+#        ssl_protocols TLSv1.2 TLSv1.3;
+#        proxy_connect_timeout 3s;
+#        proxy_timeout 2m;
+#        proxy_pass 127.0.0.1:5335;
+#    }
 #
 #    # Only the Iran relay may use this proxy. Prevents open-proxy abuse.
 #    server {
@@ -4600,6 +4750,23 @@ exit 0
 #        proxy_connect_timeout 10s;
 #        proxy_timeout 10m;
 #        proxy_pass ${to_exit}_spotify;
+#    }
+#
+#    # The servers' own resolver: the relay's unbound asks the exit's over TCP
+#    # here, and nginx wraps it in TLS under a name only our servers use and
+#    # sends it the way every other connection to the exit goes - through the
+#    # tunnel, straight when it is down. The exit's 443 hands that name to its
+#    # unbound. Loopback only; nobody's usage.
+#    server {
+#        listen 127.0.0.1:15353;
+#        access_log off;
+#        proxy_ssl on;
+#        proxy_ssl_server_name on;
+#        proxy_ssl_name resolver.doctor-dns.invalid;
+#        proxy_ssl_protocols TLSv1.2 TLSv1.3;
+#        proxy_connect_timeout 5s;
+#        proxy_timeout 2m;
+#        proxy_pass to_exit_https;
 #    }
 #
 #    # Battle.net on 1119 - see the exit's config for why.
@@ -6654,12 +6821,23 @@ exit 0
 #                   "208.67.222.222", "208.67.220.220", "94.140.14.14", "94.140.15.15"]
 #
 #
+#def resolver_spec(store):
+#    """unbound's TTLs and buffers as the admin panel set them, for every
+#    unbound the servers run - the relays and nodes hold them to their range."""
+#    out = {}
+#    for key in ("min_ttl", "max_ttl", "rcvbuf", "sndbuf"):
+#        value = store.setting("resolver_" + key) or ""
+#        if value.isdigit():
+#            out[key] = int(value)
+#    return out
+#
+#
 #def bench_wanted(store):
 #    """What the relays should time: the list, and the operator's own pick if
 #    it is not on it; "now" changes when the operator asks to time them again."""
 #    ips = list(BENCH_RESOLVERS)
 #    for ip in (store.setting("dns_upstream") or "").split():
-#        if ip not in ips:
+#        if valid_ip(ip) and ip not in ips:
 #            ips.append(ip)
 #    return {"ips": ips, "now": store.setting("bench_now") or ""}
 #
@@ -13147,6 +13325,9 @@ exit 0
 #                                    # the relay checks them before it takes them.
 #                                    "upstream": (self.store.setting("dns_upstream")
 #                                                 or DEFAULT_UPSTREAM).split(),
+#                                    # unbound's TTLs and buffers, when it is
+#                                    # the servers' own resolver.
+#                                    "resolver": resolver_spec(self.store),
 #                                    # Whose DNS to keep for the support report.
 #                                    "qlog": qlog_wanted(self.store),
 #                                    # The name the admin panel gave DoH, if any.
@@ -13407,6 +13588,7 @@ exit 0
 #                        self.store.set_setting(key, "1" if up else "0")
 #        return 200, {"relays": list(self.relays),
 #                     "upstream": (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split(),
+#                     "resolver": resolver_spec(self.store),
 #                     # The resolvers to time from here, as the relays do.
 #                     "bench": bench_wanted(self.store),
 #                     "upgrade": upgrade_order(self.store, who),
@@ -17180,6 +17362,12 @@ exit 0
 #def wanted_upstream(raw):
 #    out = []
 #    for s in raw if isinstance(raw, list) else []:
+#        # The servers' own resolver - unbound on the exit, reached through the
+#        # tunnel - may only be the first pick; the public one after it is
+#        # where the relay turns while it does not answer.
+#        if str(s) == LOCAL_PICK and not out:
+#            out.append(LOCAL_PICK)
+#            continue
 #        try:
 #            ip = ipaddress.IPv4Address(str(s))
 #        except ValueError:
@@ -17189,12 +17377,18 @@ exit 0
 #    return out[:2]
 #
 #
-#def apply_upstream(raw):
+#def apply_upstream(raw, tuning=None):
 #    """Point the resolvers at what the panel picked; True when that changed
 #    something and every resolver on this machine needs a restart."""
 #    want = wanted_upstream(raw)
 #    if not want:
 #        return False
+#    if want[0] == LOCAL_PICK:
+#        return apply_local_upstream(want[1:] or [LOCAL_FALLBACK], tuning)
+#    if LOCAL["using"] or LOCAL["ok"] is not None:
+#        LOCAL.update(ok=None, fails=0, ms=None, error="", using=False)
+#        if not is_single():
+#            unbound_down()
 #    if want == current_upstream():
 #        if UPSTREAM["want"] != want:
 #            UPSTREAM.update(want=want, error="", at=time.time())
@@ -17211,6 +17405,15 @@ exit 0
 #    use = [s for s in want if tested[s] is not None]
 #    UPSTREAM["error"] = ("" if use == want else
 #                         "%s از این رله جواب نداد؛ بدون آن اعمال شد" % want[1])
+#    if not write_upstream(use):
+#        UPSTREAM["error"] = "dnsmasq نپذیرفت؛ همان قبلی ماند"
+#        return False
+#    return True
+#
+#
+#def write_upstream(use):
+#    """dnsmasq's upstream file as `use`, restarted on it; False, and the old
+#    one back, when dnsmasq refuses it."""
 #    try:
 #        with open(UPSTREAM_CONF) as fh:
 #            old = fh.read()
@@ -17227,10 +17430,189 @@ exit 0
 #        else:
 #            with open(UPSTREAM_CONF, "w") as fh:
 #                fh.write(old)
-#        UPSTREAM["error"] = "dnsmasq نپذیرفت؛ همان قبلی ماند"
 #        return False
 #    sh("systemctl", "restart", "dnsmasq")
 #    log(INFO, "resolvers now %s" % " ".join(use))
+#    return True
+#
+#
+## ---------------------------------------------------------------- own resolver
+## The servers' own resolver, when the admin panel picks it: unbound on the
+## exit finds every answer itself, from the root down - no Google, no
+## Cloudflare - and the authoritative servers see the exit's address, not an
+## Iranian one, so nothing that turns Iran away in its DNS does so here.
+## Recursion from the relay itself was tried first and does not work from
+## Iran: lookups to the world's name servers time out or come back altered,
+## and Tencent's answer 0.0.0.1 to an Iranian asker.
+##
+## The relay's dnsmasq asks a small unbound here (cache only), which asks the
+## exit over TCP: through nginx on 127.0.0.1:15353, which wraps it in TLS
+## under a name only our servers use and sends it the way every other
+## connection to the exit goes - through the tunnel, straight when it is
+## down. The exit's nginx hands that name to its unbound. A single machine
+## is abroad already: its own unbound answers directly.
+##
+## Checked every sync with a name no cache has, so the whole way is tested;
+## twice in a row unanswered and the relay turns to the public resolver
+## picked after it, and back the moment its own answers again.
+#LOCAL_PICK = "local"
+#LOCAL_FALLBACK = "1.1.1.1"
+#LOCAL_DNS = "127.0.0.1#5335"
+#RESOLVER_DOOR_PORT = 15353
+#UNBOUND_BIN = "/usr/sbin/unbound"
+#UNBOUND_CONF = "/etc/unbound/unbound.conf.d/smartdns.conf"
+#UNBOUND_TUNING = "/etc/unbound/smartdns-tuning.conf"
+#LOCAL = {"ok": None, "fails": 0, "ms": None, "error": "", "using": False}
+## The admin panel's knobs, and what each may be: (lowest, highest, default).
+## The buffers stop at 32 MB, the kernel's own ceiling here (sysctl-tuning):
+## a bigger number is cut to it anyway, and a bigger ceiling would lengthen
+## every queue on the machine - more ping and jitter, not less.
+#TUNING_LIMITS = {"min_ttl": (0, 3600, 0), "max_ttl": (60, 604800, 86400),
+#                 "rcvbuf": (0, 32, 0), "sndbuf": (0, 32, 0)}
+#
+#
+#def resolver_tuning(raw):
+#    """The admin panel's TTLs (seconds) and buffers (MB, 0 = unbound's own),
+#    each held to its range."""
+#    raw = raw if isinstance(raw, dict) else {}
+#    out = {}
+#    for key, (low, high, default) in TUNING_LIMITS.items():
+#        try:
+#            value = int(raw.get(key, default))
+#        except (TypeError, ValueError):
+#            value = default
+#        out[key] = min(high, max(low, value))
+#    out["max_ttl"] = max(out["max_ttl"], out["min_ttl"], 60)
+#    return out
+#
+#
+#def unbound_tuning_text(raw):
+#    t = resolver_tuning(raw)
+#    lines = ["# written by doctor dns from the admin panel's settings - do not edit",
+#             # A floor above a name's own TTL keeps an answer past the time
+#             # its owner said it may change - kept short by default.
+#             "cache-min-ttl: %d" % t["min_ttl"],
+#             "cache-max-ttl: %d" % t["max_ttl"]]
+#    if t["rcvbuf"]:
+#        lines.append("so-rcvbuf: %dm" % t["rcvbuf"])
+#    if t["sndbuf"]:
+#        lines.append("so-sndbuf: %dm" % t["sndbuf"])
+#    return "\n".join(lines) + "\n"
+#
+#
+#def unbound_conf_text():
+#    """The relay's unbound: a cache in front of the exit's, nothing more."""
+#    return "\n".join([
+#        "# written by doctor dns (smartdns-sync) - do not edit",
+#        "# The relay's cache in front of the exit's unbound, which finds the answers.",
+#        "server:",
+#        "    interface: 127.0.0.1",
+#        "    port: 5335",
+#        "    access-control: 127.0.0.0/8 allow",
+#        "    do-ip6: no",
+#        "    do-not-query-localhost: no",
+#        "    tcp-upstream: yes",
+#        '    module-config: "iterator"',
+#        "    prefetch: yes",
+#        "    serve-expired: yes",
+#        "    serve-expired-ttl: 3600",
+#        "    serve-expired-client-timeout: 1800",
+#        "    hide-identity: yes",
+#        "    hide-version: yes",
+#        "    msg-cache-size: 16m",
+#        "    rrset-cache-size: 32m",
+#        "    num-threads: 1",
+#        '    include: "%s"' % UNBOUND_TUNING,
+#        "forward-zone:",
+#        '    name: "."',
+#        "    forward-addr: 127.0.0.1@%d" % RESOLVER_DOOR_PORT,
+#        ""])
+#
+#
+#def unbound_active():
+#    return sh("systemctl", "is-active", "unbound").stdout.strip() == "active"
+#
+#
+#def apply_resolver_tuning(raw):
+#    """The admin panel's TTLs and buffers, on an unbound this machine runs;
+#    restarted when they changed. A node's or a single machine's, and the
+#    relay's while it uses its own."""
+#    if not os.path.exists(UNBOUND_CONF) or not os.path.exists(UNBOUND_BIN):
+#        return False
+#    if not write_if_changed(UNBOUND_TUNING, unbound_tuning_text(raw)):
+#        return False
+#    if unbound_active():
+#        sh("systemctl", "restart", "unbound")
+#        log(INFO, "unbound: the admin panel's TTLs and buffers applied")
+#    return True
+#
+#
+#def unbound_up(tuning):
+#    """The relay's unbound running, as unbound_conf_text says; "" or why not."""
+#    if not os.path.exists(UNBOUND_BIN):
+#        return "unbound روی این رله نصب نیست؛ نصب‌کننده را دوباره اجرا کنید"
+#    os.makedirs(os.path.dirname(UNBOUND_CONF), exist_ok=True)
+#    old = read_text(UNBOUND_CONF)
+#    changed = write_if_changed(UNBOUND_TUNING, unbound_tuning_text(tuning))
+#    changed = write_if_changed(UNBOUND_CONF, unbound_conf_text()) or changed
+#    active = unbound_active()
+#    if not changed and active:
+#        return ""
+#    test = sh("unbound-checkconf")
+#    if test.returncode != 0:
+#        if old is not None:
+#            write_if_changed(UNBOUND_CONF, old)
+#        return "unbound نپذیرفت: %s" % (test.stdout + test.stderr).strip()[-200:]
+#    sh("systemctl", "enable", "unbound")
+#    sh("systemctl", "restart", "unbound")
+#    log(INFO, "unbound: the relay's cache in front of the exit's resolver")
+#    return ""
+#
+#
+#def unbound_down():
+#    """The relay's unbound off, when the admin panel picked public resolvers."""
+#    if os.path.exists(UNBOUND_BIN) and os.path.exists(UNBOUND_CONF):
+#        if unbound_active():
+#            sh("systemctl", "stop", "unbound")
+#            log(INFO, "unbound: off - the public resolvers again")
+#        sh("systemctl", "disable", "unbound")
+#
+#
+#def local_probe():
+#    """How long the whole way takes to answer a name nobody has cached."""
+#    return dns_probe(LOCAL_DNS, name="%s.example.com" % os.urandom(5).hex(),
+#                     timeout=3.0, any_answer=True)
+#
+#
+#def apply_local_upstream(public, tuning):
+#    """dnsmasq on the servers' own resolver while it answers, on `public`
+#    while it does not; True when dnsmasq was restarted on a change."""
+#    if is_single():
+#        # Abroad already: the installer runs unbound as a full resolver here.
+#        why = "" if os.path.exists(UNBOUND_BIN) else "unbound روی این سرور نصب نیست"
+#        apply_resolver_tuning(tuning)
+#    else:
+#        why = unbound_up(tuning)
+#    ms = local_probe() if not why else None
+#    if ms is not None:
+#        LOCAL.update(ok=True, fails=0, ms=ms, error="")
+#    else:
+#        LOCAL.update(ok=False, fails=LOCAL["fails"] + 1, ms=None,
+#                     error=why or "از سرور خارج جواب نیامد")
+#    use_local = ms is not None or (LOCAL["using"] and LOCAL["fails"] < 2)
+#    LOCAL["using"] = use_local
+#    use = [LOCAL_DNS] if use_local else public
+#    UPSTREAM.update(want=[LOCAL_PICK] + public, tested={LOCAL_PICK: ms}, at=time.time(),
+#                    error="" if use_local else "DNS خود سرورها جواب نداد (%s)؛ تا برگردد %s"
+#                    % (LOCAL["error"], "، ".join(public)))
+#    if use == current_upstream():
+#        return False
+#    if not write_upstream(use):
+#        UPSTREAM["error"] = "dnsmasq نپذیرفت؛ همان قبلی ماند"
+#        return False
+#    log(INFO if use_local else WARN, "resolver: %s" % (
+#        "the servers' own, unbound on the exit" if use_local
+#        else "public (%s) - the servers' own did not answer: %s" % (" ".join(public), LOCAL["error"])))
 #    return True
 #
 #
@@ -17282,7 +17664,11 @@ exit 0
 #
 #def upstream_report():
 #    return {"want": UPSTREAM["want"], "applied": current_upstream(),
-#            "tested": UPSTREAM["tested"], "error": UPSTREAM["error"]}
+#            "tested": UPSTREAM["tested"], "error": UPSTREAM["error"],
+#            # The servers' own resolver: whether dnsmasq asks it now, and how
+#            # long the last check took through the whole way.
+#            "local": {"using": LOCAL["using"], "ms": LOCAL["ms"], "error": LOCAL["error"]}
+#            if LOCAL["ok"] is not None else None}
 #
 #
 ## ---------------------------------------------------------------- DNS seen
@@ -18815,6 +19201,11 @@ exit 0
 #        apply_node_resolvers(answer.get("upstream"))
 #    except Exception as e:
 #        log_exception("resolvers not applied: %s" % e)
+#    try:
+#        # The unbound relays reach through this node, with the panel's TTLs.
+#        apply_resolver_tuning(answer.get("resolver"))
+#    except Exception as e:
+#        log_exception("unbound's settings not applied: %s" % e)
 #    # How fast each resolver answers this node, for the admin panel's card.
 #    maybe_bench(answer.get("bench"))
 #    try:
@@ -20501,7 +20892,7 @@ exit 0
 #    except Exception as e:
 #        log(WARN, "resolvers not timed: %s" % e)
 #    try:
-#        new_upstream = apply_upstream(answer.get("upstream"))
+#        new_upstream = apply_upstream(answer.get("upstream"), answer.get("resolver"))
 #        # A single machine joined to another panel is its own exit as well:
 #        # its nginx asks the same resolvers, as a node's does.
 #        if is_single() and not os.path.exists(PANEL_ENV_HERE):
@@ -28162,7 +28553,7 @@ exit 0
 #    ips = [ip for _, a, b, _ in RESOLVERS for ip in (a, b)]
 #    row = STORE.one("SELECT value FROM settings WHERE key = 'dns_upstream'")
 #    for ip in ((row["value"] if row and row["value"] else "") or "").split():
-#        if ip not in ips:
+#        if ip != LOCAL_PICK and ip not in ips:
 #            ips.append(ip)
 #    return ips
 #
@@ -28499,7 +28890,8 @@ exit 0
 #                   8446: "راه گوگل روی IPv6", 18119: "Battle.net", 1119: "Battle.net",
 #                   4070: "Spotify", 8402: "گواهی", 3478: "STUN", 18443: "سر تونل روی رله",
 #                   18080: "سر تونل روی رله", 18843: "سر تونل روی رله",
-#                   14070: "سر تونل روی رله", 11119: "سر تونل روی رله"}
+#                   14070: "سر تونل روی رله", 11119: "سر تونل روی رله",
+#                   5335: "unbound", 8653: "ورودی unbound", 15353: "ورودی unbound روی رله"}
 #
 #
 #def installer_tunnel():
@@ -32075,9 +32467,82 @@ exit 0
 #    return "دلخواه"
 #
 #
+## The servers' own resolver, as a pick in the card below: unbound on this
+## machine finds every answer itself, from the root down, and the relays ask
+## it through the tunnel (smartdns-sync says how). Only ever the first pick,
+## with a public one after it - where a relay turns while its own does not
+## answer, and what this machine's nginx asks.
+#LOCAL_PICK = "local"
+#LOCAL_FALLBACK = "1.1.1.1"
+#UNBOUND_TUNING = "/etc/unbound/smartdns-tuning.conf"
+## (lowest, highest, default) - the same as smartdns-sync's. The buffers stop
+## at 32 MB, the kernel's ceiling here: more is cut to it anyway, and a higher
+## ceiling would lengthen every queue on the machine.
+#TUNING_LIMITS = {"min_ttl": (0, 3600, 0), "max_ttl": (60, 604800, 86400),
+#                 "rcvbuf": (0, 32, 0), "sndbuf": (0, 32, 0)}
+#
+#
+#def resolver_tuning():
+#    out = {}
+#    for key, (low, high, default) in TUNING_LIMITS.items():
+#        try:
+#            value = int(setting("resolver_" + key, str(default)))
+#        except ValueError:
+#            value = default
+#        out[key] = min(high, max(low, value))
+#    out["max_ttl"] = max(out["max_ttl"], out["min_ttl"], 60)
+#    return out
+#
+#
+#def unbound_tuning_text(t):
+#    lines = ["# written by doctor dns from the admin panel's settings - do not edit",
+#             "cache-min-ttl: %d" % t["min_ttl"], "cache-max-ttl: %d" % t["max_ttl"]]
+#    if t["rcvbuf"]:
+#        lines.append("so-rcvbuf: %dm" % t["rcvbuf"])
+#    if t["sndbuf"]:
+#        lines.append("so-sndbuf: %dm" % t["sndbuf"])
+#    return "\n".join(lines) + "\n"
+#
+#
+#def unbound_here():
+#    """Whether this machine's unbound runs, and how long it takes to find a
+#    name nobody has cached - (active, ms or None)."""
+#    try:
+#        active = subprocess.run(["systemctl", "is-active", "unbound"], capture_output=True,
+#                                text=True, timeout=10).stdout.strip() == "active"
+#    except (OSError, subprocess.SubprocessError):
+#        return False, None
+#    if not active:
+#        return False, None
+#    return True, dns_probe("127.0.0.1#5335", name="%s.example.com" % secrets.token_hex(5),
+#                           timeout=3.0, any_answer=True)
+#
+#
+#def apply_unbound_tuning():
+#    """This machine's unbound on the admin panel's TTLs and buffers; "" or
+#    why not. The relays and nodes take the same in their next sync."""
+#    text = unbound_tuning_text(resolver_tuning())
+#    try:
+#        with open(UNBOUND_TUNING) as fh:
+#            if fh.read() == text:
+#                return ""
+#    except OSError:
+#        pass
+#    if not os.path.isdir(os.path.dirname(UNBOUND_TUNING)):
+#        return "unbound روی این سرور نصب نیست؛ نصب‌کننده را دوباره اجرا کنید"
+#    with open(UNBOUND_TUNING + ".tmp", "w") as fh:
+#        fh.write(text)
+#    os.replace(UNBOUND_TUNING + ".tmp", UNBOUND_TUNING)
+#    if unbound_here()[0]:
+#        subprocess.run(["systemctl", "restart", "unbound"], capture_output=True, timeout=60)
+#    return ""
+#
+#
 #def set_exit_resolvers(picks):
 #    """Point this machine's nginx at the picked resolvers; "" or why not.
 #    Checked with nginx -t before the reload, and put back if it fails."""
+#    # The servers' own resolver is for the relays; nginx asks the public one.
+#    picks = [ip for ip in picks if ip != LOCAL_PICK] or [LOCAL_FALLBACK]
 #    try:
 #        with open(NGINX_CONF) as fh:
 #            text = fh.read()
@@ -32183,12 +32648,17 @@ exit 0
 #    p = CFG["ADMIN_PATH"]
 #    row = STORE.one("SELECT value FROM settings WHERE key = 'dns_upstream'")
 #    picks = ((row["value"] if row and row["value"] else DEFAULT_UPSTREAM).split() + [""])[:2]
-#    known = {ip for _, a, b, _ in RESOLVERS for ip in (a, b)}
-#    timings, label_ms = bench_table(picks)
+#    known = {ip for _, a, b, _ in RESOLVERS for ip in (a, b)} | {LOCAL_PICK}
+#    timings, label_ms = bench_table([ip for ip in picks if ip != LOCAL_PICK])
+#    own = picks[0] == LOCAL_PICK
+#    active, own_ms = unbound_here()
 #
 #    def select(name, current):
 #        opts = ["<option value=''%s>— هیچ —</option>" % ("" if current else " selected")
-#                ] if name == "backup" else []
+#                ] if name == "backup" else [
+#            "<option value='%s'%s>DNS خود سرورها (unbound)%s</option>"
+#            % (LOCAL_PICK, " selected" if current == LOCAL_PICK else "",
+#               " — " + ms_text(own_ms) if own_ms is not None else "")]
 #        for prov, a, b, _ in RESOLVERS:
 #            opts.append("<optgroup label='%s'>%s</optgroup>" % (html.escape(prov), "".join(
 #                "<option value='%s'%s>%s%s</option>"
@@ -32210,10 +32680,23 @@ exit 0
 #           "می‌پرسد. پیش از ذخیره از همین سرور آزموده می‌شوند، و هر رله هم پیش از "
 #           "اعمال، خودش از ایران امتحان می‌کند — اگر جواب ندهد همان قبلی را "
 #           "نگه می‌دارد.</p>",
+#           "<p class='muted'><b>DNS خود سرورها:</b> unbound روی همین سرور خارج هر جواب "
+#           "را خودش از ریشه پیدا می‌کند — بی‌واسطهٔ گوگل و Cloudflare — و رله‌ها از "
+#           "داخل تونل از آن می‌پرسند. سرویس‌ها آدرس سرور خارج را می‌بینند، نه ایران را، "
+#           "پس آن‌هایی که در DNS ایرانی‌ها را رد می‌کنند این‌جا رد نمی‌کنند. اگر جواب "
+#           "ندهد هر رله خودکار سراغ پشتیبان می‌رود و وقتی برگشت، برمی‌گردد. با آن "
+#           "پشتیبان لازم است.</p>",
+#           "<p class='muted'>unbound خود سرور خارج: %s</p>" % (
+#               "<span class='ok'>روشن</span>%s" % (
+#                   " — اسم تازه در %s" % ms_text(own_ms) if own_ms is not None
+#                   else " <span class='warn'>ولی جواب نداد</span>")
+#               if active else "<span class='warn'>خاموش یا نصب‌نشده — نصب‌کننده را دوباره "
+#               "اجرا کنید</span>"),
 #           "<form method='post' action='/%s/dns-upstream'>" % p,
 #           "<div class='f'><label>اصلی</label>%s</div>" % select("primary", picks[0]),
 #           "<div class='f'><label>پشتیبان</label>%s</div>" % select("backup", picks[1]),
-#           "<button class='ghost'>آزمایش و ذخیره</button></form>"]
+#           "<button class='ghost'>آزمایش و ذخیره</button></form>",
+#           tuning_form(p, own)]
 #    notes = ["<li><b>%s</b> (%s، %s): %s</li>" % (html.escape(n), a, b, html.escape(w))
 #             for n, a, b, w in RESOLVERS if w]
 #    out.append("<ul class='muted'>%s</ul>" % "".join(notes))
@@ -32247,11 +32730,21 @@ exit 0
 #        for ip, st in states:
 #            applied = st.get("applied") or []
 #            tested = st.get("tested") or {}
+#            local = st.get("local") if isinstance(st.get("local"), dict) else {}
 #            used = "، ".join("<code>%s</code>%s" % (
 #                html.escape(ip), " <span class='muted'>%sms</span>" % tested[ip]
 #                if isinstance(tested.get(ip), int) else "") for ip in applied) or "-"
+#            if applied == ["127.0.0.1#5335"]:
+#                used = "DNS خود سرورها%s" % (
+#                    " <span class='muted'>%sms</span>" % local["ms"]
+#                    if isinstance(local.get("ms"), int) else "")
 #            wanted = [x for x in picks if x]
-#            if st.get("error"):
+#            if own and applied == ["127.0.0.1#5335"] and not st.get("error"):
+#                state = "<span class='ok'>اعمال شد</span>"
+#            elif own and ip in nodes and not st.get("error"):
+#                # A node only carries the relays' questions to its unbound.
+#                state = "<span class='ok'>اعمال شد</span>"
+#            elif st.get("error"):
 #                state = "<span class='warn'>%s</span>" % html.escape(st["error"])
 #            elif applied == wanted:
 #                state = "<span class='ok'>اعمال شد</span>"
@@ -32262,6 +32755,33 @@ exit 0
 #        out.append("</table>")
 #    out.append("</div>")
 #    return "".join(out)
+#
+#
+#TUNING_WORDS = {"min_ttl": "کمترین TTL", "max_ttl": "بیشترین TTL",
+#                "rcvbuf": "بافر دریافت", "sndbuf": "بافر ارسال"}
+#
+#
+#def tuning_form(p, own):
+#    """unbound's TTLs and buffers, for every unbound the servers run."""
+#    t = resolver_tuning()
+#    rows = []
+#    for key, unit, note in (
+#            ("min_ttl", "ثانیه", "جواب‌ها دست‌کم این‌قدر نگه داشته می‌شوند، حتی اگر "
+#             "صاحب اسم کمتر گفته باشد. بالا بردنش سؤال‌های تکراری را کم می‌کند ولی "
+#             "اگر سرویسی آدرسش را عوض کند، تا این مدت آدرس کهنه داده می‌شود؛ ۰ یعنی "
+#             "همان که صاحب اسم گفته."),
+#            ("max_ttl", "ثانیه", "هیچ جوابی بیش از این نگه داشته نمی‌شود. ۸۶۴۰۰ یک روز است."),
+#            ("rcvbuf", "مگابایت", "بافر سوکت unbound برای جواب‌هایی که می‌رسد؛ ۰ یعنی "
+#             "پیش‌فرض سیستم. بیش از ۳۲ نمی‌شود، سقف کرنل روی سرورها."),
+#            ("sndbuf", "مگابایت", "همان، برای سؤال‌هایی که می‌فرستد.")):
+#        low, high, _ = TUNING_LIMITS[key]
+#        rows.append("<div class='f'><label>%s (%s)</label><input name='%s' value='%d'"
+#                    " type='number' min='%d' max='%d' dir='ltr'><p class='muted'>%s</p></div>"
+#                    % (TUNING_WORDS[key], unit, key, t[key], low, high, note))
+#    return ("<details%s><summary>تنظیمات unbound (TTL و بافر)</summary>"
+#            "<form method='post' action='/%s/dns-tuning'>%s"
+#            "<button class='ghost'>ذخیره</button></form></details>"
+#            % (" open" if own else "", p, "".join(rows)))
 #
 #
 #CATALOGUE = []
@@ -37224,7 +37744,8 @@ exit 0
 #    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "relay-spare": "nodes", "cap-save": "nodes",
 #    "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
-#    "dns-bench": "settings", "dns-upstream": "settings", "doh-name": "settings",
+#    "dns-bench": "settings", "dns-upstream": "settings", "dns-tuning": "settings",
+#    "doh-name": "settings",
 #    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
 #    "local-names": "settings", "admin-idle": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
 ## Everything else - the owner's password, the panel's address, backups and
@@ -42936,6 +43457,9 @@ exit 0
 #                v = (one(k + "_custom") or one(k)).strip()
 #                if not v:
 #                    continue
+#                if v == LOCAL_PICK and k == "primary":
+#                    picks.append(LOCAL_PICK)
+#                    continue
 #                try:
 #                    ip = ipaddress.IPv4Address(v)
 #                except ValueError:
@@ -42946,7 +43470,15 @@ exit 0
 #                    picks.append(str(ip))
 #            if not picks:
 #                return self.redirect("settings?m=!دست‌کم یک DNS لازم است")
-#            dead = [ip for ip in picks if dns_probe(ip) is None]
+#            if picks == [LOCAL_PICK]:
+#                # Where the relays turn while their own does not answer.
+#                picks.append(LOCAL_FALLBACK)
+#            if picks[0] == LOCAL_PICK:
+#                active, ms = unbound_here()
+#                if not active or ms is None:
+#                    return self.redirect("settings?m=!unbound این سرور %s؛ چیزی عوض نشد" % (
+#                        "جواب نداد" if active else "روشن نیست — نصب‌کننده را دوباره اجرا کنید"))
+#            dead = [ip for ip in picks if ip != LOCAL_PICK and dns_probe(ip) is None]
 #            if dead:
 #                return self.redirect("settings?m=!%s از این سرور جواب نداد؛ چیزی عوض نشد"
 #                                     % "، ".join(dead))
@@ -42958,7 +43490,25 @@ exit 0
 #                      (" ".join(picks),))
 #            return self.redirect("settings?m=%s" % (
 #                "DNS بالادستی: %s. رله‌ها ظرف یک دقیقه خودشان امتحان و اعمال می‌کنند"
-#                % " و ".join("%s (%s)" % (ip, resolver_name(ip)) for ip in picks)))
+#                % " و ".join("DNS خود سرورها" if ip == LOCAL_PICK
+#                             else "%s (%s)" % (ip, resolver_name(ip)) for ip in picks)))
+#
+#        if rest == "dns-tuning":
+#            values = {}
+#            for key, (low, high, _) in TUNING_LIMITS.items():
+#                raw = one(key).strip()
+#                if not raw.isdigit() or not low <= int(raw) <= high:
+#                    return self.redirect("settings?m=!%s باید عددی از %d تا %d باشد"
+#                                         % (TUNING_WORDS[key], low, high))
+#                values[key] = int(raw)
+#            if values["max_ttl"] < values["min_ttl"]:
+#                return self.redirect("settings?m=!بیشترین TTL از کمترین کمتر است")
+#            for key, value in values.items():
+#                put_setting("resolver_" + key, value)
+#            err = apply_unbound_tuning()
+#            return self.redirect("settings?m=%s" % (
+#                "!" + err if err else "تنظیمات unbound ذخیره شد؛ رله‌ها و نودها ظرف یک "
+#                "دقیقه می‌گیرند"))
 #
 #        if rest == "discount-save":
 #            code = re.sub(r"\s", "", one("code")).upper()
@@ -54502,6 +55052,7 @@ exit 0
 #") روی این سرور نیست، ولی": ") is not on this server, but",
 #"). با رمز بکاپ باز می‌شود؛ برای بازگردانی در صفحهٔ «تنظیمات» بفرستیدش.": "). It opens with the backup password; to restore, upload it on the “Settings” page.",
 #")، نه تونل ما؛ آن برنامه را روی رله خاموش کنید": "), not our tunnel; stop that program on the relay",
+#")؛ تا برگردد": "); until it returns",
 #"+ درگاه‌های اضافه:": "+ extra ports:",
 #"+ پروفایل تازه": "+ New profile",
 #"+ کانفیگ تازه": "+ New config",
@@ -54542,6 +55093,10 @@ exit 0
 #"DNS بالادستی:": "Upstream DNS:",
 #"DNS جداگانه": "Separate DNS",
 #"DNS جداگانه برای دامنه‌ها (": "Separate DNS for domains (",
+#"DNS خود سرورها": "The servers' own DNS",
+#"DNS خود سرورها (unbound)": "The servers' own DNS (unbound)",
+#"DNS خود سرورها جواب نداد (": "The servers' own DNS did not answer (",
+#"DNS خود سرورها:": "The servers' own DNS:",
 #"DNS دوم": "DNS 2",
 #"DNS رمزگذاری‌شده": "Encrypted DNS",
 #"DNS عمومی": "Public DNS",
@@ -54636,6 +55191,13 @@ exit 0
 #"throughput فقط روی kcp در حالت معکوس است": "throughput is on kcp in reverse only",
 #"throughput — دانلود سنگین؛ فقط kcp در حالت معکوس": "throughput - heavy downloads; kcp in reverse only",
 #"turbo — پیشنهاد BackPack برای بیشتر مسیرها": "turbo - BackPack's choice for most routes",
+#"unbound این سرور": "This server's unbound",
+#"unbound خود سرور خارج:": "The exit's own unbound:",
+#"unbound روی این رله نصب نیست؛ نصب‌کننده را دوباره اجرا کنید": "unbound is not installed on this relay; run the installer again",
+#"unbound روی این سرور نصب نیست": "unbound is not installed on this server",
+#"unbound روی این سرور نصب نیست؛ نصب‌کننده را دوباره اجرا کنید": "unbound is not installed on this server; run the installer again",
+#"unbound روی همین سرور خارج هر جواب را خودش از ریشه پیدا می‌کند — بی‌واسطهٔ گوگل و Cloudflare — و رله‌ها از داخل تونل از آن می‌پرسند. سرویس‌ها آدرس سرور خارج را می‌بینند، نه ایران را، پس آن‌هایی که در DNS ایرانی‌ها را رد می‌کنند این‌جا رد نمی‌کنند. اگر جواب ندهد هر رله خودکار سراغ پشتیبان می‌رود و وقتی برگشت، برمی‌گردد. با آن پشتیبان لازم است.": "unbound on this exit finds every answer itself, from the root down - no Google or Cloudflare in between - and the relays ask it through the tunnel. Services see the exit's address, not Iran's, so those that turn Iranians away in their DNS do not here. If it does not answer, each relay turns to the backup on its own, and back when it returns. A backup is required with it.",
+#"unbound نپذیرفت:": "unbound refused:",
 #"wg0 ساخته نشد:": "wg0 was not made:",
 #"wireguard-tools روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "wireguard-tools is not installed on this relay; run the installer on it once more",
 #"{days} جای «امروز» یا «۳ روز دیگر» را برای هر مشتری می‌گیرد. فقط به کسانی می‌رسد که تلگرامشان وصل است.": "{days} becomes \"today\" or \"in 3 days\" for each customer. Only customers with Telegram linked receive it.",
@@ -54690,6 +55252,7 @@ exit 0
 #"؛ مشتری‌هایش دوباره سرویس می‌گیرند": "; their customers get service again",
 #"؛ مشتری‌هایش سرویس ندارند": "; their customers have no service",
 #"؛ هر هفته به‌روز می‌شود و فقط یک‌جا روشن یا خاموش می‌شود": "; updated weekly, and turned on or off only as a whole",
+#"؛ چیزی عوض نشد": "; nothing changed",
 #"آخرین": "Last",
 #"آخرین (UTC)": "Last (UTC)",
 #"آخرین DNS رسیده": "Last DNS received",
@@ -54867,6 +55430,7 @@ exit 0
 #"از رلهٔ": "from relay",
 #"از روی لینک دعوت نمی‌شود کانال را پیدا کرد؛ برای کانال خصوصی آیدی عددی آن را بنویسید (با -100 شروع می‌شود) و لینک را در خانهٔ لینک": "A channel cannot be found from its invitation link; for a private channel write its number (it starts with -100) and put the link in the link box",
 #"از سرور خارج": "from the exit server",
+#"از سرور خارج جواب نیامد": "no answer came from the exit",
 #"از سرور خارج همین الان، و از هر رله در همگام‌سازی بعدی (حدود نیم دقیقه) امتحان می‌شود؛ جواب‌ها پایین همین صفحه می‌آیند.": "Tried from the exit server now, and from each relay at its next sync (about half a minute); the results appear below on this page.",
 #"از قبل DNS جداگانه دارد؛ اول حذفش کنید": "already has a separate DNS; delete that first",
 #"از قبل اضافه شده": "already added",
@@ -55157,9 +55721,13 @@ exit 0
 #"باشد": "",
 #"باطل شده": "Revoked",
 #"باطل کردن": "Revoke",
+#"بافر ارسال": "Send buffer",
+#"بافر دریافت": "Receive buffer",
+#"بافر سوکت unbound برای جواب‌هایی که می‌رسد؛ ۰ یعنی پیش‌فرض سیستم. بیش از ۳۲ نمی‌شود، سقف کرنل روی سرورها.": "unbound's socket buffer for incoming answers; 0 means the system default. At most 32, the kernel ceiling on these servers.",
 #"باقی‌مانده": "Left",
 #"بالاتر": "Up",
 #"بایت": "bytes",
+#"باید عددی از": "must be a number from",
 #"بتسدا": "Bethesda",
 #"بتلفیلد": "Battlefield",
 #"بتل‌نت": "Battle.net",
@@ -55289,6 +55857,8 @@ exit 0
 #"بیش از ۹۵٪ سهمیه‌تان مصرف شده —": "More than 95% of your quota is used —",
 #"بیشتر": "more",
 #"بیشتر از": "More than",
+#"بیشترین TTL": "Highest TTL",
+#"بیشترین TTL از کمترین کمتر است": "The highest TTL is below the lowest",
 #"بیشترین زمان آنلاین —": "Longest online —",
 #"بیشترین مصرف": "Most used",
 #"بیشترین کیف پول": "Most in wallet",
@@ -55398,6 +55968,8 @@ exit 0
 #"تنظیمات C-Tunnel ساخته نشد:": "C-Tunnel's settings were not made:",
 #"تنظیمات L2TP ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "L2TP settings saved; they reach the relays within a minute",
 #"تنظیمات OpenVPN ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "OpenVPN settings saved; the relays apply them within a minute",
+#"تنظیمات unbound (TTL و بافر)": "unbound settings (TTL and buffers)",
+#"تنظیمات unbound ذخیره شد؛ رله‌ها و نودها ظرف یک دقیقه می‌گیرند": "unbound settings saved; relays and nodes take them within a minute",
 #"تنظیمات ذخیره شد ولی ربات روشن نشد؛ پیام‌های پایین صفحه را ببینید": "Settings saved but the bot did not start; see the messages below",
 #"تنظیمات ربات": "Bot settings",
 #"تنظیمات سرور ایران — همین‌جا": "The Iran server's settings - here",
@@ -55530,6 +56102,7 @@ exit 0
 #"جواب نداد": "Did not answer",
 #"جوابی از رله‌ها نیامد. رله‌ها باید روی نسخهٔ تازه باشند.": "No answer from the relays. The relays must be on the new version.",
 #"جوابی نیامد": "No answer",
+#"جواب‌ها دست‌کم این‌قدر نگه داشته می‌شوند، حتی اگر صاحب اسم کمتر گفته باشد. بالا بردنش سؤال‌های تکراری را کم می‌کند ولی اگر سرویسی آدرسش را عوض کند، تا این مدت آدرس کهنه داده می‌شود؛ ۰ یعنی همان که صاحب اسم گفته.": "Answers are kept at least this long, even if the name's owner said less. Raising it cuts repeated lookups, but if a service changes its address, the old one is given out for up to this long; 0 means what the owner said.",
 #"حال هر سرور، افزودن سرور تازه و تنظیم رله‌ها و تونل‌ها": "Each server's health, adding servers, relays and tunnels",
 #"حالا اگر رمز پنل را فراموش کنید، کد بازیابی همین‌جا می‌آید.": "Now if you forget your panel password, the recovery code will come here.",
 #"حالت مستقیم فقط xdi، pck و sni را دارد (udp و quic از BackPack 2.0.0 حذف شده‌اند)": "direct has only xdi, pck and sni (udp and quic were removed in BackPack 2.0.0)",
@@ -55614,6 +56187,7 @@ exit 0
 #"خاموش کردن": "Turn off",
 #"خاموش کردن DNS عمومی": "Turn public DNS off",
 #"خاموش کردن و پاک کردن": "Turn off and clear",
+#"خاموش یا نصب‌نشده — نصب‌کننده را دوباره اجرا کنید": "off or not installed - run the installer again",
 #"خاموش — آی‌پی خود رله": "off — the relay's own address",
 #"خاموش — ایموجی معمولی": "Off - ordinary emoji",
 #"خاموش — رله مستقیم به سرور خارج وصل شود": "Off — the relay connects straight to the exit server",
@@ -56064,6 +56638,7 @@ exit 0
 #"روشن در هر دو سر": "On at both ends",
 #"روشن روی سرور خارج": "Running on the exit",
 #"روشن شد؛ یک پیام آزمایشی به تلگرامتان رفت": "turned on; a test message went to your Telegram",
+#"روشن نیست — نصب‌کننده را دوباره اجرا کنید": "is not running - run the installer again",
 #"روشن کردن": "Turn on",
 #"روشن کردن DNS عمومی": "Turn public DNS on",
 #"روشن کردن برای یک ساعت": "Turn on for an hour",
@@ -56779,6 +57354,7 @@ exit 0
 #"همان سرور را هم این‌جا بگذارید. بقیهٔ اطلاعات بی‌مشکل برمی‌گردد.": "Put that server’s file here too. The rest of the data comes back without trouble.",
 #"همان مسیر قبلی است": "That is the same path as before",
 #"همان پورت قبلی است": "That is the same port as before",
+#"همان، برای سؤال‌هایی که می‌فرستد.": "The same, for the queries it sends.",
 #"همان، روی چند اتصال مشترک": "The same, over several shared connections",
 #"همه": "All",
 #"همه (": "All (",
@@ -56850,6 +57426,7 @@ exit 0
 #"هی دی": "Hay Day",
 #"هیلو": "Halo",
 #"هیچ": "nothing",
+#"هیچ جوابی بیش از این نگه داشته نمی‌شود. ۸۶۴۰۰ یک روز است.": "No answer is kept longer than this. 86400 is one day.",
 #"هیچ رله‌ای تیک نخورده بود؛ همه به این مشتری نشان داده می‌شوند": "No relay was ticked; all are shown to this customer",
 #"هیچ رله‌ای هنوز DNS امن را روشن نکرده؛ رله برای این کار به دامنه و گواهی نیاز دارد.": "No relay has turned secure DNS on yet; a relay needs a domain and a certificate for it.",
 #"هیچ قالبی": "No template",
@@ -56887,6 +57464,8 @@ exit 0
 #"ورود به حساب": "Sign in to your account",
 #"ورود و ثبت آی‌پی": "Sign in and register IP",
 #"ورودش از حساب PSN می‌گذرد، پس پلی‌استیشن هم لازم است": "signs in through the PSN account, so PlayStation is needed too",
+#"ورودی unbound": "unbound's door",
+#"ورودی unbound روی رله": "unbound's door on the relay",
 #"وصل": "Connected",
 #"وصل ·": "Connected ·",
 #"وصل الان": "Connected now",
@@ -56905,6 +57484,7 @@ exit 0
 #"وقتی سرویسی باز نمی‌شود، این را روشن کنید و همان سرویس را دوباره باز کنید: این‌جا می‌بینید دستگاه‌هایتان چه اسم‌هایی پرسیدند، هر کدام از رله رفت یا مستقیم، و چرا. پشتیبانی هم همین را می‌بیند. فقط تا یک ساعت نگه داشته می‌شود و خاموشش که کنید همان لحظه پاک می‌شود.": "When a service does not open, turn this on and open that service again: here you see which names your devices asked, whether each went through the relay or directly, and why. Support sees the same. It is kept for up to an hour, and when you turn it off it is deleted at once.",
 #"وقتی مشتری پلن را انتخاب می‌کند، در پنل خودش و در ربات همین را می‌بیند: کجا و به نام چه کسی واریز کند. عوض کردنش فوراً همه‌جا عوض می‌شود.": "When a customer picks a plan, they see exactly this in their own panel and in the bot: where and in whose name to pay. Changing it changes it everywhere at once.",
 #"وقتی کسی با لینک دعوت یک مشتری (لینک ربات یا لینک ثبت‌نام) حساب بسازد و پلن بخرد، این درصد از قیمت پلن به کیف پول همان مشتری اضافه می‌شود؛ فرقی نمی‌کند با رسید خریده باشد یا از کیف پول. شارژ کیف پول پورسانت ندارد، تا یک پول دو بار حساب نشود. دعوت‌کننده فقط موقع ساختن حساب ثبت می‌شود و بعداً عوض نمی‌شود، و هیچ‌کس نمی‌تواند خودش را دعوت کند. هر مشتری لینک دعوتش را در ربات (بخش کیف پول) و در پنل خودش می‌بیند.": "When someone signs up with a customer’s invitation link (the bot link or the sign-up link) and buys a plan, this percent of the plan’s price is added to that customer’s wallet, whether they paid by receipt or from the wallet. Wallet top-ups earn no commission, so the same money is not counted twice. The inviter is recorded only when the account is made and never changes, and nobody can invite themselves. Each customer sees their invitation link in the bot (under Wallet) and in their own panel.",
+#"ولی جواب نداد": "but it did not answer",
 #"ووترینگ ویوز": "Wuthering Waves",
 #"ویرایش": "Edit",
 #"ویرایش حساب این کاربر ←": "Edit this user’s account →",
@@ -57165,6 +57745,7 @@ exit 0
 #"کم آمدن حافظه، پر شدن جدول اتصال‌ها": "Running out of memory, the connection table filling up",
 #"کم شد": "taken away",
 #"کمتر": "less",
+#"کمترین TTL": "Lowest TTL",
 #"کمترین حجم مانده": "Least allowance left",
 #"کمترین روز مانده": "Fewest days left",
 #"کمی صبر کنید": "Wait a little",
@@ -57302,6 +57883,7 @@ exit 0
 #"— آخرین گزارش همین الان": "- last report just now",
 #"— آیفون، ویندوز، کروم و فایرفاکس": "— iPhone, Windows, Chrome and Firefox",
 #"— از صفحهٔ نود تنظیمش کنید": "- set it up from the Node page",
+#"— اسم تازه در": "- a fresh name in",
 #"— اندروید ← DNS خصوصی": "— Android → Private DNS",
 #"— این سرور": "— this server",
 #"— این پلن رزرو می‌شود": "— this plan will be reserved",
