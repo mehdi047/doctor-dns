@@ -465,8 +465,14 @@ CTUNNEL_BIN=/usr/local/lib/smart-dns/ctunnel-engine
 # the machines. quic-datagram pins the listener's TLS key, which both ends
 # derive from the shared secret.
 CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws pck udpmux udp game-kcp quic-datagram"
-CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls gre ipip 6to4 6to4-gre xgre xgre-ip ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp eoip gretap vxlan geneve l2tpv3 etherip"
-CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE"
+CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec game-udp game-fec game-dup game-dtls gre ipip 6to4 xgre xgre-ip eoip vxlan"
+# Marked legacy in C-Tunnel 2.1 (Legacy: true in its catalog, still so in
+# 2.2.0): weak or deprecated, and C-Tunnel itself no longer makes new tunnels
+# on them. Not offered here either. A tunnel that already runs one keeps
+# running - the engine still does - until it is asked again with --tunnel.
+CTUNNEL_LEGACY="quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco 6to4-gre ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp gretap geneve l2tpv3 etherip"
+CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE $CTUNNEL_LEGACY"
+CTUNNEL_OFFERED="$CTUNNEL_L4 $CTUNNEL_IFACE"
 # Run by C-Tunnel's engine whichever way they go; the rest are the kernel's
 # own tunnels, which need the engine only in reverse.
 CTUNNEL_USERSPACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
@@ -509,6 +515,7 @@ ctunnel_transport_ok() { case " $CTUNNEL_TRANSPORTS " in *" $1 "*) return 0 ;; e
 ctunnel_l4() { case " $CTUNNEL_L4 " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_userspace() { case " $CTUNNEL_USERSPACE " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_kernel_port() { case " $CTUNNEL_KERNEL_PORT " in *" $1 "*) return 0 ;; esac; return 1; }
+ctunnel_legacy() { case " $CTUNNEL_LEGACY " in *" $1 "*) return 0 ;; esac; return 1; }
 
 # Whether this method, this way, takes a port: every one in reverse but icmp,
 # which rides ping; direct, the engine's and the few kernel ones above.
@@ -722,6 +729,10 @@ ask_ctunnel() {
     local a list="" i=0 t note d3=1 d2=1
     TUNNEL_PRESET=""
     printf '\n  C-Tunnel method:\n\n'
+    if ctunnel_legacy "${CUR_TRANSPORT:-}"; then
+        printf '  This tunnel runs %s, which C-Tunnel marks legacy and no longer\n' "$CUR_TRANSPORT"
+        printf '  offers. It keeps running until you pick another here.\n\n'
+    fi
     while IFS='|' read -r t note; do
         i=$((i + 1)); list="$list $t"
         [ "$t" = "${CUR_TRANSPORT:-}" ] && d3=$i
@@ -744,14 +755,6 @@ stealth-tcp|a network over encrypted TCP streams that look like TLS
 stealth-ws|a network over encrypted websockets
 wg-stealth|a network over encrypted UDP with a random look
 rudp-fec|a network over encrypted UDP with error correction - lossy routes
-quic-v1|a network over encrypted UDP that looks like QUIC
-stun-turn|a network over encrypted UDP that looks like a video call relay
-gtp-u|a network over encrypted UDP that looks like mobile-core traffic
-esp-udp|a network over encrypted UDP that looks like an IPsec VPN
-srtp-direct|a network over encrypted UDP that looks like RTP media
-dnscrypt-udp|a network over encrypted UDP that looks like DNS answers
-ntp-direct|a network over encrypted UDP that looks like NTP
-openvpn-dco|a network over encrypted UDP that looks like OpenVPN
 game-udp|a network over light UDP - lowest ping
 game-fec|a network over UDP with error correction - lossy routes
 game-dup|a network over UDP sent twice - bursty loss
@@ -759,21 +762,10 @@ game-dtls|a network over encrypted DTLS
 gre|a kernel GRE network - fast, not encrypted
 ipip|a kernel IP-in-IP network - fast, not encrypted
 6to4|a kernel 6to4 network - not encrypted
-6to4-gre|a kernel 6to4 network with GRE inside - not encrypted
 xgre|kernel GRE over several keyed lanes - not encrypted
 xgre-ip|IP-in-IP over several keyed GRE lanes - not encrypted
-ecmp-lanes|kernel GRE over parallel lanes - not encrypted
-wireguard|a kernel WireGuard network - encrypted
-xfrm-ipsec|kernel GRE inside IPsec ESP - encrypted
-fou-gre|kernel GRE inside UDP - not encrypted
-gue-ipip|kernel IP-in-IP inside GUE/UDP - not encrypted
-bareudp|kernel IP straight inside UDP - not encrypted
 eoip|MikroTik's Ethernet over GRE - not encrypted
-gretap|Ethernet over GRE - not encrypted
 vxlan|Ethernet over UDP (VXLAN) - not encrypted
-geneve|Ethernet over UDP (GENEVE) - not encrypted
-l2tpv3|an L2TPv3 pseudowire - not encrypted
-etherip|Ethernet over IP (EtherIP) - not encrypted
 NOTES
     printf '\n'
     read -r -p "  choice [$d3]: " a
@@ -2342,7 +2334,10 @@ if [ "$TUNNEL" = ctunnel ]; then
     TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-wssmux}"
     TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-reverse}"
     ctunnel_transport_ok "$TUNNEL_TRANSPORT" \
-        || die "C-Tunnel has no method called '$TUNNEL_TRANSPORT' here - one of: $CTUNNEL_TRANSPORTS"
+        || die "C-Tunnel has no method called '$TUNNEL_TRANSPORT' here - one of: $CTUNNEL_OFFERED"
+    if ctunnel_legacy "$TUNNEL_TRANSPORT"; then
+        warn "C-Tunnel marks $TUNNEL_TRANSPORT legacy - it still runs, but pick another with --tunnel"
+    fi
     case "$TUNNEL_DIRECTION" in reverse|direct) ;; *) die "C-Tunnel's TUNNEL_DIRECTION is reverse or direct" ;; esac
     if ctunnel_l4 "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; then
         die "C-Tunnel's $TUNNEL_TRANSPORT forwards ports, which here is reverse only"
@@ -17084,11 +17079,15 @@ exit 0
 #    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
 #    "quic-datagram")
 #CTUNNEL_IFACE = (
-#    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
-#    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
-#    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4",
-#    "6to4-gre", "xgre", "xgre-ip", "ecmp-lanes", "wireguard", "xfrm-ipsec", "fou-gre",
-#    "gue-ipip", "bareudp", "eoip", "gretap", "vxlan", "geneve", "l2tpv3", "etherip")
+#    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec",
+#    "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4", "xgre",
+#    "xgre-ip", "eoip", "vxlan")
+## Marked legacy by C-Tunnel (2.1 on): offered no more. A tunnel that already
+## runs one keeps it until it is changed.
+#CTUNNEL_LEGACY = (
+#    "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
+#    "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "wireguard", "xfrm-ipsec",
+#    "fou-gre", "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
 #
 #
 #def ctunnel_index(relay):
@@ -17456,7 +17455,9 @@ exit 0
 #        return {}
 #    if spec.get("engine") == "ctunnel":
 #        transport, direction = spec.get("transport"), spec.get("direction")
-#        if transport not in CTUNNEL_L4 + CTUNNEL_IFACE or direction not in ("reverse", "direct"):
+#        # A legacy method still runs: the panel only sends one a tunnel already had.
+#        if transport not in CTUNNEL_L4 + CTUNNEL_IFACE + CTUNNEL_LEGACY \
+#                or direction not in ("reverse", "direct"):
 #            return None
 #        if transport in CTUNNEL_L4 and direction != "reverse":
 #            return None
@@ -26859,11 +26860,15 @@ exit 0
 #    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
 #    "quic-datagram")
 #CTUNNEL_IFACE = (
-#    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
-#    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
-#    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4",
-#    "6to4-gre", "xgre", "xgre-ip", "ecmp-lanes", "wireguard", "xfrm-ipsec", "fou-gre",
-#    "gue-ipip", "bareudp", "eoip", "gretap", "vxlan", "geneve", "l2tpv3", "etherip")
+#    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec",
+#    "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4", "xgre",
+#    "xgre-ip", "eoip", "vxlan")
+## Marked legacy by C-Tunnel (2.1 on): offered no more. A tunnel that already
+## runs one keeps it until it is changed.
+#CTUNNEL_LEGACY = (
+#    "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
+#    "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "wireguard", "xfrm-ipsec",
+#    "fou-gre", "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
 #CTUNNEL_USERSPACE = (
 #    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
 #    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
@@ -27703,6 +27708,9 @@ exit 0
 #    ct = spec.get("engine") == "ctunnel"
 #    cur = spec.get("transport") if ct else "faketcp"
 #    groups = (("پورت‌ها — بدون شبکه", CTUNNEL_L4), ("شبکهٔ دو سرور", CTUNNEL_IFACE))
+#    # A legacy method only for the tunnel that already runs it.
+#    if cur in CTUNNEL_LEGACY:
+#        groups += (("قدیمی — دیگر انتخاب نمی‌شود", (cur,)),)
 #    options = "".join(
 #        "<optgroup label='%s'>%s</optgroup>" % (g, "".join(
 #            "<option value='%s'%s>%s</option>" % (m, " selected" if m == cur else "", m)
@@ -39832,7 +39840,9 @@ exit 0
 #                                     "عوضش کنید")
 #            if one("on") == "ct":
 #                method, direction = one("ct_method"), one("ct_direction")
-#                if method not in CTUNNEL_L4 + CTUNNEL_IFACE:
+#                kept = relay_tunnel(ip).get("transport")
+#                if method not in CTUNNEL_L4 + CTUNNEL_IFACE and not (
+#                        method in CTUNNEL_LEGACY and method == kept):
 #                    return self.redirect("nodes?m=!روش C-Tunnel را از فهرست انتخاب کنید")
 #                if direction not in ("reverse", "direct"):
 #                    return self.redirect("nodes?m=!جهت تونل را انتخاب کنید")
@@ -42383,8 +42393,9 @@ exit 0
 #TUNNEL_LOCAL_SPOTIFY=14070
 #TUNNEL_LOCAL_BLIZZARD=11119
 #CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws pck udpmux udp game-kcp quic-datagram"
-#CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls gre ipip 6to4 6to4-gre xgre xgre-ip ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp eoip gretap vxlan geneve l2tpv3 etherip"
-#CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE"
+#CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec game-udp game-fec game-dup game-dtls gre ipip 6to4 xgre xgre-ip eoip vxlan"
+#CTUNNEL_LEGACY="quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco 6to4-gre ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp gretap geneve l2tpv3 etherip"
+#CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE $CTUNNEL_LEGACY"
 #CTUNNEL_USERSPACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
 #CTUNNEL_KERNEL_PORT="wireguard fou-gre gue-ipip bareudp vxlan geneve"
 #
@@ -53335,6 +53346,7 @@ exit 0
 #"قالب‌ها و دامنه‌ها": "Templates and domains",
 #"قالب‌ها: کدام سایت‌ها از سرور خارج بروند": "Templates: which sites go through the server abroad",
 #"قبل": "Before",
+#"قدیمی — دیگر انتخاب نمی‌شود": "Legacy - no longer offered",
 #"قدیمی‌ترین ثبت‌نام": "Oldest sign-up",
 #"قطع": "Down",
 #"قطع تا فردا": "off until tomorrow",

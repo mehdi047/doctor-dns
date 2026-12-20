@@ -23,7 +23,7 @@ def var(name):
     m = re.search(r"^%s=.*$" % re.escape(name), s, re.M); assert m, name
     return m.group(0)
 vars_ = ["TUNNEL_LOCAL_HTTPS", "TUNNEL_LOCAL_HTTP", "TUNNEL_LOCAL_API", "TUNNEL_LOCAL_SPOTIFY",
-         "TUNNEL_LOCAL_BLIZZARD", "CTUNNEL_L4", "CTUNNEL_IFACE", "CTUNNEL_TRANSPORTS",
+         "TUNNEL_LOCAL_BLIZZARD", "CTUNNEL_L4", "CTUNNEL_IFACE", "CTUNNEL_LEGACY", "CTUNNEL_TRANSPORTS",
          "CTUNNEL_USERSPACE", "CTUNNEL_KERNEL_PORT"]
 funcs = ["l3_block", "tunnel_token", "ctunnel_transport_ok", "ctunnel_l4", "ctunnel_userspace",
          "ctunnel_kernel_port", "ctunnel_needs_port", "ctunnel_env", "ctunnel_iface_env",

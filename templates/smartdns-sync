@@ -2134,11 +2134,15 @@ CTUNNEL_L4 = (
     "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
     "quic-datagram")
 CTUNNEL_IFACE = (
-    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
-    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
-    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4",
-    "6to4-gre", "xgre", "xgre-ip", "ecmp-lanes", "wireguard", "xfrm-ipsec", "fou-gre",
-    "gue-ipip", "bareudp", "eoip", "gretap", "vxlan", "geneve", "l2tpv3", "etherip")
+    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec",
+    "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4", "xgre",
+    "xgre-ip", "eoip", "vxlan")
+# Marked legacy by C-Tunnel (2.1 on): offered no more. A tunnel that already
+# runs one keeps it until it is changed.
+CTUNNEL_LEGACY = (
+    "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
+    "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "wireguard", "xfrm-ipsec",
+    "fou-gre", "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
 
 
 def ctunnel_index(relay):
@@ -2506,7 +2510,9 @@ def clean_tunnel(spec):
         return {}
     if spec.get("engine") == "ctunnel":
         transport, direction = spec.get("transport"), spec.get("direction")
-        if transport not in CTUNNEL_L4 + CTUNNEL_IFACE or direction not in ("reverse", "direct"):
+        # A legacy method still runs: the panel only sends one a tunnel already had.
+        if transport not in CTUNNEL_L4 + CTUNNEL_IFACE + CTUNNEL_LEGACY \
+                or direction not in ("reverse", "direct"):
             return None
         if transport in CTUNNEL_L4 and direction != "reverse":
             return None

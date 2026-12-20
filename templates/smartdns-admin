@@ -1989,11 +1989,15 @@ CTUNNEL_L4 = (
     "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
     "quic-datagram")
 CTUNNEL_IFACE = (
-    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
-    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
-    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4",
-    "6to4-gre", "xgre", "xgre-ip", "ecmp-lanes", "wireguard", "xfrm-ipsec", "fou-gre",
-    "gue-ipip", "bareudp", "eoip", "gretap", "vxlan", "geneve", "l2tpv3", "etherip")
+    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec",
+    "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4", "xgre",
+    "xgre-ip", "eoip", "vxlan")
+# Marked legacy by C-Tunnel (2.1 on): offered no more. A tunnel that already
+# runs one keeps it until it is changed.
+CTUNNEL_LEGACY = (
+    "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
+    "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "wireguard", "xfrm-ipsec",
+    "fou-gre", "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
 CTUNNEL_USERSPACE = (
     "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
     "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
@@ -2833,6 +2837,9 @@ def ctunnel_fields(spec):
     ct = spec.get("engine") == "ctunnel"
     cur = spec.get("transport") if ct else "faketcp"
     groups = (("پورت‌ها — بدون شبکه", CTUNNEL_L4), ("شبکهٔ دو سرور", CTUNNEL_IFACE))
+    # A legacy method only for the tunnel that already runs it.
+    if cur in CTUNNEL_LEGACY:
+        groups += (("قدیمی — دیگر انتخاب نمی‌شود", (cur,)),)
     options = "".join(
         "<optgroup label='%s'>%s</optgroup>" % (g, "".join(
             "<option value='%s'%s>%s</option>" % (m, " selected" if m == cur else "", m)
@@ -14962,7 +14969,9 @@ class Admin(http.server.BaseHTTPRequestHandler):
                                      "عوضش کنید")
             if one("on") == "ct":
                 method, direction = one("ct_method"), one("ct_direction")
-                if method not in CTUNNEL_L4 + CTUNNEL_IFACE:
+                kept = relay_tunnel(ip).get("transport")
+                if method not in CTUNNEL_L4 + CTUNNEL_IFACE and not (
+                        method in CTUNNEL_LEGACY and method == kept):
                     return self.redirect("nodes?m=!روش C-Tunnel را از فهرست انتخاب کنید")
                 if direction not in ("reverse", "direct"):
                     return self.redirect("nodes?m=!جهت تونل را انتخاب کنید")

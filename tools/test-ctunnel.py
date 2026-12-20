@@ -81,7 +81,7 @@ variables = "\n".join(re.findall(
     r"^(?:CTUNNEL_\w+|TUNNEL_(?:DIR|NFT|LOCAL_HTTPS|LOCAL_HTTP|LOCAL_API|LOCAL_SPOTIFY|"
     r"LOCAL_BLIZZARD|REVERSE_TRANSPORTS|DIRECT_TRANSPORTS|L3_TRANSPORTS|L3_REMOVED|DROPIN))=.*$",
     LOGIC, re.M))
-names = ["tunnel_on", "ctunnel_transport_ok", "ctunnel_l4", "ctunnel_userspace", "ctunnel_kernel_port",
+names = ["tunnel_on", "ctunnel_transport_ok", "ctunnel_l4", "ctunnel_userspace", "ctunnel_kernel_port", "ctunnel_legacy",
          "ctunnel_quic_key",
          "ctunnel_needs_port", "tunnel_transport_ok", "tunnel_preset_ok", "tunnel_port_problem",
          "parse_tunnel_spec", "tunnel_token", "ctunnel_env", "ask_ctunnel", "l3_block",
@@ -140,13 +140,27 @@ check("the five local ports, each to the exit's own port",
 print("every method")
 l4 = sh('echo $CTUNNEL_L4').split()
 iface = sh('echo $CTUNNEL_IFACE').split()
-check("every IPv4 method of C-Tunnel's 52: 11 forward ports, 36 make a network", len(l4) == 11 and len(iface) == 36
+legacy = sh('echo $CTUNNEL_LEGACY').split()
+check("C-Tunnel 2.2.0's IPv4 methods: 11 forward ports, 17 make a network", len(l4) == 11 and len(iface) == 17
       and not set(l4) & set(iface), (len(l4), len(iface)))
+# pkg/catalog in v2.2.0: these carry Legacy: true (sit, ipip6, ip6ip6 and
+# ip6gretap too, IPv6 and never here).
+LEGACY_220 = {"6to4-gre", "wireguard", "xfrm-ipsec", "fou-gre", "gue-ipip", "ecmp-lanes",
+              "bareudp", "gretap", "geneve", "l2tpv3", "etherip", "quic-v1", "srtp-direct",
+              "dnscrypt-udp", "ntp-direct", "openvpn-dco", "stun-turn", "gtp-u", "esp-udp"}
+check("  none of the ones C-Tunnel marks legacy is offered", not LEGACY_220 & set(l4 + iface),
+      sorted(LEGACY_220 & set(l4 + iface)))
+check("  they are kept apart, for a tunnel that already runs one", set(legacy) == LEGACY_220,
+      sorted(set(legacy) ^ LEGACY_220))
 check("  and none of the IPv6 ones",
       not {"sit", "ip6ip6", "ip6gre", "ipip6", "ip6gretap"} & set(l4 + iface) and "quic-datagram" in l4)
 menu = sh("ask_ctunnel", "\n\n")
 check("  every one is in the menu", all(re.search(r"\) %s " % re.escape(t), menu) for t in l4 + iface),
       [t for t in l4 + iface if not re.search(r"\) %s " % re.escape(t), menu)])
+check("  and no legacy one", not [t for t in legacy if re.search(r"\) %s " % re.escape(t), menu)])
+old_menu = sh("CUR_TRANSPORT=quic-v1; ask_ctunnel", "\n\n")
+check("  a tunnel on a legacy method is told so", "runs quic-v1" in old_menu and "legacy" in old_menu,
+      old_menu[:300])
 check("a method with a dash in its name reads from the token",
       sh('parse_tunnel_spec ct-stealth-tcp-8444-r && echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION $TUNNEL_PORT"')
       == "stealth-tcp reverse 8444")
@@ -253,8 +267,18 @@ sync.log = lambda *a, **k: None
 check("the three method lists agree: installer, admin panel, relay",
       list(admin.CTUNNEL_L4) == l4 == list(sync.CTUNNEL_L4)
       and list(admin.CTUNNEL_IFACE) == iface == list(sync.CTUNNEL_IFACE)
+      and list(admin.CTUNNEL_LEGACY) == legacy == list(sync.CTUNNEL_LEGACY)
       and list(admin.CTUNNEL_USERSPACE) == sh("echo $CTUNNEL_USERSPACE").split() == list(sync.CTUNNEL_USERSPACE))
-idx = [admin.ctunnel_index("198.51.100.%d" % i) for i in range(1, 60)]
+fresh = admin.ctunnel_fields({})
+kept = admin.ctunnel_fields({"engine": "ctunnel", "transport": "wireguard", "direction": "direct"})
+check("the admin panel offers no legacy method to a new tunnel",
+      not [m for m in legacy if "value='%s'" % m in fresh])
+check("  but shows the one a tunnel already runs, selected",
+      "value='wireguard' selected" in kept and "value='quic-v1'" not in kept)
+spec = {"on": True, "engine": "ctunnel", "transport": "wireguard", "direction": "direct", "port": 51820}
+check("the relay keeps a legacy tunnel the panel still names", sync.clean_tunnel(spec) not in (None, {}),
+      str(sync.clean_tunnel(spec)))
+idx =[admin.ctunnel_index("198.51.100.%d" % i) for i in range(1, 60)]
 check("each relay's index: the same at both ends, never the installer's 1",
       all(admin.ctunnel_index("198.51.100.%d" % i) == sync.ctunnel_index("198.51.100.%d" % i)
           for i in range(1, 60)) and min(idx) >= 2 and max(idx) <= 241)
