@@ -693,6 +693,17 @@ WG_HELP = ("🛡 وایرگارد\n\n"
            "دیگری را روشن کنید. در اندروید اگر «Private DNS» روشن است خاموشش کنید. کانفیگ را "
            "به کسی ندهید.")
 B_OVPN = "🔒 OpenVPN"
+B_L2TP = "🔐 L2TP"
+L2TP_HELP = ("🔐 L2TP — ثبت خودکار آی‌پی\n\n"
+             "آی‌پی اینترنتتان مدام عوض می‌شود؟ با L2TP به سرور وصل شوید: تا وقتی وصل هستید، "
+             "آی‌پی فعلی‌تان خودکار ثبت است (حدود یک دقیقه بعد از وصل شدن). سرویس‌ها مثل همیشه "
+             "از DNS می‌روند.\n\n"
+             "آیفون: Settings ← VPN ← Add VPN Configuration ← Type: L2TP. Server، Account، "
+             "Password و Secret را از پیام بعد بگذارید و Send All Traffic را خاموش کنید.\n"
+             "ویندوز: نوع «L2TP/IPsec with pre-shared key»، و تیک «Use default gateway on "
+             "remote network» را بردارید.\n"
+             "اندروید ۱۲ به بعد L2TP ندارد.\n\n"
+             "اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود.")
 OVPN_HELP = ("🔒 OpenVPN\n\n"
              "یک راه دیگر کنار DNS و وایرگارد. برای هر سرور دو فایل: UDP و TCP.\n\n"
              "۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.\n"
@@ -1059,6 +1070,8 @@ class Bot:
             buttons.append({"text": B_WG, "callback_data": "wg"})
         if u.get("ovpn_on"):
             buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
+        if u.get("l2tp_on"):
+            buttons.append({"text": B_L2TP, "callback_data": "l2tp"})
         lines.append("")
         lines.append("همهٔ این‌ها فقط روی اینترنتی کار می‌کنند که آی‌پی‌اش را ثبت کرده‌اید.")
         if not u["ips"]:
@@ -1097,6 +1110,8 @@ class Bot:
             buttons.append({"text": B_WG, "callback_data": "wg"})
         if u.get("ovpn_on"):
             buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
+        if u.get("l2tp_on"):
+            buttons.append({"text": B_L2TP, "callback_data": "l2tp"})
         self.say(chat, "\n".join(lines), {"inline_keyboard": self.dns_rows(buttons)})
 
     @staticmethod
@@ -1175,6 +1190,21 @@ class Bot:
                     log("OpenVPN profile not sent to %s: %s" % (chat, e))
                     return self.say(chat, "⚠️ فایل فرستاده نشد؛ کمی بعد دوباره بزنید، یا از "
                                     "پنل وب بگیریدش.")
+
+    def send_l2tp(self, chat, sender):
+        """The customer's L2TP sign-in: each server, their name and password,
+        and the key."""
+        try:
+            res = self.panel.call("GET", "/users/%d/l2tp" % sender["id"])
+        except ApiError as e:
+            return self.say(chat, "⚠️ " + str(e))
+        self.say(chat, self.t(L2TP_HELP))
+        lines = []
+        for s in res.get("servers") or []:
+            lines.append("Server (%s): %s" % (s.get("server") or s["relay"], s["relay"]))
+        lines += ["Account: %s" % res.get("name", ""), "Password: %s" % res.get("password", ""),
+                  "Secret (PSK): %s" % res.get("psk", "")]
+        self.say(chat, "\n".join(lines))
 
     def send_wg_all(self, chat, configs):
         """Every config, one after another, each under its server's name."""
@@ -1615,6 +1645,8 @@ class Bot:
             return self.show_wg(chat, sender)
         if kind == "ovpn":
             return self.send_ovpn(chat, sender)
+        if kind == "l2tp":
+            return self.send_l2tp(chat, sender)
         if kind in ("wgget", "wgnew", "wgall"):
             try:
                 res = (self.panel.call("POST", "/users/%d/wg" % sender["id"],

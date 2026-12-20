@@ -151,6 +151,27 @@ CREATE TABLE IF NOT EXISTS ovpn_devices (
     last_endpoint TEXT
 );
 
+-- L2TP/IPsec accounts: one per customer, the same on every relay - a name
+-- and a password (sealed) for PPP. Connected, the internet address the
+-- customer came from is registered for them (ips.wg = 3) while the session
+-- lasts: l2tp_sessions holds which relay saw it.
+CREATE TABLE IF NOT EXISTS l2tp_accounts (
+    user_id       INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    name          TEXT NOT NULL UNIQUE,
+    password      BLOB NOT NULL,
+    created_at    TEXT NOT NULL,
+    last_seen     TEXT,
+    last_endpoint TEXT,
+    last_relay    TEXT
+);
+CREATE TABLE IF NOT EXISTS l2tp_sessions (
+    relay   TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ip      TEXT NOT NULL,
+    since   TEXT NOT NULL,
+    PRIMARY KEY (relay, user_id)
+);
+
 -- The OpenVPN CA, the relays' certificate and the tls-crypt key, sealed.
 CREATE TABLE IF NOT EXISTS ovpn_pki (
     name  TEXT PRIMARY KEY,
@@ -882,6 +903,10 @@ WG_TRIGGERS = [
     " BEGIN DELETE FROM ovpn_devices WHERE address = OLD.ip OR address_tcp = OLD.ip; END",
     "CREATE TRIGGER IF NOT EXISTS ovpn_device_gone AFTER DELETE ON ovpn_devices"
     " BEGIN DELETE FROM ips WHERE wg = 2 AND ip IN (OLD.address, OLD.address_tcp); END",
+    # An L2TP account gone: its sessions and the addresses they registered.
+    "CREATE TRIGGER IF NOT EXISTS l2tp_account_gone AFTER DELETE ON l2tp_accounts"
+    " BEGIN DELETE FROM l2tp_sessions WHERE user_id = OLD.user_id;"
+    " DELETE FROM ips WHERE wg = 3 AND user_id = OLD.user_id; END",
 ]
 
 # Indexes that have to exist whether the table was created by SCHEMA or grown
@@ -2966,6 +2991,10 @@ def register_ip(store, user_id, ip, limited=False, by="customer"):
             if owner and owner["user_id"] != user_id:
                 db.rollback()
                 return refused("ip_taken", "این آی‌پی به حساب دیگری ثبت شده است")
+            if owner and owner["wg"] == 3:
+                # Registered by their own L2TP session: typed now, so kept.
+                db.execute("DELETE FROM ips WHERE ip = ? AND wg = 3", (ip,))
+                owner = None
             if owner and owner["wg"]:
                 db.rollback()
                 return refused("ip_config", "این آدرسِ یکی از کانفیگ‌های شماست، نه آی‌پی اینترنت شما")
@@ -3826,6 +3855,203 @@ def record_ovpn_state(store, relay, state):
                   " AND relay = ?", (stamp, ep if valid_ip(ep) else None, str(cn), relay))
 
 
+# ---------------------------------------------------------------- L2TP/IPsec
+# L2TP is a sign-in, not a tunnel for the services: a phone's own L2TP client
+# sends what is for the VPN server - the relay, where the services are -
+# outside the tunnel. While a customer's account is connected to a relay, the
+# address it came from is registered for them (ips.wg = 3), and taken off
+# when they hang up: a phone whose address keeps changing needs nothing typed.
+# One pre-shared key for the service; a name and password per customer, the
+# same on every relay. The same block is in the admin panel and in the panel.
+L2TP_PASS_LEN = 12
+L2TP_PSK_LEN = 20
+L2TP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+
+
+def l2tp_random(n):
+    return "".join(L2TP_ALPHABET[b % len(L2TP_ALPHABET)] for b in os.urandom(n))
+
+
+def l2tp_on(store):
+    return store.setting("l2tp_on") == "1"
+
+
+def l2tp_relay_enabled(store, relay):
+    only = wg_list(store, "l2tp_relays")
+    return only is None or relay in only
+
+
+def l2tp_plan_allows(store, user):
+    only = wg_list(store, "l2tp_plans")
+    return only is None or (user["plan_id"] is not None and str(user["plan_id"]) in only)
+
+
+def l2tp_psk(store):
+    """The service's pre-shared key, made the first time it is needed. Every
+    customer is given it - it is IPsec's, not their account's."""
+    psk = store.setting("l2tp_psk") or ""
+    if not re.fullmatch(r"[A-Za-z0-9]{12,64}", psk):
+        psk = l2tp_random(L2TP_PSK_LEN)
+        store.run("INSERT INTO settings (key, value) VALUES ('l2tp_psk', ?)"
+                  " ON CONFLICT(key) DO NOTHING", (psk,))
+        psk = store.setting("l2tp_psk") or psk
+    return psk
+
+
+def l2tp_account(store, uid, create=True):
+    """(name, password) of the customer's account, made the first time; None
+    when there is none, or its password is sealed on another machine."""
+    row = store.one("SELECT * FROM l2tp_accounts WHERE user_id = ?", (uid,))
+    if row is None and create:
+        store.run("INSERT OR IGNORE INTO l2tp_accounts (user_id, name, password, created_at)"
+                  " VALUES (?, ?, ?, ?)", (uid, "dd%d" % uid,
+                                           seal(l2tp_random(L2TP_PASS_LEN).encode("ascii")), now()))
+        row = store.one("SELECT * FROM l2tp_accounts WHERE user_id = ?", (uid,))
+    if row is None:
+        return None
+    pw = unseal(row["password"])
+    return (row["name"], pw.decode("ascii")) if pw else None
+
+
+def l2tp_relays_for(store, user, relays):
+    return [r for r in shown_relays(store, user, relays)
+            if l2tp_relay_enabled(store, r) and user["id"] not in kept_off(store, r, relays)]
+
+
+def l2tp_offered(store, user, relays):
+    return bool(l2tp_on(store) and user["status"] != "suspended"
+                and l2tp_plan_allows(store, user) and l2tp_relays_for(store, user, relays))
+
+
+def l2tp_view(store, user, relays):
+    """A customer's L2TP, for their page and the bot: the servers, their
+    name and password, and the key - the account made the first time."""
+    if not l2tp_offered(store, user, relays):
+        return {"on": False}
+    acct = l2tp_account(store, user["id"])
+    if not acct:
+        return {"on": False}
+    row = store.one("SELECT * FROM l2tp_accounts WHERE user_id = ?", (user["id"],))
+    recent = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
+    shown = shown_relays(store, user, relays)
+    live = {r["relay"]: r["ip"] for r in store.q(
+        "SELECT relay, ip FROM l2tp_sessions WHERE user_id = ?", (user["id"],))}
+    return {"on": True, "name": acct[0], "password": acct[1], "psk": l2tp_psk(store),
+            "servers": [{"relay": r, "server": wg_server_label(store, r, relays, shown),
+                         "note": server_note(store, user, r), "connected": live.get(r, "")}
+                        for r in l2tp_relays_for(store, user, relays)],
+            "online": bool(row["last_seen"] and row["last_seen"] > recent),
+            "endpoint": row["last_endpoint"] or ""}
+
+
+def l2tp_spec(store, relay):
+    """What a relay's sync is told: L2TP on or off, the key, and the accounts
+    of every customer who may use it - a plan that has ended included, so
+    the gate shows them why, as with WireGuard."""
+    if not l2tp_on(store) or not l2tp_relay_enabled(store, relay):
+        return {"on": False}
+    accounts = []
+    for r in store.q("SELECT a.name, a.password, u.* FROM l2tp_accounts a JOIN users u"
+                     " ON u.id = a.user_id WHERE u.status != 'suspended' ORDER BY a.user_id"):
+        if not l2tp_plan_allows(store, r):
+            continue
+        pw = unseal(r["password"])
+        if pw:
+            accounts.append({"name": r["name"], "password": pw.decode("ascii")})
+    return {"on": True, "psk": l2tp_psk(store), "accounts": accounts}
+
+
+def l2tp_register(db, uid, ip, stamp):
+    """The session's address registered for its customer, unless it is
+    somebody's already - their own typed one, or another customer's behind
+    the same carrier address. True when it is theirs now, one way or other."""
+    owner = db.execute("SELECT user_id FROM ips WHERE ip = ?", (ip,)).fetchone()
+    if owner:
+        return owner["user_id"] == uid
+    db.execute("INSERT INTO ips (user_id, ip, added_at, wg) VALUES (?, ?, ?, 3)", (uid, ip, stamp))
+    return True
+
+
+def record_l2tp_state(store, relay, state):
+    """What a relay says of its L2TP: what went wrong, and who is connected
+    from where - each address registered while its session lasts, and the
+    ones of sessions that ended taken off."""
+    if not isinstance(state, dict):
+        return
+    error = str(state.get("error") or "")[:300]
+    if store.setting("l2tp_error:" + relay) != error:
+        store.set_setting("l2tp_error:" + relay, error)
+    sessions = state.get("sessions")
+    if not isinstance(sessions, dict):
+        sessions = {}
+    stamp = now()
+    with store.lock:
+        db = store.db
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            names = {r["name"]: r["user_id"] for r in db.execute(
+                "SELECT name, user_id FROM l2tp_accounts")}
+            live = {}
+            for name, ip in list(sessions.items())[:5000]:
+                uid = names.get(str(name))
+                if uid is None or not valid_ip(str(ip)):
+                    continue
+                live[uid] = str(ip)
+            old = {r["user_id"]: r["ip"] for r in db.execute(
+                "SELECT user_id, ip FROM l2tp_sessions WHERE relay = ?", (relay,))}
+            for uid, ip in old.items():
+                if live.get(uid) != ip:
+                    db.execute("DELETE FROM l2tp_sessions WHERE relay = ? AND user_id = ?",
+                               (relay, uid))
+                    if not db.execute("SELECT 1 FROM l2tp_sessions WHERE user_id = ? AND ip = ?",
+                                      (uid, ip)).fetchone():
+                        db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 3",
+                                   (uid, ip))
+            for uid, ip in live.items():
+                if l2tp_register(db, uid, ip, stamp) and old.get(uid) != ip:
+                    db.execute("INSERT OR REPLACE INTO l2tp_sessions (relay, user_id, ip, since)"
+                               " VALUES (?, ?, ?, ?)", (relay, uid, ip, stamp))
+                db.execute("UPDATE l2tp_accounts SET last_seen = ?, last_endpoint = ?,"
+                           " last_relay = ? WHERE user_id = ?", (stamp, ip, relay, uid))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    store.set_setting("l2tp_seen:" + relay, str(int(time.time())))
+    l2tp_prune(store)
+
+
+# A relay that has not reported for this long: its sessions are over, as far
+# as anyone can tell, and the addresses they registered come off.
+L2TP_STALE = 600
+
+
+def l2tp_prune(store, stamp=None):
+    stamp = stamp or time.time()
+    for r in store.q("SELECT DISTINCT relay FROM l2tp_sessions"):
+        try:
+            seen = int(store.setting("l2tp_seen:" + r["relay"]) or 0)
+        except ValueError:
+            seen = 0
+        if stamp - seen > L2TP_STALE:
+            l2tp_forget_relay(store, r["relay"])
+
+
+def l2tp_forget_relay(store, relay):
+    """A relay taken off, or silent: its sessions and the addresses they
+    registered gone."""
+    with store.lock:
+        for r in store.db.execute("SELECT user_id, ip FROM l2tp_sessions WHERE relay = ?",
+                                  (relay,)).fetchall():
+            store.db.execute("DELETE FROM l2tp_sessions WHERE relay = ? AND user_id = ?",
+                             (relay, r["user_id"]))
+            if not store.db.execute("SELECT 1 FROM l2tp_sessions WHERE user_id = ? AND ip = ?",
+                                    (r["user_id"], r["ip"])).fetchone():
+                store.db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 3",
+                                 (r["user_id"], r["ip"]))
+        store.db.commit()
+
+
 # ---------------------------------------------------------------- at rest
 # The pictures customers send - bank slips, and screenshots in tickets - are
 # kept sealed with AES-256-GCM, so a copied database or a backup that got
@@ -4010,7 +4236,7 @@ SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_b
 # Where the sealed keys are kept. Counted with the pictures, never resealed by
 # seal_existing - each is sealed as it is written.
 SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
-               ("ovpn_pki", "value"))
+               ("ovpn_pki", "value"), ("l2tp_accounts", "password"))
 
 
 def seal_existing(store):
@@ -7130,6 +7356,13 @@ class API(http.server.BaseHTTPRequestHandler):
                 record_ovpn_state(self.store, who, body.get("ovpn_state"))
             except Exception as e:
                 log_exception("OpenVPN state not recorded: %r" % e)
+            try:
+                state = body.get("l2tp_state")
+                if isinstance(state, dict) and not state.get("on"):
+                    state = dict(state, sessions={})
+                record_l2tp_state(self.store, who, state)
+            except Exception as e:
+                log_exception("L2TP state not recorded: %r" % e)
             report = body.get("upstream")
             if isinstance(report, dict):
                 text = json.dumps(report, ensure_ascii=False, sort_keys=True)[:2000]
@@ -7260,6 +7493,10 @@ class API(http.server.BaseHTTPRequestHandler):
                                     if who in self.relays else {"on": False},
                                     # OpenVPN, the same way.
                                     "ovpn": ovpn_spec(self.store, who)
+                                    if who in self.relays else {"on": False},
+                                    # L2TP: the sign-in that registers a
+                                    # customer's address while connected.
+                                    "l2tp": l2tp_spec(self.store, who)
                                     if who in self.relays else {"on": False},
                                     })
 
@@ -7727,6 +7964,7 @@ class API(http.server.BaseHTTPRequestHandler):
             # WireGuard: offered or not, and the customer's configs.
             "wg": wg_view(self.store, user, self.relays),
             "ovpn": ovpn_view(self.store, user, self.relays),
+            "l2tp": l2tp_view(self.store, user, self.relays),
             "used": user["used_bytes"],
             "quota": user["quota_bytes"],
             "status": user["status"],
@@ -8023,6 +8261,7 @@ def user_view(store, user, relays):
                                         or wg_devices_of(store, user["id"]))),
         "ovpn_on": bool(ovpn_on(store) and (ovpn_offered(store, user, relays)
                                             or ovpn_devices_of(store, user["id"]))),
+        "l2tp_on": l2tp_offered(store, user, relays),
         "max_ips": user["max_ips"],
         "extra_devices": user["extra_devices"] or 0,
         "device_offer": device_offer(store, user),
@@ -8455,6 +8694,7 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         ("GET", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_get"),
         ("DELETE", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_delete"),
         ("GET", re.compile(r"/api/v1/users/(\d{1,20})/ovpn$"), "ovpn_all"),
+        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/l2tp$"), "l2tp"),
         ("POST", re.compile(r"/api/v1/users/(\d{1,20})/credentials$"), "credentials"),
         ("POST", re.compile(r"/api/v1/users/(\d{1,20})/password$"), "password"),
         ("POST", re.compile(r"/api/v1/users/(\d{1,20})/login-link$"), "login_link"),
@@ -8860,6 +9100,17 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
             return err
         res = ovpn_handout_all(self.store, user, self.relays)
         return (200 if res.get("ok") else 409), res
+
+    def api_l2tp(self, body, tg):
+        """The customer's L2TP sign-in: servers, name, password and key - the
+        account made the first time."""
+        user, err = self.customer(tg)
+        if err:
+            return err
+        view = l2tp_view(self.store, user, self.relays)
+        if not view.get("on"):
+            return 409, refused("l2tp_off", "L2TP برای این حساب روشن نیست")
+        return 200, dict(view, ok=True)
 
     def api_doh_reset(self, body, tg):
         user, err = self.customer(tg)

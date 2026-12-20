@@ -395,7 +395,7 @@ print("the installer")
 inst = open(os.path.join(ROOT, "tools", "installer-logic.sh"), encoding="utf-8").read()
 check("openvpn on relays, and among what uninstall can remove",
       'WANT="$WANT openvpn"' in inst
-      and "openvpn python3-certbot-dns-cloudflare wireguard-tools" in inst)
+      and "certbot \\\n               openvpn " in inst)
 check("  uninstall takes its listeners, certificates and lock away",
       "openvpn-server@smartdns-$side" in inst and "smartdns_ovpn" in inst
       and "/etc/openvpn/server/smartdns" in inst)

@@ -380,6 +380,23 @@ class Store:
                 "CREATE TRIGGER IF NOT EXISTS ovpn_device_gone AFTER DELETE ON ovpn_devices"
                 " BEGIN DELETE FROM ips WHERE wg = 2 AND ip IN (OLD.address, OLD.address_tcp);"
                 " END")
+        # L2TP/IPsec accounts and the sessions that registered an address
+        # (ips.wg = 3) - the panel's too.
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS l2tp_accounts ("
+            " user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,"
+            " name TEXT NOT NULL UNIQUE, password BLOB NOT NULL, created_at TEXT NOT NULL,"
+            " last_seen TEXT, last_endpoint TEXT, last_relay TEXT)")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS l2tp_sessions ("
+            " relay TEXT NOT NULL,"
+            " user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+            " ip TEXT NOT NULL, since TEXT NOT NULL, PRIMARY KEY (relay, user_id))")
+        if have:
+            self.db.execute(
+                "CREATE TRIGGER IF NOT EXISTS l2tp_account_gone AFTER DELETE ON l2tp_accounts"
+                " BEGIN DELETE FROM l2tp_sessions WHERE user_id = OLD.user_id;"
+                " DELETE FROM ips WHERE wg = 3 AND user_id = OLD.user_id; END")
         # Plans bought to start when the running one ends - the panel's too.
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS reserved_plans ("
@@ -1782,6 +1799,7 @@ def count_sealed(db):
 SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_blob"))
 # Where the sealed keys are kept - counted with the pictures.
 SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
+               ("l2tp_accounts", "password"),
                ("ovpn_pki", "value"))
 
 
@@ -2454,7 +2472,8 @@ CUSTOM_DEST_NEVER = {22: "ssh", 8443: "API همگام‌سازی", 8445: "API ر
 
 
 # The relay's own UDP listeners; TUNNEL_RESERVED is its TCP ones.
-RELAY_UDP_RESERVED = {53: "DNS", 3478: "STUN"}
+RELAY_UDP_RESERVED = {53: "DNS", 3478: "STUN", 500: "L2TP/IPsec", 4500: "L2TP/IPsec",
+                      1701: "L2TP"}
 
 
 def vpn_ports(proto=None):
@@ -5493,6 +5512,14 @@ def forget_server(ip):
     STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("wg_pub:" + ip, "wg_error:" + ip))
     STORE.run("DELETE FROM ovpn_devices WHERE relay = ?", (ip,))
     STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("ovpn_pki:" + ip, "ovpn_error:" + ip))
+    # The L2TP sessions it saw, and the addresses they registered.
+    for r in STORE.q("SELECT user_id, ip FROM l2tp_sessions WHERE relay = ?", (ip,)):
+        STORE.run("DELETE FROM l2tp_sessions WHERE relay = ? AND user_id = ?", (ip, r["user_id"]))
+        if not STORE.one("SELECT 1 FROM l2tp_sessions WHERE user_id = ? AND ip = ?",
+                         (r["user_id"], r["ip"])):
+            STORE.run("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 3",
+                      (r["user_id"], r["ip"]))
+    STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("l2tp_error:" + ip, "l2tp_seen:" + ip))
     # And the last log it sent, which the logs page kept showing for good.
     STORE.run("DELETE FROM relay_logs WHERE relay = ?", (ip,))
     # A join command that would still let it in, and the name it was given.
@@ -8331,6 +8358,10 @@ def admin_add_ip(uid, ip, by):
             if owner and owner["user_id"] != uid:
                 db.rollback()
                 return False, "این آی‌پی به حساب دیگری (#%d) ثبت شده است" % owner["user_id"]
+            if owner and owner["wg"] == 3:
+                # Registered by their own L2TP session: typed now, so kept.
+                db.execute("DELETE FROM ips WHERE ip = ? AND wg = 3", (ip,))
+                owner = None
             if owner and owner["wg"]:
                 db.rollback()
                 return False, "این آدرسِ یکی از کانفیگ‌های همین مشتری است"
@@ -9125,6 +9156,122 @@ def ovpn_admin_page(p):
                    else "هنوز وصل نشده", html.escape(d["last_endpoint"] or ""),
                    "<span class='pill ok'>آنلاین</span>"
                    if d["last_seen"] and d["last_seen"] > recent else ""))
+        out.append("</table></div>")
+    return "".join(out)
+
+
+# ---------------------------------------------------------------- L2TP/IPsec
+# A sign-in, not a tunnel for the services: while a customer's account is
+# connected to a relay, the address it came from is registered for them
+# (ips.wg = 3) and taken off when they hang up. The panel makes the accounts
+# and serves the relays; here the admin's choices, the key and the list.
+L2TP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+
+
+def l2tp_random(n):
+    return "".join(L2TP_ALPHABET[b % len(L2TP_ALPHABET)] for b in os.urandom(n))
+
+
+def l2tp_admin_page(p):
+    """The L2TP tab: what is happening, the admin's choices, the key, and
+    the accounts, newest connection first."""
+    on = setting("l2tp_on") == "1"
+    picked_relays = wg_list("l2tp_relays")
+    picked_plans = wg_list("l2tp_plans")
+    recent = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
+    n_all = STORE.one("SELECT count(*) c FROM l2tp_accounts")["c"]
+    n_on = STORE.one("SELECT count(DISTINCT user_id) c FROM l2tp_sessions")["c"]
+    out = ["<div class='card'><h2>🔐 L2TP/IPsec</h2><div class='grid'>%s</div></div>" % "".join(
+        "<div class='stat'><div class='n'>%s</div><div class='l'>%s</div></div>" % (v, l)
+        for v, l in (("روشن" if on else "خاموش", "L2TP"), (n_all, "حساب"),
+                     (n_on, "وصل الان")))]
+
+    def tick(name, value, checked, label):
+        return ("<label class='tick'><input type='checkbox' name='%s' value='%s'%s>"
+                "<span>%s</span></label>" % (name, html.escape(value, quote=True),
+                                             " checked" if checked else "", label))
+
+    relay_rows = []
+    for r in relay_list():
+        error = setting("l2tp_error:" + r)
+        try:
+            seen = int(setting("l2tp_seen:" + r) or 0)
+        except ValueError:
+            seen = 0
+        state = ("<span class='bad'>%s</span>" % html.escape(error) if error
+                 else "خاموش" if not on
+                 else "آماده" if seen and time.time() - seen < 600 else "در انتظار رله")
+        relay_rows.append(tick("relay", r, picked_relays is None or r in picked_relays,
+                               "<code dir='ltr'>%s</code> — %s" % (html.escape(r), state)))
+    plans = STORE.q("SELECT id, name FROM plans WHERE is_trial = 0 ORDER BY active DESC, price")
+    plan_rows = "".join(tick("plan", str(x["id"]), picked_plans is None
+                             or str(x["id"]) in picked_plans, html.escape(x["name"]))
+                        for x in plans) or "<span class='muted'>هنوز پلنی نیست</span>"
+    psk = setting("l2tp_psk")
+    out.append(
+        "<div class='card'><h2>🔐 تنظیمات L2TP</h2>"
+        "<form method='post' action='/%s/l2tp-save' class='settings'>"
+        "<div class='set-group'><h3>کلی</h3>"
+        "<label class='set-row'><span><b>روشن</b><small>L2TP روی رله‌های انتخاب‌شده"
+        "</small></span><input type='checkbox' name='on' value='1'%s></label></div>"
+        "<div class='set-group'><h3>رله‌هایی که L2TP دارند</h3>"
+        "<div class='set-list'>%s</div></div>"
+        "<div class='set-group'><h3>پلن‌هایی که L2TP دارند</h3>"
+        "<div class='seg'><label><input type='radio' name='plans_mode' value='all'%s>"
+        "همهٔ پلن‌ها</label><label><input type='radio' name='plans_mode' value='some'%s>"
+        "فقط این‌ها</label></div><div class='set-list'>%s</div></div>"
+        "<div class='set-save'><button>ذخیره</button></div></form>"
+        "<div class='set-group'><h3>کلید مشترک (PSK)</h3>"
+        "<p class='muted'>یکی برای همهٔ مشتری‌ها؛ در پنل مشتری و ربات نشانش داده می‌شود. "
+        "عوضش کنید، همهٔ مشتری‌ها باید کلید تازه را در گوشی‌شان بگذارند.</p>%s"
+        "<form method='post' action='/%s/l2tp-psk' onsubmit='return confirm(%s)'>"
+        "<button class='ghost'>ساختن کلید تازه</button></form></div>"
+        "<details class='help'><summary>راهنما</summary>"
+        "<p class='muted'>L2TP این‌جا تونل سرویس‌ها نیست، یک ورود است: مشتری با نام کاربری و "
+        "رمزش به رله وصل می‌شود و تا وقتی وصل است، آی‌پی اینترنتش خودکار برایش ثبت است — تا "
+        "یک دقیقه بعد از وصل شدن. قطع که کرد، آن آی‌پی هم برداشته می‌شود. برای کسی که آی‌پی‌اش "
+        "مدام عوض می‌شود، دیگر ثبت دستی لازم نیست. خود سرویس‌ها مثل همیشه از DNS می‌روند و رله "
+        "چیزی را از تونل L2TP جایی نمی‌برد.</p>"
+        "<p class='muted'>در گوشی باید «Send All Traffic» (آیفون و مک) یا «استفاده از "
+        "Gateway شبکهٔ دور» (ویندوز) خاموش باشد، وگرنه بقیهٔ اینترنت مشتری قطع می‌شود. "
+        "اندروید ۱۲ به بعد L2TP ندارد. هر حساب روی هر رله یک اتصال هم‌زمان دارد؛ اتصال "
+        "تازه قبلی را قطع می‌کند. پورت‌های UDP ۵۰۰، ۴۵۰۰ و ۱۷۰۱ رله برای L2TP است. اگر آی‌پی "
+        "مشتری به حساب دیگری ثبت باشد (مثلاً دو نفر پشت یک اینترنت)، برایش ثبت نمی‌شود.</p>"
+        "</details></div>"
+        % (p, " checked" if on else "",
+           "".join(relay_rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
+           " checked" if picked_plans is None else "", " checked" if picked_plans is not None
+           else "", plan_rows,
+           ("<div class='row conf-acts'><code dir='ltr'>%s</code><button type='button' "
+            "class='ghost' data-copy='%s'>کپی</button></div>" % (html.escape(psk),
+                                                               html.escape(psk, quote=True))
+            if psk else "<p class='muted'>با اولین روشن شدن ساخته می‌شود.</p>"),
+           p, html.escape(json.dumps("کلید تازه ساخته شود؟ همهٔ مشتری‌ها باید کلید تازه را "
+                                     "در گوشی‌شان بگذارند."), quote=True)))
+    rows = STORE.q("SELECT a.*, u.username, u.phone, u.telegram_id,"
+                   " (SELECT group_concat(s.relay || ' ' || s.ip, ', ') FROM l2tp_sessions s"
+                   "  WHERE s.user_id = a.user_id) live"
+                   " FROM l2tp_accounts a JOIN users u ON u.id = a.user_id"
+                   " ORDER BY a.last_seen IS NULL, a.last_seen DESC, a.user_id DESC LIMIT 200")
+    if rows:
+        out.append("<div class='card'><h2>حساب‌ها (%d)</h2><table><tr><th>مشتری</th>"
+                   "<th>نام کاربری</th><th>آخرین اتصال</th><th>از</th><th></th><th></th></tr>"
+                   % n_all)
+        for a in rows:
+            who = a["username"] or a["phone"] or a["telegram_id"] or "#%d" % a["user_id"]
+            out.append(
+                "<tr><td>%s</td><td><code dir='ltr'>%s</code></td><td>%s</td>"
+                "<td><code dir='ltr'>%s</code></td><td>%s</td><td>"
+                "<form method='post' action='/%s/l2tp-reset' onsubmit='return confirm(%s)'>"
+                "<input type='hidden' name='id' value='%d'><button class='ghost small'>"
+                "رمز تازه</button></form></td></tr>"
+                % (html.escape(str(who)), html.escape(a["name"]),
+                   html.escape(show_date(a["last_seen"], True)) if a["last_seen"]
+                   else "هنوز وصل نشده", html.escape(a["last_endpoint"] or ""),
+                   "<span class='pill ok'>وصل</span>" if a["live"] else "",
+                   p, html.escape(json.dumps("رمز تازه ساخته شود؟ اتصال فعلی این مشتری قطع "
+                                             "می‌شود و باید رمز تازه را در گوشی بگذارد."),
+                                  quote=True), a["user_id"]))
         out.append("</table></div>")
     return "".join(out)
 
@@ -10774,7 +10921,7 @@ ADMIN_SECTIONS = (("users", "کاربران"), ("receipts", "رسیدها و ک�
                   ("logs", "لاگ و عیب‌یابی"), ("stats", "آمار و گزارش"))
 PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
                 "users-rows": "users", "wg": "users", "wireguard": "settings",
-                "ovpn": "users", "openvpn": "settings",
+                "ovpn": "users", "openvpn": "settings", "l2tp": "settings",
                 "wallet": "users", "usage": "users", "receipts": "receipts",
                 "plans": "plans", "pay": "plans", "tickets": "tickets",
                 "templates": "templates", "domains": "templates", "bot": "bot", "api": "bot",
@@ -10790,6 +10937,7 @@ ACTION_SECTION = {
     "user-password-reset": "users", "user-unlink-telegram": "users", "wallet-adjust": "users",
     "user-wg-new": "users", "user-wg-del": "users", "wg-save": "settings",
     "user-ovpn-new": "users", "user-ovpn-del": "users", "ovpn-save": "settings",
+    "l2tp-save": "settings", "l2tp-psk": "settings", "l2tp-reset": "settings",
     "receipt-decide": "receipts", "ticket-reply": "tickets", "ticket-status": "tickets",
     "plan-save": "plans", "plan-active": "plans", "plan-delete": "plans", "pay-save": "plans",
     "plan-move": "plans",
@@ -11776,14 +11924,14 @@ def page(title, body, cfg, active="", msg=None, msg_kind="good"):
         ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
                   ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
         ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
-                    ("openvpn", "OpenVPN"), ("diagnose", "عیب‌یابی"))),
+                    ("openvpn", "OpenVPN"), ("l2tp", "L2TP"), ("diagnose", "عیب‌یابی"))),
         ("سیستم", (("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
                    ("admins", "ادمین‌ها"), ("me", "حساب من"))))
     for heading, items in groups:
         links = ""
         for path, label in items:
             # A single machine has no relays of its own to manage.
-            if path in ("nodes", "quick", "wireguard", "openvpn") and one_server():
+            if path in ("nodes", "quick", "wireguard", "openvpn", "l2tp") and one_server():
                 continue
             # Only what this admin may use; the owner has no "my account".
             if not page_allowed(path) or (path == "me" and is_owner()):
@@ -11838,6 +11986,7 @@ PAGE_SUBTITLES = {
     "quick": "یک رله و سرور خارجش با یک فرم، قدم‌به‌قدم",
     "wireguard": "کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن",
     "openvpn": "پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن",
+    "l2tp": "ورود با L2TP: تا مشتری وصل است، آی‌پی‌اش خودکار ثبت است",
     "diagnose": "کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند",
     "stats": "آنلاین‌ها، بازی‌ها، فروش و پرمصرف‌ها",
     "bot": "ربات تلگرام، پیام همگانی و تنظیمات آن",
@@ -12947,6 +13096,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                  "wireguard": ("وایرگارد", lambda: wg_admin_page(CFG["ADMIN_PATH"])),
                  "ovpn": ("OpenVPN کاربر", lambda: ovpn_page(self.path)),
                  "openvpn": ("OpenVPN", lambda: ovpn_admin_page(CFG["ADMIN_PATH"])),
+                 "l2tp": ("L2TP", lambda: l2tp_admin_page(CFG["ADMIN_PATH"])),
                  "admins": ("ادمین‌ها", self.admins_page),
                  "me": ("حساب من", lambda: me_card(CFG["ADMIN_PATH"]))}
         if rest not in pages:
@@ -15936,6 +16086,34 @@ class Admin(http.server.BaseHTTPRequestHandler):
                           " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
             return back("تنظیمات OpenVPN ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود"
                         if one("on") == "1" else "OpenVPN خاموش شد")
+
+        if rest == "l2tp-save":
+            back = lambda m: self.redirect("l2tp?m=" + m)
+            known = relay_list()
+            ticked = [r for r in params.get("relay", []) if r in known]
+            plan_ids = {str(r["id"]) for r in STORE.q("SELECT id FROM plans")}
+            plans = [x for x in params.get("plan", []) if x in plan_ids]
+            settings = {"l2tp_on": "1" if one("on") == "1" else "0",
+                        "l2tp_relays": "" if set(ticked) == set(known) else json.dumps(ticked),
+                        "l2tp_plans": "" if one("plans_mode") != "some" else json.dumps(plans)}
+            for key, value in settings.items():
+                STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+            return back("تنظیمات L2TP ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود"
+                        if one("on") == "1" else "L2TP خاموش شد")
+
+        if rest == "l2tp-psk":
+            STORE.run("INSERT INTO settings (key, value) VALUES ('l2tp_psk', ?)"
+                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (l2tp_random(20),))
+            return self.redirect("l2tp?m=کلید تازه ساخته شد؛ تا یک دقیقه دیگر روی رله‌ها می‌نشیند")
+
+        if rest == "l2tp-reset":
+            uid = int(one("id")) if one("id").isdigit() else 0
+            cur = STORE.run("UPDATE l2tp_accounts SET password = ? WHERE user_id = ?",
+                            (seal(l2tp_random(12).encode("ascii")), uid))
+            return self.redirect("l2tp?m=" + ("رمز تازه ساخته شد؛ مشتری آن را در پنل و ربات "
+                                              "می‌بیند" if cur.rowcount
+                                              else "!این حساب پیدا نشد"))
 
         if rest == "user-ovpn-new":
             uid = int(one("id")) if one("id").isdigit() else 0

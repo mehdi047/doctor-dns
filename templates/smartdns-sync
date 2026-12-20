@@ -4485,6 +4485,310 @@ def apply_ovpn(raw):
                             "error": "؛ ".join(errors), "clients": seen}
 
 
+# ------------------------------------------------------------- L2TP/IPsec
+# L2TP beside WireGuard and OpenVPN, but not a tunnel for the services: a
+# phone's own L2TP client always sends what is for the VPN server itself -
+# this relay, where the services are - outside the tunnel, so nothing worth
+# having would go through it. It is a sign-in instead: while a customer's
+# account is connected here, the internet address it came from is theirs -
+# the panel registers it (ips.wg = 3) and takes it off again when they hang
+# up - so a phone whose address keeps changing needs nothing typed. Nothing
+# arriving through the tunnel goes anywhere. One pre-shared key for the
+# service (IPsec), a name and password for each customer (PPP), and one
+# connection at a time for each name on this relay.
+L2TP_SWANCTL = "/etc/swanctl/conf.d/smartdns-l2tp.conf"
+L2TP_XL2TPD = "/etc/xl2tpd/xl2tpd.conf"
+L2TP_PPP_OPTIONS = "/etc/ppp/options.smartdns-l2tp"
+L2TP_SECRETS = "/etc/ppp/chap-secrets"
+L2TP_UP = "/usr/local/lib/smart-dns/l2tp-up"
+L2TP_DOWN = "/usr/local/lib/smart-dns/l2tp-down"
+L2TP_RUN = "/run/smartdns-l2tp"
+L2TP_NFT = "/etc/nftables.d/44-smartdns-l2tp.conf"
+L2TP_TABLE = "smartdns_l2tp"
+L2TP_NET = "10.68.0.0/16"
+L2TP_SERVER_NAME = "doctor-dns"
+L2TP_NAME_RE = re.compile(r"^dd\d{1,12}$")
+L2TP_PASS_RE = re.compile(r"^[A-Za-z0-9]{8,64}$")
+L2TP_PSK_RE = re.compile(r"^[A-Za-z0-9]{12,64}$")
+L2TP_REPORT = {"state": None}
+L2TP_UNITS = ("strongswan", "xl2tpd")
+L2TP_MARK = "# written by smartdns-sync"
+
+
+def l2tp_nft_text():
+    """L2TP only inside IPsec, and nothing from the tunnel to anywhere - this
+    relay included: the sign-in is all it is for."""
+    return ("%s: L2TP only inside IPsec, and nothing through it\n"
+            "table inet %s\n"
+            "delete table inet %s\n"
+            "table inet %s {\n"
+            "    chain input {\n"
+            "        type filter hook input priority -5 ; policy accept ;\n"
+            "        udp dport 1701 meta ipsec missing drop\n"
+            "        ip saddr %s drop\n"
+            "    }\n"
+            "    chain forward {\n"
+            "        type filter hook forward priority -10 ; policy accept ;\n"
+            "        ip saddr %s drop\n"
+            "        ip daddr %s drop\n"
+            "    }\n"
+            "}\n" % (L2TP_MARK, L2TP_TABLE, L2TP_TABLE, L2TP_TABLE, L2TP_NET, L2TP_NET, L2TP_NET))
+
+
+def l2tp_swanctl_text(psk):
+    """IPsec for L2TP, transport mode, the pre-shared key - with the old
+    proposals Windows and iOS still offer."""
+    return ("%s: IPsec for L2TP\n"
+            "connections {\n"
+            "    smartdns-l2tp {\n"
+            "        version = 1\n"
+            "        proposals = aes256-sha256-modp2048,aes128-sha256-modp2048,"
+            "aes256-sha1-modp2048,aes128-sha1-modp2048,aes256-sha1-modp1024,"
+            "aes128-sha1-modp1024,3des-sha1-modp1024,default\n"
+            "        dpd_delay = 30s\n"
+            "        rekey_time = 0s\n"
+            "        local {\n            auth = psk\n        }\n"
+            "        remote {\n            auth = psk\n        }\n"
+            "        children {\n"
+            "            l2tp {\n"
+            "                mode = transport\n"
+            "                local_ts = dynamic[udp/1701]\n"
+            "                remote_ts = dynamic[udp]\n"
+            "                esp_proposals = aes256-sha1,aes128-sha1,aes256-sha256,"
+            "aes128-sha256,3des-sha1,default\n"
+            "                rekey_time = 0s\n"
+            "                dpd_action = clear\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+            "secrets {\n"
+            "    ike-smartdns-l2tp {\n"
+            "        secret = \"%s\"\n"
+            "    }\n"
+            "}\n" % (L2TP_MARK, psk))
+
+
+def l2tp_xl2tpd_text():
+    return ("; written by smartdns-sync: L2TP, the sign-in for the DNS service\n"
+            "[global]\n"
+            "port = 1701\n"
+            "\n"
+            "[lns default]\n"
+            "ip range = 10.68.0.2-10.68.255.254\n"
+            "local ip = 10.68.0.1\n"
+            "require chap = yes\n"
+            "refuse pap = yes\n"
+            "require authentication = yes\n"
+            "name = %s\n"
+            "pppoptfile = %s\n"
+            "length bit = yes\n" % (L2TP_SERVER_NAME, L2TP_PPP_OPTIONS))
+
+
+def l2tp_ppp_text(relay):
+    return ("# written by smartdns-sync: PPP for L2TP\n"
+            "require-mschap-v2\n"
+            "refuse-pap\n"
+            "auth\n"
+            "noccp\n"
+            "nodefaultroute\n"
+            "noproxyarp\n"
+            "ms-dns %s\n"
+            "mtu 1280\n"
+            "mru 1280\n"
+            "lcp-echo-interval 30\n"
+            "lcp-echo-failure 4\n"
+            "ip-up-script %s\n"
+            "ip-down-script %s\n" % (relay, L2TP_UP, L2TP_DOWN))
+
+
+# pppd runs these with the interface, the peer's address and - from xl2tpd
+# as ipparam - the internet address the customer came from; PEERNAME is the
+# name they signed in with.
+L2TP_UP_TEXT = """#!/bin/sh
+# written by smartdns-sync: an L2TP account connected
+mkdir -p %(run)s
+printf '%%s %%s %%s\\n' "$PEERNAME" "$6" "$PPID" > "%(run)s/$1.tmp" && mv "%(run)s/$1.tmp" "%(run)s/$1"
+exit 0
+""" % {"run": L2TP_RUN}
+L2TP_DOWN_TEXT = """#!/bin/sh
+# written by smartdns-sync: an L2TP account hung up
+rm -f "%(run)s/$1"
+exit 0
+""" % {"run": L2TP_RUN}
+
+
+def clean_l2tp_accounts(raw):
+    """{name: password}, valid ones only."""
+    out = {}
+    for a in raw if isinstance(raw, list) else []:
+        if not isinstance(a, dict):
+            continue
+        name, pw = str(a.get("name") or ""), str(a.get("password") or "")
+        if L2TP_NAME_RE.fullmatch(name) and L2TP_PASS_RE.fullmatch(pw):
+            out[name] = pw
+    return out
+
+
+def l2tp_secrets_text(old, accounts):
+    """chap-secrets with our accounts in it, the lines of anything else kept."""
+    keep = [l for l in (old or "").splitlines()
+            if not l.endswith(" # smartdns-l2tp") and l != "# smartdns-l2tp accounts below"]
+    while keep and not keep[-1].strip():
+        keep.pop()
+    if not accounts:
+        return "\n".join(keep) + "\n" if keep else ""
+    lines = keep + ["", "# smartdns-l2tp accounts below"] if keep else \
+        ["# smartdns-l2tp accounts below"]
+    lines += ['"%s" %s "%s" * # smartdns-l2tp' % (n, L2TP_SERVER_NAME, accounts[n])
+              for n in sorted(accounts)]
+    return "\n".join(lines) + "\n"
+
+
+def l2tp_alive(pid):
+    return os.path.exists("/proc/%s" % pid)
+
+
+def l2tp_sessions(run=None):
+    """[(name, address, pid, interface, since)] for every session up now -
+    those whose pppd is still there."""
+    out = []
+    run = run or L2TP_RUN
+    try:
+        names = os.listdir(run)
+    except OSError:
+        return out
+    for ifname in names:
+        if ifname.endswith(".tmp"):
+            continue
+        path = os.path.join(run, ifname)
+        try:
+            f = (read_text(path) or "").split()
+            since = os.path.getmtime(path)
+        except OSError:
+            continue
+        if len(f) != 3 or not L2TP_NAME_RE.fullmatch(f[0]) or not f[2].isdigit():
+            continue
+        try:
+            ip = str(ipaddress.IPv4Address(f[1]))
+        except ValueError:
+            continue
+        if not l2tp_alive(f[2]):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            continue
+        out.append((f[0], ip, int(f[2]), ifname, since))
+    return out
+
+
+def l2tp_hang_up(pid):
+    try:
+        os.kill(pid, 15)
+    except OSError:
+        pass
+
+
+def l2tp_police(accounts, sessions):
+    """Sessions of an account no longer given are hung up, and of two for the
+    same name the older. Returns {name: address} of the ones kept."""
+    kept = {}
+    for name, ip, pid, _ifname, since in sorted(sessions, key=lambda s: -s[4]):
+        if name not in accounts or name in kept:
+            l2tp_hang_up(pid)
+            log(INFO, "L2TP: %s hung up (%s)" % (name, "a newer connection of the same account"
+                                                 if name in kept else "account no longer given"))
+            continue
+        kept[name] = ip
+    return kept
+
+
+def l2tp_down():
+    for unit in L2TP_UNITS:
+        if sh("systemctl", "is-active", unit).returncode == 0 or \
+                sh("systemctl", "is-enabled", unit).returncode == 0:
+            sh("systemctl", "disable", "--now", unit)
+    for path in (L2TP_SWANCTL, L2TP_NFT):
+        if os.path.exists(path):
+            os.unlink(path)
+            log(INFO, "L2TP off, as the admin panel says")
+    nft("delete", "table", "inet", L2TP_TABLE)
+    old = read_text(L2TP_SECRETS) or ""
+    if "# smartdns-l2tp" in old:
+        write_if_changed(L2TP_SECRETS, l2tp_secrets_text(old, {}), 0o600)
+
+
+def l2tp_installed():
+    return all(os.path.exists(p) for p in ("/usr/sbin/xl2tpd", "/usr/sbin/pppd")) and \
+        (os.path.exists("/usr/sbin/swanctl") or os.path.exists("/usr/bin/swanctl"))
+
+
+def apply_l2tp(raw):
+    """Bring L2TP here to what the panel says: on with this key and these
+    accounts, or off. A panel too old to say leaves it as it is."""
+    if raw is None:
+        return
+    if not isinstance(raw, dict) or not raw.get("on") or is_single():
+        l2tp_down()
+        L2TP_REPORT["state"] = {"on": False}
+        return
+    if not l2tp_installed():
+        L2TP_REPORT["state"] = {"on": False, "error": "strongSwan یا xl2tpd روی این رله نصب "
+                                                      "نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید"}
+        return
+    psk = str(raw.get("psk") or "")
+    if not L2TP_PSK_RE.fullmatch(psk):
+        L2TP_REPORT["state"] = {"on": False, "error": "کلید مشترک L2TP از پنل خوانا نبود"}
+        return
+    relay = CFG["SELF_IP"]
+    accounts = clean_l2tp_accounts(raw.get("accounts"))
+    # The lock first: without it, better no L2TP than one open to anything.
+    os.makedirs(os.path.dirname(L2TP_NFT), exist_ok=True)
+    if write_if_changed(L2TP_NFT, l2tp_nft_text()) \
+            or nft("list", "table", "inet", L2TP_TABLE).returncode:
+        locked = nft("-f", L2TP_NFT)
+        if locked.returncode:
+            l2tp_down()
+            L2TP_REPORT["state"] = {"on": False, "error": "قفل L2TP بار نشد: %s"
+                                                          % locked.stderr.strip()[:200]}
+            return
+    for path, text, mode in ((L2TP_UP, L2TP_UP_TEXT, 0o755), (L2TP_DOWN, L2TP_DOWN_TEXT, 0o755)):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_if_changed(path, text, mode)
+    write_if_changed(L2TP_SECRETS, l2tp_secrets_text(read_text(L2TP_SECRETS), accounts), 0o600)
+    errors = []
+    os.makedirs(os.path.dirname(L2TP_SWANCTL), exist_ok=True)
+    ipsec_new = write_if_changed(L2TP_SWANCTL, l2tp_swanctl_text(psk), 0o600)
+    if ipsec_new or sh("systemctl", "is-active", "strongswan").returncode:
+        sh("systemctl", "enable", "strongswan")
+        done = sh("systemctl", "restart", "strongswan")
+        loaded = sh("swanctl", "--load-all") if not done.returncode else done
+        if loaded.returncode:
+            errors.append("IPsec: %s" % (loaded.stderr or loaded.stdout).strip()[:150])
+        else:
+            log(INFO, "L2TP: IPsec ready")
+    l2tp_new = write_if_changed(L2TP_XL2TPD, l2tp_xl2tpd_text(), 0o644)
+    l2tp_new |= write_if_changed(L2TP_PPP_OPTIONS, l2tp_ppp_text(relay), 0o644)
+    if l2tp_new or sh("systemctl", "is-active", "xl2tpd").returncode:
+        sh("systemctl", "enable", "xl2tpd")
+        done = sh("systemctl", "restart", "xl2tpd")
+        if done.returncode:
+            errors.append("xl2tpd: %s" % (done.stderr or done.stdout).strip()[:150])
+        else:
+            log(INFO, "L2TP on, %d account(s)" % len(accounts))
+    L2TP_REPORT["accounts"] = set(accounts)
+    L2TP_REPORT["state"] = {"on": not errors, "error": "؛ ".join(errors),
+                            "sessions": l2tp_police(accounts, l2tp_sessions())}
+
+
+def l2tp_now():
+    """Who is connected now, for the report - the older of two hung up."""
+    known = L2TP_REPORT.get("accounts")
+    sessions = l2tp_sessions()
+    return l2tp_police(known if known is not None else {s[0] for s in sessions}, sessions)
+
+
 def sync_once():
     rows = current_state()
     counters = {r["ip"]: r["total"] for r in rows}
@@ -4581,6 +4885,13 @@ def sync_once():
             except Exception as e:
                 log(WARN, "OpenVPN not read: %s" % e)
         payload["ovpn_state"] = OVPN_REPORT["state"]
+    if L2TP_REPORT["state"] is not None:
+        if L2TP_REPORT["state"].get("on"):
+            try:
+                L2TP_REPORT["state"]["sessions"] = l2tp_now()
+            except Exception as e:
+                log(WARN, "L2TP not read: %s" % e)
+        payload["l2tp_state"] = L2TP_REPORT["state"]
     if NODE_TUNNEL_REPORT["state"] is not None:
         payload["node_tunnel_state"] = NODE_TUNNEL_REPORT["state"]
     try:
@@ -4739,6 +5050,11 @@ def sync_once():
     except Exception as e:
         OVPN_REPORT["state"] = {"on": False, "pki": "", "error": str(e)[:300]}
         log_exception("OpenVPN not applied: %s" % e)
+    try:
+        apply_l2tp(answer.get("l2tp"))
+    except Exception as e:
+        L2TP_REPORT["state"] = {"on": False, "error": str(e)[:300]}
+        log_exception("L2TP not applied: %s" % e)
     try:
         maybe_bench(answer.get("bench"))
     except Exception as e:
@@ -7594,6 +7910,44 @@ def ovpn_box(info):
     return "".join(out)
 
 
+L2TP_HELP = ("<h3>تنظیم در گوشی</h3>"
+             "<p class='note'><b>آیفون:</b> Settings ← VPN ← Add VPN Configuration ← Type: "
+             "<b>L2TP</b>. Server، Account، Password و Secret را از بالا بگذارید و "
+             "<b>Send All Traffic را خاموش کنید</b>.<br>"
+             "<b>مک:</b> System Settings ← VPN ← Add VPN ← L2TP over IPSec؛ در Options "
+             "«Send all traffic over VPN connection» را خاموش کنید.<br>"
+             "<b>ویندوز:</b> Settings ← VPN ← Add؛ نوع «L2TP/IPsec with pre-shared key»، "
+             "Secret را در Pre-shared key بگذارید. بعد در Network Connections، Properties ← "
+             "Networking ← IPv4 ← Advanced، تیک «Use default gateway on remote network» را "
+             "بردارید.<br><b>اندروید:</b> اندروید ۱۲ به بعد L2TP ندارد؛ از وایرگارد یا ثبت "
+             "آی‌پی استفاده کنید.</p>"
+             "<p class='note'>اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود. "
+             "DNS گوشی را مثل همیشه روی آدرس‌های DNS سرویس بگذارید.</p>")
+
+
+def l2tp_box(info):
+    """L2TP on the account page, when it is offered: the sign-in that keeps
+    the customer's address registered while they are connected."""
+    lt = info.get("l2tp") or {}
+    if not lt.get("on"):
+        return ""
+    out = ["<details class='pw' id='l2tp'><summary>🔐 L2TP — ثبت خودکار آی‌پی</summary>",
+           "<p class='note'>آی‌پی اینترنتتان مدام عوض می‌شود؟ با L2TP به سرور وصل شوید: تا "
+           "وقتی وصل هستید، آی‌پی فعلی‌تان خودکار برایتان ثبت است — حدود یک دقیقه بعد از "
+           "وصل شدن. سرویس‌ها مثل همیشه از DNS می‌روند؛ L2TP فقط شما را می‌شناساند.</p>"]
+    if lt.get("online") and lt.get("endpoint"):
+        out.append("<p class='note'>✅ الان وصل هستید؛ آی‌پی ثبت‌شده: <code dir='ltr'>%s</code>"
+                   "</p>" % html.escape(lt["endpoint"]))
+    for s in lt.get("servers") or []:
+        out.append(copy_field(s["relay"], "Server — %s%s" % (
+            s.get("server") or s["relay"], " (%s)" % s["note"] if s.get("note") else "")))
+    out.append(copy_field(lt.get("name") or "", "Account — نام کاربری"))
+    out.append(copy_field(lt.get("password") or "", "Password — رمز"))
+    out.append(copy_field(lt.get("psk") or "", "Secret — کلید مشترک (PSK)"))
+    out.append(L2TP_HELP + "</details>")
+    return "".join(out)
+
+
 def ovpn_all_page(res):
     """Every server's profile on one page, each with its UDP and TCP file."""
     configs = res.get("configs") or []
@@ -9013,7 +9367,7 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
                 "سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.</p>")
         home += body + ["<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>"]
         sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"), ip_manage_box(info),
-                             doh_box(info), wg_box(info), ovpn_box(info)]
+                             doh_box(info), wg_box(info), ovpn_box(info), l2tp_box(info)]
         sections["ping"] = [ping_box(info)]
         sections["buy"] = [trial_box(info), receipt_box(info), device_box(info)]
         sections["wallet"] = [wallet_box(info),

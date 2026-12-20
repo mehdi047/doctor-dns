@@ -1649,7 +1649,8 @@ uninstall() {
     # machine's own python3, curl, openssl or nftables.
     local purge="" purge_list="" pkg
     for pkg in nginx nginx-common nginx-core libnginx-mod-stream dnsmasq coturn certbot \
-               openvpn python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
+               openvpn charon-systemd strongswan-swanctl xl2tpd \
+               python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
         case " python3 curl openssl nftables $purge_list " in *" $pkg "*) continue ;; esac
         dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
             && purge_list="$purge_list $pkg"
@@ -1750,6 +1751,21 @@ uninstall() {
     rm -rf /etc/openvpn/server/smartdns
     nft delete table inet smartdns_ovpn >/dev/null 2>&1 || true
     rm -f /etc/nftables.d/43-smartdns-ovpn.conf
+    # L2TP/IPsec: its config, its accounts in chap-secrets, its lock.
+    if [ -f /etc/swanctl/conf.d/smartdns-l2tp.conf ]; then
+        systemctl disable --now xl2tpd strongswan >/dev/null 2>&1 || true
+        info "removed L2TP/IPsec"
+    fi
+    rm -f /etc/swanctl/conf.d/smartdns-l2tp.conf /etc/ppp/options.smartdns-l2tp \
+          /usr/local/lib/smart-dns/l2tp-up /usr/local/lib/smart-dns/l2tp-down
+    if [ -f /etc/ppp/chap-secrets ]; then
+        sed -i '/# smartdns-l2tp/d' /etc/ppp/chap-secrets
+    fi
+    if grep -q "written by smartdns-sync" /etc/xl2tpd/xl2tpd.conf 2>/dev/null; then
+        : > /etc/xl2tpd/xl2tpd.conf
+    fi
+    nft delete table inet smartdns_l2tp >/dev/null 2>&1 || true
+    rm -f /etc/nftables.d/44-smartdns-l2tp.conf
     rm -rf /etc/smart-dns/wg
     # The tunnels the admin panel set: one per relay on an exit, or a relay's
     # own when this installer did not make it. Not on the list of services.
@@ -2450,6 +2466,10 @@ elif [ "$ROLE" = relay ]; then
     WANT="nginx libnginx-mod-stream dnsmasq coturn nftables dnsutils python3 curl wireguard-tools"
     # openvpn for OpenVPN beside it, the same way; smartdns-sync starts it.
     WANT="$WANT openvpn"
+    # strongSwan, xl2tpd and pppd for L2TP/IPsec, the sign-in that registers a
+    # customer's address while they are connected; smartdns-sync starts them
+    # when the admin panel turns L2TP on, and stops them otherwise.
+    WANT="$WANT charon-systemd strongswan-swanctl xl2tpd ppp"
 else
     # nftables for the rule that keeps strangers off the sync API.
     # qrencode for the WireGuard config's QR code the panel hands customers.
@@ -5786,6 +5806,27 @@ exit 0
 #    last_endpoint TEXT
 #);
 #
+#-- L2TP/IPsec accounts: one per customer, the same on every relay - a name
+#-- and a password (sealed) for PPP. Connected, the internet address the
+#-- customer came from is registered for them (ips.wg = 3) while the session
+#-- lasts: l2tp_sessions holds which relay saw it.
+#CREATE TABLE IF NOT EXISTS l2tp_accounts (
+#    user_id       INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+#    name          TEXT NOT NULL UNIQUE,
+#    password      BLOB NOT NULL,
+#    created_at    TEXT NOT NULL,
+#    last_seen     TEXT,
+#    last_endpoint TEXT,
+#    last_relay    TEXT
+#);
+#CREATE TABLE IF NOT EXISTS l2tp_sessions (
+#    relay   TEXT NOT NULL,
+#    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+#    ip      TEXT NOT NULL,
+#    since   TEXT NOT NULL,
+#    PRIMARY KEY (relay, user_id)
+#);
+#
 #-- The OpenVPN CA, the relays' certificate and the tls-crypt key, sealed.
 #CREATE TABLE IF NOT EXISTS ovpn_pki (
 #    name  TEXT PRIMARY KEY,
@@ -6517,6 +6558,10 @@ exit 0
 #    " BEGIN DELETE FROM ovpn_devices WHERE address = OLD.ip OR address_tcp = OLD.ip; END",
 #    "CREATE TRIGGER IF NOT EXISTS ovpn_device_gone AFTER DELETE ON ovpn_devices"
 #    " BEGIN DELETE FROM ips WHERE wg = 2 AND ip IN (OLD.address, OLD.address_tcp); END",
+#    # An L2TP account gone: its sessions and the addresses they registered.
+#    "CREATE TRIGGER IF NOT EXISTS l2tp_account_gone AFTER DELETE ON l2tp_accounts"
+#    " BEGIN DELETE FROM l2tp_sessions WHERE user_id = OLD.user_id;"
+#    " DELETE FROM ips WHERE wg = 3 AND user_id = OLD.user_id; END",
 #]
 #
 ## Indexes that have to exist whether the table was created by SCHEMA or grown
@@ -8601,6 +8646,10 @@ exit 0
 #            if owner and owner["user_id"] != user_id:
 #                db.rollback()
 #                return refused("ip_taken", "این آی‌پی به حساب دیگری ثبت شده است")
+#            if owner and owner["wg"] == 3:
+#                # Registered by their own L2TP session: typed now, so kept.
+#                db.execute("DELETE FROM ips WHERE ip = ? AND wg = 3", (ip,))
+#                owner = None
 #            if owner and owner["wg"]:
 #                db.rollback()
 #                return refused("ip_config", "این آدرسِ یکی از کانفیگ‌های شماست، نه آی‌پی اینترنت شما")
@@ -9461,6 +9510,203 @@ exit 0
 #                  " AND relay = ?", (stamp, ep if valid_ip(ep) else None, str(cn), relay))
 #
 #
+## ---------------------------------------------------------------- L2TP/IPsec
+## L2TP is a sign-in, not a tunnel for the services: a phone's own L2TP client
+## sends what is for the VPN server - the relay, where the services are -
+## outside the tunnel. While a customer's account is connected to a relay, the
+## address it came from is registered for them (ips.wg = 3), and taken off
+## when they hang up: a phone whose address keeps changing needs nothing typed.
+## One pre-shared key for the service; a name and password per customer, the
+## same on every relay. The same block is in the admin panel and in the panel.
+#L2TP_PASS_LEN = 12
+#L2TP_PSK_LEN = 20
+#L2TP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+#
+#
+#def l2tp_random(n):
+#    return "".join(L2TP_ALPHABET[b % len(L2TP_ALPHABET)] for b in os.urandom(n))
+#
+#
+#def l2tp_on(store):
+#    return store.setting("l2tp_on") == "1"
+#
+#
+#def l2tp_relay_enabled(store, relay):
+#    only = wg_list(store, "l2tp_relays")
+#    return only is None or relay in only
+#
+#
+#def l2tp_plan_allows(store, user):
+#    only = wg_list(store, "l2tp_plans")
+#    return only is None or (user["plan_id"] is not None and str(user["plan_id"]) in only)
+#
+#
+#def l2tp_psk(store):
+#    """The service's pre-shared key, made the first time it is needed. Every
+#    customer is given it - it is IPsec's, not their account's."""
+#    psk = store.setting("l2tp_psk") or ""
+#    if not re.fullmatch(r"[A-Za-z0-9]{12,64}", psk):
+#        psk = l2tp_random(L2TP_PSK_LEN)
+#        store.run("INSERT INTO settings (key, value) VALUES ('l2tp_psk', ?)"
+#                  " ON CONFLICT(key) DO NOTHING", (psk,))
+#        psk = store.setting("l2tp_psk") or psk
+#    return psk
+#
+#
+#def l2tp_account(store, uid, create=True):
+#    """(name, password) of the customer's account, made the first time; None
+#    when there is none, or its password is sealed on another machine."""
+#    row = store.one("SELECT * FROM l2tp_accounts WHERE user_id = ?", (uid,))
+#    if row is None and create:
+#        store.run("INSERT OR IGNORE INTO l2tp_accounts (user_id, name, password, created_at)"
+#                  " VALUES (?, ?, ?, ?)", (uid, "dd%d" % uid,
+#                                           seal(l2tp_random(L2TP_PASS_LEN).encode("ascii")), now()))
+#        row = store.one("SELECT * FROM l2tp_accounts WHERE user_id = ?", (uid,))
+#    if row is None:
+#        return None
+#    pw = unseal(row["password"])
+#    return (row["name"], pw.decode("ascii")) if pw else None
+#
+#
+#def l2tp_relays_for(store, user, relays):
+#    return [r for r in shown_relays(store, user, relays)
+#            if l2tp_relay_enabled(store, r) and user["id"] not in kept_off(store, r, relays)]
+#
+#
+#def l2tp_offered(store, user, relays):
+#    return bool(l2tp_on(store) and user["status"] != "suspended"
+#                and l2tp_plan_allows(store, user) and l2tp_relays_for(store, user, relays))
+#
+#
+#def l2tp_view(store, user, relays):
+#    """A customer's L2TP, for their page and the bot: the servers, their
+#    name and password, and the key - the account made the first time."""
+#    if not l2tp_offered(store, user, relays):
+#        return {"on": False}
+#    acct = l2tp_account(store, user["id"])
+#    if not acct:
+#        return {"on": False}
+#    row = store.one("SELECT * FROM l2tp_accounts WHERE user_id = ?", (user["id"],))
+#    recent = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
+#    shown = shown_relays(store, user, relays)
+#    live = {r["relay"]: r["ip"] for r in store.q(
+#        "SELECT relay, ip FROM l2tp_sessions WHERE user_id = ?", (user["id"],))}
+#    return {"on": True, "name": acct[0], "password": acct[1], "psk": l2tp_psk(store),
+#            "servers": [{"relay": r, "server": wg_server_label(store, r, relays, shown),
+#                         "note": server_note(store, user, r), "connected": live.get(r, "")}
+#                        for r in l2tp_relays_for(store, user, relays)],
+#            "online": bool(row["last_seen"] and row["last_seen"] > recent),
+#            "endpoint": row["last_endpoint"] or ""}
+#
+#
+#def l2tp_spec(store, relay):
+#    """What a relay's sync is told: L2TP on or off, the key, and the accounts
+#    of every customer who may use it - a plan that has ended included, so
+#    the gate shows them why, as with WireGuard."""
+#    if not l2tp_on(store) or not l2tp_relay_enabled(store, relay):
+#        return {"on": False}
+#    accounts = []
+#    for r in store.q("SELECT a.name, a.password, u.* FROM l2tp_accounts a JOIN users u"
+#                     " ON u.id = a.user_id WHERE u.status != 'suspended' ORDER BY a.user_id"):
+#        if not l2tp_plan_allows(store, r):
+#            continue
+#        pw = unseal(r["password"])
+#        if pw:
+#            accounts.append({"name": r["name"], "password": pw.decode("ascii")})
+#    return {"on": True, "psk": l2tp_psk(store), "accounts": accounts}
+#
+#
+#def l2tp_register(db, uid, ip, stamp):
+#    """The session's address registered for its customer, unless it is
+#    somebody's already - their own typed one, or another customer's behind
+#    the same carrier address. True when it is theirs now, one way or other."""
+#    owner = db.execute("SELECT user_id FROM ips WHERE ip = ?", (ip,)).fetchone()
+#    if owner:
+#        return owner["user_id"] == uid
+#    db.execute("INSERT INTO ips (user_id, ip, added_at, wg) VALUES (?, ?, ?, 3)", (uid, ip, stamp))
+#    return True
+#
+#
+#def record_l2tp_state(store, relay, state):
+#    """What a relay says of its L2TP: what went wrong, and who is connected
+#    from where - each address registered while its session lasts, and the
+#    ones of sessions that ended taken off."""
+#    if not isinstance(state, dict):
+#        return
+#    error = str(state.get("error") or "")[:300]
+#    if store.setting("l2tp_error:" + relay) != error:
+#        store.set_setting("l2tp_error:" + relay, error)
+#    sessions = state.get("sessions")
+#    if not isinstance(sessions, dict):
+#        sessions = {}
+#    stamp = now()
+#    with store.lock:
+#        db = store.db
+#        try:
+#            db.execute("BEGIN IMMEDIATE")
+#            names = {r["name"]: r["user_id"] for r in db.execute(
+#                "SELECT name, user_id FROM l2tp_accounts")}
+#            live = {}
+#            for name, ip in list(sessions.items())[:5000]:
+#                uid = names.get(str(name))
+#                if uid is None or not valid_ip(str(ip)):
+#                    continue
+#                live[uid] = str(ip)
+#            old = {r["user_id"]: r["ip"] for r in db.execute(
+#                "SELECT user_id, ip FROM l2tp_sessions WHERE relay = ?", (relay,))}
+#            for uid, ip in old.items():
+#                if live.get(uid) != ip:
+#                    db.execute("DELETE FROM l2tp_sessions WHERE relay = ? AND user_id = ?",
+#                               (relay, uid))
+#                    if not db.execute("SELECT 1 FROM l2tp_sessions WHERE user_id = ? AND ip = ?",
+#                                      (uid, ip)).fetchone():
+#                        db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 3",
+#                                   (uid, ip))
+#            for uid, ip in live.items():
+#                if l2tp_register(db, uid, ip, stamp) and old.get(uid) != ip:
+#                    db.execute("INSERT OR REPLACE INTO l2tp_sessions (relay, user_id, ip, since)"
+#                               " VALUES (?, ?, ?, ?)", (relay, uid, ip, stamp))
+#                db.execute("UPDATE l2tp_accounts SET last_seen = ?, last_endpoint = ?,"
+#                           " last_relay = ? WHERE user_id = ?", (stamp, ip, relay, uid))
+#            db.commit()
+#        except Exception:
+#            db.rollback()
+#            raise
+#    store.set_setting("l2tp_seen:" + relay, str(int(time.time())))
+#    l2tp_prune(store)
+#
+#
+## A relay that has not reported for this long: its sessions are over, as far
+## as anyone can tell, and the addresses they registered come off.
+#L2TP_STALE = 600
+#
+#
+#def l2tp_prune(store, stamp=None):
+#    stamp = stamp or time.time()
+#    for r in store.q("SELECT DISTINCT relay FROM l2tp_sessions"):
+#        try:
+#            seen = int(store.setting("l2tp_seen:" + r["relay"]) or 0)
+#        except ValueError:
+#            seen = 0
+#        if stamp - seen > L2TP_STALE:
+#            l2tp_forget_relay(store, r["relay"])
+#
+#
+#def l2tp_forget_relay(store, relay):
+#    """A relay taken off, or silent: its sessions and the addresses they
+#    registered gone."""
+#    with store.lock:
+#        for r in store.db.execute("SELECT user_id, ip FROM l2tp_sessions WHERE relay = ?",
+#                                  (relay,)).fetchall():
+#            store.db.execute("DELETE FROM l2tp_sessions WHERE relay = ? AND user_id = ?",
+#                             (relay, r["user_id"]))
+#            if not store.db.execute("SELECT 1 FROM l2tp_sessions WHERE user_id = ? AND ip = ?",
+#                                    (r["user_id"], r["ip"])).fetchone():
+#                store.db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 3",
+#                                 (r["user_id"], r["ip"]))
+#        store.db.commit()
+#
+#
 ## ---------------------------------------------------------------- at rest
 ## The pictures customers send - bank slips, and screenshots in tickets - are
 ## kept sealed with AES-256-GCM, so a copied database or a backup that got
@@ -9645,7 +9891,7 @@ exit 0
 ## Where the sealed keys are kept. Counted with the pictures, never resealed by
 ## seal_existing - each is sealed as it is written.
 #SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
-#               ("ovpn_pki", "value"))
+#               ("ovpn_pki", "value"), ("l2tp_accounts", "password"))
 #
 #
 #def seal_existing(store):
@@ -12765,6 +13011,13 @@ exit 0
 #                record_ovpn_state(self.store, who, body.get("ovpn_state"))
 #            except Exception as e:
 #                log_exception("OpenVPN state not recorded: %r" % e)
+#            try:
+#                state = body.get("l2tp_state")
+#                if isinstance(state, dict) and not state.get("on"):
+#                    state = dict(state, sessions={})
+#                record_l2tp_state(self.store, who, state)
+#            except Exception as e:
+#                log_exception("L2TP state not recorded: %r" % e)
 #            report = body.get("upstream")
 #            if isinstance(report, dict):
 #                text = json.dumps(report, ensure_ascii=False, sort_keys=True)[:2000]
@@ -12895,6 +13148,10 @@ exit 0
 #                                    if who in self.relays else {"on": False},
 #                                    # OpenVPN, the same way.
 #                                    "ovpn": ovpn_spec(self.store, who)
+#                                    if who in self.relays else {"on": False},
+#                                    # L2TP: the sign-in that registers a
+#                                    # customer's address while connected.
+#                                    "l2tp": l2tp_spec(self.store, who)
 #                                    if who in self.relays else {"on": False},
 #                                    })
 #
@@ -13362,6 +13619,7 @@ exit 0
 #            # WireGuard: offered or not, and the customer's configs.
 #            "wg": wg_view(self.store, user, self.relays),
 #            "ovpn": ovpn_view(self.store, user, self.relays),
+#            "l2tp": l2tp_view(self.store, user, self.relays),
 #            "used": user["used_bytes"],
 #            "quota": user["quota_bytes"],
 #            "status": user["status"],
@@ -13658,6 +13916,7 @@ exit 0
 #                                        or wg_devices_of(store, user["id"]))),
 #        "ovpn_on": bool(ovpn_on(store) and (ovpn_offered(store, user, relays)
 #                                            or ovpn_devices_of(store, user["id"]))),
+#        "l2tp_on": l2tp_offered(store, user, relays),
 #        "max_ips": user["max_ips"],
 #        "extra_devices": user["extra_devices"] or 0,
 #        "device_offer": device_offer(store, user),
@@ -14090,6 +14349,7 @@ exit 0
 #        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_get"),
 #        ("DELETE", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_delete"),
 #        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/ovpn$"), "ovpn_all"),
+#        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/l2tp$"), "l2tp"),
 #        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/credentials$"), "credentials"),
 #        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/password$"), "password"),
 #        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/login-link$"), "login_link"),
@@ -14495,6 +14755,17 @@ exit 0
 #            return err
 #        res = ovpn_handout_all(self.store, user, self.relays)
 #        return (200 if res.get("ok") else 409), res
+#
+#    def api_l2tp(self, body, tg):
+#        """The customer's L2TP sign-in: servers, name, password and key - the
+#        account made the first time."""
+#        user, err = self.customer(tg)
+#        if err:
+#            return err
+#        view = l2tp_view(self.store, user, self.relays)
+#        if not view.get("on"):
+#            return 409, refused("l2tp_off", "L2TP برای این حساب روشن نیست")
+#        return 200, dict(view, ok=True)
 #
 #    def api_doh_reset(self, body, tg):
 #        user, err = self.customer(tg)
@@ -19565,6 +19836,310 @@ exit 0
 #                            "error": "؛ ".join(errors), "clients": seen}
 #
 #
+## ------------------------------------------------------------- L2TP/IPsec
+## L2TP beside WireGuard and OpenVPN, but not a tunnel for the services: a
+## phone's own L2TP client always sends what is for the VPN server itself -
+## this relay, where the services are - outside the tunnel, so nothing worth
+## having would go through it. It is a sign-in instead: while a customer's
+## account is connected here, the internet address it came from is theirs -
+## the panel registers it (ips.wg = 3) and takes it off again when they hang
+## up - so a phone whose address keeps changing needs nothing typed. Nothing
+## arriving through the tunnel goes anywhere. One pre-shared key for the
+## service (IPsec), a name and password for each customer (PPP), and one
+## connection at a time for each name on this relay.
+#L2TP_SWANCTL = "/etc/swanctl/conf.d/smartdns-l2tp.conf"
+#L2TP_XL2TPD = "/etc/xl2tpd/xl2tpd.conf"
+#L2TP_PPP_OPTIONS = "/etc/ppp/options.smartdns-l2tp"
+#L2TP_SECRETS = "/etc/ppp/chap-secrets"
+#L2TP_UP = "/usr/local/lib/smart-dns/l2tp-up"
+#L2TP_DOWN = "/usr/local/lib/smart-dns/l2tp-down"
+#L2TP_RUN = "/run/smartdns-l2tp"
+#L2TP_NFT = "/etc/nftables.d/44-smartdns-l2tp.conf"
+#L2TP_TABLE = "smartdns_l2tp"
+#L2TP_NET = "10.68.0.0/16"
+#L2TP_SERVER_NAME = "doctor-dns"
+#L2TP_NAME_RE = re.compile(r"^dd\d{1,12}$")
+#L2TP_PASS_RE = re.compile(r"^[A-Za-z0-9]{8,64}$")
+#L2TP_PSK_RE = re.compile(r"^[A-Za-z0-9]{12,64}$")
+#L2TP_REPORT = {"state": None}
+#L2TP_UNITS = ("strongswan", "xl2tpd")
+#L2TP_MARK = "# written by smartdns-sync"
+#
+#
+#def l2tp_nft_text():
+#    """L2TP only inside IPsec, and nothing from the tunnel to anywhere - this
+#    relay included: the sign-in is all it is for."""
+#    return ("%s: L2TP only inside IPsec, and nothing through it\n"
+#            "table inet %s\n"
+#            "delete table inet %s\n"
+#            "table inet %s {\n"
+#            "    chain input {\n"
+#            "        type filter hook input priority -5 ; policy accept ;\n"
+#            "        udp dport 1701 meta ipsec missing drop\n"
+#            "        ip saddr %s drop\n"
+#            "    }\n"
+#            "    chain forward {\n"
+#            "        type filter hook forward priority -10 ; policy accept ;\n"
+#            "        ip saddr %s drop\n"
+#            "        ip daddr %s drop\n"
+#            "    }\n"
+#            "}\n" % (L2TP_MARK, L2TP_TABLE, L2TP_TABLE, L2TP_TABLE, L2TP_NET, L2TP_NET, L2TP_NET))
+#
+#
+#def l2tp_swanctl_text(psk):
+#    """IPsec for L2TP, transport mode, the pre-shared key - with the old
+#    proposals Windows and iOS still offer."""
+#    return ("%s: IPsec for L2TP\n"
+#            "connections {\n"
+#            "    smartdns-l2tp {\n"
+#            "        version = 1\n"
+#            "        proposals = aes256-sha256-modp2048,aes128-sha256-modp2048,"
+#            "aes256-sha1-modp2048,aes128-sha1-modp2048,aes256-sha1-modp1024,"
+#            "aes128-sha1-modp1024,3des-sha1-modp1024,default\n"
+#            "        dpd_delay = 30s\n"
+#            "        rekey_time = 0s\n"
+#            "        local {\n            auth = psk\n        }\n"
+#            "        remote {\n            auth = psk\n        }\n"
+#            "        children {\n"
+#            "            l2tp {\n"
+#            "                mode = transport\n"
+#            "                local_ts = dynamic[udp/1701]\n"
+#            "                remote_ts = dynamic[udp]\n"
+#            "                esp_proposals = aes256-sha1,aes128-sha1,aes256-sha256,"
+#            "aes128-sha256,3des-sha1,default\n"
+#            "                rekey_time = 0s\n"
+#            "                dpd_action = clear\n"
+#            "            }\n"
+#            "        }\n"
+#            "    }\n"
+#            "}\n"
+#            "secrets {\n"
+#            "    ike-smartdns-l2tp {\n"
+#            "        secret = \"%s\"\n"
+#            "    }\n"
+#            "}\n" % (L2TP_MARK, psk))
+#
+#
+#def l2tp_xl2tpd_text():
+#    return ("; written by smartdns-sync: L2TP, the sign-in for the DNS service\n"
+#            "[global]\n"
+#            "port = 1701\n"
+#            "\n"
+#            "[lns default]\n"
+#            "ip range = 10.68.0.2-10.68.255.254\n"
+#            "local ip = 10.68.0.1\n"
+#            "require chap = yes\n"
+#            "refuse pap = yes\n"
+#            "require authentication = yes\n"
+#            "name = %s\n"
+#            "pppoptfile = %s\n"
+#            "length bit = yes\n" % (L2TP_SERVER_NAME, L2TP_PPP_OPTIONS))
+#
+#
+#def l2tp_ppp_text(relay):
+#    return ("# written by smartdns-sync: PPP for L2TP\n"
+#            "require-mschap-v2\n"
+#            "refuse-pap\n"
+#            "auth\n"
+#            "noccp\n"
+#            "nodefaultroute\n"
+#            "noproxyarp\n"
+#            "ms-dns %s\n"
+#            "mtu 1280\n"
+#            "mru 1280\n"
+#            "lcp-echo-interval 30\n"
+#            "lcp-echo-failure 4\n"
+#            "ip-up-script %s\n"
+#            "ip-down-script %s\n" % (relay, L2TP_UP, L2TP_DOWN))
+#
+#
+## pppd runs these with the interface, the peer's address and - from xl2tpd
+## as ipparam - the internet address the customer came from; PEERNAME is the
+## name they signed in with.
+#L2TP_UP_TEXT = """#!/bin/sh
+## written by smartdns-sync: an L2TP account connected
+#mkdir -p %(run)s
+#printf '%%s %%s %%s\\n' "$PEERNAME" "$6" "$PPID" > "%(run)s/$1.tmp" && mv "%(run)s/$1.tmp" "%(run)s/$1"
+#exit 0
+#""" % {"run": L2TP_RUN}
+#L2TP_DOWN_TEXT = """#!/bin/sh
+## written by smartdns-sync: an L2TP account hung up
+#rm -f "%(run)s/$1"
+#exit 0
+#""" % {"run": L2TP_RUN}
+#
+#
+#def clean_l2tp_accounts(raw):
+#    """{name: password}, valid ones only."""
+#    out = {}
+#    for a in raw if isinstance(raw, list) else []:
+#        if not isinstance(a, dict):
+#            continue
+#        name, pw = str(a.get("name") or ""), str(a.get("password") or "")
+#        if L2TP_NAME_RE.fullmatch(name) and L2TP_PASS_RE.fullmatch(pw):
+#            out[name] = pw
+#    return out
+#
+#
+#def l2tp_secrets_text(old, accounts):
+#    """chap-secrets with our accounts in it, the lines of anything else kept."""
+#    keep = [l for l in (old or "").splitlines()
+#            if not l.endswith(" # smartdns-l2tp") and l != "# smartdns-l2tp accounts below"]
+#    while keep and not keep[-1].strip():
+#        keep.pop()
+#    if not accounts:
+#        return "\n".join(keep) + "\n" if keep else ""
+#    lines = keep + ["", "# smartdns-l2tp accounts below"] if keep else \
+#        ["# smartdns-l2tp accounts below"]
+#    lines += ['"%s" %s "%s" * # smartdns-l2tp' % (n, L2TP_SERVER_NAME, accounts[n])
+#              for n in sorted(accounts)]
+#    return "\n".join(lines) + "\n"
+#
+#
+#def l2tp_alive(pid):
+#    return os.path.exists("/proc/%s" % pid)
+#
+#
+#def l2tp_sessions(run=None):
+#    """[(name, address, pid, interface, since)] for every session up now -
+#    those whose pppd is still there."""
+#    out = []
+#    run = run or L2TP_RUN
+#    try:
+#        names = os.listdir(run)
+#    except OSError:
+#        return out
+#    for ifname in names:
+#        if ifname.endswith(".tmp"):
+#            continue
+#        path = os.path.join(run, ifname)
+#        try:
+#            f = (read_text(path) or "").split()
+#            since = os.path.getmtime(path)
+#        except OSError:
+#            continue
+#        if len(f) != 3 or not L2TP_NAME_RE.fullmatch(f[0]) or not f[2].isdigit():
+#            continue
+#        try:
+#            ip = str(ipaddress.IPv4Address(f[1]))
+#        except ValueError:
+#            continue
+#        if not l2tp_alive(f[2]):
+#            try:
+#                os.unlink(path)
+#            except OSError:
+#                pass
+#            continue
+#        out.append((f[0], ip, int(f[2]), ifname, since))
+#    return out
+#
+#
+#def l2tp_hang_up(pid):
+#    try:
+#        os.kill(pid, 15)
+#    except OSError:
+#        pass
+#
+#
+#def l2tp_police(accounts, sessions):
+#    """Sessions of an account no longer given are hung up, and of two for the
+#    same name the older. Returns {name: address} of the ones kept."""
+#    kept = {}
+#    for name, ip, pid, _ifname, since in sorted(sessions, key=lambda s: -s[4]):
+#        if name not in accounts or name in kept:
+#            l2tp_hang_up(pid)
+#            log(INFO, "L2TP: %s hung up (%s)" % (name, "a newer connection of the same account"
+#                                                 if name in kept else "account no longer given"))
+#            continue
+#        kept[name] = ip
+#    return kept
+#
+#
+#def l2tp_down():
+#    for unit in L2TP_UNITS:
+#        if sh("systemctl", "is-active", unit).returncode == 0 or \
+#                sh("systemctl", "is-enabled", unit).returncode == 0:
+#            sh("systemctl", "disable", "--now", unit)
+#    for path in (L2TP_SWANCTL, L2TP_NFT):
+#        if os.path.exists(path):
+#            os.unlink(path)
+#            log(INFO, "L2TP off, as the admin panel says")
+#    nft("delete", "table", "inet", L2TP_TABLE)
+#    old = read_text(L2TP_SECRETS) or ""
+#    if "# smartdns-l2tp" in old:
+#        write_if_changed(L2TP_SECRETS, l2tp_secrets_text(old, {}), 0o600)
+#
+#
+#def l2tp_installed():
+#    return all(os.path.exists(p) for p in ("/usr/sbin/xl2tpd", "/usr/sbin/pppd")) and \
+#        (os.path.exists("/usr/sbin/swanctl") or os.path.exists("/usr/bin/swanctl"))
+#
+#
+#def apply_l2tp(raw):
+#    """Bring L2TP here to what the panel says: on with this key and these
+#    accounts, or off. A panel too old to say leaves it as it is."""
+#    if raw is None:
+#        return
+#    if not isinstance(raw, dict) or not raw.get("on") or is_single():
+#        l2tp_down()
+#        L2TP_REPORT["state"] = {"on": False}
+#        return
+#    if not l2tp_installed():
+#        L2TP_REPORT["state"] = {"on": False, "error": "strongSwan یا xl2tpd روی این رله نصب "
+#                                                      "نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید"}
+#        return
+#    psk = str(raw.get("psk") or "")
+#    if not L2TP_PSK_RE.fullmatch(psk):
+#        L2TP_REPORT["state"] = {"on": False, "error": "کلید مشترک L2TP از پنل خوانا نبود"}
+#        return
+#    relay = CFG["SELF_IP"]
+#    accounts = clean_l2tp_accounts(raw.get("accounts"))
+#    # The lock first: without it, better no L2TP than one open to anything.
+#    os.makedirs(os.path.dirname(L2TP_NFT), exist_ok=True)
+#    if write_if_changed(L2TP_NFT, l2tp_nft_text()) \
+#            or nft("list", "table", "inet", L2TP_TABLE).returncode:
+#        locked = nft("-f", L2TP_NFT)
+#        if locked.returncode:
+#            l2tp_down()
+#            L2TP_REPORT["state"] = {"on": False, "error": "قفل L2TP بار نشد: %s"
+#                                                          % locked.stderr.strip()[:200]}
+#            return
+#    for path, text, mode in ((L2TP_UP, L2TP_UP_TEXT, 0o755), (L2TP_DOWN, L2TP_DOWN_TEXT, 0o755)):
+#        os.makedirs(os.path.dirname(path), exist_ok=True)
+#        write_if_changed(path, text, mode)
+#    write_if_changed(L2TP_SECRETS, l2tp_secrets_text(read_text(L2TP_SECRETS), accounts), 0o600)
+#    errors = []
+#    os.makedirs(os.path.dirname(L2TP_SWANCTL), exist_ok=True)
+#    ipsec_new = write_if_changed(L2TP_SWANCTL, l2tp_swanctl_text(psk), 0o600)
+#    if ipsec_new or sh("systemctl", "is-active", "strongswan").returncode:
+#        sh("systemctl", "enable", "strongswan")
+#        done = sh("systemctl", "restart", "strongswan")
+#        loaded = sh("swanctl", "--load-all") if not done.returncode else done
+#        if loaded.returncode:
+#            errors.append("IPsec: %s" % (loaded.stderr or loaded.stdout).strip()[:150])
+#        else:
+#            log(INFO, "L2TP: IPsec ready")
+#    l2tp_new = write_if_changed(L2TP_XL2TPD, l2tp_xl2tpd_text(), 0o644)
+#    l2tp_new |= write_if_changed(L2TP_PPP_OPTIONS, l2tp_ppp_text(relay), 0o644)
+#    if l2tp_new or sh("systemctl", "is-active", "xl2tpd").returncode:
+#        sh("systemctl", "enable", "xl2tpd")
+#        done = sh("systemctl", "restart", "xl2tpd")
+#        if done.returncode:
+#            errors.append("xl2tpd: %s" % (done.stderr or done.stdout).strip()[:150])
+#        else:
+#            log(INFO, "L2TP on, %d account(s)" % len(accounts))
+#    L2TP_REPORT["accounts"] = set(accounts)
+#    L2TP_REPORT["state"] = {"on": not errors, "error": "؛ ".join(errors),
+#                            "sessions": l2tp_police(accounts, l2tp_sessions())}
+#
+#
+#def l2tp_now():
+#    """Who is connected now, for the report - the older of two hung up."""
+#    known = L2TP_REPORT.get("accounts")
+#    sessions = l2tp_sessions()
+#    return l2tp_police(known if known is not None else {s[0] for s in sessions}, sessions)
+#
+#
 #def sync_once():
 #    rows = current_state()
 #    counters = {r["ip"]: r["total"] for r in rows}
@@ -19661,6 +20236,13 @@ exit 0
 #            except Exception as e:
 #                log(WARN, "OpenVPN not read: %s" % e)
 #        payload["ovpn_state"] = OVPN_REPORT["state"]
+#    if L2TP_REPORT["state"] is not None:
+#        if L2TP_REPORT["state"].get("on"):
+#            try:
+#                L2TP_REPORT["state"]["sessions"] = l2tp_now()
+#            except Exception as e:
+#                log(WARN, "L2TP not read: %s" % e)
+#        payload["l2tp_state"] = L2TP_REPORT["state"]
 #    if NODE_TUNNEL_REPORT["state"] is not None:
 #        payload["node_tunnel_state"] = NODE_TUNNEL_REPORT["state"]
 #    try:
@@ -19819,6 +20401,11 @@ exit 0
 #    except Exception as e:
 #        OVPN_REPORT["state"] = {"on": False, "pki": "", "error": str(e)[:300]}
 #        log_exception("OpenVPN not applied: %s" % e)
+#    try:
+#        apply_l2tp(answer.get("l2tp"))
+#    except Exception as e:
+#        L2TP_REPORT["state"] = {"on": False, "error": str(e)[:300]}
+#        log_exception("L2TP not applied: %s" % e)
 #    try:
 #        maybe_bench(answer.get("bench"))
 #    except Exception as e:
@@ -22674,6 +23261,44 @@ exit 0
 #    return "".join(out)
 #
 #
+#L2TP_HELP = ("<h3>تنظیم در گوشی</h3>"
+#             "<p class='note'><b>آیفون:</b> Settings ← VPN ← Add VPN Configuration ← Type: "
+#             "<b>L2TP</b>. Server، Account، Password و Secret را از بالا بگذارید و "
+#             "<b>Send All Traffic را خاموش کنید</b>.<br>"
+#             "<b>مک:</b> System Settings ← VPN ← Add VPN ← L2TP over IPSec؛ در Options "
+#             "«Send all traffic over VPN connection» را خاموش کنید.<br>"
+#             "<b>ویندوز:</b> Settings ← VPN ← Add؛ نوع «L2TP/IPsec with pre-shared key»، "
+#             "Secret را در Pre-shared key بگذارید. بعد در Network Connections، Properties ← "
+#             "Networking ← IPv4 ← Advanced، تیک «Use default gateway on remote network» را "
+#             "بردارید.<br><b>اندروید:</b> اندروید ۱۲ به بعد L2TP ندارد؛ از وایرگارد یا ثبت "
+#             "آی‌پی استفاده کنید.</p>"
+#             "<p class='note'>اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود. "
+#             "DNS گوشی را مثل همیشه روی آدرس‌های DNS سرویس بگذارید.</p>")
+#
+#
+#def l2tp_box(info):
+#    """L2TP on the account page, when it is offered: the sign-in that keeps
+#    the customer's address registered while they are connected."""
+#    lt = info.get("l2tp") or {}
+#    if not lt.get("on"):
+#        return ""
+#    out = ["<details class='pw' id='l2tp'><summary>🔐 L2TP — ثبت خودکار آی‌پی</summary>",
+#           "<p class='note'>آی‌پی اینترنتتان مدام عوض می‌شود؟ با L2TP به سرور وصل شوید: تا "
+#           "وقتی وصل هستید، آی‌پی فعلی‌تان خودکار برایتان ثبت است — حدود یک دقیقه بعد از "
+#           "وصل شدن. سرویس‌ها مثل همیشه از DNS می‌روند؛ L2TP فقط شما را می‌شناساند.</p>"]
+#    if lt.get("online") and lt.get("endpoint"):
+#        out.append("<p class='note'>✅ الان وصل هستید؛ آی‌پی ثبت‌شده: <code dir='ltr'>%s</code>"
+#                   "</p>" % html.escape(lt["endpoint"]))
+#    for s in lt.get("servers") or []:
+#        out.append(copy_field(s["relay"], "Server — %s%s" % (
+#            s.get("server") or s["relay"], " (%s)" % s["note"] if s.get("note") else "")))
+#    out.append(copy_field(lt.get("name") or "", "Account — نام کاربری"))
+#    out.append(copy_field(lt.get("password") or "", "Password — رمز"))
+#    out.append(copy_field(lt.get("psk") or "", "Secret — کلید مشترک (PSK)"))
+#    out.append(L2TP_HELP + "</details>")
+#    return "".join(out)
+#
+#
 #def ovpn_all_page(res):
 #    """Every server's profile on one page, each with its UDP and TCP file."""
 #    configs = res.get("configs") or []
@@ -24093,7 +24718,7 @@ exit 0
 #                "سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.</p>")
 #        home += body + ["<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>"]
 #        sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"), ip_manage_box(info),
-#                             doh_box(info), wg_box(info), ovpn_box(info)]
+#                             doh_box(info), wg_box(info), ovpn_box(info), l2tp_box(info)]
 #        sections["ping"] = [ping_box(info)]
 #        sections["buy"] = [trial_box(info), receipt_box(info), device_box(info)]
 #        sections["wallet"] = [wallet_box(info),
@@ -25672,6 +26297,23 @@ exit 0
 #                "CREATE TRIGGER IF NOT EXISTS ovpn_device_gone AFTER DELETE ON ovpn_devices"
 #                " BEGIN DELETE FROM ips WHERE wg = 2 AND ip IN (OLD.address, OLD.address_tcp);"
 #                " END")
+#        # L2TP/IPsec accounts and the sessions that registered an address
+#        # (ips.wg = 3) - the panel's too.
+#        self.db.execute(
+#            "CREATE TABLE IF NOT EXISTS l2tp_accounts ("
+#            " user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,"
+#            " name TEXT NOT NULL UNIQUE, password BLOB NOT NULL, created_at TEXT NOT NULL,"
+#            " last_seen TEXT, last_endpoint TEXT, last_relay TEXT)")
+#        self.db.execute(
+#            "CREATE TABLE IF NOT EXISTS l2tp_sessions ("
+#            " relay TEXT NOT NULL,"
+#            " user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+#            " ip TEXT NOT NULL, since TEXT NOT NULL, PRIMARY KEY (relay, user_id))")
+#        if have:
+#            self.db.execute(
+#                "CREATE TRIGGER IF NOT EXISTS l2tp_account_gone AFTER DELETE ON l2tp_accounts"
+#                " BEGIN DELETE FROM l2tp_sessions WHERE user_id = OLD.user_id;"
+#                " DELETE FROM ips WHERE wg = 3 AND user_id = OLD.user_id; END")
 #        # Plans bought to start when the running one ends - the panel's too.
 #        self.db.execute(
 #            "CREATE TABLE IF NOT EXISTS reserved_plans ("
@@ -27074,6 +27716,7 @@ exit 0
 #SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_blob"))
 ## Where the sealed keys are kept - counted with the pictures.
 #SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
+#               ("l2tp_accounts", "password"),
 #               ("ovpn_pki", "value"))
 #
 #
@@ -27746,7 +28389,8 @@ exit 0
 #
 #
 ## The relay's own UDP listeners; TUNNEL_RESERVED is its TCP ones.
-#RELAY_UDP_RESERVED = {53: "DNS", 3478: "STUN"}
+#RELAY_UDP_RESERVED = {53: "DNS", 3478: "STUN", 500: "L2TP/IPsec", 4500: "L2TP/IPsec",
+#                      1701: "L2TP"}
 #
 #
 #def vpn_ports(proto=None):
@@ -30785,6 +31429,14 @@ exit 0
 #    STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("wg_pub:" + ip, "wg_error:" + ip))
 #    STORE.run("DELETE FROM ovpn_devices WHERE relay = ?", (ip,))
 #    STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("ovpn_pki:" + ip, "ovpn_error:" + ip))
+#    # The L2TP sessions it saw, and the addresses they registered.
+#    for r in STORE.q("SELECT user_id, ip FROM l2tp_sessions WHERE relay = ?", (ip,)):
+#        STORE.run("DELETE FROM l2tp_sessions WHERE relay = ? AND user_id = ?", (ip, r["user_id"]))
+#        if not STORE.one("SELECT 1 FROM l2tp_sessions WHERE user_id = ? AND ip = ?",
+#                         (r["user_id"], r["ip"])):
+#            STORE.run("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 3",
+#                      (r["user_id"], r["ip"]))
+#    STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("l2tp_error:" + ip, "l2tp_seen:" + ip))
 #    # And the last log it sent, which the logs page kept showing for good.
 #    STORE.run("DELETE FROM relay_logs WHERE relay = ?", (ip,))
 #    # A join command that would still let it in, and the name it was given.
@@ -33623,6 +34275,10 @@ exit 0
 #            if owner and owner["user_id"] != uid:
 #                db.rollback()
 #                return False, "این آی‌پی به حساب دیگری (#%d) ثبت شده است" % owner["user_id"]
+#            if owner and owner["wg"] == 3:
+#                # Registered by their own L2TP session: typed now, so kept.
+#                db.execute("DELETE FROM ips WHERE ip = ? AND wg = 3", (ip,))
+#                owner = None
 #            if owner and owner["wg"]:
 #                db.rollback()
 #                return False, "این آدرسِ یکی از کانفیگ‌های همین مشتری است"
@@ -34417,6 +35073,122 @@ exit 0
 #                   else "هنوز وصل نشده", html.escape(d["last_endpoint"] or ""),
 #                   "<span class='pill ok'>آنلاین</span>"
 #                   if d["last_seen"] and d["last_seen"] > recent else ""))
+#        out.append("</table></div>")
+#    return "".join(out)
+#
+#
+## ---------------------------------------------------------------- L2TP/IPsec
+## A sign-in, not a tunnel for the services: while a customer's account is
+## connected to a relay, the address it came from is registered for them
+## (ips.wg = 3) and taken off when they hang up. The panel makes the accounts
+## and serves the relays; here the admin's choices, the key and the list.
+#L2TP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+#
+#
+#def l2tp_random(n):
+#    return "".join(L2TP_ALPHABET[b % len(L2TP_ALPHABET)] for b in os.urandom(n))
+#
+#
+#def l2tp_admin_page(p):
+#    """The L2TP tab: what is happening, the admin's choices, the key, and
+#    the accounts, newest connection first."""
+#    on = setting("l2tp_on") == "1"
+#    picked_relays = wg_list("l2tp_relays")
+#    picked_plans = wg_list("l2tp_plans")
+#    recent = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
+#    n_all = STORE.one("SELECT count(*) c FROM l2tp_accounts")["c"]
+#    n_on = STORE.one("SELECT count(DISTINCT user_id) c FROM l2tp_sessions")["c"]
+#    out = ["<div class='card'><h2>🔐 L2TP/IPsec</h2><div class='grid'>%s</div></div>" % "".join(
+#        "<div class='stat'><div class='n'>%s</div><div class='l'>%s</div></div>" % (v, l)
+#        for v, l in (("روشن" if on else "خاموش", "L2TP"), (n_all, "حساب"),
+#                     (n_on, "وصل الان")))]
+#
+#    def tick(name, value, checked, label):
+#        return ("<label class='tick'><input type='checkbox' name='%s' value='%s'%s>"
+#                "<span>%s</span></label>" % (name, html.escape(value, quote=True),
+#                                             " checked" if checked else "", label))
+#
+#    relay_rows = []
+#    for r in relay_list():
+#        error = setting("l2tp_error:" + r)
+#        try:
+#            seen = int(setting("l2tp_seen:" + r) or 0)
+#        except ValueError:
+#            seen = 0
+#        state = ("<span class='bad'>%s</span>" % html.escape(error) if error
+#                 else "خاموش" if not on
+#                 else "آماده" if seen and time.time() - seen < 600 else "در انتظار رله")
+#        relay_rows.append(tick("relay", r, picked_relays is None or r in picked_relays,
+#                               "<code dir='ltr'>%s</code> — %s" % (html.escape(r), state)))
+#    plans = STORE.q("SELECT id, name FROM plans WHERE is_trial = 0 ORDER BY active DESC, price")
+#    plan_rows = "".join(tick("plan", str(x["id"]), picked_plans is None
+#                             or str(x["id"]) in picked_plans, html.escape(x["name"]))
+#                        for x in plans) or "<span class='muted'>هنوز پلنی نیست</span>"
+#    psk = setting("l2tp_psk")
+#    out.append(
+#        "<div class='card'><h2>🔐 تنظیمات L2TP</h2>"
+#        "<form method='post' action='/%s/l2tp-save' class='settings'>"
+#        "<div class='set-group'><h3>کلی</h3>"
+#        "<label class='set-row'><span><b>روشن</b><small>L2TP روی رله‌های انتخاب‌شده"
+#        "</small></span><input type='checkbox' name='on' value='1'%s></label></div>"
+#        "<div class='set-group'><h3>رله‌هایی که L2TP دارند</h3>"
+#        "<div class='set-list'>%s</div></div>"
+#        "<div class='set-group'><h3>پلن‌هایی که L2TP دارند</h3>"
+#        "<div class='seg'><label><input type='radio' name='plans_mode' value='all'%s>"
+#        "همهٔ پلن‌ها</label><label><input type='radio' name='plans_mode' value='some'%s>"
+#        "فقط این‌ها</label></div><div class='set-list'>%s</div></div>"
+#        "<div class='set-save'><button>ذخیره</button></div></form>"
+#        "<div class='set-group'><h3>کلید مشترک (PSK)</h3>"
+#        "<p class='muted'>یکی برای همهٔ مشتری‌ها؛ در پنل مشتری و ربات نشانش داده می‌شود. "
+#        "عوضش کنید، همهٔ مشتری‌ها باید کلید تازه را در گوشی‌شان بگذارند.</p>%s"
+#        "<form method='post' action='/%s/l2tp-psk' onsubmit='return confirm(%s)'>"
+#        "<button class='ghost'>ساختن کلید تازه</button></form></div>"
+#        "<details class='help'><summary>راهنما</summary>"
+#        "<p class='muted'>L2TP این‌جا تونل سرویس‌ها نیست، یک ورود است: مشتری با نام کاربری و "
+#        "رمزش به رله وصل می‌شود و تا وقتی وصل است، آی‌پی اینترنتش خودکار برایش ثبت است — تا "
+#        "یک دقیقه بعد از وصل شدن. قطع که کرد، آن آی‌پی هم برداشته می‌شود. برای کسی که آی‌پی‌اش "
+#        "مدام عوض می‌شود، دیگر ثبت دستی لازم نیست. خود سرویس‌ها مثل همیشه از DNS می‌روند و رله "
+#        "چیزی را از تونل L2TP جایی نمی‌برد.</p>"
+#        "<p class='muted'>در گوشی باید «Send All Traffic» (آیفون و مک) یا «استفاده از "
+#        "Gateway شبکهٔ دور» (ویندوز) خاموش باشد، وگرنه بقیهٔ اینترنت مشتری قطع می‌شود. "
+#        "اندروید ۱۲ به بعد L2TP ندارد. هر حساب روی هر رله یک اتصال هم‌زمان دارد؛ اتصال "
+#        "تازه قبلی را قطع می‌کند. پورت‌های UDP ۵۰۰، ۴۵۰۰ و ۱۷۰۱ رله برای L2TP است. اگر آی‌پی "
+#        "مشتری به حساب دیگری ثبت باشد (مثلاً دو نفر پشت یک اینترنت)، برایش ثبت نمی‌شود.</p>"
+#        "</details></div>"
+#        % (p, " checked" if on else "",
+#           "".join(relay_rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
+#           " checked" if picked_plans is None else "", " checked" if picked_plans is not None
+#           else "", plan_rows,
+#           ("<div class='row conf-acts'><code dir='ltr'>%s</code><button type='button' "
+#            "class='ghost' data-copy='%s'>کپی</button></div>" % (html.escape(psk),
+#                                                               html.escape(psk, quote=True))
+#            if psk else "<p class='muted'>با اولین روشن شدن ساخته می‌شود.</p>"),
+#           p, html.escape(json.dumps("کلید تازه ساخته شود؟ همهٔ مشتری‌ها باید کلید تازه را "
+#                                     "در گوشی‌شان بگذارند."), quote=True)))
+#    rows = STORE.q("SELECT a.*, u.username, u.phone, u.telegram_id,"
+#                   " (SELECT group_concat(s.relay || ' ' || s.ip, ', ') FROM l2tp_sessions s"
+#                   "  WHERE s.user_id = a.user_id) live"
+#                   " FROM l2tp_accounts a JOIN users u ON u.id = a.user_id"
+#                   " ORDER BY a.last_seen IS NULL, a.last_seen DESC, a.user_id DESC LIMIT 200")
+#    if rows:
+#        out.append("<div class='card'><h2>حساب‌ها (%d)</h2><table><tr><th>مشتری</th>"
+#                   "<th>نام کاربری</th><th>آخرین اتصال</th><th>از</th><th></th><th></th></tr>"
+#                   % n_all)
+#        for a in rows:
+#            who = a["username"] or a["phone"] or a["telegram_id"] or "#%d" % a["user_id"]
+#            out.append(
+#                "<tr><td>%s</td><td><code dir='ltr'>%s</code></td><td>%s</td>"
+#                "<td><code dir='ltr'>%s</code></td><td>%s</td><td>"
+#                "<form method='post' action='/%s/l2tp-reset' onsubmit='return confirm(%s)'>"
+#                "<input type='hidden' name='id' value='%d'><button class='ghost small'>"
+#                "رمز تازه</button></form></td></tr>"
+#                % (html.escape(str(who)), html.escape(a["name"]),
+#                   html.escape(show_date(a["last_seen"], True)) if a["last_seen"]
+#                   else "هنوز وصل نشده", html.escape(a["last_endpoint"] or ""),
+#                   "<span class='pill ok'>وصل</span>" if a["live"] else "",
+#                   p, html.escape(json.dumps("رمز تازه ساخته شود؟ اتصال فعلی این مشتری قطع "
+#                                             "می‌شود و باید رمز تازه را در گوشی بگذارد."),
+#                                  quote=True), a["user_id"]))
 #        out.append("</table></div>")
 #    return "".join(out)
 #
@@ -36066,7 +36838,7 @@ exit 0
 #                  ("logs", "لاگ و عیب‌یابی"), ("stats", "آمار و گزارش"))
 #PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
 #                "users-rows": "users", "wg": "users", "wireguard": "settings",
-#                "ovpn": "users", "openvpn": "settings",
+#                "ovpn": "users", "openvpn": "settings", "l2tp": "settings",
 #                "wallet": "users", "usage": "users", "receipts": "receipts",
 #                "plans": "plans", "pay": "plans", "tickets": "tickets",
 #                "templates": "templates", "domains": "templates", "bot": "bot", "api": "bot",
@@ -36082,6 +36854,7 @@ exit 0
 #    "user-password-reset": "users", "user-unlink-telegram": "users", "wallet-adjust": "users",
 #    "user-wg-new": "users", "user-wg-del": "users", "wg-save": "settings",
 #    "user-ovpn-new": "users", "user-ovpn-del": "users", "ovpn-save": "settings",
+#    "l2tp-save": "settings", "l2tp-psk": "settings", "l2tp-reset": "settings",
 #    "receipt-decide": "receipts", "ticket-reply": "tickets", "ticket-status": "tickets",
 #    "plan-save": "plans", "plan-active": "plans", "plan-delete": "plans", "pay-save": "plans",
 #    "plan-move": "plans",
@@ -37068,14 +37841,14 @@ exit 0
 #        ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
 #                  ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
 #        ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
-#                    ("openvpn", "OpenVPN"), ("diagnose", "عیب‌یابی"))),
+#                    ("openvpn", "OpenVPN"), ("l2tp", "L2TP"), ("diagnose", "عیب‌یابی"))),
 #        ("سیستم", (("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
 #                   ("admins", "ادمین‌ها"), ("me", "حساب من"))))
 #    for heading, items in groups:
 #        links = ""
 #        for path, label in items:
 #            # A single machine has no relays of its own to manage.
-#            if path in ("nodes", "quick", "wireguard", "openvpn") and one_server():
+#            if path in ("nodes", "quick", "wireguard", "openvpn", "l2tp") and one_server():
 #                continue
 #            # Only what this admin may use; the owner has no "my account".
 #            if not page_allowed(path) or (path == "me" and is_owner()):
@@ -37130,6 +37903,7 @@ exit 0
 #    "quick": "یک رله و سرور خارجش با یک فرم، قدم‌به‌قدم",
 #    "wireguard": "کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن",
 #    "openvpn": "پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن",
+#    "l2tp": "ورود با L2TP: تا مشتری وصل است، آی‌پی‌اش خودکار ثبت است",
 #    "diagnose": "کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند",
 #    "stats": "آنلاین‌ها، بازی‌ها، فروش و پرمصرف‌ها",
 #    "bot": "ربات تلگرام، پیام همگانی و تنظیمات آن",
@@ -38239,6 +39013,7 @@ exit 0
 #                 "wireguard": ("وایرگارد", lambda: wg_admin_page(CFG["ADMIN_PATH"])),
 #                 "ovpn": ("OpenVPN کاربر", lambda: ovpn_page(self.path)),
 #                 "openvpn": ("OpenVPN", lambda: ovpn_admin_page(CFG["ADMIN_PATH"])),
+#                 "l2tp": ("L2TP", lambda: l2tp_admin_page(CFG["ADMIN_PATH"])),
 #                 "admins": ("ادمین‌ها", self.admins_page),
 #                 "me": ("حساب من", lambda: me_card(CFG["ADMIN_PATH"]))}
 #        if rest not in pages:
@@ -41228,6 +42003,34 @@ exit 0
 #                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
 #            return back("تنظیمات OpenVPN ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود"
 #                        if one("on") == "1" else "OpenVPN خاموش شد")
+#
+#        if rest == "l2tp-save":
+#            back = lambda m: self.redirect("l2tp?m=" + m)
+#            known = relay_list()
+#            ticked = [r for r in params.get("relay", []) if r in known]
+#            plan_ids = {str(r["id"]) for r in STORE.q("SELECT id FROM plans")}
+#            plans = [x for x in params.get("plan", []) if x in plan_ids]
+#            settings = {"l2tp_on": "1" if one("on") == "1" else "0",
+#                        "l2tp_relays": "" if set(ticked) == set(known) else json.dumps(ticked),
+#                        "l2tp_plans": "" if one("plans_mode") != "some" else json.dumps(plans)}
+#            for key, value in settings.items():
+#                STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+#                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+#            return back("تنظیمات L2TP ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود"
+#                        if one("on") == "1" else "L2TP خاموش شد")
+#
+#        if rest == "l2tp-psk":
+#            STORE.run("INSERT INTO settings (key, value) VALUES ('l2tp_psk', ?)"
+#                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (l2tp_random(20),))
+#            return self.redirect("l2tp?m=کلید تازه ساخته شد؛ تا یک دقیقه دیگر روی رله‌ها می‌نشیند")
+#
+#        if rest == "l2tp-reset":
+#            uid = int(one("id")) if one("id").isdigit() else 0
+#            cur = STORE.run("UPDATE l2tp_accounts SET password = ? WHERE user_id = ?",
+#                            (seal(l2tp_random(12).encode("ascii")), uid))
+#            return self.redirect("l2tp?m=" + ("رمز تازه ساخته شد؛ مشتری آن را در پنل و ربات "
+#                                              "می‌بیند" if cur.rowcount
+#                                              else "!این حساب پیدا نشد"))
 #
 #        if rest == "user-ovpn-new":
 #            uid = int(one("id")) if one("id").isdigit() else 0
@@ -45700,6 +46503,17 @@ exit 0
 #           "دیگری را روشن کنید. در اندروید اگر «Private DNS» روشن است خاموشش کنید. کانفیگ را "
 #           "به کسی ندهید.")
 #B_OVPN = "🔒 OpenVPN"
+#B_L2TP = "🔐 L2TP"
+#L2TP_HELP = ("🔐 L2TP — ثبت خودکار آی‌پی\n\n"
+#             "آی‌پی اینترنتتان مدام عوض می‌شود؟ با L2TP به سرور وصل شوید: تا وقتی وصل هستید، "
+#             "آی‌پی فعلی‌تان خودکار ثبت است (حدود یک دقیقه بعد از وصل شدن). سرویس‌ها مثل همیشه "
+#             "از DNS می‌روند.\n\n"
+#             "آیفون: Settings ← VPN ← Add VPN Configuration ← Type: L2TP. Server، Account، "
+#             "Password و Secret را از پیام بعد بگذارید و Send All Traffic را خاموش کنید.\n"
+#             "ویندوز: نوع «L2TP/IPsec with pre-shared key»، و تیک «Use default gateway on "
+#             "remote network» را بردارید.\n"
+#             "اندروید ۱۲ به بعد L2TP ندارد.\n\n"
+#             "اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود.")
 #OVPN_HELP = ("🔒 OpenVPN\n\n"
 #             "یک راه دیگر کنار DNS و وایرگارد. برای هر سرور دو فایل: UDP و TCP.\n\n"
 #             "۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.\n"
@@ -46066,6 +46880,8 @@ exit 0
 #            buttons.append({"text": B_WG, "callback_data": "wg"})
 #        if u.get("ovpn_on"):
 #            buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
+#        if u.get("l2tp_on"):
+#            buttons.append({"text": B_L2TP, "callback_data": "l2tp"})
 #        lines.append("")
 #        lines.append("همهٔ این‌ها فقط روی اینترنتی کار می‌کنند که آی‌پی‌اش را ثبت کرده‌اید.")
 #        if not u["ips"]:
@@ -46104,6 +46920,8 @@ exit 0
 #            buttons.append({"text": B_WG, "callback_data": "wg"})
 #        if u.get("ovpn_on"):
 #            buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
+#        if u.get("l2tp_on"):
+#            buttons.append({"text": B_L2TP, "callback_data": "l2tp"})
 #        self.say(chat, "\n".join(lines), {"inline_keyboard": self.dns_rows(buttons)})
 #
 #    @staticmethod
@@ -46182,6 +47000,21 @@ exit 0
 #                    log("OpenVPN profile not sent to %s: %s" % (chat, e))
 #                    return self.say(chat, "⚠️ فایل فرستاده نشد؛ کمی بعد دوباره بزنید، یا از "
 #                                    "پنل وب بگیریدش.")
+#
+#    def send_l2tp(self, chat, sender):
+#        """The customer's L2TP sign-in: each server, their name and password,
+#        and the key."""
+#        try:
+#            res = self.panel.call("GET", "/users/%d/l2tp" % sender["id"])
+#        except ApiError as e:
+#            return self.say(chat, "⚠️ " + str(e))
+#        self.say(chat, self.t(L2TP_HELP))
+#        lines = []
+#        for s in res.get("servers") or []:
+#            lines.append("Server (%s): %s" % (s.get("server") or s["relay"], s["relay"]))
+#        lines += ["Account: %s" % res.get("name", ""), "Password: %s" % res.get("password", ""),
+#                  "Secret (PSK): %s" % res.get("psk", "")]
+#        self.say(chat, "\n".join(lines))
 #
 #    def send_wg_all(self, chat, configs):
 #        """Every config, one after another, each under its server's name."""
@@ -46622,6 +47455,8 @@ exit 0
 #            return self.show_wg(chat, sender)
 #        if kind == "ovpn":
 #            return self.send_ovpn(chat, sender)
+#        if kind == "l2tp":
+#            return self.send_l2tp(chat, sender)
 #        if kind in ("wgget", "wgnew", "wgall"):
 #            try:
 #                res = (self.panel.call("POST", "/users/%d/wg" % sender["id"],
@@ -53304,6 +54139,7 @@ exit 0
 #"+ درگاه‌های اضافه:": "+ extra ports:",
 #"+ پروفایل تازه": "+ New profile",
 #"+ کانفیگ تازه": "+ New config",
+#". Server، Account، Password و Secret را از بالا بگذارید و": ". Enter Server, Account, Password and Secret from above and",
 #". با موجودی کیف پول، پلن را از بخش «خرید یا تمدید» بدون رسید و فوری بخرید.": ". With your wallet balance, buy a plan instantly and with no receipt from “Buy or renew”.",
 #". جدول هر بار که صفحه را باز کنید تازه می‌شود؛ تا یک دقیقه طول می‌کشد اسم تازه برسد.": ". The table refreshes every time you open the page; a new name takes up to a minute to arrive.",
 #". رله‌ها ظرف یک دقیقه خودشان امتحان و اعمال می‌کنند": ". The relays try it and apply it themselves within a minute",
@@ -53318,6 +54154,7 @@ exit 0
 #"API ربات": "Bot API",
 #"API همگام‌سازی": "sync API",
 #"API همگام‌سازی و پنل مشتری": "Sync API and customer panel",
+#"Account — نام کاربری": "Account — username",
 #"BBR روشن (پیشنهادی)": "BBR on (recommended)",
 #"BackPack این رله قدیمی‌تر از 2.1.0 است و رمزگذاری و ترنسپورت‌های تازه را ندارد؛ نصب‌کنندهٔ تازه را یک بار روی رله اجرا کنید": "This relay's BackPack is older than 2.1.0 and lacks the new encryption and transports; run the new installer on the relay once",
 #"BackPack روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "BackPack is not installed on this relay; run the installer on the relay once more",
@@ -53365,6 +54202,10 @@ exit 0
 #"HTTP ساده، دانلود کنسول‌ها": "Plain HTTP, console downloads",
 #"Idempotency-Key حداکثر ۱۰۰ نویسه": "Idempotency-Key at most 100 characters",
 #"Keepalive عددی از ۰ تا ۱۲۰ ثانیه است": "The keepalive is from 0 to 120 seconds",
+#"L2TP این‌جا تونل سرویس‌ها نیست، یک ورود است: مشتری با نام کاربری و رمزش به رله وصل می‌شود و تا وقتی وصل است، آی‌پی اینترنتش خودکار برایش ثبت است — تا یک دقیقه بعد از وصل شدن. قطع که کرد، آن آی‌پی هم برداشته می‌شود. برای کسی که آی‌پی‌اش مدام عوض می‌شود، دیگر ثبت دستی لازم نیست. خود سرویس‌ها مثل همیشه از DNS می‌روند و رله چیزی را از تونل L2TP جایی نمی‌برد.": "L2TP here is not a tunnel for the services but a sign-in: the customer connects to the relay with their username and password, and while connected their internet IP is registered for them automatically, within a minute of connecting. When they hang up, that IP comes off again. Someone whose IP keeps changing no longer has to register it by hand. The services go through DNS as always, and the relay carries nothing from the L2TP tunnel anywhere.",
+#"L2TP برای این حساب روشن نیست": "L2TP is not on for this account",
+#"L2TP خاموش شد": "L2TP turned off",
+#"L2TP روی رله‌های انتخاب‌شده": "L2TP on the chosen relays",
 #"MTU عددی از ۱۲۸۰ تا ۱۵۰۰ است؛ خالی یعنی پیش‌فرض": "The MTU is a number from 1280 to 1500; empty means the default",
 #"OpenVPN خاموش است یا کلید روی این سرور باز نمی‌شود.": "OpenVPN is off, or the key cannot be opened on this server.",
 #"OpenVPN خاموش است؛ اول در تب OpenVPN روشنش کنید": "OpenVPN is off; turn it on in the OpenVPN tab first",
@@ -53376,6 +54217,7 @@ exit 0
 #"PNG بزرگ‌تر از ۵۱۲×۵۱۲ است": "the PNG is larger than 512×512",
 #"PNG بیشتر از ۶۴ کیلوبایت است": "the PNG is over 64 KB",
 #"Pangle (تبلیغات تیک‌تاک)": "Pangle (TikTok’s ads)",
+#"Password — رمز": "Password",
 #"PlayStation — STUN و API": "PlayStation — STUN and API",
 #"PowerShell را با Run as administrator باز کنید و این را بزنید:": "Open PowerShell with Run as administrator and enter this:",
 #"RedTube، YouPorn و Tube8": "RedTube, YouPorn and Tube8",
@@ -53383,11 +54225,15 @@ exit 0
 #"SVG اسکریپت یا چیز فعال دارد؛ یک SVG ساده بدهید": "the SVG has a script or something active in it; give a plain SVG",
 #"SVG بیشتر از ۱۶ کیلوبایت است": "the SVG is over 16 KB",
 #"SYNC_SECRET در panel.env نیست": "SYNC_SECRET is missing from panel.env",
+#"Secret — کلید مشترک (PSK)": "Secret — pre-shared key (PSK)",
 #"Security ← DNS over HTTPS ← Max Protection ← Custom، و آدرس DoH.": "Security ← DNS over HTTPS ← Max Protection ← Custom, and the DoH address.",
+#"Send All Traffic را خاموش کنید": "turn Send All Traffic off",
+#"Settings ← VPN ← Add؛ نوع «L2TP/IPsec with pre-shared key»، Secret را در Pre-shared key بگذارید. بعد در Network Connections، Properties ← Networking ← IPv4 ← Advanced، تیک «Use default gateway on remote network» را بردارید.": "Settings ← VPN ← Add; type \"L2TP/IPsec with pre-shared key\", the Secret goes in Pre-shared key. Then in Network Connections, Properties ← Networking ← IPv4 ← Advanced, untick \"Use default gateway on remote network\".",
 #"Splash فقط روی wss و wssmux است، یا همراه یک رمزگذاری": "Splash is only on wss and wssmux, or with an encryption",
 #"Splash — اندازهٔ چند بستهٔ اول هر اتصال را می‌پوشاند (روی wss، یا همراه رمزگذاری)": "Splash - hides the sizes of each connection's first packets (on wss, or with an encryption)",
 #"Stripe فقط روی tcp و tcpmux است (و Sudoku، Ledger و Chameleon)؛ Tide خودش چند سوکت دارد": "Stripe is only on tcp and tcpmux (and Sudoku, Ledger and Chameleon); Tide has several sockets of its own",
 #"Stripe هر اتصال تونل را روی چند سوکت می‌برد؛ برای مسیری که هر اتصال را جدا کند می‌کند یا بسته گم می‌کند. فقط tcp و tcpmux (و Sudoku، Ledger و Chameleon). رمزگذاری و Splash و Stripe روی هر دو سر یکسان نوشته می‌شوند.": "Stripe carries each tunnel connection over several sockets; for a path that slows each connection on its own or loses packets. Only tcp and tcpmux (and Sudoku, Ledger and Chameleon). Encryption, Splash and Stripe are written the same at both ends.",
+#"System Settings ← VPN ← Add VPN ← L2TP over IPSec؛ در Options «Send all traffic over VPN connection» را خاموش کنید.": "System Settings ← VPN ← Add VPN ← L2TP over IPSec; in Options turn \"Send all traffic over VPN connection\" off.",
 #"TCP و UDP": "TCP and UDP",
 #"Taboola و Outbrain": "Taboola and Outbrain",
 #"UDP در تونل دلخواه فقط در حالت معکوس است": "UDP in a custom tunnel is for reverse only",
@@ -53415,6 +54261,7 @@ exit 0
 #"status یکی از pending، approved، rejected یا all است": "status is one of pending, approved, rejected or all",
 #"stealth — رمزنگاری Noise، توکن هیچ‌وقت روی سیم نمی‌رود": "stealth - Noise encryption, the token never on the wire",
 #"stealth+ — همان، با پوشاندن اندازهٔ پکت‌ها": "stealth+ - the same, with packet sizes masked",
+#"strongSwan یا xl2tpd روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "strongSwan or xl2tpd is not installed on this relay; run the installer on the relay once more",
 #"telegram_id باید عدد مثبت باشد": "telegram_id must be a positive number",
 #"throughput فقط روی kcp در حالت معکوس است": "throughput is on kcp in reverse only",
 #"throughput — دانلود سنگین؛ فقط kcp در حالت معکوس": "throughput - heavy downloads; kcp in reverse only",
@@ -53566,6 +54413,8 @@ exit 0
 #"آیدی عددی تلگرام شما (چند تا با ویرگول)": "Your numeric Telegram ID (several, separated by commas)",
 #"آیدی کانال درست نیست؛ مثل @my_channel": "That is not a channel id; like @my_channel",
 #"آیفون و آیپد": "iPhone and iPad",
+#"آیفون:": "iPhone:",
+#"آیفون: Settings ← VPN ← Add VPN Configuration ← Type: L2TP. Server، Account، Password و Secret را از پیام بعد بگذارید و Send All Traffic را خاموش کنید.": "iPhone: Settings ← VPN ← Add VPN Configuration ← Type: L2TP. Enter Server, Account, Password and Secret from the next message and turn Send All Traffic off.",
 #"آیفون: بعد از دانلود پروفایل، تنظیمات ← پروفایل دانلودشده ← نصب. اندروید: تنظیمات ← Private DNS ← نام میزبان، و نام DoT یک سرور. کروم و فایرفاکس: بخش DNS امن تنظیماتشان، و آدرس DoH یک سرور.": "iPhone: after downloading the profile, Settings → Profile Downloaded → Install. Android: Settings → Private DNS → hostname, and one server’s DoT name. Chrome and Firefox: the secure DNS part of their settings, and one server’s DoH address.",
 #"آیکون:": "Icon:",
 #"آی‌پی": "IP",
@@ -53573,6 +54422,8 @@ exit 0
 #"آی‌پی ایرانی رله": "Relay’s Iranian IP",
 #"آی‌پی ایرانی مشتری": "Customer’s Iranian IP",
 #"آی‌پی اینترنت شما با آنچه ثبت شده فرق دارد. این دکمه آی‌پی فعلی را جایگزین می‌کند.": "Your internet IP is different from the registered one. This button replaces it with your current IP.",
+#"آی‌پی اینترنتتان مدام عوض می‌شود؟ با L2TP به سرور وصل شوید: تا وقتی وصل هستید، آی‌پی فعلی‌تان خودکار برایتان ثبت است — حدود یک دقیقه بعد از وصل شدن. سرویس‌ها مثل همیشه از DNS می‌روند؛ L2TP فقط شما را می‌شناساند.": "Does your internet IP keep changing? Connect to the server with L2TP: while you are connected, your current IP is registered for you automatically, about a minute after connecting. The services go through DNS as always; L2TP only tells us it is you.",
+#"آی‌پی اینترنتتان مدام عوض می‌شود؟ با L2TP به سرور وصل شوید: تا وقتی وصل هستید، آی‌پی فعلی‌تان خودکار ثبت است (حدود یک دقیقه بعد از وصل شدن). سرویس‌ها مثل همیشه از DNS می‌روند.": "Does your internet IP keep changing? Connect to the server with L2TP: while you are connected, your current IP is registered automatically (about a minute after connecting). The services go through DNS as always.",
 #"آی‌پی اینترنتی را که می‌خواهید سرویس رویش کار کند بفرستید.": "Send the IP of the internet connection you want the service to work on.",
 #"آی‌پی تازه": "new IP",
 #"آی‌پی تازه با قبلی یکی است": "The new IP is the same as the old one",
@@ -53728,6 +54579,9 @@ exit 0
 #"اندازه‌گیری شروع شد؛ تا یک دقیقه دیگر صفحه را تازه کنید": "Measuring started; refresh this page in a minute",
 #"اندازه‌گیری نشد": "Could not be measured",
 #"اندروید": "Android",
+#"اندروید ۱۲ به بعد L2TP ندارد.": "Android 12 and later have no L2TP.",
+#"اندروید ۱۲ به بعد L2TP ندارد؛ از وایرگارد یا ثبت آی‌پی استفاده کنید.": "Android 12 and later have no L2TP; use WireGuard or register your IP.",
+#"اندروید:": "Android:",
 #"انصراف": "Cancel",
 #"انلیستد": "Enlisted",
 #"انیمه و هنتای": "Anime and hentai",
@@ -53748,6 +54602,8 @@ exit 0
 #"اوما موسومه": "Uma Musume",
 #"اِمانگ آس": "Among Us",
 #"اپیک گیمز": "Epic Games Store",
+#"اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود.": "If Send All Traffic stays on, the rest of your internet stops.",
+#"اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود. DNS گوشی را مثل همیشه روی آدرس‌های DNS سرویس بگذارید.": "If Send All Traffic stays on, the rest of your internet stops. Set the phone's DNS to the service's DNS addresses as always.",
 #"اگر آدرس به دست کس دیگری افتاده. آدرس قبلی تا یک دقیقه بعد دیگر کار نمی‌کند.": "if the address got into someone else’s hands. The old address stops working within a minute.",
 #"اگر آی‌پی سرور ربات ثابت است، آن را بنویسید: کلیدی که لو برود از جای دیگر کار نمی‌کند. برای کلید ادمین این کار را حتماً بکنید.": "If the bot server has a fixed IP, write it: a leaked key will not work from anywhere else. Always do this for an admin key.",
 #"اگر این آی‌پی اینترنت خانه یا موبایل شما": "If this IP is your home or mobile internet",
@@ -53899,6 +54755,7 @@ exit 0
 #"با «دامنهٔ رله»، اگر آی‌پی رله عوض شود کانفیگ مشتری‌ها کار می‌کند - فقط رکورد دامنه را عوض کنید؛ رله‌ای که دامنه ندارد با آی‌پی می‌ماند. پورت و آدرس در کانفیگ‌های ساخته‌شده هم هست: بعد از عوض کردنشان، مشتری‌ها باید کانفیگ را دوباره بگیرند. MTU خالی یعنی پیش‌فرض اپ (۱۴۲۰)؛ اگر روی بعضی اینترنت‌ها سایت‌ها نیمه باز می‌شوند ۱۲۸۰ را امتحان کنید. Keepalive صفر یعنی خاموش. اینترنت موبایل گاهی آی‌پی را عوض می‌کند، پس سقف آی‌پی روزانه را کم نگیرید. کانفیگی که حذف خودکار شود، مشتری می‌تواند دوباره بگیرد. با «فقط روی آی‌پی‌های ثبت‌شده»، کانفیگ مثل DNS فقط از اینترنتی کار می‌کند که مشتری آی‌پی‌اش را ثبت کرده؛ کسی که کانفیگ را از کس دیگری گرفته وصل نمی‌شود، و آی‌پی مشتری‌ای که با کانفیگ دیگری وصل شود ۱۰ دقیقه از وایرگارد بسته می‌شود. خاموشش کنید تا کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند. همین تنظیم پروفایل‌های OpenVPN را هم به آی‌پی‌های ثبت‌شده می‌بندد.": "With the relay's domain, customers' configs keep working if the relay's IP changes - change only the domain's record; a relay without a domain stays on its IP. The port and address are in configs already made too: after changing them, customers must fetch their config again. An empty MTU is the app's default (1420); if sites half-load on some connections, try 1280. A keepalive of zero is off. Mobile internet sometimes changes address, so do not set the daily address limit low. A customer can get a config deleted for disuse again. With “only from registered addresses”, a config works, like the DNS, only on connections whose address the customer registered; somebody given a config by another does not connect, and a customer's address that connects with somebody else's config is kept off WireGuard for 10 minutes. Untick it for configs that work on any connection without registering. The same setting binds OpenVPN profiles to the registered addresses too.",
 #"با اتصال به تلگرام، اگر رمز را فراموش کنید خودتان با یک کد بازیابی‌اش می‌کنید.": "With Telegram linked, if you forget your password you recover it yourself with a code.",
 #"با اجازهٔ خود مشتری؛ هر اسم یک ساعت بعد از آخرین بار پاک می‌شود. «مستقیم» یعنی از رله رد نشد؛ ستون «چرا» می‌گوید به خاطر قالبش است یا اسم در فهرست نیست.": "With the customer’s own permission; each name is deleted an hour after it was last seen. “Direct” means it did not go through the relay; the “Why” column says whether that is because of their template or because the name is not in the list.",
+#"با اولین روشن شدن ساخته می‌شود.": "Made the first time it is turned on.",
 #"با اولین ورود باید رمز خودش را انتخاب کند؛ بعد از آن این رمز دیگر کار نمی‌کند.": "On first sign-in they must choose their own password; after that this one no longer works.",
 #"با این آدرس، دکمهٔ «اتصال به تلگرام» در پنل مشتری ربات را مستقیم باز می‌کند و کد اتصال را خودش می‌فرستد (": "With this address, the “Link to Telegram” button in the customer panel opens the bot directly and sends the link code itself (",
 #"با بستن": "Blocking",
@@ -54161,8 +55018,10 @@ exit 0
 #"تمدید گواهی HTTPS": "HTTPS certificate renewal",
 #"تمدید گواهی HTTPS — سرور خارج": "HTTPS certificate renewal — exit server",
 #"تنظیم تونل از پنل خوانا نبود": "The tunnel setting from the panel could not be read",
+#"تنظیم در گوشی": "Setting up the phone",
 #"تنظیمات": "Settings",
 #"تنظیمات C-Tunnel ساخته نشد:": "C-Tunnel's settings were not made:",
+#"تنظیمات L2TP ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "L2TP settings saved; they reach the relays within a minute",
 #"تنظیمات OpenVPN ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "OpenVPN settings saved; the relays apply them within a minute",
 #"تنظیمات ذخیره شد ولی ربات روشن نشد؛ پیام‌های پایین صفحه را ببینید": "Settings saved but the bot did not start; see the messages below",
 #"تنظیمات ربات": "Bot settings",
@@ -54356,6 +55215,7 @@ exit 0
 #"حساب پیدا نشد": "Account not found",
 #"حساب کاربری": "Account",
 #"حسابی که دیگر نیست": "An account that no longer exists",
+#"حساب‌ها (": "Accounts (",
 #"خارج": "Abroad",
 #"خارج — پنل": "Abroad - panel",
 #"خالی = بی‌حد": "Empty = unlimited",
@@ -54500,6 +55360,7 @@ exit 0
 #"در کارتش آماده است؛ ۳۰ دقیقه اعتبار دارد": "is on its card; good for 30 minutes",
 #"در کروم: تنظیمات ← حریم خصوصی و امنیت ← استفاده از DNS امن ← سفارشی، و آدرس DoH را بگذارید. یا برای کل گوشی: تنظیمات ← Private DNS ← نام میزبان، و نام DoT بالا را بگذارید.": "In Chrome: Settings ← Privacy and security ← Use secure DNS ← Custom, and enter the DoH address. Or for the whole phone: Settings ← Private DNS ← Hostname, and enter the DoT name above.",
 #"در کنسول، مودم یا گوشی، هم DNS اول و هم دوم را روی آدرس یکی از این سرورها بگذارید. اگر یکی کند یا فیلتر شد، سراغ دیگری بروید.": "On a console, modem or phone, set both the first and the second DNS to one of these servers. If one is slow or filtered, use another.",
+#"در گوشی باید «Send All Traffic» (آیفون و مک) یا «استفاده از Gateway شبکهٔ دور» (ویندوز) خاموش باشد، وگرنه بقیهٔ اینترنت مشتری قطع می‌شود. اندروید ۱۲ به بعد L2TP ندارد. هر حساب روی هر رله یک اتصال هم‌زمان دارد؛ اتصال تازه قبلی را قطع می‌کند. پورت‌های UDP ۵۰۰، ۴۵۰۰ و ۱۷۰۱ رله برای L2TP است. اگر آی‌پی مشتری به حساب دیگری ثبت باشد (مثلاً دو نفر پشت یک اینترنت)، برایش ثبت نمی‌شود.": "On the phone, \"Send All Traffic\" (iPhone and Mac) or \"Use default gateway on remote network\" (Windows) must be off, or the rest of the customer's internet stops. Android 12 and later have no L2TP. Each account has one connection at a time on each relay; a new connection ends the old one. The relay's UDP ports 500, 4500 and 1701 are for L2TP. If the customer's IP is registered to another account (two people behind one connection, say), it is not registered for them.",
 #"در ۲۴ ساعت گذشته": "In the last 24 hours you have registered a new IP",
 #"در ۷ روز اخیر کسی از DNS امن استفاده نکرده.": "Nobody has used secure DNS in the last 7 days.",
 #"درآمد ۷ روز:": "Income, 7 days:",
@@ -54742,6 +55603,7 @@ exit 0
 #"رله‌ها از سرورهای خارج دیگر می‌روند.": "The relays go through the other exit servers.",
 #"رله‌ها و سرورهای دیگر": "Relays and other servers",
 #"رله‌ها و نودها ظرف یک دقیقه خودشان پنل تازه را پیدا می‌کنند و از آن به بعد فقط با آن حرف می‌زنند؛ این سرور اگر برگردد، دیگر کسی سراغش نمی‌آید.": "The relays and nodes find the new panel by themselves within a minute and from then on only talk to it; if this server comes back, nobody goes to it any more.",
+#"رله‌هایی که L2TP دارند": "Relays with L2TP",
 #"رله‌هایی که OpenVPN دارند": "Relays with OpenVPN",
 #"رله‌هایی که از آن می‌روند": "Relays that go through it",
 #"رله‌هایی که وایرگارد دارند": "Relays with WireGuard",
@@ -54763,6 +55625,8 @@ exit 0
 #"رمز تازه باید دست‌کم ۸ نویسه باشد": "The new password must be at least 8 characters",
 #"رمز تازه دست‌کم ۸ نویسه باشد": "The new password must be at least 8 characters",
 #"رمز تازه ذخیره شد و وارد شدید": "New password saved and you are signed in",
+#"رمز تازه ساخته شد؛ مشتری آن را در پنل و ربات می‌بیند": "New password made; the customer sees it in the panel and the bot",
+#"رمز تازه ساخته شود؟ اتصال فعلی این مشتری قطع می‌شود و باید رمز تازه را در گوشی بگذارد.": "Make a new password? This customer's current connection ends and they have to put the new password on their phone.",
 #"رمز تازه نباید همان رمز موقت باشد": "The new password must not be the temporary one",
 #"رمز خودتان را انتخاب کنید": "Choose your own password",
 #"رمز درست نیست، یا این فایل بکاپ پنل نیست": "The password is wrong, or this file is not a panel backup",
@@ -54896,6 +55760,7 @@ exit 0
 #"ساختن و حذف کانفیگ توسط خود مشتری": "Customers create and delete their own configs",
 #"ساختن کد": "Create code",
 #"ساختن کلید": "Create key",
+#"ساختن کلید تازه": "Make a new key",
 #"ساختن گروه": "Make group",
 #"ساخته شد": "created",
 #"ساخته شد: حالا دستور هر سرور را روی خودش اجرا کنید": "Made: now run each server's command on that server",
@@ -55204,6 +56069,7 @@ exit 0
 #"قطع تا فردا": "off until tomorrow",
 #"قطع تا فردا (سقف آی‌پی)": "off until tomorrow (address limit)",
 #"قطعات کامپیوتر و جانبی": "PC parts and peripherals",
+#"قفل L2TP بار نشد:": "The L2TP lock did not load:",
 #"قفل فوروارد OpenVPN بار نشد:": "OpenVPN's forwarding lock did not load:",
 #"قفل فوروارد وایرگارد بار نشد:": "WireGuard's forwarding lock did not load:",
 #"قیمت (تومان)": "Price (Toman)",
@@ -55381,6 +56247,7 @@ exit 0
 #"موضوع تیکت را در یک خط بنویسید:": "Write the ticket subject in one line:",
 #"مولتی‌ورسس": "MultiVersus",
 #"مونوپولی گو": "Monopoly GO",
+#"مک:": "Mac:",
 #"مگابایت": "MB",
 #"مگابایت رم می‌گیرد. الان": "MB of RAM. Right now",
 #"مگابایت روی هر رله. قالبی که مشتری ندارد رم نمی‌گیرد.": "MB on each relay. A template with no customers takes no RAM.",
@@ -55640,10 +56507,13 @@ exit 0
 #"ورلد آو وارکرفت": "World of Warcraft",
 #"ورمز و Dredge": "Team17 games",
 #"ورود": "Sign in",
+#"ورود با L2TP: تا مشتری وصل است، آی‌پی‌اش خودکار ثبت است": "Sign-in with L2TP: while the customer is connected, their IP is registered automatically",
 #"ورود به حساب": "Sign in to your account",
 #"ورود و ثبت آی‌پی": "Sign in and register IP",
 #"ورودش از حساب PSN می‌گذرد، پس پلی‌استیشن هم لازم است": "signs in through the PSN account, so PlayStation is needed too",
+#"وصل": "Connected",
 #"وصل ·": "Connected ·",
+#"وصل الان": "Connected now",
 #"وصل شد، بی جواب HTTP": "Connected, no HTTP answer",
 #"وصل شد؛ گواهی برای زیردامنه‌ها": "Connected; certificate for subdomains",
 #"وصل شوید و اجرا کنید:": "connect and run:",
@@ -55663,6 +56533,8 @@ exit 0
 #"ویرایش": "Edit",
 #"ویرایش حساب این کاربر ←": "Edit this user’s account →",
 #"ویندوز ۱۱": "Windows 11",
+#"ویندوز:": "Windows:",
+#"ویندوز: نوع «L2TP/IPsec with pre-shared key»، و تیک «Use default gateway on remote network» را بردارید.": "Windows: type \"L2TP/IPsec with pre-shared key\", and untick \"Use default gateway on remote network\".",
 #"ویچر": "The Witcher",
 #"وی‌آرچت": "VRChat",
 #"ٔ رله‌ها": "the relays",
@@ -55750,6 +56622,7 @@ exit 0
 #"پلن‌ها و پرداخت": "Plans and payment",
 #"پلن‌های در فروش، با کلاس‌های dd-plans، dd-plan، dd-plan-name، dd-plan-size، dd-plan-days، dd-plan-price، dd-plan-buy": "The plans on sale, with the classes dd-plans, dd-plan, dd-plan-name, dd-plan-size, dd-plan-days, dd-plan-price, dd-plan-buy",
 #"پلن‌هایی این قالب را می‌فروشند؛ اول آن‌ها را حذف کنید یا قالبشان را عوض کنید": "Plans sell this template; delete them or change their template first",
+#"پلن‌هایی که L2TP دارند": "Plans with L2TP",
 #"پلن‌هایی که فروخته می‌شوند: حجم، مدت و قیمت": "The plans on sale: quota, days and price",
 #"پلن‌هایی که وایرگارد دارند": "Plans with WireGuard",
 #"پلی‌استیشن": "PlayStation Network",
@@ -55902,9 +56775,13 @@ exit 0
 #"کلید «": "Key “",
 #"کلید باطل شد؛ رباتی که با آن کار می‌کرد قطع شد": "Key revoked; the bot that used it has been cut off",
 #"کلید تازه": "New key",
+#"کلید تازه ساخته شد؛ تا یک دقیقه دیگر روی رله‌ها می‌نشیند": "New key made; it reaches the relays within a minute",
+#"کلید تازه ساخته شود؟ همهٔ مشتری‌ها باید کلید تازه را در گوشی‌شان بگذارند.": "Make a new key? Every customer will have to put the new key on their phone.",
 #"کلید رله هنوز نرسیده؛ یک دقیقه بعد صفحه را تازه کنید.": "The relay's key has not arrived yet; refresh in a minute.",
 #"کلید رمزگذاری عکس‌ها": "Picture encryption key",
 #"کلید رمزگذاری عکس‌ها (": "Picture encryption key (",
+#"کلید مشترک (PSK)": "Pre-shared key (PSK)",
+#"کلید مشترک L2TP از پنل خوانا نبود": "The L2TP pre-shared key from the panel could not be read",
 #"کلیدها": "Keys",
 #"کلیدهای API و وب‌هوک‌ها": "API keys and webhooks",
 #"کلیدی روی این سرور نیست": "There is no key on this server",
@@ -56008,6 +56885,7 @@ exit 0
 #"یکی از رله‌هاست": "is one of the relays",
 #"یکی از رله‌هاست، نه سرور خارج": "is one of the relays, not a server abroad",
 #"یکی از سرورهای خارج است": "is one of the exit servers",
+#"یکی برای همهٔ مشتری‌ها؛ در پنل مشتری و ربات نشانش داده می‌شود. عوضش کنید، همهٔ مشتری‌ها باید کلید تازه را در گوشی‌شان بگذارند.": "One for every customer; shown in the customer panel and the bot. Change it and every customer has to put the new key on their phone.",
 #"یکی را بزنید تا ساخته شود؛ بعد اسم، حجم و قیمتش را همین‌جا عوض کنید. قیمت‌ها فقط نمونه‌اند.": "Tap one to make it, then change its name, data and price right here. The prices are only examples.",
 #"۱ تا ۱۰۰۰": "1 to 1000",
 #"۱ تا ۹۰": "1 to 90",
@@ -56117,6 +56995,7 @@ exit 0
 #"⛔ روزهای فروشنده": "⛔ The days of seller",
 #"⛔ فیلتر داخل ایران": "⛔ Filtered inside Iran",
 #"✅ از رله": "✅ Through the relay",
+#"✅ الان وصل هستید؛ آی‌پی ثبت‌شده:": "✅ You are connected; registered IP:",
 #"✅ تأیید": "✅ Approve",
 #"✅ ترافیک": "✅ Traffic",
 #"✅ جدول اتصال‌های": "✅ Connection table of",
@@ -56247,6 +57126,8 @@ exit 0
 #"🔄 رمز تازهٔ پنل:": "🔄 New panel password:",
 #"🔋 حجم:": "🔋 Data:",
 #"🔎 گزارش DNS برای پشتیبانی": "🔎 DNS report for support",
+#"🔐 L2TP — ثبت خودکار آی‌پی": "🔐 L2TP — automatic IP registration",
+#"🔐 تنظیمات L2TP": "🔐 L2TP settings",
 #"🔑 پنل وب": "🔑 Web panel",
 #"🔑 پنل وب: نام کاربری، ورود با یک کلیک و رمز تازه": "🔑 Web panel: username, one-click sign-in and new password",
 #"🔒 DNS امن": "🔒 Secure DNS",

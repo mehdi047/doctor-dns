@@ -1649,7 +1649,8 @@ uninstall() {
     # machine's own python3, curl, openssl or nftables.
     local purge="" purge_list="" pkg
     for pkg in nginx nginx-common nginx-core libnginx-mod-stream dnsmasq coturn certbot \
-               openvpn python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
+               openvpn charon-systemd strongswan-swanctl xl2tpd \
+               python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
         case " python3 curl openssl nftables $purge_list " in *" $pkg "*) continue ;; esac
         dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
             && purge_list="$purge_list $pkg"
@@ -1750,6 +1751,21 @@ uninstall() {
     rm -rf /etc/openvpn/server/smartdns
     nft delete table inet smartdns_ovpn >/dev/null 2>&1 || true
     rm -f /etc/nftables.d/43-smartdns-ovpn.conf
+    # L2TP/IPsec: its config, its accounts in chap-secrets, its lock.
+    if [ -f /etc/swanctl/conf.d/smartdns-l2tp.conf ]; then
+        systemctl disable --now xl2tpd strongswan >/dev/null 2>&1 || true
+        info "removed L2TP/IPsec"
+    fi
+    rm -f /etc/swanctl/conf.d/smartdns-l2tp.conf /etc/ppp/options.smartdns-l2tp \
+          /usr/local/lib/smart-dns/l2tp-up /usr/local/lib/smart-dns/l2tp-down
+    if [ -f /etc/ppp/chap-secrets ]; then
+        sed -i '/# smartdns-l2tp/d' /etc/ppp/chap-secrets
+    fi
+    if grep -q "written by smartdns-sync" /etc/xl2tpd/xl2tpd.conf 2>/dev/null; then
+        : > /etc/xl2tpd/xl2tpd.conf
+    fi
+    nft delete table inet smartdns_l2tp >/dev/null 2>&1 || true
+    rm -f /etc/nftables.d/44-smartdns-l2tp.conf
     rm -rf /etc/smart-dns/wg
     # The tunnels the admin panel set: one per relay on an exit, or a relay's
     # own when this installer did not make it. Not on the list of services.
@@ -2450,6 +2466,10 @@ elif [ "$ROLE" = relay ]; then
     WANT="nginx libnginx-mod-stream dnsmasq coturn nftables dnsutils python3 curl wireguard-tools"
     # openvpn for OpenVPN beside it, the same way; smartdns-sync starts it.
     WANT="$WANT openvpn"
+    # strongSwan, xl2tpd and pppd for L2TP/IPsec, the sign-in that registers a
+    # customer's address while they are connected; smartdns-sync starts them
+    # when the admin panel turns L2TP on, and stops them otherwise.
+    WANT="$WANT charon-systemd strongswan-swanctl xl2tpd ppp"
 else
     # nftables for the rule that keeps strangers off the sync API.
     # qrencode for the WireGuard config's QR code the panel hands customers.
