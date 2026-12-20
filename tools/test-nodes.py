@@ -883,10 +883,10 @@ parts = sync.log_parts(sync.RELAY_LOG_PARTS)
 keys = [k for k, _, _ in parts]
 check("a relay sends each part of itself apart, the kernel's warnings among them",
       keys == ["sync", "dnsmasq", "templates", "doh", "nginx", "coturn", "epic", "acl", "cert",
-               "kernel"] and "smartdns-sync: 80 lines" in parts[0][2]
+               "unbound", "ovpn", "l2tp", "kernel"] and "smartdns-sync: 80 lines" in parts[0][2]
       and "Out of memory" in parts[-1][2])
 check("  a node its own parts", [k for k, _, _ in sync.log_parts(sync.NODE_LOG_PARTS)]
-      == ["sync", "nginx", "cert", "kernel"])
+      == ["sync", "nginx", "unbound", "cert", "kernel"])
 ssrc = read("templates/smartdns-sync")
 check("  both with their tunnels and nginx's errors",
       ssrc.count('payload["log_parts"] = log_parts(') == 2

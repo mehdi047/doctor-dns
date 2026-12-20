@@ -1244,11 +1244,16 @@ RELAY_LOG_PARTS = (
     ("epic", "epic-pin", ("epic-pin",), 20),
     ("acl", "ذخیرهٔ فهرست مشتری‌ها", ("smartdns-acl-save",), 20),
     ("cert", "تمدید گواهی HTTPS", ("smartdns-cert",), 20),
+    # Each only when it runs here - a part with nothing in it is left out.
+    ("unbound", "DNS خود سرورها — unbound", ("unbound",), 30),
+    ("ovpn", "OpenVPN", ("openvpn-server@smartdns-*",), 30),
+    ("l2tp", "L2TP/IPsec", ("strongswan", "xl2tpd"), 30),
     ("kernel", "هشدارهای هستهٔ لینوکس — کم آمدن حافظه، پر شدن جدول اتصال‌ها", "kernel", 40),
 )
 NODE_LOG_PARTS = (
     ("sync", "همگام‌سازی با پنل", ("smartdns-node",), 60),
     ("nginx", "nginx", ("nginx",), 40),
+    ("unbound", "DNS خود سرورها — unbound", ("unbound",), 30),
     ("cert", "تمدید گواهی HTTPS", ("smartdns-cert",), 20),
     ("kernel", "هشدارهای هستهٔ لینوکس — کم آمدن حافظه، پر شدن جدول اتصال‌ها", "kernel", 40),
 )

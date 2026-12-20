@@ -8622,6 +8622,77 @@ class AdminAPI:
                      "used_bytes": user["used_bytes"], "message": message,
                      "user": admin_user_view(self.store, user, self.relays)}
 
+    def api_admin_add_ip(self, body, uid):
+        """An address put on any account by the operator - without the daily
+        limit a customer has; with {"replace": old}, in that one's place.
+        Another account's address, or a config's own, is still refused."""
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        ip = str(body.get("ip") or "").strip()
+        if not public_ipv4(ip):
+            return 400, refused("bad_ip", "آی‌پی نامعتبر است؛ آی‌پی عمومی اینترنت مشتری لازم است")
+        old = str(body.get("replace") or "").strip()
+        by = "api:%s" % self._key["name"]
+        res = (change_ip(self.store, user["id"], old, ip, by) if old
+               else register_ip(self.store, user["id"], ip, limited=False, by=by))
+        if not res.get("ok"):
+            return (404 if res.get("error") == "ip_not_found" else 409), res
+        self.admin_log("user #%d ip %s%s" % (user["id"], ip, " in place of %s" % old if old else ""))
+        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+        return 200, {"ok": True, "message": res["message"],
+                     "user": admin_user_view(self.store, user, self.relays)}
+
+    def api_admin_remove_ip(self, body, uid, ip):
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        res = remove_ip(self.store, user["id"], ip, "api:%s" % self._key["name"])
+        if not res.get("ok"):
+            return 404, res
+        self.admin_log("user #%d ip %s removed" % (user["id"], ip))
+        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+        return 200, {"ok": True, "message": res["message"],
+                     "user": admin_user_view(self.store, user, self.relays)}
+
+    def api_admin_servers(self, body):
+        """Each relay as the exit last heard of it: its version, its tunnel,
+        which DNS it asks - the servers' own or a public one - and whether it
+        serves DoH, DoT and DoQ. The owner's key only: a seller's has no
+        servers of their own."""
+        if getattr(self, "_seller", None):
+            return 403, refused("owner_only", "فقط کلید صاحب سرویس")
+
+        def kept(key):
+            try:
+                return json.loads(self.store.setting(key) or "null")
+            except ValueError:
+                return None
+        out = []
+        for relay in self.relays:
+            up = kept("upstream_state:" + relay) or {}
+            local = up.get("local") if isinstance(up.get("local"), dict) else None
+            applied = up.get("applied") or []
+            tunnel = kept("relay_tunnel_state:" + relay)
+            seen = self.store.one("SELECT at FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1",
+                                  (relay,))
+            out.append({
+                "ip": relay,
+                "version": self.store.setting("version:" + relay) or "",
+                "last_seen": seen["at"] if seen else None,
+                "tunnel": tunnel if isinstance(tunnel, dict) else None,
+                "resolver": {
+                    # "own": unbound on the exit, through the tunnel.
+                    "using": "own" if applied == ["127.0.0.1#5335"] else "public",
+                    "servers": [] if applied == ["127.0.0.1#5335"] else applied,
+                    "ms": local.get("ms") if local else None,
+                    "error": str(up.get("error") or "")},
+                "doh": self.store.setting("doh_host:" + relay) or "",
+                "doq": self.store.setting("doq:" + relay) == "1"})
+        pick = (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split()
+        return 200, {"ok": True, "resolver_pick": "own" if pick[:1] == ["local"] else "public",
+                     "upstream": [x for x in pick if x != "local"], "relays": out}
+
     def api_admin_tickets(self, body):
         which = (self.query.get("status") or ["open"])[0]
         if which not in ("open", "answered", "closed", "all"):
@@ -8759,6 +8830,10 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/wallet$"), "admin_wallet"),
         ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/extend$"), "admin_extend"),
         ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/quota$"), "admin_quota"),
+        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/ips$"), "admin_add_ip"),
+        ("DELETE", re.compile(r"/api/v1/admin/users/(\d{1,12})/ips/([0-9.]{7,15})$"),
+         "admin_remove_ip"),
+        ("GET", re.compile(r"/api/v1/admin/servers$"), "admin_servers"),
         ("GET", re.compile(r"/api/v1/admin/tickets$"), "admin_tickets"),
         ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})$"), "admin_ticket"),
         ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})/messages/(\d{1,12})/image$"),

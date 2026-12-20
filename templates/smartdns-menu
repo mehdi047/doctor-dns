@@ -156,7 +156,11 @@ menu_logs() {
     )
     [ "$role" != exit ] && items+=(
         'what this relay is doing   (smartdns status)|run smartdns status'
+        'which DNS it asks, and does it answer   (smartdns resolver)|run smartdns resolver'
         'the names a customer asks for, live   (smartdns-watch)|watch_customer'
+    )
+    [ "$role" = exit ] && items+=(
+        'the servers'"'"' own DNS: unbound here   (systemctl status unbound)|run systemctl --no-pager status unbound'
     )
     choose "Status and logs" "${items[@]}"
 }

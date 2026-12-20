@@ -4908,7 +4908,7 @@ exit 0
 #__BEGIN_SMARTDNS__
 ##!/bin/bash
 ## smartdns - manage the sanction-bypass domain list
-## usage: smartdns add|del|list|find|test|status [domain ...]
+## usage: smartdns add|del|list|find|test|status|resolver [domain ...]
 #set -euo pipefail
 #
 #CONF=/etc/dnsmasq.d/smart-dns.conf
@@ -4999,18 +4999,42 @@ exit 0
 #      fi
 #    done
 #    ;;
+#  resolver)
+#    # Which DNS answers the names this relay does not route, and whether it
+#    # works: the servers' own (unbound on the exit, through the tunnel) or a
+#    # public one, as the admin panel picked.
+#    up=$(grep '^server=' /etc/dnsmasq.d/upstream.conf 2>/dev/null | sed 's/^server=//' | tr '\n' ' ' || true)
+#    if [ "$up" = "127.0.0.1#5335 " ]; then
+#      echo "asks           : the servers' own resolver (unbound on the exit, through the tunnel)"
+#      echo "relay unbound  : $(systemctl is-active unbound)"
+#    else
+#      echo "asks           : ${up:-the system resolver} (public)"
+#    fi
+#    name="$(head -c 5 /dev/urandom | od -An -tx1 | tr -d ' \n' || true).example.com"
+#    t=$(dig @127.0.0.1 +time=5 +tries=1 "$name" A 2>/dev/null | sed -n 's/^;; Query time: \([0-9]*\) msec/\1/p' || true)
+#    echo "a fresh name   : ${t:+${t} ms}${t:-no answer}"
+#    seen=$(dig +short +time=5 +tries=1 @127.0.0.1 whoami.akamai.net A 2>/dev/null | tail -1 || true)
+#    echo "the world sees : ${seen:-?}  (the address the name servers see asking)"
+#    if [ -f /etc/unbound/smartdns-tuning.conf ]; then
+#      echo "unbound tuning : $(grep -v '^#' /etc/unbound/smartdns-tuning.conf | tr '\n' ' ')"
+#    fi
+#    ;;
 #  status|"")
 #    echo "domains routed : $(grep -c '^address=' "$CONF")"
 #    echo "bypassed       : $(grep -c '^server=' "$BYPASS" 2>/dev/null || echo 0) rules"
 #    echo "dnsmasq        : $(systemctl is-active dnsmasq) / $(systemctl is-enabled dnsmasq)"
 #    echo "nginx          : $(systemctl is-active nginx) / $(systemctl is-enabled nginx)"
 #    echo "relay target   : $(grep -oE 'proxy_pass [0-9.]+:443' /etc/nginx/nginx.conf | awk '{print $2}')"
+#    up=$(grep '^server=' /etc/dnsmasq.d/upstream.conf 2>/dev/null | sed 's/^server=//' | tr '\n' ' ' || true)
+#    [ "$up" = "127.0.0.1#5335 " ] && up="the servers' own (unbound on the exit)"
+#    echo "upstream DNS   : ${up:-?}   (details: smartdns resolver)"
+#    echo "DoQ            : $([ -e /run/smartdns-doq ] && echo "on, udp 853" || echo off)"
 #    echo
 #    echo "listeners:"
 #    ss -tulnp | grep -E ':53 |:80 |:443 ' | awk '{print "  " $1, $5, $NF}'
 #    ;;
 #  *)
-#    echo "usage: smartdns {add|del|bypass|unbypass|list|find|test|status} [domain ...]"
+#    echo "usage: smartdns {add|del|bypass|unbypass|list|find|test|status|resolver} [domain ...]"
 #    exit 1
 #    ;;
 #esac
@@ -14488,6 +14512,77 @@ exit 0
 #                     "used_bytes": user["used_bytes"], "message": message,
 #                     "user": admin_user_view(self.store, user, self.relays)}
 #
+#    def api_admin_add_ip(self, body, uid):
+#        """An address put on any account by the operator - without the daily
+#        limit a customer has; with {"replace": old}, in that one's place.
+#        Another account's address, or a config's own, is still refused."""
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        ip = str(body.get("ip") or "").strip()
+#        if not public_ipv4(ip):
+#            return 400, refused("bad_ip", "آی‌پی نامعتبر است؛ آی‌پی عمومی اینترنت مشتری لازم است")
+#        old = str(body.get("replace") or "").strip()
+#        by = "api:%s" % self._key["name"]
+#        res = (change_ip(self.store, user["id"], old, ip, by) if old
+#               else register_ip(self.store, user["id"], ip, limited=False, by=by))
+#        if not res.get("ok"):
+#            return (404 if res.get("error") == "ip_not_found" else 409), res
+#        self.admin_log("user #%d ip %s%s" % (user["id"], ip, " in place of %s" % old if old else ""))
+#        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+#        return 200, {"ok": True, "message": res["message"],
+#                     "user": admin_user_view(self.store, user, self.relays)}
+#
+#    def api_admin_remove_ip(self, body, uid, ip):
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        res = remove_ip(self.store, user["id"], ip, "api:%s" % self._key["name"])
+#        if not res.get("ok"):
+#            return 404, res
+#        self.admin_log("user #%d ip %s removed" % (user["id"], ip))
+#        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+#        return 200, {"ok": True, "message": res["message"],
+#                     "user": admin_user_view(self.store, user, self.relays)}
+#
+#    def api_admin_servers(self, body):
+#        """Each relay as the exit last heard of it: its version, its tunnel,
+#        which DNS it asks - the servers' own or a public one - and whether it
+#        serves DoH, DoT and DoQ. The owner's key only: a seller's has no
+#        servers of their own."""
+#        if getattr(self, "_seller", None):
+#            return 403, refused("owner_only", "فقط کلید صاحب سرویس")
+#
+#        def kept(key):
+#            try:
+#                return json.loads(self.store.setting(key) or "null")
+#            except ValueError:
+#                return None
+#        out = []
+#        for relay in self.relays:
+#            up = kept("upstream_state:" + relay) or {}
+#            local = up.get("local") if isinstance(up.get("local"), dict) else None
+#            applied = up.get("applied") or []
+#            tunnel = kept("relay_tunnel_state:" + relay)
+#            seen = self.store.one("SELECT at FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1",
+#                                  (relay,))
+#            out.append({
+#                "ip": relay,
+#                "version": self.store.setting("version:" + relay) or "",
+#                "last_seen": seen["at"] if seen else None,
+#                "tunnel": tunnel if isinstance(tunnel, dict) else None,
+#                "resolver": {
+#                    # "own": unbound on the exit, through the tunnel.
+#                    "using": "own" if applied == ["127.0.0.1#5335"] else "public",
+#                    "servers": [] if applied == ["127.0.0.1#5335"] else applied,
+#                    "ms": local.get("ms") if local else None,
+#                    "error": str(up.get("error") or "")},
+#                "doh": self.store.setting("doh_host:" + relay) or "",
+#                "doq": self.store.setting("doq:" + relay) == "1"})
+#        pick = (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split()
+#        return 200, {"ok": True, "resolver_pick": "own" if pick[:1] == ["local"] else "public",
+#                     "upstream": [x for x in pick if x != "local"], "relays": out}
+#
 #    def api_admin_tickets(self, body):
 #        which = (self.query.get("status") or ["open"])[0]
 #        if which not in ("open", "answered", "closed", "all"):
@@ -14625,6 +14720,10 @@ exit 0
 #        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/wallet$"), "admin_wallet"),
 #        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/extend$"), "admin_extend"),
 #        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/quota$"), "admin_quota"),
+#        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/ips$"), "admin_add_ip"),
+#        ("DELETE", re.compile(r"/api/v1/admin/users/(\d{1,12})/ips/([0-9.]{7,15})$"),
+#         "admin_remove_ip"),
+#        ("GET", re.compile(r"/api/v1/admin/servers$"), "admin_servers"),
 #        ("GET", re.compile(r"/api/v1/admin/tickets$"), "admin_tickets"),
 #        ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})$"), "admin_ticket"),
 #        ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})/messages/(\d{1,12})/image$"),
@@ -16838,11 +16937,16 @@ exit 0
 #    ("epic", "epic-pin", ("epic-pin",), 20),
 #    ("acl", "ذخیرهٔ فهرست مشتری‌ها", ("smartdns-acl-save",), 20),
 #    ("cert", "تمدید گواهی HTTPS", ("smartdns-cert",), 20),
+#    # Each only when it runs here - a part with nothing in it is left out.
+#    ("unbound", "DNS خود سرورها — unbound", ("unbound",), 30),
+#    ("ovpn", "OpenVPN", ("openvpn-server@smartdns-*",), 30),
+#    ("l2tp", "L2TP/IPsec", ("strongswan", "xl2tpd"), 30),
 #    ("kernel", "هشدارهای هستهٔ لینوکس — کم آمدن حافظه، پر شدن جدول اتصال‌ها", "kernel", 40),
 #)
 #NODE_LOG_PARTS = (
 #    ("sync", "همگام‌سازی با پنل", ("smartdns-node",), 60),
 #    ("nginx", "nginx", ("nginx",), 40),
+#    ("unbound", "DNS خود سرورها — unbound", ("unbound",), 30),
 #    ("cert", "تمدید گواهی HTTPS", ("smartdns-cert",), 20),
 #    ("kernel", "هشدارهای هستهٔ لینوکس — کم آمدن حافظه، پر شدن جدول اتصال‌ها", "kernel", 40),
 #)
@@ -41298,6 +41402,8 @@ exit 0
 #        if os.path.exists("/etc/systemd/system/smartdns-operators.timer"):
 #            units.append(("smartdns-operators", "لیست اپراتورها — سرور خارج"))
 #        units.append(("nginx", "nginx — سرور خارج"))
+#        if os.path.exists("/etc/unbound/unbound.conf.d/smartdns.conf"):
+#            units.append(("unbound", "DNS خود سرورها (unbound) — سرور خارج"))
 #        for unit, label in units:
 #            try:
 #                txt = subprocess.run(
@@ -44467,6 +44573,23 @@ exit 0
 #    status="$status smartdns-tunnel"
 #    logs="$logs smartdns-tunnel"
 #fi
+## The servers' own resolver: always on an exit, on a relay while the admin
+## panel picked it. The VPNs on a relay, while the admin panel has them on.
+#if [ -f /etc/unbound/unbound.conf.d/smartdns.conf ] \
+#        && { [ "$role" != relay ] || systemctl is-enabled --quiet unbound 2>/dev/null; }; then
+#    status="$status unbound"
+#    logs="$logs unbound"
+#fi
+#for f in /etc/openvpn/server/smartdns-udp.conf /etc/openvpn/server/smartdns-tcp.conf; do
+#    [ -f "$f" ] || continue
+#    u="openvpn-server@$(basename "$f" .conf)"
+#    status="$status $u"
+#    logs="$logs $u"
+#done
+#if [ -f /etc/swanctl/conf.d/smartdns-l2tp.conf ]; then
+#    status="$status strongswan xl2tpd"
+#    logs="$logs strongswan xl2tpd"
+#fi
 #
 ## Every secret in this machine's config, replaced wherever it turns up in a
 ## report. None should ever reach a log, but a report is made to be handed to
@@ -46153,7 +46276,11 @@ exit 0
 #    )
 #    [ "$role" != exit ] && items+=(
 #        'what this relay is doing   (smartdns status)|run smartdns status'
+#        'which DNS it asks, and does it answer   (smartdns resolver)|run smartdns resolver'
 #        'the names a customer asks for, live   (smartdns-watch)|watch_customer'
+#    )
+#    [ "$role" = exit ] && items+=(
+#        'the servers'"'"' own DNS: unbound here   (systemctl status unbound)|run systemctl --no-pager status unbound'
 #    )
 #    choose "Status and logs" "${items[@]}"
 #}
@@ -55110,7 +55237,9 @@ exit 0
 #"DNS جداگانه برای دامنه‌ها (": "Separate DNS for domains (",
 #"DNS خود سرورها": "The servers' own DNS",
 #"DNS خود سرورها (unbound)": "The servers' own DNS (unbound)",
+#"DNS خود سرورها (unbound) — سرور خارج": "The servers' own DNS (unbound) - exit",
 #"DNS خود سرورها جواب نداد (": "The servers' own DNS did not answer (",
+#"DNS خود سرورها — unbound": "The servers' own DNS - unbound",
 #"DNS خود سرورها:": "The servers' own DNS:",
 #"DNS دوم": "DNS 2",
 #"DNS رمزگذاری‌شده": "Encrypted DNS",
@@ -56997,6 +57126,7 @@ exit 0
 #"فقط مشتری‌های شما این‌ها را می‌بینند. خالی بگذارید تا توضیح مالک پنل (خاکستری) نشان داده شود.": "Only your customers see these. Leave one empty to show the panel owner’s note (in grey).",
 #"فقط هشدار": "Alert only",
 #"فقط همین یک بار": "Only this once",
+#"فقط کلید صاحب سرویس": "The service owner's key only",
 #"فهرست خروج از رله خالی شد": "the list of names leaving from the relay is empty now",
 #"فهرست کامل": "Full list",
 #"فور آنر": "For Honor",

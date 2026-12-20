@@ -1,6 +1,6 @@
 #!/bin/bash
 # smartdns - manage the sanction-bypass domain list
-# usage: smartdns add|del|list|find|test|status [domain ...]
+# usage: smartdns add|del|list|find|test|status|resolver [domain ...]
 set -euo pipefail
 
 CONF=/etc/dnsmasq.d/smart-dns.conf
@@ -91,18 +91,42 @@ case "${1:-}" in
       fi
     done
     ;;
+  resolver)
+    # Which DNS answers the names this relay does not route, and whether it
+    # works: the servers' own (unbound on the exit, through the tunnel) or a
+    # public one, as the admin panel picked.
+    up=$(grep '^server=' /etc/dnsmasq.d/upstream.conf 2>/dev/null | sed 's/^server=//' | tr '\n' ' ' || true)
+    if [ "$up" = "127.0.0.1#5335 " ]; then
+      echo "asks           : the servers' own resolver (unbound on the exit, through the tunnel)"
+      echo "relay unbound  : $(systemctl is-active unbound)"
+    else
+      echo "asks           : ${up:-the system resolver} (public)"
+    fi
+    name="$(head -c 5 /dev/urandom | od -An -tx1 | tr -d ' \n' || true).example.com"
+    t=$(dig @127.0.0.1 +time=5 +tries=1 "$name" A 2>/dev/null | sed -n 's/^;; Query time: \([0-9]*\) msec/\1/p' || true)
+    echo "a fresh name   : ${t:+${t} ms}${t:-no answer}"
+    seen=$(dig +short +time=5 +tries=1 @127.0.0.1 whoami.akamai.net A 2>/dev/null | tail -1 || true)
+    echo "the world sees : ${seen:-?}  (the address the name servers see asking)"
+    if [ -f /etc/unbound/smartdns-tuning.conf ]; then
+      echo "unbound tuning : $(grep -v '^#' /etc/unbound/smartdns-tuning.conf | tr '\n' ' ')"
+    fi
+    ;;
   status|"")
     echo "domains routed : $(grep -c '^address=' "$CONF")"
     echo "bypassed       : $(grep -c '^server=' "$BYPASS" 2>/dev/null || echo 0) rules"
     echo "dnsmasq        : $(systemctl is-active dnsmasq) / $(systemctl is-enabled dnsmasq)"
     echo "nginx          : $(systemctl is-active nginx) / $(systemctl is-enabled nginx)"
     echo "relay target   : $(grep -oE 'proxy_pass [0-9.]+:443' /etc/nginx/nginx.conf | awk '{print $2}')"
+    up=$(grep '^server=' /etc/dnsmasq.d/upstream.conf 2>/dev/null | sed 's/^server=//' | tr '\n' ' ' || true)
+    [ "$up" = "127.0.0.1#5335 " ] && up="the servers' own (unbound on the exit)"
+    echo "upstream DNS   : ${up:-?}   (details: smartdns resolver)"
+    echo "DoQ            : $([ -e /run/smartdns-doq ] && echo "on, udp 853" || echo off)"
     echo
     echo "listeners:"
     ss -tulnp | grep -E ':53 |:80 |:443 ' | awk '{print "  " $1, $5, $NF}'
     ;;
   *)
-    echo "usage: smartdns {add|del|bypass|unbypass|list|find|test|status} [domain ...]"
+    echo "usage: smartdns {add|del|bypass|unbypass|list|find|test|status|resolver} [domain ...]"
     exit 1
     ;;
 esac

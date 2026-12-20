@@ -14640,6 +14640,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
         if os.path.exists("/etc/systemd/system/smartdns-operators.timer"):
             units.append(("smartdns-operators", "لیست اپراتورها — سرور خارج"))
         units.append(("nginx", "nginx — سرور خارج"))
+        if os.path.exists("/etc/unbound/unbound.conf.d/smartdns.conf"):
+            units.append(("unbound", "DNS خود سرورها (unbound) — سرور خارج"))
         for unit, label in units:
             try:
                 txt = subprocess.run(
