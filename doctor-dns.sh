@@ -6097,6 +6097,22 @@ exit 0
 #    expires_at TEXT NOT NULL
 #);
 #
+#-- What every admin did, and how it went: each action in the admin panel,
+#-- each sign-in (and failed one), and each call an admin API key made. For
+#-- the owner, to see who changed what. Passwords and keys never in it; kept
+#-- 180 days.
+#CREATE TABLE IF NOT EXISTS admin_audit (
+#    id      INTEGER PRIMARY KEY,
+#    at      TEXT NOT NULL,
+#    who     TEXT NOT NULL,
+#    ip      TEXT,
+#    action  TEXT NOT NULL,
+#    detail  TEXT,
+#    result  TEXT,
+#    message TEXT
+#);
+#CREATE INDEX IF NOT EXISTS admin_audit_at ON admin_audit(at);
+#
 #CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 #CREATE INDEX IF NOT EXISTS ips_user ON ips(user_id);
 #
@@ -14210,6 +14226,24 @@ exit 0
 #    }
 #
 #
+#AUDIT_DAYS = 180
+#
+#
+#def audit(store, who, ip, action, detail="", result="", message=""):
+#    """One line in the admin actions log - never a reason for the action to
+#    fail. Lines older than AUDIT_DAYS go as new ones come."""
+#    try:
+#        stamp = datetime.now(timezone.utc)
+#        store.run("INSERT INTO admin_audit (at, who, ip, action, detail, result, message)"
+#                  " VALUES (?, ?, ?, ?, ?, ?, ?)",
+#                  (stamp.isoformat(timespec="seconds"), str(who)[:64], str(ip or "")[:64],
+#                   str(action)[:64], str(detail or "")[:500], result, str(message or "")[:300]))
+#        store.run("DELETE FROM admin_audit WHERE at < ?",
+#                  ((stamp - timedelta(days=AUDIT_DAYS)).isoformat(timespec="seconds"),))
+#    except Exception as e:
+#        log(WARN, "admin actions log not written: %s" % e)
+#
+#
 #def admin_user_view(store, user, relays):
 #    """An account as the operator sees it: the customer's view, and who they
 #    are."""
@@ -14244,6 +14278,8 @@ exit 0
 #
 #    def admin_log(self, what):
 #        log(INFO, "bot-api admin (key %r): %s" % (self._key["name"], what))
+#        audit(self.store, "api:%s" % self._key["name"], self.client_address[0],
+#              "api", what, "ok")
 #
 #    def mine(self, alias="u"):
 #        """A reseller's key reaches only the reseller's customers."""
@@ -27046,6 +27082,7 @@ exit 0
 #        self.db.execute(
 #            "CREATE TABLE IF NOT EXISTS admin_sessions ("
 #            " token TEXT PRIMARY KEY, expires_at TEXT NOT NULL)")
+#        self.db.executescript(AUDIT_TABLE)
 #        self.db.execute("""CREATE TABLE IF NOT EXISTS admins (
 #    id             INTEGER PRIMARY KEY,
 #    username       TEXT NOT NULL UNIQUE,
@@ -34058,7 +34095,7 @@ exit 0
 #             "site": "image",
 #             "wireguard": "shield", "openvpn": "lock",
 #             "settings": "settings", "logs": "list", "diagnose": "activity", "stats": "chart",
-#             "admins": "user-cog", "me": "user"}
+#             "admins": "user-cog", "audit": "activity", "me": "user"}
 #
 #
 #ICON_PATHS["copy"] = ("<rect x='9' y='9' width='13' height='13' rx='2'/>"
@@ -37834,7 +37871,8 @@ exit 0
 #                "plans": "plans", "pay": "plans", "tickets": "tickets",
 #                "templates": "templates", "domains": "templates", "bot": "bot", "api": "bot",
 #                "nodes": "nodes", "quick": "nodes", "server": "nodes", "settings": "settings", "logs": "logs",
-#                "diagnose": "logs", "stats": "stats", "admins": OWNER, "restore": OWNER}
+#                "diagnose": "logs", "stats": "stats", "admins": OWNER, "restore": OWNER,
+#                "audit": OWNER}
 #ACTION_SECTION = {
 #    "user-save": "users", "user-status": "users", "user-template": "users",
 #    "user-plan": "users", "user-reset": "users", "user-delete": "users",
@@ -38835,7 +38873,7 @@ exit 0
 #        ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
 #                    ("openvpn", "OpenVPN"), ("l2tp", "L2TP"), ("diagnose", "عیب‌یابی"))),
 #        ("سیستم", (("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
-#                   ("admins", "ادمین‌ها"), ("me", "حساب من"))))
+#                   ("admins", "ادمین‌ها"), ("audit", "کارهای ادمین‌ها"), ("me", "حساب من"))))
 #    for heading, items in groups:
 #        links = ""
 #        for path, label in items:
@@ -38998,6 +39036,125 @@ exit 0
 ## password_again now; the words below are the second lock on that door.
 ## The same happened again with "current" and "new", the two boxes of an
 ## admin's own change-password form (me-password): both are named here.
+## The admin actions log: the same table as the panel's schema - this process
+## may open the database first.
+#AUDIT_TABLE = """CREATE TABLE IF NOT EXISTS admin_audit (
+#    id      INTEGER PRIMARY KEY,
+#    at      TEXT NOT NULL,
+#    who     TEXT NOT NULL,
+#    ip      TEXT,
+#    action  TEXT NOT NULL,
+#    detail  TEXT,
+#    result  TEXT,
+#    message TEXT
+#);
+#CREATE INDEX IF NOT EXISTS admin_audit_at ON admin_audit(at);
+#"""
+#AUDIT_DAYS = 180
+#
+#
+#def audit(who, ip, action, detail="", result="", message=""):
+#    """One line in the admin actions log, its id - or None; never a reason
+#    for the action itself to fail."""
+#    try:
+#        stamp = datetime.now(timezone.utc)
+#        cur = STORE.run("INSERT INTO admin_audit (at, who, ip, action, detail, result, message)"
+#                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+#                        (stamp.isoformat(timespec="seconds"), str(who)[:64], str(ip or "")[:64],
+#                         str(action)[:64], str(detail or "")[:500], result,
+#                         str(message or "")[:300]))
+#        STORE.run("DELETE FROM admin_audit WHERE at < ?",
+#                  ((stamp - timedelta(days=AUDIT_DAYS)).isoformat(timespec="seconds"),))
+#        return cur.lastrowid
+#    except Exception as e:
+#        log(WARN, "admin actions log not written: %s" % e)
+#        return None
+#
+#
+#def audit_result(row_id, result, message=""):
+#    if not row_id:
+#        return
+#    try:
+#        STORE.run("UPDATE admin_audit SET result = ?, message = ? WHERE id = ?",
+#                  (result, str(message or "")[:300], row_id))
+#    except Exception as e:
+#        log(WARN, "admin actions log not written: %s" % e)
+#
+#
+#AUDIT_RESULTS = {"ok": ("ok", "انجام شد"), "fail": ("warn", "نپذیرفت"),
+#                 "denied": ("warn", "دسترسی نداشت"), "error": ("warn", "خطا"),
+#                 "?": ("muted", "نامعلوم")}
+#
+#
+#def audit_page(path):
+#    """The owner's view of what every admin did: newest first, by who, by
+#    how it went, by a word in the action or its form."""
+#    p = CFG["ADMIN_PATH"]
+#    q = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+#    who = (q.get("who") or [""])[0][:64]
+#    result = (q.get("result") or [""])[0]
+#    word = (q.get("q") or [""])[0].strip()[:64]
+#    where, args = [], []
+#    if who:
+#        where.append("who = ?")
+#        args.append(who)
+#    if result == "bad":
+#        where.append("result IN ('fail', 'denied', 'error')")
+#    elif result in AUDIT_RESULTS:
+#        where.append("result = ?")
+#        args.append(result)
+#    if word:
+#        like = "%" + word.replace("%", "").replace("_", "") + "%"
+#        where.append("(action LIKE ? OR detail LIKE ? OR message LIKE ? OR ip LIKE ?)")
+#        args += [like] * 4
+#    rows = STORE.q("SELECT * FROM admin_audit%s ORDER BY id DESC LIMIT 300"
+#                   % (" WHERE " + " AND ".join(where) if where else ""), tuple(args))
+#    names = [r["who"] for r in STORE.q("SELECT DISTINCT who FROM admin_audit ORDER BY who")]
+#    opts = "".join("<option value='%s'%s>%s</option>" % (
+#        html.escape(n, quote=True), " selected" if n == who else "", html.escape(n)) for n in names)
+#    res_opts = "".join("<option value='%s'%s>%s</option>" % (k, " selected" if k == result else "", v)
+#                       for k, v in (("", "همه"), ("ok", "انجام شد"), ("bad", "نپذیرفت یا خطا"),
+#                                    ("denied", "دسترسی نداشت")))
+#    out = ["<div class='card'><h2>کارهای ادمین‌ها</h2>",
+#           "<p class='muted'>هر کاری که در پنل ادمین انجام شد، هر ورود (و ورود ناموفق)، و هر "
+#           "کاری که کلید API با دسترسی ادمین کرد: چه کسی، از کدام آی‌پی، چه کرد و نتیجه‌اش. "
+#           "رمزها و کلیدها هیچ‌وقت نوشته نمی‌شوند. %d روز نگه داشته می‌شود.</p>" % AUDIT_DAYS,
+#           "<form method='get' action='/%s/audit' class='row'>" % p,
+#           "<select name='who'><option value=''>همهٔ ادمین‌ها</option>%s</select> " % opts,
+#           "<select name='result'>%s</select> " % res_opts,
+#           "<input name='q' value='%s' placeholder='جستجو: کار، آی‌پی، شمارهٔ کاربر'> "
+#           % html.escape(word, quote=True),
+#           "<button class='ghost'>نمایش</button></form>"]
+#    if not rows:
+#        out.append("<p class='muted'>چیزی پیدا نشد.</p></div>")
+#        return "".join(out)
+#    out.append("<div class='scroll'><table><tr><th>زمان</th><th>چه کسی</th><th>آی‌پی</th>"
+#               "<th>کار</th><th>جزئیات</th><th>نتیجه</th></tr>")
+#    for r in rows:
+#        cls, word_ = AUDIT_RESULTS.get(r["result"] or "?", ("muted", r["result"] or ""))
+#        out.append("<tr><td>%s</td><td>%s</td><td dir='ltr'>%s</td><td dir='ltr'><code>%s</code></td>"
+#                   "<td dir='ltr' class='muted' style='max-width:28em;overflow-wrap:anywhere'>%s</td>"
+#                   "<td><span class='%s'>%s</span>%s</td></tr>"
+#                   % (show_date(r["at"], True), html.escape(r["who"]), html.escape(r["ip"] or ""),
+#                      html.escape(r["action"]), html.escape(r["detail"] or ""), cls, word_,
+#                      "<br><span class='muted'>%s</span>" % html.escape(r["message"])
+#                      if r["message"] else ""))
+#    out.append("</table></div>")
+#    if len(rows) == 300:
+#        out.append("<p class='muted'>۳۰۰ تای آخر؛ برای قدیمی‌ترها جستجو کنید.</p>")
+#    out.append("</div>")
+#    return "".join(out)
+#
+#
+#def audit_who():
+#    """Who is acting, as the log names them: the owner, or an admin by name -
+#    and whose panel they are looking at, when the owner views as another."""
+#    row = me()
+#    name = row["username"] if row else (owner_name() or "owner")
+#    viewing = getattr(REQ, "viewing", None)
+#    return name if viewing is None else "%s (as #%s)" % (owner_name() or "owner", viewing)
+#
+#
 #SECRET_FIELDS = re.compile(
 #    r"pass|token|secret|session|salt|hash|again|confirm|code|pin|^current$|^new$",
 #    re.I)
@@ -39348,8 +39505,16 @@ exit 0
 #                if key == "m" and value.startswith("!"):
 #                    log(WARN, "admin %s refused: %s"
 #                        % (getattr(self, "_action", "-"), value[1:]))
+#                if key == "m" and getattr(self, "_audit", None):
+#                    audit_result(self._audit, "fail" if value.startswith("!") else "ok",
+#                                 value.lstrip("!"))
+#                    self._audit = None
 #                fields.append("%s=%s" % (key, urllib.parse.quote(value, safe="")))
 #            query = "?" + "&".join(fields)
+#        if getattr(self, "_audit", None):
+#            # Done, with nothing to say.
+#            audit_result(self._audit, "ok")
+#            self._audit = None
 #        h = {"Location": "/%s/%s%s" % (CFG["ADMIN_PATH"], base, query)}
 #        h.update(headers or {})
 #        self.send("", 303, h)
@@ -39942,6 +40107,8 @@ exit 0
 #                ATTEMPTS.pop(self.client_address[0], None)
 #                log(INFO, "admin login from %s: %s" % (self.client_address[0],
 #                                                       "owner" if who is None else name))
+#                audit((owner or "owner") if who is None else name, self.client_address[0],
+#                      "login", "", "ok")
 #                return self.redirect("", {
 #                    "Set-Cookie": "sdns=%s; Path=/; HttpOnly; Secure; SameSite=Strict"
 #                                  % token})
@@ -39950,25 +40117,39 @@ exit 0
 #                log(WARN, "admin login failed from %s (%d in a row)"
 #                    % (self.client_address[0],
 #                       ATTEMPTS.get(self.client_address[0], (0, 0))[0]))
+#                audit(name[:64] or "?", self.client_address[0], "login", "", "fail",
+#                      "نام کاربری یا رمز اشتباه")
 #            return self.send(login_page(CFG, "نام کاربری یا رمز اشتباه است."))
 #        # What was done, before doing it - so an action that then fails is
 #        # still on the record, next to the error it caused.
 #        self._action = rest
 #        log(INFO, "admin action %s%s%s" % (
 #            "" if is_owner() else "(%s) " % me()["username"], rest, describe(params)))
+#        # And in the admin actions log, for the owner: its result is filled
+#        # in by the redirect that ends it (ok, or the refusal's message).
+#        self._audit = audit(audit_who(), self.client_address[0], rest,
+#                            describe(params).strip(), "?")
 #        section = ACTION_SECTION.get(rest, OWNER)
 #        if rest == "view-as-stop":
 #            section = ANYONE if getattr(REQ, "viewing", None) is not None else OWNER
 #        elif getattr(REQ, "viewing", None) is not None and section == ANYONE:
 #            section = OWNER         # the admin's own password is theirs to change
 #        if not may(section):
+#            audit_result(self._audit, "denied", "دسترسی ندارد")
 #            return self.send(page("دسترسی ندارید", denied_page(), CFG), 403)
 #        why = seller_refuses(rest, lambda key: self.one(params, key))
 #        if why:
+#            audit_result(self._audit, "denied", why)
 #            return self.send(page("دسترسی ندارید", denied_page(why), CFG), 403)
 #        try:
-#            return self.action(rest, params)
+#            done = self.action(rest, params)
+#            if getattr(self, "_audit", None):
+#                # A page or a file rather than a redirect: it went through.
+#                audit_result(self._audit, "ok")
+#                self._audit = None
+#            return done
 #        except Exception as e:
+#            audit_result(self._audit, "error", str(e))
 #            log_exception("admin POST %s failed" % rest)
 #            return self.send(page("خطا", "<div class='card'>%s</div>"
 #                                  % html.escape(str(e)), CFG), 500)
@@ -39993,6 +40174,7 @@ exit 0
 #                 "settings": ("تنظیمات", self.settings),
 #                 "restore": ("بازگردانی", self.restore_page),
 #                 "logs": ("لاگ", self.logs),
+#                 "audit": ("کارهای ادمین‌ها", lambda: audit_page(self.path)),
 #                 "diagnose": ("عیب‌یابی", diagnose_page),
 #                 "stats": ("آمار و گزارش", lambda: stats_page(self.path)),
 #                 "nodes": ("نود", nodes_page),
@@ -55652,6 +55834,7 @@ exit 0
 #"انتخاب پلن…": "Choose a plan…",
 #"انتقال پنل — سرور پشتیبان": "Move the panel — standby server",
 #"انجام بده": "Do it",
+#"انجام شد": "done",
 #"اندازه‌گیری": "Measure",
 #"اندازه‌گیری دوباره": "Measure again",
 #"اندازه‌گیری شروع شد؛ تا یک دقیقه دیگر صفحه را تازه کنید": "Measuring started; refresh this page in a minute",
@@ -56230,8 +56413,10 @@ exit 0
 #"جدول": "Table",
 #"جدول روزانه": "Daily table",
 #"جدیدترین ثبت‌نام": "Newest sign-up",
+#"جزئیات": "Details",
 #"جستجو": "Search",
 #"جستجو: اسم، نام کاربری، شماره، آیدی تلگرام یا آی‌پی": "Search: name, username, phone, Telegram id or IP",
+#"جستجو: کار، آی‌پی، شمارهٔ کاربر": "Search: action, IP, user number",
 #"جستجوی بازی یا دامنه…": "Search a game or domain…",
 #"جعبهٔ آمادهٔ DNS امن و پروفایل iOS، همان پنل": "The panel's ready-made secure DNS and iOS profile box",
 #"جهت": "Direction",
@@ -56486,7 +56671,9 @@ exit 0
 #"دریافت پروفایل آیفون📱": "Get iPhone profile📱",
 #"دسترسی": "Access",
 #"دسترسی ادمین": "Admin access",
+#"دسترسی ندارد": "not allowed",
 #"دسترسی ندارید": "No access",
+#"دسترسی نداشت": "not allowed",
 #"دسترسی:": "Access:",
 #"دستور نصب": "Install command",
 #"دستور نصب تازهٔ": "A new install command for",
@@ -56758,6 +56945,7 @@ exit 0
 #"روز قبل": "days before",
 #"روز قبل از پایان دوره": "days before the period ends",
 #"روز مانده": "Days left",
+#"روز نگه داشته می‌شود.": "days are kept.",
 #"روز و": "days,",
 #"روز و حجم": "Days and data",
 #"روز و ساعت به وقت تهران. روی نام هر مشتری بزنید تا نمودار خودش را ببینید.": "Day and hour in Tehran time. Click a customer’s name to see their own chart.",
@@ -57385,6 +57573,7 @@ exit 0
 #"نام کاربری همان چیزی است که با آن وارد می‌شوید — حروف انگلیسی، عدد، و . _ - ؛ بزرگ و کوچک فرقی ندارد. اگر قبلاً کسی گرفته باشدش، پیغام می‌دهد.": "The username is what you sign in with — English letters, digits, and . _ - ; upper and lower case are the same. If someone already has it, you are told.",
 #"نام کاربری یا آی‌پی (خالی = همه)": "Username or IP (empty = all)",
 #"نام کاربری یا آی‌پی درست نیست": "The username or IP is not valid",
+#"نام کاربری یا رمز اشتباه": "Wrong username or password",
 #"نام کاربری یا رمز اشتباه است.": "Wrong username or password.",
 #"نام کاربری یا رمز درست نیست": "The username or password is not correct",
 #"نام کاربری ۳ تا ۳۲ حرف انگلیسی کوچک، عدد، . - _ است": "A username is 3 to 32 lower-case English letters, digits, . - _",
@@ -57437,6 +57626,7 @@ exit 0
 #"نفر دیگر تلگرام ندارند)": "more have no Telegram)",
 #"نفر دیگر.": "more.",
 #"نفر)": "people)",
+#"نمایش": "Show",
 #"نمایش لاگ کامل": "Show the full log",
 #"نمایش:": "View:",
 #"نمودار مصرف": "Usage chart",
@@ -57449,6 +57639,8 @@ exit 0
 #"نویسه است": "characters",
 #"نویسه باشد، جدا و بعد از آن فرستاده می‌شود. پیام می‌تواند فقط عکس یا فقط فیلم هم باشد.": "characters, it is sent on its own after it. A message can also be just a photo or just a video.",
 #"نویسه، چند خطی.": "characters, several lines.",
+#"نپذیرفت": "refused",
+#"نپذیرفت یا خطا": "refused or error",
 #"نید فور اسپید": "Need for Speed",
 #"نیست": "is not",
 #"نیست؛ stealth و stealth+ روی tcp، tcpmux و خانوادهٔ ws هستند و scrap فقط روی tcp و tcpmux": "is not available; stealth and stealth+ are on tcp, tcpmux and the ws family, scrap only on tcp and tcpmux",
@@ -57481,6 +57673,7 @@ exit 0
 #"هر پلن تعداد دستگاه خودش را دارد (ستون «دستگاه»)، یعنی چند آی‌پی هم‌زمان می‌توانند وصل باشند. اگر آی‌پی تازه‌ای بیاید و جا نباشد، قدیمی‌ترین آی‌پی حذف می‌شود. مشتری روی پلن فعالش می‌تواند از پنل یا ربات دستگاه اضافه بخرد، با رسید یا از کیف پول. دستگاه اضافه تا وقتی همان پلن را تمدید کند می‌ماند و با خرید پلن دیگر از بین می‌رود. حداکثر": "Each plan has its own number of devices (the “Devices” column): how many IPs can be connected at once. When a new IP comes and there is no room, the oldest one is removed. On an active plan, a customer can buy extra devices from the panel or the bot, by receipt or from the wallet. An extra device lasts while the same plan is renewed and ends when another plan is bought. At most",
 #"هر پلن یعنی یک قالب، برای چند روز، با یک حجم و یک قیمت. مشتری در پنل خودش پلن را انتخاب می‌کند و رسید می‌فرستد؛ با تأیید رسید همه‌چیز خودکار روی حسابش می‌نشیند. خرید دوبارهٔ همان پلن پیش از تمام شدنش تمدید است: روزها و حجم روی باقی‌مانده اضافه می‌شوند. خرید پلن دیگر از همان لحظه از نو شروع می‌شود و باقی‌ماندهٔ قبلی از بین می‌رود؛ این را پیش از خرید به مشتری می‌گوییم. «نامحدود» فقط با تیک خودش؛ خانهٔ خالیِ حجم پذیرفته نمی‌شود.": "Each plan is a template, for a number of days, with a quota and a price. The customer picks a plan in their own panel and sends a receipt; on approval everything is put on their account automatically. Buying the same plan again before it ends is a renewal: the days and quota are added to what is left. Buying another plan starts over from that moment and what was left is lost; the customer is told this before buying. “Unlimited” only by its own tick; an empty quota box is not accepted.",
 #"هر چند روز: عددی بین ۱ و ۶۰": "Every how many days: a number from 1 to 60",
+#"هر کاری که در پنل ادمین انجام شد، هر ورود (و ورود ناموفق)، و هر کاری که کلید API با دسترسی ادمین کرد: چه کسی، از کدام آی‌پی، چه کرد و نتیجه‌اش. رمزها و کلیدها هیچ‌وقت نوشته نمی‌شوند.": "Everything done in the admin panel, every sign-in (and failed one), and everything an API key with admin rights did: who, from which address, what, and how it went. Passwords and keys are never written.",
 #"هر کانفیگ از چند آی‌پی در روز": "Addresses a config may connect from in a day",
 #"هر کس با این لینک ثبت‌نام کند، مشتری شما می‌شود و پلن‌ها و اطلاعات پرداخت شما را می‌بیند.": "Whoever signs up with this link becomes your customer and sees your plans and payment details.",
 #"هر کس با لینک شما حساب بسازد و پلن بخرد،": "When someone makes an account with your link and buys a plan,",
@@ -57505,6 +57698,7 @@ exit 0
 #"همه": "All",
 #"همه (": "All (",
 #"همه، از جمله سرویس‌هایی که بعداً اضافه شوند": "All, including services added later",
+#"همهٔ ادمین‌ها": "All admins",
 #"همهٔ این‌ها فقط روی اینترنتی کار می‌کنند که آی‌پی‌اش را ثبت کرده‌اید.": "All of these work only on the internet connection whose IP you registered.",
 #"همهٔ تاریخ‌ها این‌طور نشان داده می‌شوند، به وقت تهران: پنل ادمین، پنل مشتری و پیام‌های ربات.": "Every date is shown this way, in Tehran time: the admin panel, the customer panel and the bot’s messages.",
 #"همهٔ تیکت‌ها": "All tickets",
@@ -57800,10 +57994,13 @@ exit 0
 #"چه": "What",
 #"چه بخش‌هایی را ببیند": "Which parts they see",
 #"چه کاری؟": "Which action?",
+#"چه کسی": "Who",
 #"چیزی برای بازگردانی نیست": "Nothing to restore",
 #"چیزی ثبت نشده": "Nothing recorded",
 #"چیزی رد نشده": "Nothing refused",
 #"چیزی نیست": "Nothing",
+#"چیزی پیدا نشد.": "Nothing found.",
+#"کار": "Action",
 #"کار آپدیت متوقف شد": "The upgrade job stopped",
 #"کار آپدیت متوقف شد:": "The upgrade job stopped:",
 #"کاربر": "User",
@@ -57824,6 +58021,7 @@ exit 0
 #"کارت": "Cards",
 #"کارت و روش‌هایی که مشتری با آن پرداخت می‌کند": "The card and the ways customers pay",
 #"کارمند است و مشتری مال خودش ندارد؛ همهٔ مشتری‌ها را در بخش‌هایی که برایش تیک خورده می‌بیند. هر کاری که کرده با نام کاربری‌اش در صفحهٔ": "Staff, with no customers of their own; they see every customer in the parts ticked for them. Everything they did is recorded with their username on the",
+#"کارهای ادمین‌ها": "Admin actions",
 #"کارهای دیگر": "More actions",
 #"کال آو دیوتی": "Call of Duty",
 #"کامل": "Full",
@@ -58016,6 +58214,7 @@ exit 0
 #"۳۰ روز اخیر — دانلود / آپلود": "Last 30 days — download / upload",
 #"۳۰ روز — آپلود": "30 days — upload",
 #"۳۰ روز — دانلود": "30 days — download",
+#"۳۰۰ تای آخر؛ برای قدیمی‌ترها جستجو کنید.": "The last 300; search for older ones.",
 #"۳۷٫۶ گیگابایت": "37.6 GB",
 #"۴ گیگ": "4 GB",
 #"۵ دقیقه": "5 minutes",

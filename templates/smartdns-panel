@@ -207,6 +207,22 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
     expires_at TEXT NOT NULL
 );
 
+-- What every admin did, and how it went: each action in the admin panel,
+-- each sign-in (and failed one), and each call an admin API key made. For
+-- the owner, to see who changed what. Passwords and keys never in it; kept
+-- 180 days.
+CREATE TABLE IF NOT EXISTS admin_audit (
+    id      INTEGER PRIMARY KEY,
+    at      TEXT NOT NULL,
+    who     TEXT NOT NULL,
+    ip      TEXT,
+    action  TEXT NOT NULL,
+    detail  TEXT,
+    result  TEXT,
+    message TEXT
+);
+CREATE INDEX IF NOT EXISTS admin_audit_at ON admin_audit(at);
+
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX IF NOT EXISTS ips_user ON ips(user_id);
 
@@ -8320,6 +8336,24 @@ def user_view(store, user, relays):
     }
 
 
+AUDIT_DAYS = 180
+
+
+def audit(store, who, ip, action, detail="", result="", message=""):
+    """One line in the admin actions log - never a reason for the action to
+    fail. Lines older than AUDIT_DAYS go as new ones come."""
+    try:
+        stamp = datetime.now(timezone.utc)
+        store.run("INSERT INTO admin_audit (at, who, ip, action, detail, result, message)"
+                  " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                  (stamp.isoformat(timespec="seconds"), str(who)[:64], str(ip or "")[:64],
+                   str(action)[:64], str(detail or "")[:500], result, str(message or "")[:300]))
+        store.run("DELETE FROM admin_audit WHERE at < ?",
+                  ((stamp - timedelta(days=AUDIT_DAYS)).isoformat(timespec="seconds"),))
+    except Exception as e:
+        log(WARN, "admin actions log not written: %s" % e)
+
+
 def admin_user_view(store, user, relays):
     """An account as the operator sees it: the customer's view, and who they
     are."""
@@ -8354,6 +8388,8 @@ class AdminAPI:
 
     def admin_log(self, what):
         log(INFO, "bot-api admin (key %r): %s" % (self._key["name"], what))
+        audit(self.store, "api:%s" % self._key["name"], self.client_address[0],
+              "api", what, "ok")
 
     def mine(self, alias="u"):
         """A reseller's key reaches only the reseller's customers."""
