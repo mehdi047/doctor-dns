@@ -2941,6 +2941,54 @@ def current_exit_ip():
     return m.group(1) if m else CFG.get("PANEL_HOST", "")
 
 
+# The operator's own tunnel (TUNNEL=custom): whether it carries the sites, for
+# the admin panel - None until it has been looked at.
+CUSTOM_REPORT = {"state": None}
+
+
+def custom_tunnel_carries():
+    """Whether the operator's tunnel answers on its local HTTPS port and gets a
+    TLS handshake from a real site through it - the same test the installer
+    and smartdns-tunnel make. A port that is open but carries nothing fails."""
+    try:
+        with socket.create_connection(("127.0.0.1", 18443), timeout=5) as raw:
+            ctx = ssl.create_default_context()
+            with ctx.wrap_socket(raw, server_hostname="github.com") as tls:
+                return bool(tls.version())
+    except (OSError, ssl.SSLError, ValueError):
+        return False
+
+
+def check_custom_tunnel():
+    """For a relay the installer put on the operator's own tunnel: nothing of
+    ours runs on it, and the panel hears whether that tunnel carries.
+
+    Our engine left running after the switch - its unit still up, or its
+    config still there - held the local ports the operator's tool needs, and
+    the panel said custom while BackPack carried everything. It is stopped
+    here; the rule that keeps the local ports to this machine stays."""
+    if (CFG.get("TUNNEL") or "off") != "custom" or is_single():
+        CUSTOM_REPORT["state"] = None
+        return None
+    stray = [f for f in (TUNNEL_TOML, TUNNEL_ENV, TUNNEL_DROPIN, CTUNNEL_ENV) if os.path.exists(f)]
+    if stray or sh("systemctl", "is-active", "--quiet", "smartdns-tunnel").returncode == 0:
+        sh("systemctl", "disable", "--now", "smartdns-tunnel")
+        drop_ctunnel()
+        for f in (TUNNEL_TOML, TUNNEL_ENV):
+            if os.path.exists(f):
+                os.unlink(f)
+        log(WARN, "the tunnel is your own now - BackPack/C-Tunnel was still running here, "
+            "and is stopped")
+    carries = custom_tunnel_carries()
+    was = CUSTOM_REPORT["state"]
+    if was is None or was["carries"] != carries:
+        log(INFO if carries else WARN,
+            "your own tunnel carries the sites" if carries
+            else "your own tunnel carries nothing yet - customers go straight to the exit")
+    CUSTOM_REPORT["state"] = {"carries": carries}
+    return carries
+
+
 def apply_tunnel(raw):
     """Bring this relay's tunnel to what the admin panel set."""
     if raw is None or is_single():
@@ -4319,6 +4367,8 @@ def sync_once():
         payload["probe_result"] = checked
     if TUNNEL_REPORT["state"] is not None:
         payload["tunnel_state"] = TUNNEL_REPORT["state"]
+    if CUSTOM_REPORT["state"] is not None:
+        payload["custom_tunnel"] = CUSTOM_REPORT["state"]
     if WG_REPORT["state"] is not None:
         if WG_REPORT["state"].get("on"):
             try:
@@ -4477,6 +4527,10 @@ def sync_once():
     except Exception as e:
         TUNNEL_REPORT["state"] = {"on": False, "error": str(e)[:300]}
         log_exception("tunnel not applied: %s" % e)
+    try:
+        check_custom_tunnel()
+    except Exception as e:
+        log_exception("your own tunnel not checked: %s" % e)
     try:
         apply_wg(answer.get("wg"))
     except Exception as e:

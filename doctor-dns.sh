@@ -12589,6 +12589,20 @@ exit 0
 #            if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", dns_ip) \
 #                    and self.store.setting("relay_dns:" + who) != dns_ip:
 #                self.store.set_setting("relay_dns:" + who, dns_ip)
+#            # The operator's own tunnel, set by the installer: whether it
+#            # carries the sites, and since when the relay says so.
+#            state = body.get("custom_tunnel")
+#            if isinstance(state, dict):
+#                text = json.dumps({"carries": bool(state.get("carries")),
+#                                   "at": int(time.time())}, sort_keys=True)
+#                old = self.store.setting("relay_custom_tunnel:" + who) or ""
+#                try:
+#                    same = json.loads(old).get("carries") == bool(state.get("carries")) \
+#                        and time.time() - json.loads(old).get("at", 0) < 120
+#                except (ValueError, AttributeError):
+#                    same = False
+#                if not same:
+#                    self.store.set_setting("relay_custom_tunnel:" + who, text)
 #            # How the tunnel the admin panel set for this relay is going.
 #            state = body.get("tunnel_state")
 #            if isinstance(state, dict):
@@ -17853,6 +17867,54 @@ exit 0
 #    return m.group(1) if m else CFG.get("PANEL_HOST", "")
 #
 #
+## The operator's own tunnel (TUNNEL=custom): whether it carries the sites, for
+## the admin panel - None until it has been looked at.
+#CUSTOM_REPORT = {"state": None}
+#
+#
+#def custom_tunnel_carries():
+#    """Whether the operator's tunnel answers on its local HTTPS port and gets a
+#    TLS handshake from a real site through it - the same test the installer
+#    and smartdns-tunnel make. A port that is open but carries nothing fails."""
+#    try:
+#        with socket.create_connection(("127.0.0.1", 18443), timeout=5) as raw:
+#            ctx = ssl.create_default_context()
+#            with ctx.wrap_socket(raw, server_hostname="github.com") as tls:
+#                return bool(tls.version())
+#    except (OSError, ssl.SSLError, ValueError):
+#        return False
+#
+#
+#def check_custom_tunnel():
+#    """For a relay the installer put on the operator's own tunnel: nothing of
+#    ours runs on it, and the panel hears whether that tunnel carries.
+#
+#    Our engine left running after the switch - its unit still up, or its
+#    config still there - held the local ports the operator's tool needs, and
+#    the panel said custom while BackPack carried everything. It is stopped
+#    here; the rule that keeps the local ports to this machine stays."""
+#    if (CFG.get("TUNNEL") or "off") != "custom" or is_single():
+#        CUSTOM_REPORT["state"] = None
+#        return None
+#    stray = [f for f in (TUNNEL_TOML, TUNNEL_ENV, TUNNEL_DROPIN, CTUNNEL_ENV) if os.path.exists(f)]
+#    if stray or sh("systemctl", "is-active", "--quiet", "smartdns-tunnel").returncode == 0:
+#        sh("systemctl", "disable", "--now", "smartdns-tunnel")
+#        drop_ctunnel()
+#        for f in (TUNNEL_TOML, TUNNEL_ENV):
+#            if os.path.exists(f):
+#                os.unlink(f)
+#        log(WARN, "the tunnel is your own now - BackPack/C-Tunnel was still running here, "
+#            "and is stopped")
+#    carries = custom_tunnel_carries()
+#    was = CUSTOM_REPORT["state"]
+#    if was is None or was["carries"] != carries:
+#        log(INFO if carries else WARN,
+#            "your own tunnel carries the sites" if carries
+#            else "your own tunnel carries nothing yet - customers go straight to the exit")
+#    CUSTOM_REPORT["state"] = {"carries": carries}
+#    return carries
+#
+#
 #def apply_tunnel(raw):
 #    """Bring this relay's tunnel to what the admin panel set."""
 #    if raw is None or is_single():
@@ -19231,6 +19293,8 @@ exit 0
 #        payload["probe_result"] = checked
 #    if TUNNEL_REPORT["state"] is not None:
 #        payload["tunnel_state"] = TUNNEL_REPORT["state"]
+#    if CUSTOM_REPORT["state"] is not None:
+#        payload["custom_tunnel"] = CUSTOM_REPORT["state"]
 #    if WG_REPORT["state"] is not None:
 #        if WG_REPORT["state"].get("on"):
 #            try:
@@ -19389,6 +19453,10 @@ exit 0
 #    except Exception as e:
 #        TUNNEL_REPORT["state"] = {"on": False, "error": str(e)[:300]}
 #        log_exception("tunnel not applied: %s" % e)
+#    try:
+#        check_custom_tunnel()
+#    except Exception as e:
+#        log_exception("your own tunnel not checked: %s" % e)
 #    try:
 #        apply_wg(answer.get("wg"))
 #    except Exception as e:
@@ -27529,6 +27597,26 @@ exit 0
 #    return "".join(tunnel_block(p, ip, to) for to in [here] + node_list())
 #
 #
+#CUSTOM_TUNNEL_STALE = 180
+#
+#
+#def custom_tunnel_state(ip):
+#    """How the operator's own tunnel to relay `ip` is going, as the relay last
+#    tested it: carrying the sites, or not - the relay goes straight to the exit
+#    until it does. Nothing of ours runs it, so the relay's word is all there is."""
+#    try:
+#        seen = json.loads(setting("relay_custom_tunnel:" + ip) or "{}")
+#    except ValueError:
+#        seen = {}
+#    at = seen.get("at") if isinstance(seen, dict) else None
+#    if not isinstance(at, (int, float)) or time.time() - at > CUSTOM_TUNNEL_STALE:
+#        return "<span class='muted'>رله هنوز گزارشی از آن نداده است</span>"
+#    if seen.get("carries"):
+#        return "<span class='ok'>سایت‌ها از تونل شما می‌روند</span>"
+#    return ("<span class='warn'>تونل شما هنوز چیزی نمی‌برد — رله فعلاً مستقیم به سرور خارج "
+#            "می‌رود</span>")
+#
+#
 #def tunnel_block(p, ip, to):
 #    """The tunnel from relay `ip` to exit `to`: what it is, how it is going,
 #    and a form to change it."""
@@ -27538,12 +27626,13 @@ exit 0
 #    mine = installer_tunnel()
 #    if main and mine and ip == mine["relay"] and mine.get("engine") == "custom":
 #        return ("<div>%s<span class='muted'>تونل دلخواه خود ادمین — از نصب‌کننده؛ با "
-#                "<code>--tunnel</code> عوض می‌شود</span></div>" % label)
+#                "<code>--tunnel</code> عوض می‌شود</span> — %s</div>"
+#                % (label, custom_tunnel_state(ip)))
 #    if main and mine and ip == mine["relay"]:
-#        return ("<div>%s<span class='muted'>BackPack، %s، %s، درگاه %s — از نصب‌کننده؛ با "
+#        return ("<div>%s<span class='muted'>%s، %s، %s، درگاه %s — از نصب‌کننده؛ با "
 #                "<code>--tunnel</code> عوض می‌شود</span></div>"
-#                % ((label,) + tuple(html.escape(mine[k]) for k in ("transport", "direction",
-#                                                                    "port"))))
+#                % ((label, "C-Tunnel" if mine.get("engine") == "ctunnel" else "BackPack")
+#                   + tuple(html.escape(mine[k]) for k in ("transport", "direction", "port"))))
 #    spec = relay_tunnel(ip, to)
 #    key = "relay_tunnel_state:" + ip if main else "relay_tunnel_state:%s:%s" % (ip, to)
 #    row = STORE.one("SELECT value FROM settings WHERE key = ?", (key,))
@@ -52336,6 +52425,7 @@ exit 0
 #"تونل رلهٔ": "Tunnel of relay",
 #"تونل رله‌ها — سرور خارج": "Relays’ tunnels — exit server",
 #"تونل روشن است": "The tunnel is up",
+#"تونل شما هنوز چیزی نمی‌برد — رله فعلاً مستقیم به سرور خارج می‌رود": "Your tunnel carries nothing yet - the relay goes straight to the exit for now",
 #"تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به این سرور می‌رود": "The tunnel is up but carries nothing; the relay goes straight to this server for now",
 #"تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به سرور خارج می‌رود": "The tunnel is up but carries nothing; the relay goes straight to the exit for now",
 #"تونل — سرور خارج": "Tunnel — exit server",
@@ -52809,6 +52899,7 @@ exit 0
 #"رله را با «ساخت سریع» وصل کنید؛ یک دستور یک‌خطی": "Connect the relay with Quick DNS; one command",
 #"رله مستقیم به سرور خارج وصل می‌شود": "the relay connects to the server abroad directly",
 #"رله هنوز نگرفته است": "the relay has not got it yet",
+#"رله هنوز گزارشی از آن نداده است": "The relay has not reported on it yet",
 #"رله و سرور خارج مشتری‌هایش را خودش انتخاب کند": "Picks the relays and exit servers of their customers",
 #"رله:": "Relay:",
 #"رلهٔ": "relay",
@@ -52981,6 +53072,7 @@ exit 0
 #"سایت و ساب": "Site and sub",
 #"سایت و مخزن": "Sites and repositories",
 #"سایتی ندارد": "has no site",
+#"سایت‌ها از تونل شما می‌روند": "The sites go through your tunnel",
 #"سایت‌های بزرگسال را هم برای همهٔ مشتری‌ها می‌بندد.": "Also closes adult sites for every customer.",
 #"سایت‌های بزرگسالان — فهرست‌های Sinfonietta و Clefspeare13 از مجموعهٔ StevenBlack": "Adult sites — the Sinfonietta and Clefspeare13 lists from the StevenBlack collection",
 #"سایت‌های دیگر ویدیو": "Other video sites",

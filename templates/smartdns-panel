@@ -6958,6 +6958,20 @@ class API(http.server.BaseHTTPRequestHandler):
             if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", dns_ip) \
                     and self.store.setting("relay_dns:" + who) != dns_ip:
                 self.store.set_setting("relay_dns:" + who, dns_ip)
+            # The operator's own tunnel, set by the installer: whether it
+            # carries the sites, and since when the relay says so.
+            state = body.get("custom_tunnel")
+            if isinstance(state, dict):
+                text = json.dumps({"carries": bool(state.get("carries")),
+                                   "at": int(time.time())}, sort_keys=True)
+                old = self.store.setting("relay_custom_tunnel:" + who) or ""
+                try:
+                    same = json.loads(old).get("carries") == bool(state.get("carries")) \
+                        and time.time() - json.loads(old).get("at", 0) < 120
+                except (ValueError, AttributeError):
+                    same = False
+                if not same:
+                    self.store.set_setting("relay_custom_tunnel:" + who, text)
             # How the tunnel the admin panel set for this relay is going.
             state = body.get("tunnel_state")
             if isinstance(state, dict):
