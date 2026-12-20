@@ -187,6 +187,60 @@ check("the admin panel shows it beside your own tunnel, not a bare label",
 check("and names the installer's C-Tunnel as C-Tunnel, not BackPack",
       '"C-Tunnel" if mine.get("engine") == "ctunnel" else "BackPack"' in admin)
 
+print("your own tunnel picked in the admin panel's nodes card")
+check("the relay reads the panel's custom tunnel",
+      sync.clean_tunnel({"on": True, "engine": "custom", "transport": "custom"})
+      == {"engine": "custom"})
+sync.TUNNEL_NFT = os.path.join(_d, "42-tunnel.conf")
+sync.CONFIG = os.path.join(_d, "sync.env")
+open(sync.CONFIG, "w").write("TUNNEL=backpack\nTUNNEL_TRANSPORT=tcp\n")
+sync.CFG = {"TUNNEL": "backpack", "SYNC_SECRET": "x"}
+sync.nft = lambda *a: _R(0)
+_ways = []
+sync.point_exit_nginx = lambda ip, tunnel: _ways.append((ip, tunnel)) or True
+open(sync.TUNNEL_TOML, "w").write('[reverse]\n')
+_active["on"] = True
+_ran.clear()
+sync.custom_tunnel_carries = lambda: False
+sync.apply_tunnel({"on": True, "engine": "custom", "transport": "custom", "exit": "203.0.113.9"})
+check("picking it stops BackPack/C-Tunnel and takes their config away",
+      ("systemctl", "disable", "--now", "smartdns-tunnel") in _ran
+      and not os.path.exists(sync.TUNNEL_TOML), str(_ran))
+check("  the five local ports answer this relay only",
+      os.path.exists(sync.TUNNEL_NFT) and 'iif != "lo" tcp dport { 18443, 18080, 18843, 14070, 11119 }'
+      in open(sync.TUNNEL_NFT).read())
+check("  and sync.env says custom, so the installer run again keeps it",
+      "TUNNEL=custom" in open(sync.CONFIG).read().split("\n") and sync.CFG["TUNNEL"] == "custom")
+sync.check_custom_tunnel()
+check("while yours carries nothing, nginx goes straight to the exit",
+      _ways[-1:] == [("203.0.113.9", False)]
+      and sync.TUNNEL_REPORT["state"]["running"] is False, str(_ways))
+sync.custom_tunnel_carries = lambda: True
+sync.TUNNEL_DOWN["down"] = False
+sync.check_custom_tunnel()
+check("once data goes through it, nginx goes through it and the panel hears connected",
+      _ways[-1:] == [("203.0.113.9", True)] and sync.TUNNEL_REPORT["state"]["running"] is True
+      and sync.CUSTOM_REPORT["state"] == {"carries": True}, str(_ways))
+sync.apply_tunnel({"on": False, "exit": "203.0.113.9"})
+check("switched off again: the port rule goes, sync.env says off, nothing points at yours",
+      not os.path.exists(sync.TUNNEL_NFT) and sync.CFG["TUNNEL"] == "off"
+      and sync.PANEL_CUSTOM["exit"] is None)
+store.set_setting("relay_tunnel:198.51.100.2",
+                  '{"engine": "custom", "transport": "custom", "port": 0, "direction": ""}')
+check("the panel sends it to a relay that is not the installer's",
+      (panel.relay_tunnel(store, "198.51.100.2", ["198.51.100.1", "198.51.100.2"], "custom")
+       or {}).get("engine") == "custom")
+check("the admin panel offers it beside BackPack and C-Tunnel, with the ports",
+      "name='on' value='custom'" in admin and "custom_choice(custom) if main else" in admin
+      and all("(%d, %d," % pr in admin for pr in ((18443, 443), (18843, 8443), (18080, 80),
+                                                    (14070, 4070), (11119, 1119))))
+check("  saving it keeps nothing of ours on the exit",
+      'if not spec or spec.get("engine") == "custom":' in admin
+      and 'if one("on") == "custom":' in admin)
+check("  and the card says connected once the relay saw data go through",
+      "تونل متصل است — سایت‌ها از تونل شما می‌روند" in admin
+      and "رله هنوز گزارشی از آن نداده" not in admin)
+
 print()
 if fails:
     print("%d FAILED" % len(fails))

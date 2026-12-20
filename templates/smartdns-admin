@@ -2661,7 +2661,8 @@ def apply_exit_tunnel(ip):
     unit = "smartdns-tunnel@%s.service" % ip
     where = os.path.join(RELAY_TUNNELS, ip)
     nft_path, table = tunnel_nft_path(ip), tunnel_nft_table(ip)
-    if not spec:
+    # The operator's own tunnel: nothing of ours at this end either.
+    if not spec or spec.get("engine") == "custom":
         ctunnel_down(ip)
         if os.path.isdir(where) or os.path.exists(nft_path):
             subprocess.run(["systemctl", "disable", "--now", unit], capture_output=True, timeout=60)
@@ -2792,13 +2793,54 @@ def custom_tunnel_state(ip):
         seen = json.loads(setting("relay_custom_tunnel:" + ip) or "{}")
     except ValueError:
         seen = {}
-    at = seen.get("at") if isinstance(seen, dict) else None
-    if not isinstance(at, (int, float)) or time.time() - at > CUSTOM_TUNNEL_STALE:
-        return "<span class='muted'>رله هنوز گزارشی از آن نداده است</span>"
-    if seen.get("carries"):
-        return "<span class='ok'>سایت‌ها از تونل شما می‌روند</span>"
+    carries = custom_tunnel_carries(ip)
+    if carries is None:
+        at = seen.get("at") if isinstance(seen, dict) else None
+        if isinstance(at, (int, float)):
+            return "<span class='warn'>رله چند دقیقه است از تونل شما خبری نداده</span>"
+        return "<span class='muted'>منتظر اولین آزمایش رله — حدود یک دقیقه</span>"
+    if carries:
+        return "<span class='ok'>تونل متصل است — سایت‌ها از تونل شما می‌روند</span>"
     return ("<span class='warn'>تونل شما هنوز چیزی نمی‌برد — رله فعلاً مستقیم به سرور خارج "
             "می‌رود</span>")
+
+
+def custom_tunnel_carries(ip):
+    """Whether the operator's own tunnel to relay `ip` carried the sites when
+    the relay last tried it - real traffic through its local HTTPS port, not
+    only an open port. None while the relay has said nothing lately."""
+    try:
+        seen = json.loads(setting("relay_custom_tunnel:" + ip) or "{}")
+    except ValueError:
+        return None
+    at = seen.get("at") if isinstance(seen, dict) else None
+    if not isinstance(at, (int, float)) or time.time() - at > CUSTOM_TUNNEL_STALE:
+        return None
+    return bool(seen.get("carries"))
+
+
+# The ports an operator's own tunnel has to carry - the same five the
+# installer lists for its custom tunnel.
+CUSTOM_TUNNEL_PORTS = (
+    (18443, 443, "سایت‌ها، HTTPS — لازم"),
+    (18843, 8443, "همگام‌سازی رله با پنل — لازم"),
+    (18080, 80, "HTTP ساده، دانلود کنسول‌ها"),
+    (14070, 4070, "اسپاتیفای"),
+    (11119, 1119, "Battle.net"))
+
+
+def custom_ports_help():
+    rows = "".join(
+        "<tr><td dir='ltr'>127.0.0.1:%d</td><td dir='ltr'>127.0.0.1:%d</td><td>TCP</td>"
+        "<td>%s</td></tr>" % (lo, far, what) for lo, far, what in CUSTOM_TUNNEL_PORTS)
+    return ("<div class='tcustom'><p class='muted'>این پورت‌ها را با ابزار خودتان از رله به "
+            "سرور خارج برسانید:</p><table><tr><th>روی رله (گوش بدهد)</th>"
+            "<th>روی سرور خارج (تحویل بدهد)</th><th>پروتکل</th><th></th></tr>%s</table>"
+            "<p class='muted'>فقط TCP. روی رله این پورت‌ها فقط به خود رله جواب می‌دهند، روی هر "
+            "آدرسی که گوش بدهند. رله هر دقیقه از راه پورت 18443 یک سایت واقعی را باز می‌کند؛ "
+            "همین که داده رد شد، وضعیت «تونل متصل است» می‌شود و مشتری‌ها از تونل شما می‌روند. "
+            "تا آن موقع رله مستقیم به سرور خارج وصل است، پس چیزی قطع نمی‌شود. درگاه خود "
+            "تونل بین دو سرور با شماست؛ در فایروال هر دو بازش کنید.</p></div>" % rows)
 
 
 def tunnel_block(p, ip, to):
@@ -2824,7 +2866,10 @@ def tunnel_block(p, ip, to):
         seen = json.loads(row["value"]) if row and row["value"] else {}
     except ValueError:
         seen = {}
-    if spec:
+    custom = bool(spec) and spec.get("engine") == "custom"
+    if custom:
+        summary = "تونل اختصاصی — خودتان برقرارش می‌کنید — %s" % custom_tunnel_state(ip)
+    elif spec:
         if main:
             there = subprocess.run(["systemctl", "is-active", "--quiet",
                                     "smartdns-tunnel@%s" % ip], timeout=30).returncode == 0
@@ -2875,14 +2920,14 @@ def tunnel_block(p, ip, to):
            " selected" if k == spec.get("preset", "") else "", PRESET_WORDS[k])
         for k in ("",) + TUNNEL_PRESETS)
     return (
-        "<details><summary>%s%s</summary>"
+        "<details%s><summary>%s%s</summary>%s"
         "<form method='post' action='/%s/relay-tunnel' style='margin-top:8px' "
         "onchange='tunnelPick(this)'>"
         "<input type='hidden' name='ip' value='%s'><input type='hidden' name='exit' value='%s'>"
         "<label style='display:block'><input type='radio' name='on' value='0'%s> خاموش — رله "
         "مستقیم به سرور خارج وصل شود</label>"
         "<label style='display:block'><input type='radio' name='on' value='1'%s> تونل BackPack</label>"
-        "%s"
+        "%s%s"
         "<label style='display:block'>کدام سر وصل شود: <select name='direction'>"
         "<option value='reverse'%s>معکوس — سرور خارج به رله وصل می‌شود</option>"
         "%s%s</select></label>"
@@ -2900,9 +2945,11 @@ def tunnel_block(p, ip, to):
         "رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش "
         "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>%s"
         "<button class='ghost'>ذخیرهٔ تونل</button></form>%s</details>"
-        % (label, summary, p, ip, html.escape(to), "" if spec else " checked",
-           " checked" if spec and spec.get("engine") != "ctunnel" else "",
+        % (" open" if custom else "", label, summary, custom_ports_help() if custom else "",
+           p, ip, html.escape(to), "" if spec else " checked",
+           " checked" if spec and spec.get("engine") not in ("ctunnel", "custom") else "",
            ctunnel_fields(spec) if main else "",
+           custom_choice(custom) if main else "",
            " selected" if direction == "reverse" else "",
            "<option value='l3'%s>مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو "
            "سرور</option>" % (" selected" if direction == "l3" else ""),
@@ -2910,6 +2957,14 @@ def tunnel_block(p, ip, to):
            "<option value='direct' selected>مستقیم قدیمی — دیگر انتخاب نمی‌شود</option>"
            if direction == "direct" else "", options,
            spec.get("port") or 8444, presets, custom_fields(spec), TUNNEL_PICK))
+
+def custom_choice(on):
+    """The tunnel form's own-tunnel choice: none of our tunnels, and the ports
+    to carry shown under it as soon as it is picked."""
+    return ("<label style='display:block'><input type='radio' name='on' value='custom'%s> "
+            "تونل اختصاصی — تونل خودتان؛ تونل‌های ما روی هر دو سر پاک می‌شوند</label>%s"
+            % (" checked" if on else "", "" if on else custom_ports_help()))
+
 
 def ctunnel_fields(spec):
     """The tunnel form's C-Tunnel choice: its method and which end starts it.
@@ -4496,8 +4551,15 @@ def quick_progress(p, s, joins):
         seen = json.loads(setting(key) or "{}")
     except ValueError:
         seen = {}
+    custom = bool(spec) and spec.get("engine") == "custom"
     if not spec:
         tun = ("off", "بدون تونل", "رله مستقیم به سرور خارج وصل می‌شود")
+    elif custom:
+        carries = custom_tunnel_carries(relay)
+        tun = (("done", "تونل اختصاصی متصل است", "سایت‌ها از تونل شما می‌روند") if carries
+               else ("off", "تونل اختصاصی هنوز چیزی نمی‌برد",
+                     "رله فعلاً مستقیم به سرور خارج می‌رود") if carries is False
+               else ("wait", "تونل اختصاصی", "منتظر اولین آزمایش رله — حدود یک دقیقه"))
     elif seen.get("error"):
         tun = ("bad", "تونل خطا دارد", html.escape(seen["error"]))
     elif seen.get("on") and seen.get("running"):
@@ -4520,7 +4582,8 @@ def quick_progress(p, s, joins):
     ready = r_on and x_on and route[0] == "done" and tun[0] in ("done", "off")
     done = sum(1 for st in steps if "qs-done" in st)
     if ready:
-        link_state, link_word = "on", ("وصل — %s، درگاه %s" % (spec["transport"], spec["port"])
+        link_state, link_word = "on", ("وصل — تونل اختصاصی" if custom
+                                       else "وصل — %s، درگاه %s" % (spec["transport"], spec["port"])
                                        if spec else "وصل — مستقیم، بدون تونل")
     elif any("qs-bad" in st for st in steps):
         link_state, link_word = "bad", "اتصال برقرار نیست"
@@ -7408,6 +7471,8 @@ table.users td.acts form{margin:0}
 }
 /* Cards whatever the width, when the admin chose them. */
 html .card:has(>table.users.vcards),html .card:has(table.users.vcards){overflow:visible}
+form .tcustom{display:none}form:has(input[name=on][value=custom]:checked) .tcustom{display:block}
+.tcustom table{margin:6px 0}.tcustom td,.tcustom th{padding:4px 8px}
 html table.users.vcards{display:block;width:100%;min-width:0;border:0;background:none}
 html table.users.vcards>tbody{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));
  gap:12px}
@@ -15888,6 +15953,20 @@ class Admin(http.server.BaseHTTPRequestHandler):
                     return self.redirect("nodes?m=!%s" % why)
                 return self.redirect("nodes?m=تونل C-Tunnel رلهٔ %s ذخیره شد؛ رله تا یک دقیقه "
                                      "دیگر سر خودش را برپا می‌کند" % ip)
+            if one("on") == "custom":
+                spec = {"engine": "custom", "transport": "custom", "direction": "", "port": 0,
+                        "exit": exit_address()}
+                STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                          ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
+                for key in ("relay_tunnel_state:", "relay_custom_tunnel:"):
+                    STORE.run("DELETE FROM settings WHERE key = ?", (key + ip,))
+                why = apply_exit_tunnel(ip)
+                if why:
+                    return self.redirect("nodes?m=!%s" % why)
+                return self.redirect("nodes?m=تونل اختصاصی رلهٔ %s ذخیره شد؛ تونل‌های ما روی هر دو "
+                                     "سر پاک شدند. پورت‌ها زیر همین رله‌اند — تونل خودتان را "
+                                     "برقرار کنید؛ همین که داده رد شد، «تونل متصل است» می‌شود" % ip)
             if one("on") != "1":
                 STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel:" + ip,))
                 apply_exit_tunnel(ip)

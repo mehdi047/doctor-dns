@@ -2520,6 +2520,8 @@ def clean_tunnel(spec):
         return None
     if not spec.get("on"):
         return {}
+    if spec.get("engine") == "custom":
+        return {"engine": "custom"}
     if spec.get("engine") == "ctunnel":
         transport, direction = spec.get("transport"), spec.get("direction")
         # A legacy method still runs: the panel only sends one a tunnel already had.
@@ -2956,6 +2958,46 @@ def current_exit_ip():
 # The operator's own tunnel (TUNNEL=custom): whether it carries the sites, for
 # the admin panel - None until it has been looked at.
 CUSTOM_REPORT = {"state": None}
+# The exit nginx goes to, when it was the admin panel that put this relay on
+# the operator's own tunnel; None when it was the installer, or no such tunnel.
+PANEL_CUSTOM = {"exit": None}
+CUSTOM_LOCAL_PORTS = (18443, 18080, 18843, 14070, 11119)
+
+
+def custom_local_nft_text():
+    ports = ", ".join(str(p) for p in CUSTOM_LOCAL_PORTS)
+    return ("# written by doctor dns: a custom tunnel's local ports answer this machine only\n"
+            "table inet smartdns_tunnel\ndelete table inet smartdns_tunnel\n"
+            "table inet smartdns_tunnel {\n    chain input {\n"
+            "        type filter hook input priority -5 ; policy accept ;\n"
+            "        iif != \"lo\" tcp dport { %s } drop\n"
+            "        iif != \"lo\" udp dport { %s } drop\n    }\n}\n" % (ports, ports))
+
+
+def apply_custom_tunnel(exit_ip):
+    """The operator's own tunnel, picked in the admin panel: BackPack and
+    C-Tunnel stopped and their config gone, the five local ports kept to this
+    machine whatever address the operator's tool listens on. Whether it
+    carries - and so where nginx goes - is check_custom_tunnel's, right after."""
+    error = ""
+    if os.path.exists(TUNNEL_TOML) or os.path.exists(TUNNEL_DROPIN) \
+            or sh("systemctl", "is-active", "--quiet", "smartdns-tunnel").returncode == 0:
+        sh("systemctl", "disable", "--now", "smartdns-tunnel")
+        drop_ctunnel()
+        for path in (TUNNEL_TOML, TUNNEL_ENV):
+            if os.path.exists(path):
+                os.unlink(path)
+        log(INFO, "your own tunnel, as the admin panel says - BackPack/C-Tunnel stopped")
+    os.makedirs(os.path.dirname(TUNNEL_NFT), exist_ok=True)
+    if write_if_changed(TUNNEL_NFT, custom_local_nft_text()) \
+            or nft("list", "table", "inet", "smartdns_tunnel").returncode != 0:
+        if nft("-f", TUNNEL_NFT).returncode != 0:
+            error = "قاعده‌ای که درگاه‌های محلی تونل را به خود رله محدود می‌کند بار نشد"
+    set_sync_env({"TUNNEL": "custom", "TUNNEL_TRANSPORT": "", "TUNNEL_DIRECTION": "",
+                  "TUNNEL_PORT": "", "TUNNEL_PRESET": "", "CTUNNEL_INDEX": ""})
+    PANEL_CUSTOM["exit"] = exit_ip
+    seen = CUSTOM_REPORT["state"] or {}
+    TUNNEL_REPORT["state"] = {"on": True, "error": error, "running": bool(seen.get("carries"))}
 
 
 def custom_tunnel_carries():
@@ -2998,6 +3040,16 @@ def check_custom_tunnel():
             "your own tunnel carries the sites" if carries
             else "your own tunnel carries nothing yet - customers go straight to the exit")
     CUSTOM_REPORT["state"] = {"carries": carries}
+    exit_ip = PANEL_CUSTOM["exit"]
+    if exit_ip:
+        # Set from the admin panel: through the tunnel only while it carries.
+        # An open port that carries nothing would otherwise hold every
+        # customer's connection.
+        state = TUNNEL_REPORT["state"] or {}
+        error = state.get("error") or ""
+        if not point_exit_nginx(exit_ip, carries and not TUNNEL_DOWN["down"]):
+            error = error or "nginx راه تونل را نپذیرفت؛ رله مستقیم به سرور خارج می‌رود"
+        TUNNEL_REPORT["state"] = {"on": True, "error": error, "running": carries}
     return carries
 
 
@@ -3012,6 +3064,10 @@ def apply_tunnel(raw):
     exit_ip = str(raw.get("exit") or "") or current_exit_ip()
     if not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", exit_ip):
         TUNNEL_REPORT["state"] = {"on": False, "error": "آدرس سرور خارج معلوم نیست"}
+        return
+    PANEL_CUSTOM["exit"] = None
+    if spec.get("engine") == "custom":
+        apply_custom_tunnel(exit_ip)
         return
     error = ""
     ctunnel = bool(spec) and spec.get("engine") == "ctunnel"

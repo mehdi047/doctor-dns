@@ -17574,6 +17574,8 @@ exit 0
 #        return None
 #    if not spec.get("on"):
 #        return {}
+#    if spec.get("engine") == "custom":
+#        return {"engine": "custom"}
 #    if spec.get("engine") == "ctunnel":
 #        transport, direction = spec.get("transport"), spec.get("direction")
 #        # A legacy method still runs: the panel only sends one a tunnel already had.
@@ -18010,6 +18012,46 @@ exit 0
 ## The operator's own tunnel (TUNNEL=custom): whether it carries the sites, for
 ## the admin panel - None until it has been looked at.
 #CUSTOM_REPORT = {"state": None}
+## The exit nginx goes to, when it was the admin panel that put this relay on
+## the operator's own tunnel; None when it was the installer, or no such tunnel.
+#PANEL_CUSTOM = {"exit": None}
+#CUSTOM_LOCAL_PORTS = (18443, 18080, 18843, 14070, 11119)
+#
+#
+#def custom_local_nft_text():
+#    ports = ", ".join(str(p) for p in CUSTOM_LOCAL_PORTS)
+#    return ("# written by doctor dns: a custom tunnel's local ports answer this machine only\n"
+#            "table inet smartdns_tunnel\ndelete table inet smartdns_tunnel\n"
+#            "table inet smartdns_tunnel {\n    chain input {\n"
+#            "        type filter hook input priority -5 ; policy accept ;\n"
+#            "        iif != \"lo\" tcp dport { %s } drop\n"
+#            "        iif != \"lo\" udp dport { %s } drop\n    }\n}\n" % (ports, ports))
+#
+#
+#def apply_custom_tunnel(exit_ip):
+#    """The operator's own tunnel, picked in the admin panel: BackPack and
+#    C-Tunnel stopped and their config gone, the five local ports kept to this
+#    machine whatever address the operator's tool listens on. Whether it
+#    carries - and so where nginx goes - is check_custom_tunnel's, right after."""
+#    error = ""
+#    if os.path.exists(TUNNEL_TOML) or os.path.exists(TUNNEL_DROPIN) \
+#            or sh("systemctl", "is-active", "--quiet", "smartdns-tunnel").returncode == 0:
+#        sh("systemctl", "disable", "--now", "smartdns-tunnel")
+#        drop_ctunnel()
+#        for path in (TUNNEL_TOML, TUNNEL_ENV):
+#            if os.path.exists(path):
+#                os.unlink(path)
+#        log(INFO, "your own tunnel, as the admin panel says - BackPack/C-Tunnel stopped")
+#    os.makedirs(os.path.dirname(TUNNEL_NFT), exist_ok=True)
+#    if write_if_changed(TUNNEL_NFT, custom_local_nft_text()) \
+#            or nft("list", "table", "inet", "smartdns_tunnel").returncode != 0:
+#        if nft("-f", TUNNEL_NFT).returncode != 0:
+#            error = "قاعده‌ای که درگاه‌های محلی تونل را به خود رله محدود می‌کند بار نشد"
+#    set_sync_env({"TUNNEL": "custom", "TUNNEL_TRANSPORT": "", "TUNNEL_DIRECTION": "",
+#                  "TUNNEL_PORT": "", "TUNNEL_PRESET": "", "CTUNNEL_INDEX": ""})
+#    PANEL_CUSTOM["exit"] = exit_ip
+#    seen = CUSTOM_REPORT["state"] or {}
+#    TUNNEL_REPORT["state"] = {"on": True, "error": error, "running": bool(seen.get("carries"))}
 #
 #
 #def custom_tunnel_carries():
@@ -18052,6 +18094,16 @@ exit 0
 #            "your own tunnel carries the sites" if carries
 #            else "your own tunnel carries nothing yet - customers go straight to the exit")
 #    CUSTOM_REPORT["state"] = {"carries": carries}
+#    exit_ip = PANEL_CUSTOM["exit"]
+#    if exit_ip:
+#        # Set from the admin panel: through the tunnel only while it carries.
+#        # An open port that carries nothing would otherwise hold every
+#        # customer's connection.
+#        state = TUNNEL_REPORT["state"] or {}
+#        error = state.get("error") or ""
+#        if not point_exit_nginx(exit_ip, carries and not TUNNEL_DOWN["down"]):
+#            error = error or "nginx راه تونل را نپذیرفت؛ رله مستقیم به سرور خارج می‌رود"
+#        TUNNEL_REPORT["state"] = {"on": True, "error": error, "running": carries}
 #    return carries
 #
 #
@@ -18066,6 +18118,10 @@ exit 0
 #    exit_ip = str(raw.get("exit") or "") or current_exit_ip()
 #    if not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", exit_ip):
 #        TUNNEL_REPORT["state"] = {"on": False, "error": "آدرس سرور خارج معلوم نیست"}
+#        return
+#    PANEL_CUSTOM["exit"] = None
+#    if spec.get("engine") == "custom":
+#        apply_custom_tunnel(exit_ip)
 #        return
 #    error = ""
 #    ctunnel = bool(spec) and spec.get("engine") == "ctunnel"
@@ -27743,7 +27799,8 @@ exit 0
 #    unit = "smartdns-tunnel@%s.service" % ip
 #    where = os.path.join(RELAY_TUNNELS, ip)
 #    nft_path, table = tunnel_nft_path(ip), tunnel_nft_table(ip)
-#    if not spec:
+#    # The operator's own tunnel: nothing of ours at this end either.
+#    if not spec or spec.get("engine") == "custom":
 #        ctunnel_down(ip)
 #        if os.path.isdir(where) or os.path.exists(nft_path):
 #            subprocess.run(["systemctl", "disable", "--now", unit], capture_output=True, timeout=60)
@@ -27874,13 +27931,54 @@ exit 0
 #        seen = json.loads(setting("relay_custom_tunnel:" + ip) or "{}")
 #    except ValueError:
 #        seen = {}
-#    at = seen.get("at") if isinstance(seen, dict) else None
-#    if not isinstance(at, (int, float)) or time.time() - at > CUSTOM_TUNNEL_STALE:
-#        return "<span class='muted'>رله هنوز گزارشی از آن نداده است</span>"
-#    if seen.get("carries"):
-#        return "<span class='ok'>سایت‌ها از تونل شما می‌روند</span>"
+#    carries = custom_tunnel_carries(ip)
+#    if carries is None:
+#        at = seen.get("at") if isinstance(seen, dict) else None
+#        if isinstance(at, (int, float)):
+#            return "<span class='warn'>رله چند دقیقه است از تونل شما خبری نداده</span>"
+#        return "<span class='muted'>منتظر اولین آزمایش رله — حدود یک دقیقه</span>"
+#    if carries:
+#        return "<span class='ok'>تونل متصل است — سایت‌ها از تونل شما می‌روند</span>"
 #    return ("<span class='warn'>تونل شما هنوز چیزی نمی‌برد — رله فعلاً مستقیم به سرور خارج "
 #            "می‌رود</span>")
+#
+#
+#def custom_tunnel_carries(ip):
+#    """Whether the operator's own tunnel to relay `ip` carried the sites when
+#    the relay last tried it - real traffic through its local HTTPS port, not
+#    only an open port. None while the relay has said nothing lately."""
+#    try:
+#        seen = json.loads(setting("relay_custom_tunnel:" + ip) or "{}")
+#    except ValueError:
+#        return None
+#    at = seen.get("at") if isinstance(seen, dict) else None
+#    if not isinstance(at, (int, float)) or time.time() - at > CUSTOM_TUNNEL_STALE:
+#        return None
+#    return bool(seen.get("carries"))
+#
+#
+## The ports an operator's own tunnel has to carry - the same five the
+## installer lists for its custom tunnel.
+#CUSTOM_TUNNEL_PORTS = (
+#    (18443, 443, "سایت‌ها، HTTPS — لازم"),
+#    (18843, 8443, "همگام‌سازی رله با پنل — لازم"),
+#    (18080, 80, "HTTP ساده، دانلود کنسول‌ها"),
+#    (14070, 4070, "اسپاتیفای"),
+#    (11119, 1119, "Battle.net"))
+#
+#
+#def custom_ports_help():
+#    rows = "".join(
+#        "<tr><td dir='ltr'>127.0.0.1:%d</td><td dir='ltr'>127.0.0.1:%d</td><td>TCP</td>"
+#        "<td>%s</td></tr>" % (lo, far, what) for lo, far, what in CUSTOM_TUNNEL_PORTS)
+#    return ("<div class='tcustom'><p class='muted'>این پورت‌ها را با ابزار خودتان از رله به "
+#            "سرور خارج برسانید:</p><table><tr><th>روی رله (گوش بدهد)</th>"
+#            "<th>روی سرور خارج (تحویل بدهد)</th><th>پروتکل</th><th></th></tr>%s</table>"
+#            "<p class='muted'>فقط TCP. روی رله این پورت‌ها فقط به خود رله جواب می‌دهند، روی هر "
+#            "آدرسی که گوش بدهند. رله هر دقیقه از راه پورت 18443 یک سایت واقعی را باز می‌کند؛ "
+#            "همین که داده رد شد، وضعیت «تونل متصل است» می‌شود و مشتری‌ها از تونل شما می‌روند. "
+#            "تا آن موقع رله مستقیم به سرور خارج وصل است، پس چیزی قطع نمی‌شود. درگاه خود "
+#            "تونل بین دو سرور با شماست؛ در فایروال هر دو بازش کنید.</p></div>" % rows)
 #
 #
 #def tunnel_block(p, ip, to):
@@ -27906,7 +28004,10 @@ exit 0
 #        seen = json.loads(row["value"]) if row and row["value"] else {}
 #    except ValueError:
 #        seen = {}
-#    if spec:
+#    custom = bool(spec) and spec.get("engine") == "custom"
+#    if custom:
+#        summary = "تونل اختصاصی — خودتان برقرارش می‌کنید — %s" % custom_tunnel_state(ip)
+#    elif spec:
 #        if main:
 #            there = subprocess.run(["systemctl", "is-active", "--quiet",
 #                                    "smartdns-tunnel@%s" % ip], timeout=30).returncode == 0
@@ -27957,14 +28058,14 @@ exit 0
 #           " selected" if k == spec.get("preset", "") else "", PRESET_WORDS[k])
 #        for k in ("",) + TUNNEL_PRESETS)
 #    return (
-#        "<details><summary>%s%s</summary>"
+#        "<details%s><summary>%s%s</summary>%s"
 #        "<form method='post' action='/%s/relay-tunnel' style='margin-top:8px' "
 #        "onchange='tunnelPick(this)'>"
 #        "<input type='hidden' name='ip' value='%s'><input type='hidden' name='exit' value='%s'>"
 #        "<label style='display:block'><input type='radio' name='on' value='0'%s> خاموش — رله "
 #        "مستقیم به سرور خارج وصل شود</label>"
 #        "<label style='display:block'><input type='radio' name='on' value='1'%s> تونل BackPack</label>"
-#        "%s"
+#        "%s%s"
 #        "<label style='display:block'>کدام سر وصل شود: <select name='direction'>"
 #        "<option value='reverse'%s>معکوس — سرور خارج به رله وصل می‌شود</option>"
 #        "%s%s</select></label>"
@@ -27982,9 +28083,11 @@ exit 0
 #        "رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش "
 #        "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>%s"
 #        "<button class='ghost'>ذخیرهٔ تونل</button></form>%s</details>"
-#        % (label, summary, p, ip, html.escape(to), "" if spec else " checked",
-#           " checked" if spec and spec.get("engine") != "ctunnel" else "",
+#        % (" open" if custom else "", label, summary, custom_ports_help() if custom else "",
+#           p, ip, html.escape(to), "" if spec else " checked",
+#           " checked" if spec and spec.get("engine") not in ("ctunnel", "custom") else "",
 #           ctunnel_fields(spec) if main else "",
+#           custom_choice(custom) if main else "",
 #           " selected" if direction == "reverse" else "",
 #           "<option value='l3'%s>مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو "
 #           "سرور</option>" % (" selected" if direction == "l3" else ""),
@@ -27992,6 +28095,14 @@ exit 0
 #           "<option value='direct' selected>مستقیم قدیمی — دیگر انتخاب نمی‌شود</option>"
 #           if direction == "direct" else "", options,
 #           spec.get("port") or 8444, presets, custom_fields(spec), TUNNEL_PICK))
+#
+#def custom_choice(on):
+#    """The tunnel form's own-tunnel choice: none of our tunnels, and the ports
+#    to carry shown under it as soon as it is picked."""
+#    return ("<label style='display:block'><input type='radio' name='on' value='custom'%s> "
+#            "تونل اختصاصی — تونل خودتان؛ تونل‌های ما روی هر دو سر پاک می‌شوند</label>%s"
+#            % (" checked" if on else "", "" if on else custom_ports_help()))
+#
 #
 #def ctunnel_fields(spec):
 #    """The tunnel form's C-Tunnel choice: its method and which end starts it.
@@ -29578,8 +29689,15 @@ exit 0
 #        seen = json.loads(setting(key) or "{}")
 #    except ValueError:
 #        seen = {}
+#    custom = bool(spec) and spec.get("engine") == "custom"
 #    if not spec:
 #        tun = ("off", "بدون تونل", "رله مستقیم به سرور خارج وصل می‌شود")
+#    elif custom:
+#        carries = custom_tunnel_carries(relay)
+#        tun = (("done", "تونل اختصاصی متصل است", "سایت‌ها از تونل شما می‌روند") if carries
+#               else ("off", "تونل اختصاصی هنوز چیزی نمی‌برد",
+#                     "رله فعلاً مستقیم به سرور خارج می‌رود") if carries is False
+#               else ("wait", "تونل اختصاصی", "منتظر اولین آزمایش رله — حدود یک دقیقه"))
 #    elif seen.get("error"):
 #        tun = ("bad", "تونل خطا دارد", html.escape(seen["error"]))
 #    elif seen.get("on") and seen.get("running"):
@@ -29602,7 +29720,8 @@ exit 0
 #    ready = r_on and x_on and route[0] == "done" and tun[0] in ("done", "off")
 #    done = sum(1 for st in steps if "qs-done" in st)
 #    if ready:
-#        link_state, link_word = "on", ("وصل — %s، درگاه %s" % (spec["transport"], spec["port"])
+#        link_state, link_word = "on", ("وصل — تونل اختصاصی" if custom
+#                                       else "وصل — %s، درگاه %s" % (spec["transport"], spec["port"])
 #                                       if spec else "وصل — مستقیم، بدون تونل")
 #    elif any("qs-bad" in st for st in steps):
 #        link_state, link_word = "bad", "اتصال برقرار نیست"
@@ -32490,6 +32609,8 @@ exit 0
 #}
 #/* Cards whatever the width, when the admin chose them. */
 #html .card:has(>table.users.vcards),html .card:has(table.users.vcards){overflow:visible}
+#form .tcustom{display:none}form:has(input[name=on][value=custom]:checked) .tcustom{display:block}
+#.tcustom table{margin:6px 0}.tcustom td,.tcustom th{padding:4px 8px}
 #html table.users.vcards{display:block;width:100%;min-width:0;border:0;background:none}
 #html table.users.vcards>tbody{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));
 # gap:12px}
@@ -40970,6 +41091,20 @@ exit 0
 #                    return self.redirect("nodes?m=!%s" % why)
 #                return self.redirect("nodes?m=تونل C-Tunnel رلهٔ %s ذخیره شد؛ رله تا یک دقیقه "
 #                                     "دیگر سر خودش را برپا می‌کند" % ip)
+#            if one("on") == "custom":
+#                spec = {"engine": "custom", "transport": "custom", "direction": "", "port": 0,
+#                        "exit": exit_address()}
+#                STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+#                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+#                          ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
+#                for key in ("relay_tunnel_state:", "relay_custom_tunnel:"):
+#                    STORE.run("DELETE FROM settings WHERE key = ?", (key + ip,))
+#                why = apply_exit_tunnel(ip)
+#                if why:
+#                    return self.redirect("nodes?m=!%s" % why)
+#                return self.redirect("nodes?m=تونل اختصاصی رلهٔ %s ذخیره شد؛ تونل‌های ما روی هر دو "
+#                                     "سر پاک شدند. پورت‌ها زیر همین رله‌اند — تونل خودتان را "
+#                                     "برقرار کنید؛ همین که داده رد شد، «تونل متصل است» می‌شود" % ip)
 #            if one("on") != "1":
 #                STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel:" + ip,))
 #                apply_exit_tunnel(ip)
@@ -52755,6 +52890,7 @@ exit 0
 #"GTA Online — ورود Rockstar": "GTA Online — Rockstar sign-in",
 #"Google Ads و AdMob": "Google Ads and AdMob",
 #"HTML شما همان‌طور که نوشته‌اید نشان داده می‌شود (اسکریپت هم اجرا می‌شود)؛ فقط کدی بگذارید که به آن اعتماد دارید. می‌توانید یک صفحهٔ کامل با": "Your HTML is shown as you wrote it (scripts run too); only put code you trust. You can write a whole page with",
+#"HTTP ساده، دانلود کنسول‌ها": "Plain HTTP, console downloads",
 #"Idempotency-Key حداکثر ۱۰۰ نویسه": "Idempotency-Key at most 100 characters",
 #"Keepalive (ثانیه)": "Keepalive (seconds)",
 #"Keepalive عددی از ۰ تا ۱۲۰ ثانیه است": "The keepalive is from 0 to 120 seconds",
@@ -53063,6 +53199,7 @@ exit 0
 #"اسم گروه را بنویسید": "Write the group’s name",
 #"اسمتان چیست؟": "What is your name?",
 #"اسمی که مشتری بالای صفحه‌ها می‌بیند، و لوگو": "The name customers see atop the pages, and a logo",
+#"اسپاتیفای": "Spotify",
 #"اسکریپت شبکهٔ C-Tunnel روی این رله نیست؛ نصب‌کننده را دوباره اجرا کنید": "C-Tunnel's network script is not on this relay; run the installer again",
 #"اسکواد": "Squad",
 #"اسکواد باسترز": "Squad Busters",
@@ -53231,6 +53368,7 @@ exit 0
 #"این پلن مشتری دارد؛ به جای حذف، خاموشش کنید": "This plan has customers; turn it off instead of deleting it",
 #"این پلن پیدا نشد": "Plan not found",
 #"این پنل هم دارد ری‌استارت می‌شود تا دیتابیس تازه را باز کند. چند ثانیه دیگر خودش برمی‌گردد.": "This panel is restarting too, to open the new database. It will be back by itself in a few seconds.",
+#"این پورت‌ها را با ابزار خودتان از رله به سرور خارج برسانید:": "Carry these ports from the relay to the exit with your own tool:",
 #"این پیام برای همه‌ی کسانی که انتخاب کرده‌اید فرستاده شود؟": "Send this message to everyone you chose?",
 #"این کار با این روش نمی‌شود": "This cannot be done this way",
 #"این کار فقط با مالک پنل است": "Only the panel’s owner can do this",
@@ -53570,6 +53708,12 @@ exit 0
 #"تونل BackPack بین دو سرور (پیشنهادی)": "BackPack tunnel between the two (recommended)",
 #"تونل C-Tunnel": "C-Tunnel tunnel",
 #"تونل C-Tunnel رلهٔ": "the C-Tunnel tunnel of relay",
+#"تونل اختصاصی": "Custom tunnel",
+#"تونل اختصاصی رلهٔ": "Custom tunnel of relay",
+#"تونل اختصاصی متصل است": "Custom tunnel connected",
+#"تونل اختصاصی هنوز چیزی نمی‌برد": "The custom tunnel carries nothing yet",
+#"تونل اختصاصی — تونل خودتان؛ تونل‌های ما روی هر دو سر پاک می‌شوند": "Custom tunnel - your own; our tunnels are removed on both ends",
+#"تونل اختصاصی — خودتان برقرارش می‌کنید —": "Custom tunnel - you set it up yourself -",
 #"تونل این رله مال نصب‌کننده است؛ با --tunnel عوضش کنید": "This relay’s tunnel belongs to the installer; change it with --tunnel",
 #"تونل به": "the tunnel to",
 #"تونل خطا دارد": "The tunnel has an error",
@@ -53581,6 +53725,7 @@ exit 0
 #"تونل رله‌ها — سرور خارج": "Relays’ tunnels — exit server",
 #"تونل روشن است": "The tunnel is up",
 #"تونل شما هنوز چیزی نمی‌برد — رله فعلاً مستقیم به سرور خارج می‌رود": "Your tunnel carries nothing yet - the relay goes straight to the exit for now",
+#"تونل متصل است — سایت‌ها از تونل شما می‌روند": "Tunnel connected - sites go through your tunnel",
 #"تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به این سرور می‌رود": "The tunnel is up but carries nothing; the relay goes straight to this server for now",
 #"تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به سرور خارج می‌رود": "The tunnel is up but carries nothing; the relay goes straight to the exit for now",
 #"تونل — سرور خارج": "Tunnel — exit server",
@@ -53977,6 +54122,7 @@ exit 0
 #"ذخیره شد": "Saved",
 #"ذخیره شد؛ بدون محدودیت زمانی": "Saved; no time limit",
 #"ذخیره شد؛ تا ۳۰ ثانیه دیگر روی رله‌ها اعمال می‌شود": "Saved; applied on the relays within 30 seconds",
+#"ذخیره شد؛ تونل‌های ما روی هر دو سر پاک شدند. پورت‌ها زیر همین رله‌اند — تونل خودتان را برقرار کنید؛ همین که داده رد شد، «تونل متصل است» می‌شود": "saved; our tunnels were removed on both ends. The ports are under this relay - set up your own tunnel; as soon as data goes through, it shows “Tunnel connected”",
 #"ذخیره شد؛ حساب فعال شد": "Saved; account activated",
 #"ذخیره شد؛ رله تا یک دقیقه دیگر با": "saved; within a minute the relay answers with",
 #"ذخیره شد؛ رله تا یک دقیقه دیگر سر خودش را برپا می‌کند": "saved; the relay sets up its end within a minute",
@@ -54079,10 +54225,11 @@ exit 0
 #"رله از سرور خارج جواب نمی‌گیرد": "The relay gets no answer through the server abroad",
 #"رله در ایران": "Relay in Iran",
 #"رله را با «ساخت سریع» وصل کنید؛ یک دستور یک‌خطی": "Connect the relay with Quick DNS; one command",
+#"رله فعلاً مستقیم به سرور خارج می‌رود": "For now the relay goes straight to the exit",
 #"رله مستقیم به سرور خارج وصل می‌شود": "the relay connects to the server abroad directly",
 #"رله هنوز نگرفته است": "the relay has not got it yet",
-#"رله هنوز گزارشی از آن نداده است": "The relay has not reported on it yet",
 #"رله و سرور خارج مشتری‌هایش را خودش انتخاب کند": "Picks the relays and exit servers of their customers",
+#"رله چند دقیقه است از تونل شما خبری نداده": "The relay has said nothing about your tunnel for a few minutes",
 #"رله:": "Relay:",
 #"رلهٔ": "relay",
 #"رله‌ای": "relay",
@@ -54196,11 +54343,13 @@ exit 0
 #"روی این رله وایرگارد آماده نیست": "WireGuard is not ready on that relay",
 #"روی این سرور وایرگارد نیست؛ سرور دیگری را انتخاب کنید": "That server has no WireGuard; choose another",
 #"روی خود سرور اجرا کنید": "Run it on the server itself",
+#"روی رله (گوش بدهد)": "On the relay (listen)",
 #"روی رله را تونل دلخواه به": "on the relay is taken by the custom tunnel to",
 #"روی رله مال": "on the relay is taken by",
 #"روی رله گرفته است:": "is taken on the relay:",
 #"روی رله.": "on the relay.",
 #"روی سرور": "On server",
+#"روی سرور خارج (تحویل بدهد)": "On the exit (deliver to)",
 #"روی سرور هم:": "On the server too:",
 #"روی نام هر ادمین بزنید تا آمار و کارهایش را ببینید.": "Click an admin’s name to see their stats and actions.",
 #"روی نام هر سرور بزنید تا نمودارها و مشتری‌هایش را ببینید. مصرف مشتری‌های ثبت‌شده: روی رله از شمارندهٔ خود رله (همانی که حجم مشتری از آن کم می‌شود)، و روی سرور خارج از روی اینکه رله‌ها هر اتصال را از کدام سرور فرستاده‌اند. روز به وقت تهران.": "Click a server’s name to see its charts and customers. Registered customers’ usage: on a relay from the relay’s own counter (the one the customer’s quota comes off), and on the exit server from which server the relays sent each connection through. Days in Tehran time.",
@@ -54259,6 +54408,7 @@ exit 0
 #"سایت و مخزن": "Sites and repositories",
 #"سایتی ندارد": "has no site",
 #"سایت‌ها از تونل شما می‌روند": "The sites go through your tunnel",
+#"سایت‌ها، HTTPS — لازم": "Sites, HTTPS - needed",
 #"سایت‌های بزرگسال را هم برای همهٔ مشتری‌ها می‌بندد.": "Also closes adult sites for every customer.",
 #"سایت‌های بزرگسالان — فهرست‌های Sinfonietta و Clefspeare13 از مجموعهٔ StevenBlack": "Adult sites — the Sinfonietta and Clefspeare13 lists from the StevenBlack collection",
 #"سایت‌های دیگر ویدیو": "Other video sites",
@@ -54480,6 +54630,7 @@ exit 0
 #"فعلاً پلنی برای فروش نیست. با پشتیبانی در تماس باشید.": "No plans are on sale right now. Please contact support.",
 #"فقط DNS گوشی یا مودم را عوض کنید. از {{min_price}} تومان.": "Just change your phone's or router's DNS. From {{min_price}} toman.",
 #"فقط SVG یا PNG": "SVG or PNG only",
+#"فقط TCP. روی رله این پورت‌ها فقط به خود رله جواب می‌دهند، روی هر آدرسی که گوش بدهند. رله هر دقیقه از راه پورت 18443 یک سایت واقعی را باز می‌کند؛ همین که داده رد شد، وضعیت «تونل متصل است» می‌شود و مشتری‌ها از تونل شما می‌روند. تا آن موقع رله مستقیم به سرور خارج وصل است، پس چیزی قطع نمی‌شود. درگاه خود تونل بین دو سرور با شماست؛ در فایروال هر دو بازش کنید.": "TCP only. On the relay these ports answer the relay itself only, whatever address they listen on. Every minute the relay opens a real site through port 18443; as soon as data goes through, the state becomes “Tunnel connected” and customers go through your tunnel. Until then the relay goes straight to the exit, so nothing is cut. The tunnel's own port between the two servers is yours to pick; open it in both firewalls.",
 #"فقط از آدرس": "Only from address",
 #"فقط از این آدرس‌ها (اختیاری، با ویرگول جدا)": "Only from these addresses (optional, separated by commas)",
 #"فقط از این فهرست برداشته می‌شود؛ سرورها نصب شده‌اند و روی پنل می‌مانند. ادامه؟": "It only leaves this list; the servers are installed and stay on the panel. Continue?",
@@ -54512,6 +54663,7 @@ exit 0
 #"فیلم": "Video",
 #"فیلم بزرگ‌تر از ۲۰ مگابایت است": "The video is larger than 20 MB",
 #"قاعدهٔ فایروال تونل بار نشد؛ درگاه": "The tunnel firewall rule did not load; port",
+#"قاعده‌ای که درگاه‌های محلی تونل را به خود رله محدود می‌کند بار نشد": "The rule that keeps the tunnel's local ports to the relay itself did not load",
 #"قالب": "Template",
 #"قالب تازه": "New template",
 #"قالب تازه با همهٔ سرویس‌ها ساخته می‌شود؛ بعد تیک‌ها را بردارید.": "A new template is made with every service; then untick what you do not want.",
@@ -54885,6 +55037,7 @@ exit 0
 #"همهٔ پلن‌ها": "Every plan",
 #"همهٔ کاربرها": "All users",
 #"همگام‌سازی با پنل": "Sync with the panel",
+#"همگام‌سازی رله با پنل — لازم": "The relay's sync with the panel - needed",
 #"همگام‌سازی و پنل مشتری": "Sync and customer panel",
 #"همین آدرس": "This address",
 #"همین آی‌پی را ثبت کن": "Register this IP",
@@ -54974,6 +55127,7 @@ exit 0
 #"وصل شوید و اجرا کنید:": "connect and run:",
 #"وصل کردن تلگرام دیگر اجباری نیست": "Linking Telegram is no longer required",
 #"وصل —": "Connected —",
+#"وصل — تونل اختصاصی": "Connected - custom tunnel",
 #"وصل — مستقیم، بدون تونل": "Connected - direct, no tunnel",
 #"وضعیت": "Status",
 #"وضعیت نامعتبر": "Invalid status",
