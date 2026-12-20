@@ -213,7 +213,7 @@ check("  nothing about it where there are none",
       "وایرگارد" not in panel.daily_report_text(dict(stats, wg_configs=0, wg_online=0)))
 asrc = open(os.path.join(ROOT, "templates", "smartdns-admin"), encoding="utf-8").read()
 check("the home page: WireGuard online beside online, configs not counted as addresses",
-      '"🛡 وایرگارد آنلاین"' in asrc and '" WHERE i.wg = 0" + extra, args)' in asrc)
+      'dash_card("shield", "وایرگارد آنلاین", str(wg))' in asrc and '" WHERE i.wg = 0" + extra, args)' in asrc)
 
 store.db.close()
 admin.STORE.db.close()

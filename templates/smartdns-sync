@@ -4868,7 +4868,7 @@ DARK = """color-scheme:dark;
  --bg:#040706;--card:#0a0f0d;--line:#16211c;--line2:#223129;--row:#101814;
  --track:#0c1310;--fg:#ecfbf3;--head:#ffffff;--muted:#7b9488;--dim:#a6bcb1;
  --faint:#53665d;--accent:#2ff5a8;--accent2:#8b5cf6;--btn:#14cf8c;
- --btn-hover:#2ee8a4;--on-btn:#03140c;--danger:#6e2c2c;--warn:#fbbf24;
+ --btn-hover:#2ee8a4;--on-btn:#03140c;--on-bad:#ffffff;--knob:#ffffff;--danger:#6e2c2c;--warn:#fbbf24;
  --bad:#ff5a5f;--good-bg:#07241a;--err-bg:#2a1013;--warn-bg:#271f08;
  --warn-line:#6e5a2c;--sun:inline;--moon:none;
  --btn-grad:linear-gradient(180deg,#2bef9f,#0fb87d);
@@ -4882,7 +4882,7 @@ LIGHT = """color-scheme:light;
  --bg:#f3faf6;--card:#ffffff;--line:#d6eadf;--line2:#b6d8c5;--row:#e8f5ee;
  --track:#e0efe7;--fg:#0d2219;--head:#06170f;--muted:#537062;--dim:#47604f;
  --faint:#7c9487;--accent:#059669;--accent2:#7c3aed;--btn:#10b981;
- --btn-hover:#059669;--on-btn:#ffffff;--danger:#cf222e;--warn:#b45309;
+ --btn-hover:#059669;--on-btn:#ffffff;--on-bad:#ffffff;--knob:#ffffff;--danger:#cf222e;--warn:#b45309;
  --bad:#dc2626;--good-bg:#d1fae5;--err-bg:#fee2e2;--warn-bg:#fef3c7;
  --warn-line:#d4a72c;--sun:none;--moon:inline;
  --btn-grad:linear-gradient(180deg,#14c98b,#059669);
@@ -4930,7 +4930,7 @@ body{background:radial-gradient(900px 520px at 85% -140px,var(--glow-bg),transpa
  border:3px solid transparent;background-clip:padding-box}
 ::-webkit-scrollbar-thumb:hover{background:var(--accent);background-clip:padding-box}
 a{transition:color .2s}
-button,a.btn,a.dl{position:relative;overflow:hidden;border-radius:12px;--spin:#fff;
+button,a.btn,a.dl{position:relative;overflow:hidden;border-radius:12px;--spin:var(--on-btn);
  -webkit-tap-highlight-color:transparent;
  transition:transform .2s cubic-bezier(.2,.8,.2,1),box-shadow .25s,background .25s,
  color .2s,border-color .2s}
@@ -4974,7 +4974,7 @@ header{position:sticky;top:10px;z-index:40;border-radius:18px;
  -webkit-backdrop-filter:blur(14px) saturate(140%);backdrop-filter:blur(14px) saturate(140%);
  animation:fx-rise .4s cubic-bezier(.2,.8,.2,1) both}
 nav a{border-radius:10px;transition:background .2s,color .2s,box-shadow .2s}
-nav a.on{background:var(--btn-grad);color:#fff;box-shadow:0 6px 16px -6px var(--glow)}
+nav a.on{background:var(--btn-grad);color:var(--on-btn);box-shadow:0 6px 16px -6px var(--glow)}
 .login .card,.shell>.card{box-shadow:var(--pop),
  0 0 0 1px color-mix(in srgb,var(--accent) 10%,transparent)}
 .stat,.tile,.receipt,a.tk,.ping{transition:transform .25s cubic-bezier(.2,.8,.2,1),
@@ -5023,10 +5023,10 @@ button.theme{min-height:0;padding:0}
 button.ghost,a.btn.ghost{background:color-mix(in srgb,var(--row) 75%,transparent);
  border:1px solid var(--line2);color:var(--fg);font-weight:500}
 button.ghost.go{border-color:color-mix(in srgb,var(--accent) 55%,transparent);color:var(--accent)}
-button.ghost.go:hover{background:var(--btn-grad);border-color:transparent;color:#fff}
+button.ghost.go:hover{background:var(--btn-grad);border-color:transparent;color:var(--on-btn)}
 button.danger,button.del{background:color-mix(in srgb,var(--bad) 12%,transparent);
  border:1px solid color-mix(in srgb,var(--bad) 40%,transparent);color:var(--bad);font-weight:500}
-button.danger:hover,button.del:hover{background:var(--bad);border-color:var(--bad);color:#fff}
+button.danger:hover,button.del:hover{background:var(--bad);border-color:var(--bad);color:var(--on-bad)}
 td input,td select,form.reserve input,.resetdays input{border-radius:10px;padding:6px 10px}
 input,select,textarea{border-radius:12px}
 select{cursor:pointer}
@@ -5035,7 +5035,7 @@ html body input[type=checkbox]{-webkit-appearance:none;appearance:none;width:38p
  position:relative;cursor:pointer;vertical-align:middle;flex:none;
  box-shadow:inset 0 1px 3px rgba(0,0,0,.35);transition:background .25s,box-shadow .25s}
 html body input[type=checkbox]::before{content:'';position:absolute;top:3px;right:3px;width:16px;
- height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.4);
+ height:16px;border-radius:50%;background:var(--knob);box-shadow:0 1px 4px rgba(0,0,0,.4);
  transition:transform .28s cubic-bezier(.3,1.4,.5,1)}
 html body input[type=checkbox]:checked{background:var(--btn-grad);
  box-shadow:0 0 12px -2px var(--glow),inset 0 1px 2px rgba(0,0,0,.2)}

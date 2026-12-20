@@ -63,7 +63,7 @@ check("both are in the built script", warn_at > 0 and ask_at > 0,
       "%d %d" % (warn_at, ask_at))
 check("and the warning is first", 0 < warn_at < ask_at)
 check("it is a warning, so it is yellow",
-      'warn() { printf \'    %s%s%s\\n\' "$Y"' in src)
+      'warn() {\n    printf \'    %s%s%s\\n\' "$Y"' in src)
 
 print("it names every port that is taken")
 block = src[warn_at:ask_at]

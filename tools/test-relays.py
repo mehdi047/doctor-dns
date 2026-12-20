@@ -205,7 +205,7 @@ check("on a page of its own, 'نود', not in the settings",
       '"nodes": ("نود", nodes_page),' in asrc and '("nodes", "نود")' in asrc
       and "out.append(relays_card(p))" not in asrc)
 check("  which a single machine, with no relays of its own, does not list",
-      'if path in ("nodes", "wireguard") and one_server():' in asrc)
+      'if path in ("nodes", "quick", "wireguard", "openvpn") and one_server():' in asrc)
 admin.CFG = {"ADMIN_PATH": "p"}
 admin.one_server = lambda: False
 check("  the page is the relays card", "رله‌ها (" in admin.nodes_page())
@@ -226,9 +226,9 @@ check("and never none - a relay since taken off is left out, and then all are sh
       panel.shown_relays(store, row(), relays) == list(relays))
 psrc = read("templates/smartdns-panel")
 check("the bot's record carries them",
-      '"dns": shown_relays(store, user, relays),' in psrc)
+      '"dns": relay_dns(store, shown_relays(store, user, relays)),' in psrc)
 check("  and so does what the customer's page is built from",
-      '"dns": shown_relays(self.store, user, self.relays),' in
+      '"dns": relay_dns(self.store, shown_relays(self.store, user, self.relays)),' in
       psrc[psrc.index("def do_user_info"):psrc.index("def ", psrc.index("def do_user_info") + 10)])
 
 spec3 = importlib.util.spec_from_loader("sync", importlib.machinery.SourceFileLoader(

@@ -201,7 +201,7 @@ check("  without a QR, the file and text still", "<img" not in sync.wg_config_pa
     dict(h, id=dev, qr="")) and "/wg/%d.conf" % dev in sync.wg_config_page(dict(h, id=dev, qr="")))
 ssrc = open(os.path.join(ROOT, "templates", "smartdns-sync"), encoding="utf-8").read()
 check("the page has it beside DoH, and its addresses",
-      "body.append(wg_box(info))" in ssrc and 'r"/wg/(\\d{1,12})(\\.conf)?"' in ssrc
+      "doh_box(info), wg_box(info), ovpn_box(info)]" in ssrc and 'r"/wg/(\\d{1,12})(\\.conf)?"' in ssrc
       and 'if path in ("/wg-new", "/wg-del"):' in ssrc
       and '"Content-Disposition": "attachment; filename=%s" % res["file"]' in ssrc)
 
