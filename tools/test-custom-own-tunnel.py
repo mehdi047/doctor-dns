@@ -124,9 +124,10 @@ store = panel.Store(os.path.join(tmp, "p.db"))
 check("the panel leaves the installer's custom tunnel alone",
       panel.relay_tunnel(store, "198.51.100.1", ["198.51.100.1"], "custom") is None)
 admin = read("templates", "smartdns-admin")
-check("the admin panel shows it as the installer's own",
+check("the admin panel knows the installer's tunnel, and no longer sends you to --tunnel",
       'env.get("TUNNEL") not in ("backpack", "ctunnel", "custom")' in admin
-      and "تونل دلخواه خود ادمین — از نصب‌کننده" in admin)
+      and "تونل دلخواه خود ادمین — از نصب‌کننده" not in admin
+      and "<code>--tunnel</code> عوض می‌شود" not in admin)
 tun = read("templates", "smartdns-tunnel")
 check("smartdns-tunnel status lists the ports and says whether they carry",
       'if [ "$(get TUNNEL)" = custom ]; then' in tun and "through your tunnel" in tun)
@@ -185,7 +186,7 @@ check("the admin panel shows it beside your own tunnel, not a bare label",
       "custom_tunnel_state(ip)" in admin and "تونل شما هنوز چیزی نمی‌برد" in admin
       and "سایت‌ها از تونل شما می‌روند" in admin)
 check("and names the installer's C-Tunnel as C-Tunnel, not BackPack",
-      '"C-Tunnel" if mine.get("engine") == "ctunnel" else "BackPack"' in admin)
+      '"C-Tunnel" if spec.get("engine") == "ctunnel" else "BackPack"' in admin)
 
 print("your own tunnel picked in the admin panel's nodes card")
 check("the relay reads the panel's custom tunnel",
@@ -240,6 +241,44 @@ check("  saving it keeps nothing of ours on the exit",
 check("  and the card says connected once the relay saw data go through",
       "تونل متصل است — سایت‌ها از تونل شما می‌روند" in admin
       and "رله هنوز گزارشی از آن نداده" not in admin)
+
+print("the installer's tunnel changed from the admin panel")
+adm = load("templates/smartdns-admin", "adm")
+adm.log = lambda *a, **k: None
+_ad = tempfile.mkdtemp()
+adm.PANEL_ENV = os.path.join(_ad, "panel.env")
+open(adm.PANEL_ENV, "w").write("SYNC_SECRET=s\nRELAY_IP=198.51.100.1\nTUNNEL=backpack\n"
+                               "TUNNEL_TRANSPORT=tcp\nTUNNEL_DIRECTION=reverse\nTUNNEL_PORT=8444\n")
+adm.INSTALLER_TUNNEL_DIR = os.path.join(_ad, "tunnel")
+os.makedirs(adm.INSTALLER_TUNNEL_DIR)
+adm.INSTALLER_TUNNEL_NFT = os.path.join(_ad, "40.conf")
+open(adm.INSTALLER_TUNNEL_NFT, "w").write("x")
+adm.INSTALLER_TUNNEL_DROPIN = os.path.join(_ad, "engine.conf")
+adm.CTUNNEL_DIR = os.path.join(_ad, "ct")
+adm.relay_list = lambda: ["198.51.100.1"]
+_cmds = []
+adm.subprocess.run = lambda a, **k: _cmds.append(tuple(a)) or _R(3)
+adm.systemctl = lambda *a: _cmds.append(("systemctl",) + a)
+mine = adm.installer_tunnel()
+check("the form opens on the installer's tunnel as it runs",
+      adm.installer_spec(mine) == {"transport": "tcp", "direction": "reverse", "port": 8444}
+      and adm.installer_spec({"engine": "custom"})["engine"] == "custom")
+adm.release_installer_tunnel()
+env = open(adm.PANEL_ENV).read().split("\n")
+check("handing it over stops the installer's unit on the exit and takes its config away",
+      ("systemctl", "disable", "--now", "smartdns-tunnel.service") in _cmds
+      and not os.path.exists(adm.INSTALLER_TUNNEL_DIR)
+      and not os.path.exists(adm.INSTALLER_TUNNEL_NFT), str(_cmds))
+check("  panel.env says no installer tunnel, the rest of it kept",
+      "TUNNEL=off" in env and "TUNNEL_PORT=" in env and "SYNC_SECRET=s" in env
+      and adm.installer_tunnel() is None, str(env))
+check("  and the panel restarts, so the relay's next sync takes it from the panel",
+      ("systemctl", "restart", "smartdns-panel") in _cmds
+      and panel.relay_tunnel(store, "198.51.100.1", ["198.51.100.1"], "off") == {"on": False})
+check("the form is offered for the installer's relay too, handed over only once it is good",
+      "taking = bool(mine and ip == mine[\"relay\"])" in admin
+      and admin.count("if taking:\n") == 4
+      and "تونل این رله مال نصب‌کننده است" not in admin)
 
 print()
 if fails:

@@ -306,9 +306,18 @@ def act(**form):
     return r.to
 
 
-check("the first relay's tunnel is the installer's, not set here",
+_handed = []
+_release = admin.release_installer_tunnel
+admin.release_installer_tunnel = lambda: _handed.append(1)
+check("a bad form for the installer's relay leaves its tunnel the installer's",
       act(ip="198.51.100.1", on="1", direction="reverse", transport="stealth",
-          port="9000").startswith("nodes?m=!"))
+          port="x").startswith("nodes?m=!") and not _handed)
+check("a good one hands the installer's tunnel to the panel, then saves it",
+      not act(ip="198.51.100.1", on="1", direction="reverse", transport="stealth",
+              port="9000").startswith("nodes?m=!") and _handed == [1]
+      and admin.relay_tunnel("198.51.100.1").get("port") == 9000)
+admin.STORE.run("DELETE FROM settings WHERE key = 'relay_tunnel:198.51.100.1'")
+admin.release_installer_tunnel = _release
 check("a direct transport there is none of is refused",
       act(ip="198.51.100.2", on="1", direction="direct", transport="kcp",
           port="9000").startswith("nodes?m=!"))
@@ -352,8 +361,9 @@ admin.STORE.run("INSERT INTO settings (key, value) VALUES ('relay_tunnel_state:1
                 (json.dumps({"on": True, "running": True, "error": ""}),))
 check("  and both ends up once they are",
       "روشن در هر دو سر" in admin.tunnel_cell("p", "198.51.100.2"))
-check("  the installer's own shown as the installer's",
-      "--tunnel" in admin.tunnel_cell("p", "198.51.100.1"))
+check("  the installer's own shown as it runs, with the form to change it here",
+      "--tunnel" not in admin.tunnel_cell("p", "198.51.100.1")
+      and "relay-tunnel" in admin.tunnel_cell("p", "198.51.100.1"))
 exits.clear()
 act(ip="198.51.100.2", on="0")
 check("off: its BackPack stopped and its files gone",

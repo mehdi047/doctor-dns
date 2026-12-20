@@ -2231,6 +2231,54 @@ def installer_tunnel():
             "engine": env.get("TUNNEL")}
 
 
+# What the installer's tunnel leaves on the exit - its own unit, not one of
+# the panel's smartdns-tunnel@<relay>.
+INSTALLER_TUNNEL_DIR = "/etc/smart-dns/tunnel"
+INSTALLER_TUNNEL_NFT = "/etc/nftables.d/40-smartdns-tunnel.conf"
+INSTALLER_TUNNEL_DROPIN = "/etc/systemd/system/smartdns-tunnel.service.d/engine.conf"
+INSTALLER_TUNNEL_KEYS = ("TUNNEL", "TUNNEL_TRANSPORT", "TUNNEL_DIRECTION", "TUNNEL_PORT",
+                         "TUNNEL_PRESET", "CTUNNEL_INDEX")
+
+
+def installer_spec(mine):
+    """The installer's tunnel in the shape of one the panel set, for the form
+    to open on what runs now."""
+    if mine["engine"] == "custom":
+        return {"engine": "custom", "transport": "custom", "direction": "", "port": 0}
+    port = int(mine["port"]) if str(mine["port"]).isdigit() else 0
+    spec = {"transport": mine["transport"], "direction": mine["direction"], "port": port}
+    if mine["engine"] == "ctunnel":
+        spec["engine"] = "ctunnel"
+    return spec
+
+
+def release_installer_tunnel():
+    """The installer's tunnel to the first relay, handed to the admin panel:
+    its end here stopped and gone, panel.env saying none, and the panel
+    restarted so the relay's next sync takes its tunnel from the panel like
+    any other relay's. The installer run again keeps it so - it reads the
+    same panel.env."""
+    def run(*a):
+        return subprocess.run(list(a), capture_output=True, timeout=60)
+    env_path = os.path.join(CTUNNEL_DIR, "tunnels", "ddns.env")
+    if os.path.exists(env_path):
+        run("systemctl", "stop", "smartdns-tunnel.service")
+        run("env", "CT_DIR=" + CTUNNEL_DIR, CTUNNEL_KERNEL, "down", "ddns")
+        os.unlink(env_path)
+    if os.path.exists(INSTALLER_TUNNEL_DROPIN):
+        os.unlink(INSTALLER_TUNNEL_DROPIN)
+        run("systemctl", "daemon-reload")
+    run("systemctl", "disable", "--now", "smartdns-tunnel.service")
+    if os.path.exists(INSTALLER_TUNNEL_NFT):
+        os.unlink(INSTALLER_TUNNEL_NFT)
+    shutil.rmtree(INSTALLER_TUNNEL_DIR, ignore_errors=True)
+    run("nft", "delete", "table", "inet", "smartdns_tunnel")
+    for key in INSTALLER_TUNNEL_KEYS:
+        set_env_list(key, ["off"] if key == "TUNNEL" else [])
+    systemctl("restart", "smartdns-panel")
+    log(INFO, "the installer's tunnel is the admin panel's now")
+
+
 def relay_tunnel(ip, to=None):
     """The tunnel the admin set from relay `ip` to exit `to` - this one by
     default, or a node - or {} for none."""
@@ -2850,16 +2898,10 @@ def tunnel_block(p, ip, to):
     main = to == here
     label = ("<b dir='ltr'>%s</b>: " % html.escape(to)) if node_list() else ""
     mine = installer_tunnel()
-    if main and mine and ip == mine["relay"] and mine.get("engine") == "custom":
-        return ("<div>%s<span class='muted'>تونل دلخواه خود ادمین — از نصب‌کننده؛ با "
-                "<code>--tunnel</code> عوض می‌شود</span> — %s</div>"
-                % (label, custom_tunnel_state(ip)))
-    if main and mine and ip == mine["relay"]:
-        return ("<div>%s<span class='muted'>%s، %s، %s، درگاه %s — از نصب‌کننده؛ با "
-                "<code>--tunnel</code> عوض می‌شود</span></div>"
-                % ((label, "C-Tunnel" if mine.get("engine") == "ctunnel" else "BackPack")
-                   + tuple(html.escape(mine[k]) for k in ("transport", "direction", "port"))))
-    spec = relay_tunnel(ip, to)
+    # Still the installer's: shown as it runs, and the form below hands it to
+    # the panel when saved.
+    taken = bool(main and mine and ip == mine["relay"])
+    spec = installer_spec(mine) if taken else relay_tunnel(ip, to)
     key = "relay_tunnel_state:" + ip if main else "relay_tunnel_state:%s:%s" % (ip, to)
     row = STORE.one("SELECT value FROM settings WHERE key = ?", (key,))
     try:
@@ -2869,6 +2911,15 @@ def tunnel_block(p, ip, to):
     custom = bool(spec) and spec.get("engine") == "custom"
     if custom:
         summary = "تونل اختصاصی — خودتان برقرارش می‌کنید — %s" % custom_tunnel_state(ip)
+    elif taken:
+        there = subprocess.run(["systemctl", "is-active", "--quiet", "smartdns-tunnel.service"],
+                               timeout=30).returncode == 0
+        summary = "%s، %s، %s، درگاه %s — %s" % (
+            "C-Tunnel" if spec.get("engine") == "ctunnel" else "BackPack",
+            html.escape(spec["transport"]),
+            "معکوس" if spec["direction"] == "reverse" else "مستقیم", spec["port"],
+            "<span class='ok'>روشن روی سرور خارج</span>" if there
+            else "<span class='warn'>سرویس روی سرور خارج کار نمی‌کند</span>")
     elif spec:
         if main:
             there = subprocess.run(["systemctl", "is-active", "--quiet",
@@ -15919,12 +15970,13 @@ class Admin(http.server.BaseHTTPRequestHandler):
             if to != exit_address():
                 return self.redirect(save_node_tunnel(ip, to, one))
             mine = installer_tunnel()
-            if mine and ip == mine["relay"]:
-                return self.redirect("nodes?m=!تونل این رله مال نصب‌کننده است؛ با --tunnel "
-                                     "عوضش کنید")
+            # The installer's tunnel: the panel's from now on - handed over
+            # only once the form is good, so a mistyped port leaves it running.
+            taking = bool(mine and ip == mine["relay"])
+            before = installer_spec(mine) if taking else relay_tunnel(ip)
             if one("on") == "ct":
                 method, direction = one("ct_method"), one("ct_direction")
-                kept = relay_tunnel(ip).get("transport")
+                kept = before.get("transport") if before.get("engine") == "ctunnel" else None
                 if method not in CTUNNEL_L4 + CTUNNEL_IFACE and not (
                         method in CTUNNEL_LEGACY and method == kept):
                     return self.redirect("nodes?m=!روش C-Tunnel را از فهرست انتخاب کنید")
@@ -15944,6 +15996,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
                         return self.redirect("nodes?m=!%s" % why)
                 spec = {"engine": "ctunnel", "transport": method, "direction": direction,
                         "port": port, "exit": exit_address()}
+                if taking:
+                    release_installer_tunnel()
                 STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
                           " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                           ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
@@ -15956,6 +16010,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
             if one("on") == "custom":
                 spec = {"engine": "custom", "transport": "custom", "direction": "", "port": 0,
                         "exit": exit_address()}
+                if taking:
+                    release_installer_tunnel()
                 STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
                           " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                           ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
@@ -15968,12 +16024,14 @@ class Admin(http.server.BaseHTTPRequestHandler):
                                      "سر پاک شدند. پورت‌ها زیر همین رله‌اند — تونل خودتان را "
                                      "برقرار کنید؛ همین که داده رد شد، «تونل متصل است» می‌شود" % ip)
             if one("on") != "1":
+                if taking:
+                    release_installer_tunnel()
                 STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel:" + ip,))
                 apply_exit_tunnel(ip)
                 return self.redirect("nodes?m=تونل رلهٔ %s خاموش شد؛ رله تا یک دقیقه دیگر "
                                      "مستقیم وصل می‌شود" % ip)
             direction, transport = one("direction"), one("transport")
-            if direction == "direct" and (relay_tunnel(ip) or {}).get("direction") != "direct":
+            if direction == "direct" and (before or {}).get("direction") != "direct":
                 return self.redirect("nodes?m=!" + OLD_DIRECT_GONE)
             if direction not in TUNNEL_TRANSPORTS:
                 return self.redirect("nodes?m=!جهت تونل را انتخاب کنید")
@@ -15995,6 +16053,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
             spec.update(custom)
             if one("preset"):
                 spec["preset"] = one("preset")
+            if taking:
+                release_installer_tunnel()
             STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
                       " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                       ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
