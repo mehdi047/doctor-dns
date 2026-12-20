@@ -77,7 +77,7 @@ check("the tunnel form offers it, filled in",
       and "value='both' selected" in html)
 src = open(os.path.join(ROOT, "templates", "smartdns-admin"), encoding="utf-8").read()
 check("  on the Node page's tunnel form and the quick setup's",
-      "custom_fields(spec), TUNNEL_PICK" in src and "custom_fields({})" in src
+      "presets, custom_fields(spec)," in src and "custom_fields({})" in src
       and src.count("custom_spec(one, ip,") >= 2)
 
 print("on the relay")

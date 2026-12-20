@@ -27664,7 +27664,7 @@ exit 0
 #    """The custom tunnel's part of a tunnel form."""
 #    on = bool(spec.get("custom"))
 #    return ("<label class='tick tun-custom-on'><input type='checkbox' name='custom_on' value='1'%s> "
-#            "تونل دلخواه — درگاه‌های خودتان را هم از همین تونل رد کنید</label>"
+#            "درگاه‌های اضافه — درگاه‌های خودتان را هم از همین تونل BackPack رد کنید</label>"
 #            "<div class='tun-custom'><label>درگاه‌ها<textarea name='custom_ports' dir='ltr' "
 #            "rows='2' placeholder='2083, 2000-2010, 8080=80, 2096=1.2.3.4:443'>%s</textarea>"
 #            "</label><label>پروتکل<select name='custom_proto'><option value='tcp'%s>TCP</option>"
@@ -28086,7 +28086,7 @@ exit 0
 #            state = "<span class='warn'>%s</span>" % (
 #                "سرویس روی سرور خارج کار نمی‌کند" if not there else "سرویس روی رله کار نمی‌کند")
 #        if spec.get("custom"):
-#            summary += " + دلخواه: %s (%s)" % (", ".join(spec["custom"]),
+#            summary += " + درگاه‌های اضافه: %s (%s)" % (", ".join(spec["custom"]),
 #                                                "TCP و UDP" if spec.get("custom_udp") else "TCP")
 #        summary = "%s — %s" % (html.escape(summary), state)
 #    else:
@@ -28108,21 +28108,32 @@ exit 0
 #        % (k, " ".join(d for d in TUNNEL_TRANSPORTS if preset_ok(d, "kcp", k)),
 #           " selected" if k == spec.get("preset", "") else "", PRESET_WORDS[k])
 #        for k in ("",) + TUNNEL_PRESETS)
-#    return (
-#        "<details%s><summary>%s%s</summary>%s"
-#        "<form method='post' action='/%s/relay-tunnel' style='margin-top:8px' "
-#        "onchange='tunnelPick(this)'>"
-#        "<input type='hidden' name='ip' value='%s'><input type='hidden' name='exit' value='%s'>"
+#    ct = main and spec.get("engine") == "ctunnel"
+#    bp = bool(spec) and spec.get("engine") not in ("ctunnel", "custom")
+#    choices = (
+#        "<div class='tpick'>"
 #        "<label style='display:block'><input type='radio' name='on' value='0'%s> خاموش — رله "
 #        "مستقیم به سرور خارج وصل شود</label>"
 #        "<label style='display:block'><input type='radio' name='on' value='1'%s> تونل BackPack</label>"
+#        "%s</div>" % (
+#            "" if spec else " checked", " checked" if bp else "",
+#            ("<label style='display:block'><input type='radio' name='on' value='ct'%s> "
+#             "تونل C-Tunnel</label>%s" % (" checked" if ct else "", custom_choice(custom)))
+#            if main else ""))
+#    return (
+#        "<details%s><summary>%s%s</summary>%s"
+#        "<form method='post' action='/%s/relay-tunnel' class='tform' style='margin-top:8px' "
+#        "onchange='tunnelPick(this)'>"
+#        "<input type='hidden' name='ip' value='%s'><input type='hidden' name='exit' value='%s'>"
 #        "%s%s"
+#        "<div class='t-bp'>"
 #        "<label style='display:block'>کدام سر وصل شود: <select name='direction'>"
 #        "<option value='reverse'%s>معکوس — سرور خارج به رله وصل می‌شود</option>"
 #        "%s%s</select></label>"
-#        "<label style='display:block'>ترنسپورت: <select name='transport'>%s</select></label>"
-#        "<label style='display:block'>درگاه: <input name='port' value='%s' dir='ltr' "
-#        "style='width:90px'></label>"
+#        "<label style='display:block'>ترنسپورت: <select name='transport'>%s</select></label></div>"
+#        "<div class='t-port'><label style='display:block'>درگاه: <input name='port' value='%s' "
+#        "dir='ltr' style='width:90px'></label></div>"
+#        "<div class='t-bp'>"
 #        "<label style='display:block'>پروفایل سرعت: <select name='preset'>%s</select></label>"
 #        "<p class='muted'>پروفایل‌ها همان‌های خود BackPack‌اند و روی هر دو سر تونل نوشته "
 #        "می‌شوند؛ «پیش‌فرض» یعنی تونل همان‌طور که تا حالا بود. مستقیم throughput ندارد و "
@@ -28132,27 +28143,26 @@ exit 0
 #        "می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck و sni را "
 #        "دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی "
 #        "رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش "
-#        "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>%s"
+#        "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>%s</div>"
+#        "%s"
 #        "<button class='ghost'>ذخیرهٔ تونل</button></form>%s</details>"
-#        % (" open" if custom else "", label, summary, custom_ports_help() if custom else "",
-#           p, ip, html.escape(to), "" if spec else " checked",
-#           " checked" if spec and spec.get("engine") not in ("ctunnel", "custom") else "",
+#        % (" open" if custom else "", label, summary, "",
+#           p, ip, html.escape(to), choices,
 #           ctunnel_fields(spec) if main else "",
-#           custom_choice(custom) if main else "",
 #           " selected" if direction == "reverse" else "",
 #           "<option value='l3'%s>مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو "
 #           "سرور</option>" % (" selected" if direction == "l3" else ""),
 #           # The old direct, only for a tunnel that already has it.
 #           "<option value='direct' selected>مستقیم قدیمی — دیگر انتخاب نمی‌شود</option>"
 #           if direction == "direct" else "", options,
-#           spec.get("port") or 8444, presets, custom_fields(spec), TUNNEL_PICK))
+#           spec.get("port") or 8444, presets, custom_fields(spec),
+#           custom_ports_help() if main else "", TUNNEL_PICK))
 #
 #def custom_choice(on):
-#    """The tunnel form's own-tunnel choice: none of our tunnels, and the ports
-#    to carry shown under it as soon as it is picked."""
+#    """The tunnel form's own-tunnel choice: none of our tunnels at either end."""
 #    return ("<label style='display:block'><input type='radio' name='on' value='custom'%s> "
-#            "تونل اختصاصی — تونل خودتان؛ تونل‌های ما روی هر دو سر پاک می‌شوند</label>%s"
-#            % (" checked" if on else "", "" if on else custom_ports_help()))
+#            "تونل اختصاصی — تونل خودتان؛ تونل‌های ما روی هر دو سر پاک می‌شوند</label>"
+#            % (" checked" if on else ""))
 #
 #
 #def ctunnel_fields(spec):
@@ -28171,8 +28181,7 @@ exit 0
 #        for g, ms in groups)
 #    d = spec.get("direction") if ct else "reverse"
 #    return (
-#        "<label style='display:block'><input type='radio' name='on' value='ct'%s> تونل C-Tunnel"
-#        "</label><div style='margin:0 22px 6px'>"
+#        "<div class='t-ct'>"
 #        "<label style='display:block'>روش C-Tunnel: <select name='ct_method'>%s</select></label>"
 #        "<label style='display:block'>کدام سر شروع کند: <select name='ct_direction'>"
 #        "<option value='reverse'%s>معکوس — سرور خارج به رله وصل می‌شود</option>"
@@ -28180,7 +28189,7 @@ exit 0
 #        "</select></label>"
 #        "<p class='muted'>روش‌های «پورت‌ها» فقط معکوس‌اند. icmp و تونل‌های کرنلی که مستقیم "
 #        "می‌روند درگاه نمی‌خواهند؛ درگاه پایین برای بقیه است.</p></div>"
-#        % (" checked" if ct else "", options, " selected" if d == "reverse" else "",
+#        % (options, " selected" if d == "reverse" else "",
 #           " selected" if d == "direct" else ""))
 #
 #
@@ -32661,6 +32670,10 @@ exit 0
 #/* Cards whatever the width, when the admin chose them. */
 #html .card:has(>table.users.vcards),html .card:has(table.users.vcards){overflow:visible}
 #form .tcustom{display:none}form:has(input[name=on][value=custom]:checked) .tcustom{display:block}
+#form.tform .t-bp,form.tform .t-ct,form.tform .t-port{display:none}
+#form.tform:has(input[name=on][value='1']:checked) .t-bp,form.tform:has(input[name=on][value='1']:checked) .t-port,form.tform:has(input[name=on][value=ct]:checked) .t-ct,form.tform:has(input[name=on][value=ct]:checked) .t-port{display:block}
+#form.tform .tpick{margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+#form.tform .t-ct{margin:0 0 6px}
 #.tcustom table{margin:6px 0}.tcustom td,.tcustom th{padding:4px 8px}
 #html table.users.vcards{display:block;width:100%;min-width:0;border:0;background:none}
 #html table.users.vcards>tbody{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));
@@ -52890,7 +52903,7 @@ exit 0
 #") ثبت شده است": ")",
 #") روی این سرور نیست، ولی": ") is not on this server, but",
 #"). با رمز بکاپ باز می‌شود؛ برای بازگردانی در صفحهٔ «تنظیمات» بفرستیدش.": "). It opens with the backup password; to restore, upload it on the “Settings” page.",
-#"+ دلخواه:": "+ custom:",
+#"+ درگاه‌های اضافه:": "+ extra ports:",
 #"+ پروفایل تازه": "+ New profile",
 #"+ کانفیگ تازه": "+ New config",
 #". با موجودی کیف پول، پلن را از بخش «خرید یا تمدید» بدون رسید و فوری بخرید.": ". With your wallet balance, buy a plan instantly and with no receipt from “Buy or renew”.",
@@ -53778,7 +53791,6 @@ exit 0
 #"تونل خطا دارد": "The tunnel has an error",
 #"تونل دلخواه به": "the custom tunnel to",
 #"تونل دلخواه رلهٔ": "the custom tunnel of relay",
-#"تونل دلخواه — درگاه‌های خودتان را هم از همین تونل رد کنید": "Custom tunnel - carry your own ports through this tunnel too",
 #"تونل رلهٔ": "Tunnel of relay",
 #"تونل رله‌ها — سرور خارج": "Relays’ tunnels — exit server",
 #"تونل روشن است": "The tunnel is up",
@@ -54078,6 +54090,7 @@ exit 0
 #"درگاه)": "ports)",
 #"درگاه:": "Port:",
 #"درگاه‌ها": "Ports",
+#"درگاه‌های اضافه — درگاه‌های خودتان را هم از همین تونل BackPack رد کنید": "Extra ports - carry your own ports through this BackPack tunnel too",
 #"درگاه‌های تونل دلخواه را بنویسید": "Write the custom tunnel's ports",
 #"درگاه‌های ۲۰۰۰۰ تا ۲۰۹۹۹ مال سر تونل نودها روی رله است": "Ports 20000 to 20999 are for the nodes’ tunnel ends on the relay",
 #"درگاه‌های ۵۲۹۹ تا ۵۹۹۹ مال DNS قالب‌ها روی رله است": "Ports 5299 to 5999 are for the templates’ DNS on the relay",

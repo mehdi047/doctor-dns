@@ -232,7 +232,7 @@ check("the panel sends it to a relay that is not the installer's",
       (panel.relay_tunnel(store, "198.51.100.2", ["198.51.100.1", "198.51.100.2"], "custom")
        or {}).get("engine") == "custom")
 check("the admin panel offers it beside BackPack and C-Tunnel, with the ports",
-      "name='on' value='custom'" in admin and "custom_choice(custom) if main else" in admin
+      "name='on' value='custom'" in admin and "custom_choice(custom)))" in admin and "custom_ports_help() if main else" in admin
       and all("(%d, %d," % pr in admin for pr in ((18443, 443), (18843, 8443), (18080, 80),
                                                     (14070, 4070), (11119, 1119))))
 check("  saving it keeps nothing of ours on the exit",
