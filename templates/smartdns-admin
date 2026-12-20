@@ -9166,6 +9166,8 @@ def ovpn_admin_page(p):
 # (ips.wg = 3) and taken off when they hang up. The panel makes the accounts
 # and serves the relays; here the admin's choices, the key and the list.
 L2TP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+# What a key may be: what swanctl takes between quotes, and a phone's form.
+L2TP_PSK_RE = re.compile(r"^[A-Za-z0-9!@#%^&*_+=.,:/?~-]{6,64}$")
 
 
 def l2tp_random(n):
@@ -9185,6 +9187,9 @@ def l2tp_admin_page(p):
         "<div class='stat'><div class='n'>%s</div><div class='l'>%s</div></div>" % (v, l)
         for v, l in (("روشن" if on else "خاموش", "L2TP"), (n_all, "حساب"),
                      (n_on, "وصل الان")))]
+    if on and setting("l2tp_ipsec") != "0" and not L2TP_PSK_RE.fullmatch(setting("l2tp_psk")):
+        out.append("<div class='card'><p class='bad'>L2TP روشن است ولی کلید مشترک ندارد؛ تا "
+                   "کلید نگذارید یا IPsec را خاموش نکنید، روی رله‌ها روشن نمی‌شود.</p></div>")
 
     def tick(name, value, checked, label):
         return ("<label class='tick'><input type='checkbox' name='%s' value='%s'%s>"
@@ -9208,12 +9213,21 @@ def l2tp_admin_page(p):
                              or str(x["id"]) in picked_plans, html.escape(x["name"]))
                         for x in plans) or "<span class='muted'>هنوز پلنی نیست</span>"
     psk = setting("l2tp_psk")
+    ipsec = setting("l2tp_ipsec") != "0"
     out.append(
         "<div class='card'><h2>🔐 تنظیمات L2TP</h2>"
         "<form method='post' action='/%s/l2tp-save' class='settings'>"
         "<div class='set-group'><h3>کلی</h3>"
         "<label class='set-row'><span><b>روشن</b><small>L2TP روی رله‌های انتخاب‌شده"
         "</small></span><input type='checkbox' name='on' value='1'%s></label></div>"
+        "<div class='set-group'><h3>کلید مشترک (PSK)</h3>"
+        "<label class='set-row'><span><b>IPsec با کلید مشترک</b><small>خاموش: اتصال بدون "
+        "کلید و بدون رمزگذاری؛ آیفون و مک این حالت را ندارند</small></span>"
+        "<input type='checkbox' name='ipsec' value='1'%s></label>"
+        "<label class='set-row'><span>کلید مشترک<small>۶ تا ۶۴ نویسه: حرف انگلیسی، عدد و "
+        "نشانه‌هایی مثل ! @ # * - . ؛ یکی برای همهٔ مشتری‌ها. عوضش کنید، همه باید کلید تازه "
+        "را در گوشی بگذارند</small></span><input name='psk' value='%s' size='24' dir='ltr' "
+        "maxlength='64' autocomplete='off'></label></div>"
         "<div class='set-group'><h3>رله‌هایی که L2TP دارند</h3>"
         "<div class='set-list'>%s</div></div>"
         "<div class='set-group'><h3>پلن‌هایی که L2TP دارند</h3>"
@@ -9221,33 +9235,26 @@ def l2tp_admin_page(p):
         "همهٔ پلن‌ها</label><label><input type='radio' name='plans_mode' value='some'%s>"
         "فقط این‌ها</label></div><div class='set-list'>%s</div></div>"
         "<div class='set-save'><button>ذخیره</button></div></form>"
-        "<div class='set-group'><h3>کلید مشترک (PSK)</h3>"
-        "<p class='muted'>یکی برای همهٔ مشتری‌ها؛ در پنل مشتری و ربات نشانش داده می‌شود. "
-        "عوضش کنید، همهٔ مشتری‌ها باید کلید تازه را در گوشی‌شان بگذارند.</p>%s"
-        "<form method='post' action='/%s/l2tp-psk' onsubmit='return confirm(%s)'>"
-        "<button class='ghost'>ساختن کلید تازه</button></form></div>"
         "<details class='help'><summary>راهنما</summary>"
         "<p class='muted'>L2TP این‌جا تونل سرویس‌ها نیست، یک ورود است: مشتری با نام کاربری و "
         "رمزش به رله وصل می‌شود و تا وقتی وصل است، آی‌پی اینترنتش خودکار برایش ثبت است — تا "
         "یک دقیقه بعد از وصل شدن. قطع که کرد، آن آی‌پی هم برداشته می‌شود. برای کسی که آی‌پی‌اش "
         "مدام عوض می‌شود، دیگر ثبت دستی لازم نیست. خود سرویس‌ها مثل همیشه از DNS می‌روند و رله "
         "چیزی را از تونل L2TP جایی نمی‌برد.</p>"
+        "<p class='muted'>بدون IPsec نام کاربری و رمز هنوز لازم است، ولی اتصال رمزگذاری "
+        "نمی‌شود و آیفون و مک وصل نمی‌شوند؛ برای روتر، MikroTik و ویندوز (با تنظیم رجیستری "
+        "ProhibitIpSec) است.</p>"
         "<p class='muted'>در گوشی باید «Send All Traffic» (آیفون و مک) یا «استفاده از "
         "Gateway شبکهٔ دور» (ویندوز) خاموش باشد، وگرنه بقیهٔ اینترنت مشتری قطع می‌شود. "
         "اندروید ۱۲ به بعد L2TP ندارد. هر حساب روی هر رله یک اتصال هم‌زمان دارد؛ اتصال "
         "تازه قبلی را قطع می‌کند. پورت‌های UDP ۵۰۰، ۴۵۰۰ و ۱۷۰۱ رله برای L2TP است. اگر آی‌پی "
         "مشتری به حساب دیگری ثبت باشد (مثلاً دو نفر پشت یک اینترنت)، برایش ثبت نمی‌شود.</p>"
         "</details></div>"
-        % (p, " checked" if on else "",
+        % (p, " checked" if on else "", " checked" if ipsec else "",
+           html.escape(psk, quote=True),
            "".join(relay_rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
            " checked" if picked_plans is None else "", " checked" if picked_plans is not None
-           else "", plan_rows,
-           ("<div class='row conf-acts'><code dir='ltr'>%s</code><button type='button' "
-            "class='ghost' data-copy='%s'>کپی</button></div>" % (html.escape(psk),
-                                                               html.escape(psk, quote=True))
-            if psk else "<p class='muted'>با اولین روشن شدن ساخته می‌شود.</p>"),
-           p, html.escape(json.dumps("کلید تازه ساخته شود؟ همهٔ مشتری‌ها باید کلید تازه را "
-                                     "در گوشی‌شان بگذارند."), quote=True)))
+           else "", plan_rows))
     rows = STORE.q("SELECT a.*, u.username, u.phone, u.telegram_id,"
                    " (SELECT group_concat(s.relay || ' ' || s.ip, ', ') FROM l2tp_sessions s"
                    "  WHERE s.user_id = a.user_id) live"
@@ -10937,7 +10944,7 @@ ACTION_SECTION = {
     "user-password-reset": "users", "user-unlink-telegram": "users", "wallet-adjust": "users",
     "user-wg-new": "users", "user-wg-del": "users", "wg-save": "settings",
     "user-ovpn-new": "users", "user-ovpn-del": "users", "ovpn-save": "settings",
-    "l2tp-save": "settings", "l2tp-psk": "settings", "l2tp-reset": "settings",
+    "l2tp-save": "settings", "l2tp-reset": "settings",
     "receipt-decide": "receipts", "ticket-reply": "tickets", "ticket-status": "tickets",
     "plan-save": "plans", "plan-active": "plans", "plan-delete": "plans", "pay-save": "plans",
     "plan-move": "plans",
@@ -16093,7 +16100,15 @@ class Admin(http.server.BaseHTTPRequestHandler):
             ticked = [r for r in params.get("relay", []) if r in known]
             plan_ids = {str(r["id"]) for r in STORE.q("SELECT id FROM plans")}
             plans = [x for x in params.get("plan", []) if x in plan_ids]
+            ipsec = one("ipsec") == "1"
+            psk = one("psk").strip()
+            if psk and not L2TP_PSK_RE.fullmatch(psk):
+                return back("!کلید مشترک ۶ تا ۶۴ نویسه است: حرف انگلیسی، عدد و نشانه‌هایی مثل"
+                            " ! @ # * - . ؛ بدون فاصله و گیومه")
+            if one("on") == "1" and ipsec and not psk:
+                return back("!برای IPsec کلید مشترک بگذارید، یا IPsec را خاموش کنید")
             settings = {"l2tp_on": "1" if one("on") == "1" else "0",
+                        "l2tp_ipsec": "1" if ipsec else "0", "l2tp_psk": psk,
                         "l2tp_relays": "" if set(ticked) == set(known) else json.dumps(ticked),
                         "l2tp_plans": "" if one("plans_mode") != "some" else json.dumps(plans)}
             for key, value in settings.items():
@@ -16101,11 +16116,6 @@ class Admin(http.server.BaseHTTPRequestHandler):
                           " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
             return back("تنظیمات L2TP ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود"
                         if one("on") == "1" else "L2TP خاموش شد")
-
-        if rest == "l2tp-psk":
-            STORE.run("INSERT INTO settings (key, value) VALUES ('l2tp_psk', ?)"
-                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (l2tp_random(20),))
-            return self.redirect("l2tp?m=کلید تازه ساخته شد؛ تا یک دقیقه دیگر روی رله‌ها می‌نشیند")
 
         if rest == "l2tp-reset":
             uid = int(one("id")) if one("id").isdigit() else 0

@@ -80,12 +80,19 @@ check("off: not offered, and the relays are told off",
       not panel.l2tp_view(store, user(ALI), relays)["on"]
       and panel.l2tp_spec(store, RELAY) == {"on": False})
 store.set_setting("l2tp_on", "1")
+check("on with IPsec but no key typed: still offered to nobody, the relays told off",
+      not panel.l2tp_view(store, user(ALI), relays)["on"]
+      and panel.l2tp_spec(store, RELAY) == {"on": False})
+store.set_setting("l2tp_psk", "short")
+check("  nor with a key it cannot use", panel.l2tp_spec(store, RELAY) == {"on": False})
+store.set_setting("l2tp_psk", "My-Key.2026!")
 v = panel.l2tp_view(store, user(ALI), relays)
 check("on: offered, the account made the first time, the same on every server",
       v["on"] and v["name"] == "dd1" and len(v["password"]) == 12
       and [s["relay"] for s in v["servers"]] == relays, v)
-check("  one key for the service, given to every customer",
-      len(v["psk"]) == 20 and panel.l2tp_view(store, user(REZA), relays)["psk"] == v["psk"])
+check("  the key the admin typed, given to every customer - none made up here",
+      v["psk"] == "My-Key.2026!" and v["ipsec"]
+      and panel.l2tp_view(store, user(REZA), relays)["psk"] == v["psk"])
 check("  asked again: the same account", panel.l2tp_view(store, user(ALI), relays)["password"]
       == v["password"])
 check("  its password kept sealed or not - never as typed, where a key is set",
@@ -104,8 +111,8 @@ store.set_setting("l2tp_plans", "")
 
 print("what a relay is told")
 spec = panel.l2tp_spec(store, RELAY)
-check("on, the key, and every account by name and password",
-      spec["on"] and spec["psk"] == v["psk"]
+check("on, IPsec, the key, and every account by name and password",
+      spec["on"] and spec["ipsec"] is True and spec["psk"] == v["psk"]
       and {"name": "dd1", "password": v["password"]} in spec["accounts"]
       and all(a["name"] != "dd2" for a in spec["accounts"]), spec)
 
@@ -238,11 +245,30 @@ check("  a session whose pppd is gone forgotten",
       "dd9" not in got and not os.path.exists(os.path.join(sync.L2TP_RUN, "ppp2")))
 check("  an account no longer given hung up", "dd5" not in got)
 calls.clear()
+store.set_setting("l2tp_ipsec", "0")
+plain = panel.l2tp_spec(store, RELAY)
+check("IPsec off: the relays told so, with no key, and L2TP still offered",
+      plain["on"] and plain["ipsec"] is False and plain["psk"] == ""
+      and panel.l2tp_view(store, user(ALI), relays)["on"]
+      and panel.l2tp_view(store, user(ALI), relays)["psk"] == "", plain)
+with contextlib.redirect_stdout(io.StringIO()):
+    sync.apply_l2tp(plain)
+ran = [" ".join(map(str, c)) for c in calls]
+check("  on the relay: IPsec stopped and its config gone, plain L2TP let in",
+      "systemctl stop strongswan" in ran and not os.path.exists(sync.L2TP_SWANCTL)
+      and "meta ipsec missing" not in open(sync.L2TP_NFT).read()
+      and "10.68.0.0/16 drop" in open(sync.L2TP_NFT).read()
+      and sync.L2TP_REPORT["state"]["on"], ran)
+pbox = sync.l2tp_box({"l2tp": panel.l2tp_view(store, user(ALI), relays)})
+check("  their page: no Secret, and which devices can use it",
+      "کلید مشترک (PSK)" not in pbox and "بدون IPsec" in pbox and "MikroTik" in pbox)
+store.set_setting("l2tp_ipsec", "1")
+calls.clear()
 with contextlib.redirect_stdout(io.StringIO()):
     sync.apply_l2tp({"on": False})
 ran = [" ".join(map(str, c)) for c in calls]
 check("off: both stopped, the lock and our accounts gone, the rest kept",
-      "systemctl stop strongswan" in ran and "systemctl stop xl2tpd" in ran
+      "strongswan" not in active and "systemctl stop xl2tpd" in ran
       and "systemctl disable xl2tpd" in ran
       and not os.path.exists(sync.L2TP_NFT) and not os.path.exists(sync.L2TP_SWANCTL)
       and open(sync.L2TP_SECRETS).read() == '"bob" * "x" *\n', ran)
@@ -289,22 +315,36 @@ class Rec:
 
 Rec.one = admin.Admin.__dict__["one"]
 rec = Rec()
-admin.Admin.action(rec, "l2tp-save", {"on": ["1"], "relay": [RELAY], "plans_mode": ["all"]})
-check("turned on, only the relay ticked", store.setting("l2tp_on") == "1"
+store.set_setting("l2tp_on", "0")
+admin.Admin.action(rec, "l2tp-save", {"on": ["1"], "ipsec": ["1"], "psk": [""],
+                                      "relay": [RELAY], "plans_mode": ["all"]})
+check("IPsec on without a key is refused", rec.to.startswith("l2tp?m=!")
+      and store.setting("l2tp_on") == "0", rec.to)
+admin.Admin.action(rec, "l2tp-save", {"on": ["1"], "ipsec": ["1"], "psk": ['bad"key'],
+                                      "relay": [RELAY], "plans_mode": ["all"]})
+check("  and a key with characters it cannot take", rec.to.startswith("l2tp?m=!"))
+admin.Admin.action(rec, "l2tp-save", {"on": ["1"], "ipsec": ["1"], "psk": ["Admin#Key9"],
+                                      "relay": [RELAY], "plans_mode": ["all"]})
+check("turned on with the admin's key, only the relay ticked", store.setting("l2tp_on") == "1"
+      and store.setting("l2tp_psk") == "Admin#Key9" and store.setting("l2tp_ipsec") == "1"
       and json.loads(store.setting("l2tp_relays")) == [RELAY] and store.setting("l2tp_plans") == "")
-admin.Admin.action(rec, "l2tp-save", {"on": ["1"], "relay": [RELAY, OTHER], "plans_mode": ["all"]})
+admin.Admin.action(rec, "l2tp-save", {"on": ["1"], "ipsec": ["1"], "psk": ["Admin#Key9"],
+                                      "relay": [RELAY, OTHER], "plans_mode": ["all"]})
 check("  every relay ticked is all of them", store.setting("l2tp_relays") == "")
-old = store.setting("l2tp_psk")
-admin.Admin.action(rec, "l2tp-psk", {})
-check("a new key", store.setting("l2tp_psk") != old and len(store.setting("l2tp_psk")) == 20
-      and panel.l2tp_spec(store, RELAY)["psk"] == store.setting("l2tp_psk"))
+admin.Admin.action(rec, "l2tp-save", {"on": ["1"], "psk": [""], "relay": [RELAY, OTHER],
+                                      "plans_mode": ["all"]})
+check("IPsec turned off: saved without a key, and the relays told plain L2TP",
+      store.setting("l2tp_ipsec") == "0" and panel.l2tp_spec(store, RELAY)["ipsec"] is False)
+admin.Admin.action(rec, "l2tp-save", {"on": ["1"], "ipsec": ["1"], "psk": ["Admin#Key9"],
+                                      "relay": [RELAY, OTHER], "plans_mode": ["all"]})
 panel.l2tp_view(store, user(ALI), relays)
 before = panel.l2tp_account(store, ALI)[1]
 admin.Admin.action(rec, "l2tp-reset", {"id": ["1"]})
 check("a new password for one customer", panel.l2tp_account(store, ALI)[1] != before)
 page = admin.l2tp_admin_page("p")
-check("the tab: on, the relays, the plans, the key, the accounts",
-      "L2TP/IPsec" in page and RELAY in page and store.setting("l2tp_psk") in page
+check("the tab: on, the relays, the plans, the key to type, IPsec, the accounts",
+      "L2TP/IPsec" in page and RELAY in page and "name='psk' value='Admin#Key9'" in page
+      and "name='ipsec'" in page and "l2tp-psk" not in page
       and "dd1" in page and "l2tp-reset" in page)
 asrc = read("templates/smartdns-admin")
 check("  on the menu beside OpenVPN, and its ports kept off the others",

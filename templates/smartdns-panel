@@ -3861,10 +3861,12 @@ def record_ovpn_state(store, relay, state):
 # outside the tunnel. While a customer's account is connected to a relay, the
 # address it came from is registered for them (ips.wg = 3), and taken off
 # when they hang up: a phone whose address keeps changing needs nothing typed.
-# One pre-shared key for the service; a name and password per customer, the
+# One pre-shared key for the service, the admin's to type - or IPsec off, for
+# routers and clients that have none; a name and password per customer, the
 # same on every relay. The same block is in the admin panel and in the panel.
 L2TP_PASS_LEN = 12
-L2TP_PSK_LEN = 20
+# What a key may be: what swanctl takes between quotes, and a phone's form.
+L2TP_PSK_RE = re.compile(r"^[A-Za-z0-9!@#%^&*_+=.,:/?~-]{6,64}$")
 L2TP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
 
 
@@ -3886,16 +3888,22 @@ def l2tp_plan_allows(store, user):
     return only is None or (user["plan_id"] is not None and str(user["plan_id"]) in only)
 
 
+def l2tp_ipsec(store):
+    """IPsec under L2TP, unless the admin turned it off."""
+    return store.setting("l2tp_ipsec") != "0"
+
+
 def l2tp_psk(store):
-    """The service's pre-shared key, made the first time it is needed. Every
-    customer is given it - it is IPsec's, not their account's."""
+    """The pre-shared key the admin typed, or "" - none typed, or IPsec off.
+    Every customer is given it: it is IPsec's, not their account's."""
     psk = store.setting("l2tp_psk") or ""
-    if not re.fullmatch(r"[A-Za-z0-9]{12,64}", psk):
-        psk = l2tp_random(L2TP_PSK_LEN)
-        store.run("INSERT INTO settings (key, value) VALUES ('l2tp_psk', ?)"
-                  " ON CONFLICT(key) DO NOTHING", (psk,))
-        psk = store.setting("l2tp_psk") or psk
-    return psk
+    return psk if l2tp_ipsec(store) and L2TP_PSK_RE.fullmatch(psk) else ""
+
+
+def l2tp_ready(store):
+    """On, and either IPsec off or a key typed: IPsec without a key is no
+    L2TP anybody can use."""
+    return l2tp_on(store) and (not l2tp_ipsec(store) or bool(l2tp_psk(store)))
 
 
 def l2tp_account(store, uid, create=True):
@@ -3919,7 +3927,7 @@ def l2tp_relays_for(store, user, relays):
 
 
 def l2tp_offered(store, user, relays):
-    return bool(l2tp_on(store) and user["status"] != "suspended"
+    return bool(l2tp_ready(store) and user["status"] != "suspended"
                 and l2tp_plan_allows(store, user) and l2tp_relays_for(store, user, relays))
 
 
@@ -3937,6 +3945,7 @@ def l2tp_view(store, user, relays):
     live = {r["relay"]: r["ip"] for r in store.q(
         "SELECT relay, ip FROM l2tp_sessions WHERE user_id = ?", (user["id"],))}
     return {"on": True, "name": acct[0], "password": acct[1], "psk": l2tp_psk(store),
+            "ipsec": l2tp_ipsec(store),
             "servers": [{"relay": r, "server": wg_server_label(store, r, relays, shown),
                          "note": server_note(store, user, r), "connected": live.get(r, "")}
                         for r in l2tp_relays_for(store, user, relays)],
@@ -3948,7 +3957,7 @@ def l2tp_spec(store, relay):
     """What a relay's sync is told: L2TP on or off, the key, and the accounts
     of every customer who may use it - a plan that has ended included, so
     the gate shows them why, as with WireGuard."""
-    if not l2tp_on(store) or not l2tp_relay_enabled(store, relay):
+    if not l2tp_ready(store) or not l2tp_relay_enabled(store, relay):
         return {"on": False}
     accounts = []
     for r in store.q("SELECT a.name, a.password, u.* FROM l2tp_accounts a JOIN users u"
@@ -3958,7 +3967,8 @@ def l2tp_spec(store, relay):
         pw = unseal(r["password"])
         if pw:
             accounts.append({"name": r["name"], "password": pw.decode("ascii")})
-    return {"on": True, "psk": l2tp_psk(store), "accounts": accounts}
+    return {"on": True, "ipsec": l2tp_ipsec(store), "psk": l2tp_psk(store),
+            "accounts": accounts}
 
 
 def l2tp_register(db, uid, ip, stamp):

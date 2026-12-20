@@ -1202,8 +1202,13 @@ class Bot:
         lines = []
         for s in res.get("servers") or []:
             lines.append("Server (%s): %s" % (s.get("server") or s["relay"], s["relay"]))
-        lines += ["Account: %s" % res.get("name", ""), "Password: %s" % res.get("password", ""),
-                  "Secret (PSK): %s" % res.get("psk", "")]
+        lines += ["Account: %s" % res.get("name", ""), "Password: %s" % res.get("password", "")]
+        if res.get("psk"):
+            lines.append("Secret (PSK): %s" % res["psk"])
+        else:
+            lines += ["", "بدون IPsec و بدون کلید مشترک: نوع اتصال L2TP ساده است و Secret خالی "
+                      "می‌ماند. آیفون، مک و اندروید این حالت را ندارند؛ روی روتر، MikroTik یا "
+                      "ویندوز وصل شوید."]
         self.say(chat, "\n".join(lines))
 
     def send_wg_all(self, chat, configs):

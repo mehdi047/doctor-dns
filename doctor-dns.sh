@@ -9517,10 +9517,12 @@ exit 0
 ## outside the tunnel. While a customer's account is connected to a relay, the
 ## address it came from is registered for them (ips.wg = 3), and taken off
 ## when they hang up: a phone whose address keeps changing needs nothing typed.
-## One pre-shared key for the service; a name and password per customer, the
+## One pre-shared key for the service, the admin's to type - or IPsec off, for
+## routers and clients that have none; a name and password per customer, the
 ## same on every relay. The same block is in the admin panel and in the panel.
 #L2TP_PASS_LEN = 12
-#L2TP_PSK_LEN = 20
+## What a key may be: what swanctl takes between quotes, and a phone's form.
+#L2TP_PSK_RE = re.compile(r"^[A-Za-z0-9!@#%^&*_+=.,:/?~-]{6,64}$")
 #L2TP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
 #
 #
@@ -9542,16 +9544,22 @@ exit 0
 #    return only is None or (user["plan_id"] is not None and str(user["plan_id"]) in only)
 #
 #
+#def l2tp_ipsec(store):
+#    """IPsec under L2TP, unless the admin turned it off."""
+#    return store.setting("l2tp_ipsec") != "0"
+#
+#
 #def l2tp_psk(store):
-#    """The service's pre-shared key, made the first time it is needed. Every
-#    customer is given it - it is IPsec's, not their account's."""
+#    """The pre-shared key the admin typed, or "" - none typed, or IPsec off.
+#    Every customer is given it: it is IPsec's, not their account's."""
 #    psk = store.setting("l2tp_psk") or ""
-#    if not re.fullmatch(r"[A-Za-z0-9]{12,64}", psk):
-#        psk = l2tp_random(L2TP_PSK_LEN)
-#        store.run("INSERT INTO settings (key, value) VALUES ('l2tp_psk', ?)"
-#                  " ON CONFLICT(key) DO NOTHING", (psk,))
-#        psk = store.setting("l2tp_psk") or psk
-#    return psk
+#    return psk if l2tp_ipsec(store) and L2TP_PSK_RE.fullmatch(psk) else ""
+#
+#
+#def l2tp_ready(store):
+#    """On, and either IPsec off or a key typed: IPsec without a key is no
+#    L2TP anybody can use."""
+#    return l2tp_on(store) and (not l2tp_ipsec(store) or bool(l2tp_psk(store)))
 #
 #
 #def l2tp_account(store, uid, create=True):
@@ -9575,7 +9583,7 @@ exit 0
 #
 #
 #def l2tp_offered(store, user, relays):
-#    return bool(l2tp_on(store) and user["status"] != "suspended"
+#    return bool(l2tp_ready(store) and user["status"] != "suspended"
 #                and l2tp_plan_allows(store, user) and l2tp_relays_for(store, user, relays))
 #
 #
@@ -9593,6 +9601,7 @@ exit 0
 #    live = {r["relay"]: r["ip"] for r in store.q(
 #        "SELECT relay, ip FROM l2tp_sessions WHERE user_id = ?", (user["id"],))}
 #    return {"on": True, "name": acct[0], "password": acct[1], "psk": l2tp_psk(store),
+#            "ipsec": l2tp_ipsec(store),
 #            "servers": [{"relay": r, "server": wg_server_label(store, r, relays, shown),
 #                         "note": server_note(store, user, r), "connected": live.get(r, "")}
 #                        for r in l2tp_relays_for(store, user, relays)],
@@ -9604,7 +9613,7 @@ exit 0
 #    """What a relay's sync is told: L2TP on or off, the key, and the accounts
 #    of every customer who may use it - a plan that has ended included, so
 #    the gate shows them why, as with WireGuard."""
-#    if not l2tp_on(store) or not l2tp_relay_enabled(store, relay):
+#    if not l2tp_ready(store) or not l2tp_relay_enabled(store, relay):
 #        return {"on": False}
 #    accounts = []
 #    for r in store.q("SELECT a.name, a.password, u.* FROM l2tp_accounts a JOIN users u"
@@ -9614,7 +9623,8 @@ exit 0
 #        pw = unseal(r["password"])
 #        if pw:
 #            accounts.append({"name": r["name"], "password": pw.decode("ascii")})
-#    return {"on": True, "psk": l2tp_psk(store), "accounts": accounts}
+#    return {"on": True, "ipsec": l2tp_ipsec(store), "psk": l2tp_psk(store),
+#            "accounts": accounts}
 #
 #
 #def l2tp_register(db, uid, ip, stamp):
@@ -19861,22 +19871,23 @@ exit 0
 #L2TP_SERVER_NAME = "doctor-dns"
 #L2TP_NAME_RE = re.compile(r"^dd\d{1,12}$")
 #L2TP_PASS_RE = re.compile(r"^[A-Za-z0-9]{8,64}$")
-#L2TP_PSK_RE = re.compile(r"^[A-Za-z0-9]{12,64}$")
+#L2TP_PSK_RE = re.compile(r"^[A-Za-z0-9!@#%^&*_+=.,:/?~-]{6,64}$")
 #L2TP_REPORT = {"state": None}
 #L2TP_UNITS = ("strongswan", "xl2tpd")
 #L2TP_MARK = "# written by smartdns-sync"
 #
 #
-#def l2tp_nft_text():
-#    """L2TP only inside IPsec, and nothing from the tunnel to anywhere - this
-#    relay included: the sign-in is all it is for."""
-#    return ("%s: L2TP only inside IPsec, and nothing through it\n"
+#def l2tp_nft_text(ipsec=True):
+#    """L2TP only inside IPsec - unless the admin turned IPsec off - and
+#    nothing from the tunnel to anywhere, this relay included: the sign-in is
+#    all it is for."""
+#    return ("%s: L2TP%s, and nothing through it\n"
 #            "table inet %s\n"
 #            "delete table inet %s\n"
 #            "table inet %s {\n"
 #            "    chain input {\n"
 #            "        type filter hook input priority -5 ; policy accept ;\n"
-#            "        udp dport 1701 meta ipsec missing drop\n"
+#            "%s"
 #            "        ip saddr %s drop\n"
 #            "    }\n"
 #            "    chain forward {\n"
@@ -19884,7 +19895,10 @@ exit 0
 #            "        ip saddr %s drop\n"
 #            "        ip daddr %s drop\n"
 #            "    }\n"
-#            "}\n" % (L2TP_MARK, L2TP_TABLE, L2TP_TABLE, L2TP_TABLE, L2TP_NET, L2TP_NET, L2TP_NET))
+#            "}\n" % (L2TP_MARK, " only inside IPsec" if ipsec else " without IPsec, as the admin set",
+#                     L2TP_TABLE, L2TP_TABLE, L2TP_TABLE,
+#                     "        udp dport 1701 meta ipsec missing drop\n" if ipsec else "",
+#                     L2TP_NET, L2TP_NET, L2TP_NET))
 #
 #
 #def l2tp_swanctl_text(psk):
@@ -20056,14 +20070,18 @@ exit 0
 #    return kept
 #
 #
+#def l2tp_unit_off(unit):
+#    if sh("systemctl", "is-active", unit).returncode == 0 or \
+#            sh("systemctl", "is-enabled", unit).returncode == 0:
+#        # Two steps: xl2tpd is an old init script, which disable --now
+#        # disables without stopping.
+#        sh("systemctl", "stop", unit)
+#        sh("systemctl", "disable", unit)
+#
+#
 #def l2tp_down():
 #    for unit in L2TP_UNITS:
-#        if sh("systemctl", "is-active", unit).returncode == 0 or \
-#                sh("systemctl", "is-enabled", unit).returncode == 0:
-#            # Two steps: xl2tpd is an old init script, which disable --now
-#            # disables without stopping.
-#            sh("systemctl", "stop", unit)
-#            sh("systemctl", "disable", unit)
+#        l2tp_unit_off(unit)
 #    for path in (L2TP_SWANCTL, L2TP_NFT):
 #        if os.path.exists(path):
 #            os.unlink(path)
@@ -20092,15 +20110,16 @@ exit 0
 #        L2TP_REPORT["state"] = {"on": False, "error": "strongSwan یا xl2tpd روی این رله نصب "
 #                                                      "نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید"}
 #        return
+#    ipsec = raw.get("ipsec") is not False
 #    psk = str(raw.get("psk") or "")
-#    if not L2TP_PSK_RE.fullmatch(psk):
+#    if ipsec and not L2TP_PSK_RE.fullmatch(psk):
 #        L2TP_REPORT["state"] = {"on": False, "error": "کلید مشترک L2TP از پنل خوانا نبود"}
 #        return
 #    relay = CFG["SELF_IP"]
 #    accounts = clean_l2tp_accounts(raw.get("accounts"))
 #    # The lock first: without it, better no L2TP than one open to anything.
 #    os.makedirs(os.path.dirname(L2TP_NFT), exist_ok=True)
-#    if write_if_changed(L2TP_NFT, l2tp_nft_text()) \
+#    if write_if_changed(L2TP_NFT, l2tp_nft_text(ipsec)) \
 #            or nft("list", "table", "inet", L2TP_TABLE).returncode:
 #        locked = nft("-f", L2TP_NFT)
 #        if locked.returncode:
@@ -20113,9 +20132,17 @@ exit 0
 #        write_if_changed(path, text, mode)
 #    write_if_changed(L2TP_SECRETS, l2tp_secrets_text(read_text(L2TP_SECRETS), accounts), 0o600)
 #    errors = []
-#    os.makedirs(os.path.dirname(L2TP_SWANCTL), exist_ok=True)
-#    ipsec_new = write_if_changed(L2TP_SWANCTL, l2tp_swanctl_text(psk), 0o600)
-#    if ipsec_new or sh("systemctl", "is-active", "strongswan").returncode:
+#    if not ipsec:
+#        # Plain L2TP: no IPsec under it, so none running here either.
+#        l2tp_unit_off("strongswan")
+#        if os.path.exists(L2TP_SWANCTL):
+#            os.unlink(L2TP_SWANCTL)
+#            log(INFO, "L2TP: IPsec off, as the admin panel says")
+#    ipsec_new = False
+#    if ipsec:
+#        os.makedirs(os.path.dirname(L2TP_SWANCTL), exist_ok=True)
+#        ipsec_new = write_if_changed(L2TP_SWANCTL, l2tp_swanctl_text(psk), 0o600)
+#    if ipsec and (ipsec_new or sh("systemctl", "is-active", "strongswan").returncode):
 #        sh("systemctl", "enable", "strongswan")
 #        done = sh("systemctl", "restart", "strongswan")
 #        loaded = sh("swanctl", "--load-all") if not done.returncode else done
@@ -23279,6 +23306,13 @@ exit 0
 #             "<p class='note'>اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود. "
 #             "DNS گوشی را مثل همیشه روی آدرس‌های DNS سرویس بگذارید.</p>")
 #
+#L2TP_PLAIN_HELP = ("<h3>تنظیم</h3>"
+#                   "<p class='note'>این سرویس L2TP را <b>بدون IPsec و بدون کلید مشترک</b> می‌دهد: "
+#                   "نوع اتصال L2TP ساده است و Secret خالی می‌ماند. آیفون، مک و اندروید این حالت "
+#                   "را ندارند؛ روی روتر، MikroTik یا ویندوز (با تنظیم رجیستری ProhibitIpSec) "
+#                   "وصل شوید و مسیر پیش‌فرض را از اتصال بردارید، وگرنه بقیهٔ اینترنت شما قطع "
+#                   "می‌شود.</p>")
+#
 #
 #def l2tp_box(info):
 #    """L2TP on the account page, when it is offered: the sign-in that keeps
@@ -23298,8 +23332,11 @@ exit 0
 #            s.get("server") or s["relay"], " (%s)" % s["note"] if s.get("note") else "")))
 #    out.append(copy_field(lt.get("name") or "", "Account — نام کاربری"))
 #    out.append(copy_field(lt.get("password") or "", "Password — رمز"))
-#    out.append(copy_field(lt.get("psk") or "", "Secret — کلید مشترک (PSK)"))
-#    out.append(L2TP_HELP + "</details>")
+#    if lt.get("psk"):
+#        out.append(copy_field(lt["psk"], "Secret — کلید مشترک (PSK)"))
+#        out.append(L2TP_HELP + "</details>")
+#    else:
+#        out.append(L2TP_PLAIN_HELP + "</details>")
 #    return "".join(out)
 #
 #
@@ -35087,6 +35124,8 @@ exit 0
 ## (ips.wg = 3) and taken off when they hang up. The panel makes the accounts
 ## and serves the relays; here the admin's choices, the key and the list.
 #L2TP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+## What a key may be: what swanctl takes between quotes, and a phone's form.
+#L2TP_PSK_RE = re.compile(r"^[A-Za-z0-9!@#%^&*_+=.,:/?~-]{6,64}$")
 #
 #
 #def l2tp_random(n):
@@ -35106,6 +35145,9 @@ exit 0
 #        "<div class='stat'><div class='n'>%s</div><div class='l'>%s</div></div>" % (v, l)
 #        for v, l in (("روشن" if on else "خاموش", "L2TP"), (n_all, "حساب"),
 #                     (n_on, "وصل الان")))]
+#    if on and setting("l2tp_ipsec") != "0" and not L2TP_PSK_RE.fullmatch(setting("l2tp_psk")):
+#        out.append("<div class='card'><p class='bad'>L2TP روشن است ولی کلید مشترک ندارد؛ تا "
+#                   "کلید نگذارید یا IPsec را خاموش نکنید، روی رله‌ها روشن نمی‌شود.</p></div>")
 #
 #    def tick(name, value, checked, label):
 #        return ("<label class='tick'><input type='checkbox' name='%s' value='%s'%s>"
@@ -35129,12 +35171,21 @@ exit 0
 #                             or str(x["id"]) in picked_plans, html.escape(x["name"]))
 #                        for x in plans) or "<span class='muted'>هنوز پلنی نیست</span>"
 #    psk = setting("l2tp_psk")
+#    ipsec = setting("l2tp_ipsec") != "0"
 #    out.append(
 #        "<div class='card'><h2>🔐 تنظیمات L2TP</h2>"
 #        "<form method='post' action='/%s/l2tp-save' class='settings'>"
 #        "<div class='set-group'><h3>کلی</h3>"
 #        "<label class='set-row'><span><b>روشن</b><small>L2TP روی رله‌های انتخاب‌شده"
 #        "</small></span><input type='checkbox' name='on' value='1'%s></label></div>"
+#        "<div class='set-group'><h3>کلید مشترک (PSK)</h3>"
+#        "<label class='set-row'><span><b>IPsec با کلید مشترک</b><small>خاموش: اتصال بدون "
+#        "کلید و بدون رمزگذاری؛ آیفون و مک این حالت را ندارند</small></span>"
+#        "<input type='checkbox' name='ipsec' value='1'%s></label>"
+#        "<label class='set-row'><span>کلید مشترک<small>۶ تا ۶۴ نویسه: حرف انگلیسی، عدد و "
+#        "نشانه‌هایی مثل ! @ # * - . ؛ یکی برای همهٔ مشتری‌ها. عوضش کنید، همه باید کلید تازه "
+#        "را در گوشی بگذارند</small></span><input name='psk' value='%s' size='24' dir='ltr' "
+#        "maxlength='64' autocomplete='off'></label></div>"
 #        "<div class='set-group'><h3>رله‌هایی که L2TP دارند</h3>"
 #        "<div class='set-list'>%s</div></div>"
 #        "<div class='set-group'><h3>پلن‌هایی که L2TP دارند</h3>"
@@ -35142,33 +35193,26 @@ exit 0
 #        "همهٔ پلن‌ها</label><label><input type='radio' name='plans_mode' value='some'%s>"
 #        "فقط این‌ها</label></div><div class='set-list'>%s</div></div>"
 #        "<div class='set-save'><button>ذخیره</button></div></form>"
-#        "<div class='set-group'><h3>کلید مشترک (PSK)</h3>"
-#        "<p class='muted'>یکی برای همهٔ مشتری‌ها؛ در پنل مشتری و ربات نشانش داده می‌شود. "
-#        "عوضش کنید، همهٔ مشتری‌ها باید کلید تازه را در گوشی‌شان بگذارند.</p>%s"
-#        "<form method='post' action='/%s/l2tp-psk' onsubmit='return confirm(%s)'>"
-#        "<button class='ghost'>ساختن کلید تازه</button></form></div>"
 #        "<details class='help'><summary>راهنما</summary>"
 #        "<p class='muted'>L2TP این‌جا تونل سرویس‌ها نیست، یک ورود است: مشتری با نام کاربری و "
 #        "رمزش به رله وصل می‌شود و تا وقتی وصل است، آی‌پی اینترنتش خودکار برایش ثبت است — تا "
 #        "یک دقیقه بعد از وصل شدن. قطع که کرد، آن آی‌پی هم برداشته می‌شود. برای کسی که آی‌پی‌اش "
 #        "مدام عوض می‌شود، دیگر ثبت دستی لازم نیست. خود سرویس‌ها مثل همیشه از DNS می‌روند و رله "
 #        "چیزی را از تونل L2TP جایی نمی‌برد.</p>"
+#        "<p class='muted'>بدون IPsec نام کاربری و رمز هنوز لازم است، ولی اتصال رمزگذاری "
+#        "نمی‌شود و آیفون و مک وصل نمی‌شوند؛ برای روتر، MikroTik و ویندوز (با تنظیم رجیستری "
+#        "ProhibitIpSec) است.</p>"
 #        "<p class='muted'>در گوشی باید «Send All Traffic» (آیفون و مک) یا «استفاده از "
 #        "Gateway شبکهٔ دور» (ویندوز) خاموش باشد، وگرنه بقیهٔ اینترنت مشتری قطع می‌شود. "
 #        "اندروید ۱۲ به بعد L2TP ندارد. هر حساب روی هر رله یک اتصال هم‌زمان دارد؛ اتصال "
 #        "تازه قبلی را قطع می‌کند. پورت‌های UDP ۵۰۰، ۴۵۰۰ و ۱۷۰۱ رله برای L2TP است. اگر آی‌پی "
 #        "مشتری به حساب دیگری ثبت باشد (مثلاً دو نفر پشت یک اینترنت)، برایش ثبت نمی‌شود.</p>"
 #        "</details></div>"
-#        % (p, " checked" if on else "",
+#        % (p, " checked" if on else "", " checked" if ipsec else "",
+#           html.escape(psk, quote=True),
 #           "".join(relay_rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
 #           " checked" if picked_plans is None else "", " checked" if picked_plans is not None
-#           else "", plan_rows,
-#           ("<div class='row conf-acts'><code dir='ltr'>%s</code><button type='button' "
-#            "class='ghost' data-copy='%s'>کپی</button></div>" % (html.escape(psk),
-#                                                               html.escape(psk, quote=True))
-#            if psk else "<p class='muted'>با اولین روشن شدن ساخته می‌شود.</p>"),
-#           p, html.escape(json.dumps("کلید تازه ساخته شود؟ همهٔ مشتری‌ها باید کلید تازه را "
-#                                     "در گوشی‌شان بگذارند."), quote=True)))
+#           else "", plan_rows))
 #    rows = STORE.q("SELECT a.*, u.username, u.phone, u.telegram_id,"
 #                   " (SELECT group_concat(s.relay || ' ' || s.ip, ', ') FROM l2tp_sessions s"
 #                   "  WHERE s.user_id = a.user_id) live"
@@ -36858,7 +36902,7 @@ exit 0
 #    "user-password-reset": "users", "user-unlink-telegram": "users", "wallet-adjust": "users",
 #    "user-wg-new": "users", "user-wg-del": "users", "wg-save": "settings",
 #    "user-ovpn-new": "users", "user-ovpn-del": "users", "ovpn-save": "settings",
-#    "l2tp-save": "settings", "l2tp-psk": "settings", "l2tp-reset": "settings",
+#    "l2tp-save": "settings", "l2tp-reset": "settings",
 #    "receipt-decide": "receipts", "ticket-reply": "tickets", "ticket-status": "tickets",
 #    "plan-save": "plans", "plan-active": "plans", "plan-delete": "plans", "pay-save": "plans",
 #    "plan-move": "plans",
@@ -42014,7 +42058,15 @@ exit 0
 #            ticked = [r for r in params.get("relay", []) if r in known]
 #            plan_ids = {str(r["id"]) for r in STORE.q("SELECT id FROM plans")}
 #            plans = [x for x in params.get("plan", []) if x in plan_ids]
+#            ipsec = one("ipsec") == "1"
+#            psk = one("psk").strip()
+#            if psk and not L2TP_PSK_RE.fullmatch(psk):
+#                return back("!کلید مشترک ۶ تا ۶۴ نویسه است: حرف انگلیسی، عدد و نشانه‌هایی مثل"
+#                            " ! @ # * - . ؛ بدون فاصله و گیومه")
+#            if one("on") == "1" and ipsec and not psk:
+#                return back("!برای IPsec کلید مشترک بگذارید، یا IPsec را خاموش کنید")
 #            settings = {"l2tp_on": "1" if one("on") == "1" else "0",
+#                        "l2tp_ipsec": "1" if ipsec else "0", "l2tp_psk": psk,
 #                        "l2tp_relays": "" if set(ticked) == set(known) else json.dumps(ticked),
 #                        "l2tp_plans": "" if one("plans_mode") != "some" else json.dumps(plans)}
 #            for key, value in settings.items():
@@ -42022,11 +42074,6 @@ exit 0
 #                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
 #            return back("تنظیمات L2TP ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود"
 #                        if one("on") == "1" else "L2TP خاموش شد")
-#
-#        if rest == "l2tp-psk":
-#            STORE.run("INSERT INTO settings (key, value) VALUES ('l2tp_psk', ?)"
-#                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (l2tp_random(20),))
-#            return self.redirect("l2tp?m=کلید تازه ساخته شد؛ تا یک دقیقه دیگر روی رله‌ها می‌نشیند")
 #
 #        if rest == "l2tp-reset":
 #            uid = int(one("id")) if one("id").isdigit() else 0
@@ -47016,8 +47063,13 @@ exit 0
 #        lines = []
 #        for s in res.get("servers") or []:
 #            lines.append("Server (%s): %s" % (s.get("server") or s["relay"], s["relay"]))
-#        lines += ["Account: %s" % res.get("name", ""), "Password: %s" % res.get("password", ""),
-#                  "Secret (PSK): %s" % res.get("psk", "")]
+#        lines += ["Account: %s" % res.get("name", ""), "Password: %s" % res.get("password", "")]
+#        if res.get("psk"):
+#            lines.append("Secret (PSK): %s" % res["psk"])
+#        else:
+#            lines += ["", "بدون IPsec و بدون کلید مشترک: نوع اتصال L2TP ساده است و Secret خالی "
+#                      "می‌ماند. آیفون، مک و اندروید این حالت را ندارند؛ روی روتر، MikroTik یا "
+#                      "ویندوز وصل شوید."]
 #        self.say(chat, "\n".join(lines))
 #
 #    def send_wg_all(self, chat, configs):
@@ -54204,11 +54256,13 @@ exit 0
 #"Google Ads و AdMob": "Google Ads and AdMob",
 #"HTML شما همان‌طور که نوشته‌اید نشان داده می‌شود (اسکریپت هم اجرا می‌شود)؛ فقط کدی بگذارید که به آن اعتماد دارید. می‌توانید یک صفحهٔ کامل با": "Your HTML is shown as you wrote it (scripts run too); only put code you trust. You can write a whole page with",
 #"HTTP ساده، دانلود کنسول‌ها": "Plain HTTP, console downloads",
+#"IPsec با کلید مشترک": "IPsec with a pre-shared key",
 #"Idempotency-Key حداکثر ۱۰۰ نویسه": "Idempotency-Key at most 100 characters",
 #"Keepalive عددی از ۰ تا ۱۲۰ ثانیه است": "The keepalive is from 0 to 120 seconds",
 #"L2TP این‌جا تونل سرویس‌ها نیست، یک ورود است: مشتری با نام کاربری و رمزش به رله وصل می‌شود و تا وقتی وصل است، آی‌پی اینترنتش خودکار برایش ثبت است — تا یک دقیقه بعد از وصل شدن. قطع که کرد، آن آی‌پی هم برداشته می‌شود. برای کسی که آی‌پی‌اش مدام عوض می‌شود، دیگر ثبت دستی لازم نیست. خود سرویس‌ها مثل همیشه از DNS می‌روند و رله چیزی را از تونل L2TP جایی نمی‌برد.": "L2TP here is not a tunnel for the services but a sign-in: the customer connects to the relay with their username and password, and while connected their internet IP is registered for them automatically, within a minute of connecting. When they hang up, that IP comes off again. Someone whose IP keeps changing no longer has to register it by hand. The services go through DNS as always, and the relay carries nothing from the L2TP tunnel anywhere.",
 #"L2TP برای این حساب روشن نیست": "L2TP is not on for this account",
 #"L2TP خاموش شد": "L2TP turned off",
+#"L2TP روشن است ولی کلید مشترک ندارد؛ تا کلید نگذارید یا IPsec را خاموش نکنید، روی رله‌ها روشن نمی‌شود.": "L2TP is on but has no pre-shared key; until you set a key or turn IPsec off, it does not come on on the relays.",
 #"L2TP روی رله‌های انتخاب‌شده": "L2TP on the chosen relays",
 #"MTU عددی از ۱۲۸۰ تا ۱۵۰۰ است؛ خالی یعنی پیش‌فرض": "The MTU is a number from 1280 to 1500; empty means the default",
 #"OpenVPN خاموش است یا کلید روی این سرور باز نمی‌شود.": "OpenVPN is off, or the key cannot be opened on this server.",
@@ -54683,6 +54737,7 @@ exit 0
 #"این سرور پیدا نشد.": "Server not found.",
 #"این سرور — پنل": "This server — panel",
 #"این سرور:": "This server:",
+#"این سرویس L2TP را": "This service gives L2TP",
 #"این صفحه را با همان اینترنتی باز کنید که می‌خواهید سرویس رویش کار کند.": "Open this page on the internet connection you want the service to work on.",
 #"این صفحه را رفرش نکنید: رفرش یک رمز تازهٔ دیگر می‌سازد.": "Do not refresh this page: a refresh makes another new password.",
 #"این صفحه را رفرش نکنید: رفرش یک کلید تازهٔ دیگر می‌سازد.": "Do not refresh this page: a refresh makes another new key.",
@@ -54759,7 +54814,6 @@ exit 0
 #"با «دامنهٔ رله»، اگر آی‌پی رله عوض شود کانفیگ مشتری‌ها کار می‌کند - فقط رکورد دامنه را عوض کنید؛ رله‌ای که دامنه ندارد با آی‌پی می‌ماند. پورت و آدرس در کانفیگ‌های ساخته‌شده هم هست: بعد از عوض کردنشان، مشتری‌ها باید کانفیگ را دوباره بگیرند. MTU خالی یعنی پیش‌فرض اپ (۱۴۲۰)؛ اگر روی بعضی اینترنت‌ها سایت‌ها نیمه باز می‌شوند ۱۲۸۰ را امتحان کنید. Keepalive صفر یعنی خاموش. اینترنت موبایل گاهی آی‌پی را عوض می‌کند، پس سقف آی‌پی روزانه را کم نگیرید. کانفیگی که حذف خودکار شود، مشتری می‌تواند دوباره بگیرد. با «فقط روی آی‌پی‌های ثبت‌شده»، کانفیگ مثل DNS فقط از اینترنتی کار می‌کند که مشتری آی‌پی‌اش را ثبت کرده؛ کسی که کانفیگ را از کس دیگری گرفته وصل نمی‌شود، و آی‌پی مشتری‌ای که با کانفیگ دیگری وصل شود ۱۰ دقیقه از وایرگارد بسته می‌شود. خاموشش کنید تا کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند. همین تنظیم پروفایل‌های OpenVPN را هم به آی‌پی‌های ثبت‌شده می‌بندد.": "With the relay's domain, customers' configs keep working if the relay's IP changes - change only the domain's record; a relay without a domain stays on its IP. The port and address are in configs already made too: after changing them, customers must fetch their config again. An empty MTU is the app's default (1420); if sites half-load on some connections, try 1280. A keepalive of zero is off. Mobile internet sometimes changes address, so do not set the daily address limit low. A customer can get a config deleted for disuse again. With “only from registered addresses”, a config works, like the DNS, only on connections whose address the customer registered; somebody given a config by another does not connect, and a customer's address that connects with somebody else's config is kept off WireGuard for 10 minutes. Untick it for configs that work on any connection without registering. The same setting binds OpenVPN profiles to the registered addresses too.",
 #"با اتصال به تلگرام، اگر رمز را فراموش کنید خودتان با یک کد بازیابی‌اش می‌کنید.": "With Telegram linked, if you forget your password you recover it yourself with a code.",
 #"با اجازهٔ خود مشتری؛ هر اسم یک ساعت بعد از آخرین بار پاک می‌شود. «مستقیم» یعنی از رله رد نشد؛ ستون «چرا» می‌گوید به خاطر قالبش است یا اسم در فهرست نیست.": "With the customer’s own permission; each name is deleted an hour after it was last seen. “Direct” means it did not go through the relay; the “Why” column says whether that is because of their template or because the name is not in the list.",
-#"با اولین روشن شدن ساخته می‌شود.": "Made the first time it is turned on.",
 #"با اولین ورود باید رمز خودش را انتخاب کند؛ بعد از آن این رمز دیگر کار نمی‌کند.": "On first sign-in they must choose their own password; after that this one no longer works.",
 #"با این آدرس، دکمهٔ «اتصال به تلگرام» در پنل مشتری ربات را مستقیم باز می‌کند و کد اتصال را خودش می‌فرستد (": "With this address, the “Link to Telegram” button in the customer panel opens the bot directly and sends the link code itself (",
 #"با بستن": "Blocking",
@@ -54800,6 +54854,9 @@ exit 0
 #"بدنهٔ درخواست JSON درستی نیست": "The request body is not valid JSON",
 #"بدنهٔ درخواست باید یک شیء JSON باشد": "The request body must be a JSON object",
 #"بدهید.": ".",
+#"بدون IPsec نام کاربری و رمز هنوز لازم است، ولی اتصال رمزگذاری نمی‌شود و آیفون و مک وصل نمی‌شوند؛ برای روتر، MikroTik و ویندوز (با تنظیم رجیستری ProhibitIpSec) است.": "Without IPsec a username and password are still needed, but the connection is not encrypted and iPhone and Mac cannot connect; it is for routers, MikroTik and Windows (with the ProhibitIpSec registry setting).",
+#"بدون IPsec و بدون کلید مشترک": "without IPsec and without a pre-shared key",
+#"بدون IPsec و بدون کلید مشترک: نوع اتصال L2TP ساده است و Secret خالی می‌ماند. آیفون، مک و اندروید این حالت را ندارند؛ روی روتر، MikroTik یا ویندوز وصل شوید.": "Without IPsec and without a pre-shared key: the connection type is plain L2TP and Secret stays empty. iPhone, Mac and Android have no such mode; connect from a router, MikroTik or Windows.",
 #"بدون آدرس": "No address",
 #"بدون آیکون": "No icon",
 #"بدون تونل": "No tunnel",
@@ -54813,6 +54870,7 @@ exit 0
 #"براول استارز": "Brawl Stars",
 #"براول‌هالا": "Brawlhalla",
 #"برای": "for",
+#"برای IPsec کلید مشترک بگذارید، یا IPsec را خاموش کنید": "Set a pre-shared key for IPsec, or turn IPsec off",
 #"برای «": "for “",
 #"برای آماده کردن پشتیبان، اول در «تنظیمات» رمز بکاپ بگذارید؛ بکاپی که پشتیبان نگه می‌دارد با همان رمز باز می‌شود.": "To get a standby ready, first set a backup password in “Settings”; the backup the standby keeps opens with that password.",
 #"برای آیفون دکمهٔ «دریافت پروفایل آیفون📱» را بزنید. آدرس DoH مخصوص حساب شماست؛ آن را به کسی ندهید.": "For an iPhone, press “Get iPhone profile📱”. The DoH address is your account’s own; do not give it to anyone.",
@@ -55021,6 +55079,7 @@ exit 0
 #"تمدید شد.": "renewed.",
 #"تمدید گواهی HTTPS": "HTTPS certificate renewal",
 #"تمدید گواهی HTTPS — سرور خارج": "HTTPS certificate renewal — exit server",
+#"تنظیم": "Setup",
 #"تنظیم تونل از پنل خوانا نبود": "The tunnel setting from the panel could not be read",
 #"تنظیم در گوشی": "Setting up the phone",
 #"تنظیمات": "Settings",
@@ -55247,6 +55306,7 @@ exit 0
 #"خاموش — ایموجی معمولی": "Off - ordinary emoji",
 #"خاموش — رله مستقیم به سرور خارج وصل شود": "Off — the relay connects straight to the exit server",
 #"خاموش — مستقیم": "Off — direct",
+#"خاموش: اتصال بدون کلید و بدون رمزگذاری؛ آیفون و مک این حالت را ندارند": "Off: connect with no key and no encryption; iPhone and Mac have no such mode",
 #"خانه": "Home",
 #"خبر": "Message",
 #"خبر آزمایشی در صف است؛ چند ثانیه دیگر وضعیتش پایین همین صفحه دیده می‌شود": "A test message is queued; its status shows at the bottom of this page in a few seconds",
@@ -55764,7 +55824,6 @@ exit 0
 #"ساختن و حذف کانفیگ توسط خود مشتری": "Customers create and delete their own configs",
 #"ساختن کد": "Create code",
 #"ساختن کلید": "Create key",
-#"ساختن کلید تازه": "Make a new key",
 #"ساختن گروه": "Make group",
 #"ساخته شد": "created",
 #"ساخته شد: حالا دستور هر سرور را روی خودش اجرا کنید": "Made: now run each server's command on that server",
@@ -56269,6 +56328,7 @@ exit 0
 #"میلی‌ثانیه)": "ms)",
 #"می‌بیند.": "sees it.",
 #"می‌خواهند.": "want it.",
+#"می‌دهد: نوع اتصال L2TP ساده است و Secret خالی می‌ماند. آیفون، مک و اندروید این حالت را ندارند؛ روی روتر، MikroTik یا ویندوز (با تنظیم رجیستری ProhibitIpSec) وصل شوید و مسیر پیش‌فرض را از اتصال بردارید، وگرنه بقیهٔ اینترنت شما قطع می‌شود.": ": the connection type is plain L2TP and Secret stays empty. iPhone, Mac and Android have no such mode; connect from a router, MikroTik or Windows (with the ProhibitIpSec registry setting) and take the default route off the connection, or the rest of your internet stops.",
 #"می‌رود": "goes",
 #"می‌شود و بعد از تمام شدن پلن فعلی (روز یا حجمش) خودکار فعال می‌شود؛ چیزی از پلن فعلی کم نمی‌شود.": "and starts by itself when the current plan ends (its days or its allowance); nothing is taken from the current plan.",
 #"می‌فرستد.": "sends.",
@@ -56779,13 +56839,13 @@ exit 0
 #"کلید «": "Key “",
 #"کلید باطل شد؛ رباتی که با آن کار می‌کرد قطع شد": "Key revoked; the bot that used it has been cut off",
 #"کلید تازه": "New key",
-#"کلید تازه ساخته شد؛ تا یک دقیقه دیگر روی رله‌ها می‌نشیند": "New key made; it reaches the relays within a minute",
-#"کلید تازه ساخته شود؟ همهٔ مشتری‌ها باید کلید تازه را در گوشی‌شان بگذارند.": "Make a new key? Every customer will have to put the new key on their phone.",
 #"کلید رله هنوز نرسیده؛ یک دقیقه بعد صفحه را تازه کنید.": "The relay's key has not arrived yet; refresh in a minute.",
 #"کلید رمزگذاری عکس‌ها": "Picture encryption key",
 #"کلید رمزگذاری عکس‌ها (": "Picture encryption key (",
+#"کلید مشترک": "Pre-shared key",
 #"کلید مشترک (PSK)": "Pre-shared key (PSK)",
 #"کلید مشترک L2TP از پنل خوانا نبود": "The L2TP pre-shared key from the panel could not be read",
+#"کلید مشترک ۶ تا ۶۴ نویسه است: حرف انگلیسی، عدد و نشانه‌هایی مثل ! @ # * - . ؛ بدون فاصله و گیومه": "The pre-shared key is 6 to 64 characters: English letters, digits and signs like ! @ # * - . ; no spaces or quotes",
 #"کلیدها": "Keys",
 #"کلیدهای API و وب‌هوک‌ها": "API keys and webhooks",
 #"کلیدی روی این سرور نیست": "There is no key on this server",
@@ -56889,7 +56949,6 @@ exit 0
 #"یکی از رله‌هاست": "is one of the relays",
 #"یکی از رله‌هاست، نه سرور خارج": "is one of the relays, not a server abroad",
 #"یکی از سرورهای خارج است": "is one of the exit servers",
-#"یکی برای همهٔ مشتری‌ها؛ در پنل مشتری و ربات نشانش داده می‌شود. عوضش کنید، همهٔ مشتری‌ها باید کلید تازه را در گوشی‌شان بگذارند.": "One for every customer; shown in the customer panel and the bot. Change it and every customer has to put the new key on their phone.",
 #"یکی را بزنید تا ساخته شود؛ بعد اسم، حجم و قیمتش را همین‌جا عوض کنید. قیمت‌ها فقط نمونه‌اند.": "Tap one to make it, then change its name, data and price right here. The prices are only examples.",
 #"۱ تا ۱۰۰۰": "1 to 1000",
 #"۱ تا ۹۰": "1 to 90",
@@ -56921,6 +56980,7 @@ exit 0
 #"۴ گیگ": "4 GB",
 #"۵ دقیقه": "5 minutes",
 #"۵۰ گیگابایت": "50 GB",
+#"۶ تا ۶۴ نویسه: حرف انگلیسی، عدد و نشانه‌هایی مثل ! @ # * - . ؛ یکی برای همهٔ مشتری‌ها. عوضش کنید، همه باید کلید تازه را در گوشی بگذارند": "6 to 64 characters: English letters, digits and signs like ! @ # * - . ; one for every customer. Change it and everyone has to put the new key on their phone",
 #"۷ روز": "7 days",
 #"۷ روز اخیر": "Last 7 days",
 #"۷ روز اخیر — دانلود / آپلود": "Last 7 days — download / upload",

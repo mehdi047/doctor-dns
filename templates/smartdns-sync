@@ -4509,22 +4509,23 @@ L2TP_NET = "10.68.0.0/16"
 L2TP_SERVER_NAME = "doctor-dns"
 L2TP_NAME_RE = re.compile(r"^dd\d{1,12}$")
 L2TP_PASS_RE = re.compile(r"^[A-Za-z0-9]{8,64}$")
-L2TP_PSK_RE = re.compile(r"^[A-Za-z0-9]{12,64}$")
+L2TP_PSK_RE = re.compile(r"^[A-Za-z0-9!@#%^&*_+=.,:/?~-]{6,64}$")
 L2TP_REPORT = {"state": None}
 L2TP_UNITS = ("strongswan", "xl2tpd")
 L2TP_MARK = "# written by smartdns-sync"
 
 
-def l2tp_nft_text():
-    """L2TP only inside IPsec, and nothing from the tunnel to anywhere - this
-    relay included: the sign-in is all it is for."""
-    return ("%s: L2TP only inside IPsec, and nothing through it\n"
+def l2tp_nft_text(ipsec=True):
+    """L2TP only inside IPsec - unless the admin turned IPsec off - and
+    nothing from the tunnel to anywhere, this relay included: the sign-in is
+    all it is for."""
+    return ("%s: L2TP%s, and nothing through it\n"
             "table inet %s\n"
             "delete table inet %s\n"
             "table inet %s {\n"
             "    chain input {\n"
             "        type filter hook input priority -5 ; policy accept ;\n"
-            "        udp dport 1701 meta ipsec missing drop\n"
+            "%s"
             "        ip saddr %s drop\n"
             "    }\n"
             "    chain forward {\n"
@@ -4532,7 +4533,10 @@ def l2tp_nft_text():
             "        ip saddr %s drop\n"
             "        ip daddr %s drop\n"
             "    }\n"
-            "}\n" % (L2TP_MARK, L2TP_TABLE, L2TP_TABLE, L2TP_TABLE, L2TP_NET, L2TP_NET, L2TP_NET))
+            "}\n" % (L2TP_MARK, " only inside IPsec" if ipsec else " without IPsec, as the admin set",
+                     L2TP_TABLE, L2TP_TABLE, L2TP_TABLE,
+                     "        udp dport 1701 meta ipsec missing drop\n" if ipsec else "",
+                     L2TP_NET, L2TP_NET, L2TP_NET))
 
 
 def l2tp_swanctl_text(psk):
@@ -4704,14 +4708,18 @@ def l2tp_police(accounts, sessions):
     return kept
 
 
+def l2tp_unit_off(unit):
+    if sh("systemctl", "is-active", unit).returncode == 0 or \
+            sh("systemctl", "is-enabled", unit).returncode == 0:
+        # Two steps: xl2tpd is an old init script, which disable --now
+        # disables without stopping.
+        sh("systemctl", "stop", unit)
+        sh("systemctl", "disable", unit)
+
+
 def l2tp_down():
     for unit in L2TP_UNITS:
-        if sh("systemctl", "is-active", unit).returncode == 0 or \
-                sh("systemctl", "is-enabled", unit).returncode == 0:
-            # Two steps: xl2tpd is an old init script, which disable --now
-            # disables without stopping.
-            sh("systemctl", "stop", unit)
-            sh("systemctl", "disable", unit)
+        l2tp_unit_off(unit)
     for path in (L2TP_SWANCTL, L2TP_NFT):
         if os.path.exists(path):
             os.unlink(path)
@@ -4740,15 +4748,16 @@ def apply_l2tp(raw):
         L2TP_REPORT["state"] = {"on": False, "error": "strongSwan یا xl2tpd روی این رله نصب "
                                                       "نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید"}
         return
+    ipsec = raw.get("ipsec") is not False
     psk = str(raw.get("psk") or "")
-    if not L2TP_PSK_RE.fullmatch(psk):
+    if ipsec and not L2TP_PSK_RE.fullmatch(psk):
         L2TP_REPORT["state"] = {"on": False, "error": "کلید مشترک L2TP از پنل خوانا نبود"}
         return
     relay = CFG["SELF_IP"]
     accounts = clean_l2tp_accounts(raw.get("accounts"))
     # The lock first: without it, better no L2TP than one open to anything.
     os.makedirs(os.path.dirname(L2TP_NFT), exist_ok=True)
-    if write_if_changed(L2TP_NFT, l2tp_nft_text()) \
+    if write_if_changed(L2TP_NFT, l2tp_nft_text(ipsec)) \
             or nft("list", "table", "inet", L2TP_TABLE).returncode:
         locked = nft("-f", L2TP_NFT)
         if locked.returncode:
@@ -4761,9 +4770,17 @@ def apply_l2tp(raw):
         write_if_changed(path, text, mode)
     write_if_changed(L2TP_SECRETS, l2tp_secrets_text(read_text(L2TP_SECRETS), accounts), 0o600)
     errors = []
-    os.makedirs(os.path.dirname(L2TP_SWANCTL), exist_ok=True)
-    ipsec_new = write_if_changed(L2TP_SWANCTL, l2tp_swanctl_text(psk), 0o600)
-    if ipsec_new or sh("systemctl", "is-active", "strongswan").returncode:
+    if not ipsec:
+        # Plain L2TP: no IPsec under it, so none running here either.
+        l2tp_unit_off("strongswan")
+        if os.path.exists(L2TP_SWANCTL):
+            os.unlink(L2TP_SWANCTL)
+            log(INFO, "L2TP: IPsec off, as the admin panel says")
+    ipsec_new = False
+    if ipsec:
+        os.makedirs(os.path.dirname(L2TP_SWANCTL), exist_ok=True)
+        ipsec_new = write_if_changed(L2TP_SWANCTL, l2tp_swanctl_text(psk), 0o600)
+    if ipsec and (ipsec_new or sh("systemctl", "is-active", "strongswan").returncode):
         sh("systemctl", "enable", "strongswan")
         done = sh("systemctl", "restart", "strongswan")
         loaded = sh("swanctl", "--load-all") if not done.returncode else done
@@ -7927,6 +7944,13 @@ L2TP_HELP = ("<h3>تنظیم در گوشی</h3>"
              "<p class='note'>اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود. "
              "DNS گوشی را مثل همیشه روی آدرس‌های DNS سرویس بگذارید.</p>")
 
+L2TP_PLAIN_HELP = ("<h3>تنظیم</h3>"
+                   "<p class='note'>این سرویس L2TP را <b>بدون IPsec و بدون کلید مشترک</b> می‌دهد: "
+                   "نوع اتصال L2TP ساده است و Secret خالی می‌ماند. آیفون، مک و اندروید این حالت "
+                   "را ندارند؛ روی روتر، MikroTik یا ویندوز (با تنظیم رجیستری ProhibitIpSec) "
+                   "وصل شوید و مسیر پیش‌فرض را از اتصال بردارید، وگرنه بقیهٔ اینترنت شما قطع "
+                   "می‌شود.</p>")
+
 
 def l2tp_box(info):
     """L2TP on the account page, when it is offered: the sign-in that keeps
@@ -7946,8 +7970,11 @@ def l2tp_box(info):
             s.get("server") or s["relay"], " (%s)" % s["note"] if s.get("note") else "")))
     out.append(copy_field(lt.get("name") or "", "Account — نام کاربری"))
     out.append(copy_field(lt.get("password") or "", "Password — رمز"))
-    out.append(copy_field(lt.get("psk") or "", "Secret — کلید مشترک (PSK)"))
-    out.append(L2TP_HELP + "</details>")
+    if lt.get("psk"):
+        out.append(copy_field(lt["psk"], "Secret — کلید مشترک (PSK)"))
+        out.append(L2TP_HELP + "</details>")
+    else:
+        out.append(L2TP_PLAIN_HELP + "</details>")
     return "".join(out)
 
 
