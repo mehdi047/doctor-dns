@@ -5151,6 +5151,18 @@ def doh_view(store, user, relays=()):
             "dot_host": host}
 
 
+def doq_suffix(store, ip):
+    """":port" for a relay whose DoQ is offered on another port than its own."""
+    port = store.setting("doq_port:" + ip) or "853"
+    return "" if port == "853" else ":" + port
+
+
+def doq_spec(store):
+    """The admin panel's DoQ settings, for the relays."""
+    port = store.setting("doq_port") or ""
+    return {"on": store.setting("doq_on") != "0", "port": int(port) if port.isdigit() else 853}
+
+
 def customer_servers(store, user, relays):
     """Every server this customer is shown, with all three ways to use it:
     its address for plain DNS, and - once it has a name and a certificate -
@@ -5165,7 +5177,7 @@ def customer_servers(store, user, relays):
                     "single": store.setting("single:" + ip) == "1",
                     "dot": host or None,
                     "doh": "https://%s/dns-query/%s" % (host, token) if host else None,
-                    "doq": "quic://%s" % host
+                    "doq": "quic://%s%s" % (host, doq_suffix(store, ip))
                     if host and store.setting("doq:" + ip) == "1" else None})
     return out
 
@@ -7381,6 +7393,10 @@ class API(http.server.BaseHTTPRequestHandler):
             doq = "1" if doh_host and body.get("doq") is True else "0"
             if self.store.setting("doq:" + who) != doq:
                 self.store.set_setting("doq:" + who, doq)
+            port = body.get("doq_port")
+            port = str(port) if type(port) is int and 1 <= port <= 65535 else "853"
+            if (self.store.setting("doq_port:" + who) or "853") != port:
+                self.store.set_setting("doq_port:" + who, port)
             # Which resolvers the relay asks and how the admin's last pick
             # went there, for the settings page. Written only when it changes.
             # How the admin panel's name for DoH is going on this relay.
@@ -7555,6 +7571,8 @@ class API(http.server.BaseHTTPRequestHandler):
                                     "qlog": qlog_wanted(self.store),
                                     # The name the admin panel gave DoH, if any.
                                     "doh_name": self.store.setting("doh_name") or "",
+                                    # DNS over QUIC: on or off, and its port.
+                                    "doq": doq_spec(self.store),
                                     # Public DNS: open to everyone, no allowlist.
                                     "public": self.store.setting("public_dns") == "1",
                                     # The resolvers to time, and when last asked.

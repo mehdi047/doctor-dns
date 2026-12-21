@@ -111,7 +111,7 @@ DOQ_ADDR = ("0.0.0.0", 853)
 DOQ_IDLE = 30
 DOQ_CERT_CONF = "/etc/nginx/smartdns-doh-cert.conf"
 DOQ_FLAG = "/run/smartdns-doq"
-DOQ_RECHECK = 60
+DOQ_RECHECK = 10
 MAX_QUERY = 4096
 TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 # nginx on this machine: every DoH request arrives from here, after the gate
@@ -191,6 +191,10 @@ class State:
         data = self.current()
         return str(key) in set(map(str, data.get("qlog_uids" if kind == "doh" else "qlog_ips")
                                    or ()))
+
+    def doq_wanted(self):
+        """The admin panel's switch for DoQ; on until it says otherwise."""
+        return self.current().get("doq", True) is not False
 
     def self_ips(self):
         return set(self.current().get("self") or ())
@@ -804,11 +808,11 @@ if QuicConnectionProtocol is not None:
             self.transmit()
 
     async def doq_serve():
-        """Serve DoQ while there is a certificate; start again on a renewed
-        one, and stop serving while there is none."""
+        """Serve DoQ while there is a certificate and the admin panel has it
+        on; start again on a renewed one, and stop while there is none."""
         server, using = None, None
         while True:
-            pair = doq_cert()
+            pair = doq_cert() if STATE_NOW.doq_wanted() else None
             stamp = None
             if pair:
                 try:

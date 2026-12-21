@@ -1798,6 +1798,60 @@ MAIN_DNS_PORT = 53
 QLOG_WANT = {"uids": [], "ips": []}
 
 
+# DNS over QUIC as the admin panel set it: on or off, and the port customers
+# are given. smartdns-doh always listens on UDP 853; another port is sent there
+# by the firewall, so an address already in a device keeps working, and the
+# customer is billed and told apart exactly as on 853.
+DOQ_PORT = 853
+DOQ_CHAIN = "doqdoor"
+DOQ_WANT = {"on": True, "port": DOQ_PORT}
+# This relay's own UDP ports, and 443: browsers try HTTP/3 there.
+DOQ_NEVER = {53, 443, 500, 1701, 3478, 4500, 5335}
+
+
+def doq_port_ok(port):
+    return (isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+            and port not in DOQ_NEVER and not 5299 <= port <= 5999
+            and not 20000 <= port < 21000)
+
+
+def doq_door():
+    """The extra port the firewall sends to DoQ now, or 0."""
+    try:
+        listed = nft("list", "chain", "inet", "smartdns", DOQ_CHAIN)
+    except OSError:
+        return 0
+    if listed.returncode != 0:
+        return 0
+    m = re.search(r"udp dport (\d+) redirect to :%d\b" % DOQ_PORT, listed.stdout or "")
+    return int(m.group(1)) if m else 0
+
+
+def apply_doq(raw):
+    """The panel's DoQ settings. A panel from before them sends none: on, 853."""
+    raw = raw if isinstance(raw, dict) else {}
+    DOQ_WANT["on"] = raw.get("on") is not False
+    port = raw.get("port", DOQ_PORT)
+    if not doq_port_ok(port):
+        log(WARN, "DoQ port %r refused - %d is used" % (port, DOQ_PORT))
+        port = DOQ_PORT
+    DOQ_WANT["port"] = port
+    door = port if DOQ_WANT["on"] and port != DOQ_PORT else 0
+    if doq_door() == door:
+        return
+    nft("add", "chain", "inet", "smartdns", DOQ_CHAIN,
+        "{ type nat hook prerouting priority -115 ; policy accept ; }")
+    nft("flush", "chain", "inet", "smartdns", DOQ_CHAIN)
+    if door:
+        r = nft("add", "rule", "inet", "smartdns", DOQ_CHAIN,
+                *('iifname != "lo" udp dport %d redirect to :%d' % (door, DOQ_PORT)).split())
+        if r.returncode != 0:
+            log(WARN, "DoQ port %d not opened: %s" % (door, (r.stderr or "").strip()))
+            return
+    log(INFO, "DoQ: %s" % ("also on udp %d" % door if door else "on udp %d only" % DOQ_PORT
+                           if DOQ_WANT["on"] else "off"))
+
+
 def write_doh_state(tokens, ports, assignment, allowed):
     ips = {ip: ports[prof] for ip, prof in assignment.items() if prof in ports}
     state = {
@@ -1815,6 +1869,7 @@ def write_doh_state(tokens, ports, assignment, allowed):
         "qlog_uids": sorted(QLOG_WANT["uids"]),
         "qlog_ips": sorted(QLOG_WANT["ips"]),
         "self": sorted({CFG.get("SELF_IP"), answer_ip()} - {None, ""}),
+        "doq": DOQ_WANT["on"],
     }
     text = json.dumps(state, sort_keys=True)
     try:
@@ -5461,6 +5516,8 @@ def sync_once():
                # Whether smartdns-doh serves DNS over QUIC here, with that
                # name's certificate - the panel offers quic:// only then.
                "doq": doq_on(),
+               # The port to offer it on: the admin panel's, once it is open.
+               "doq_port": doq_door() or DOQ_PORT,
                # How the admin panel's name for DoH is going here.
                "doh_name": doh_name_report(),
                # Upload and download apart, for the customer's charts. The
@@ -5722,6 +5779,10 @@ def sync_once():
         apply_local_names(answer.get("local_names"))
     except Exception as e:
         log_exception("names that leave from here not applied: %s" % e)
+    try:
+        apply_doq(answer.get("doq"))
+    except Exception as e:
+        log_exception("DoQ settings not applied: %s" % e)
     if not is_single():
         try:
             apply_shares(answer.get("shares"))
@@ -8252,6 +8313,12 @@ def doq_on():
     return bool(doh_public_name()) and os.path.exists(DOQ_FLAG)
 
 
+def doq_url(host):
+    """quic:// on this relay, with the port only when it is not DoQ's own."""
+    port = doq_door() or DOQ_PORT
+    return "quic://" + host + ("" if port == DOQ_PORT else ":%d" % port)
+
+
 def doh_public_name():
     """The name customers are given for DoH and DoT: the admin panel's, once
     this relay has it working, and its own until then."""
@@ -8413,7 +8480,8 @@ def servers_doh(info):
                 re.fullmatch(r"[a-z0-9.-]{3,253}", host) and url.startswith("https://%s/" % host):
             doq = str(s.get("doq") or "")
             out.append({"ip": ip, "dot": host, "doh": url, "n": int(s.get("n") or 0),
-                        "doq": doq if doq == "quic://" + host else "",
+                        "doq": doq if re.fullmatch("quic://" + re.escape(host) + r"(:\d{1,5})?", doq)
+                        else "",
                         "single": bool(s.get("single")),
                         "note": str(s.get("note") or "")[:120]})
     return out
@@ -8679,8 +8747,8 @@ def doh_box(info, profile="/doh.mobileconfig", setup=False):
         "که DoT دارند؛ بعضی‌ها آن را به شکل <code>tls://%s</code> می‌خواهند.</p>"
         % html.escape(host) +
         # DoQ, when this relay serves it: the same name, over QUIC.
-        (("<h3>DoQ — DNS over QUIC</h3>" + copy_field("quic://" + host, "DoQ") +
-          "<p class='note'>پورت ۸۵۳ روی UDP. سریع‌تر از DoT روی اینترنت ناپایدار؛ برای "
+        (("<h3>DoQ — DNS over QUIC</h3>" + copy_field(doq_url(host), "DoQ") +
+          "<p class='note'>روی UDP. سریع‌تر از DoT روی اینترنت ناپایدار؛ برای "
           "برنامه‌ها و مودم‌هایی که DoQ دارند. مثل DoT، از روی آی‌پی ثبت‌شده کار "
           "می‌کند.</p>") if doq_on() else "") +
         "<h3>آیفون و آیپد</h3>"

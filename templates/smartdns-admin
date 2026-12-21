@@ -1490,6 +1490,72 @@ def doh_name_card(p):
     return "".join(out)
 
 
+DOQ_PORT = 853
+
+
+def doq_port():
+    """The port customers are given for DoQ."""
+    raw = setting("doq_port")
+    return int(raw) if raw.isdigit() else DOQ_PORT
+
+
+def doq_door():
+    """The extra UDP port DoQ takes on the relays, or 0: 853 is its own."""
+    port = doq_port()
+    return port if port != DOQ_PORT and setting("doq_on") != "0" else 0
+
+
+def doq_port_problem(port):
+    """Why DoQ cannot be offered on this UDP port of the relays, or ""."""
+    if port == DOQ_PORT:
+        return ""
+    if not 1 <= port <= 65535:
+        return "پورت باید عددی بین ۱ و ۶۵۵۳۵ باشد"
+    if port == 443:
+        return "پورت ۴۴۳ نمی‌شود؛ مرورگرها روی آن HTTP/3 را امتحان می‌کنند"
+    if 5299 <= port <= 5999:
+        return "پورت‌های ۵۲۹۹ تا ۵۹۹۹ مال DNS قالب‌ها روی رله است"
+    if NODE_TUNNEL_BASE <= port < NODE_TUNNEL_BASE + 1000:
+        return "پورت‌های ۲۰۰۰۰ تا ۲۰۹۹۹ مال سر تونل نودها روی رله است"
+    what = relay_port_taken(port, "doq", "udp")
+    return "پورت %d روی رله مال %s است" % (port, what) if what else ""
+
+
+def doq_card(p):
+    """The settings page's card for DNS over QUIC."""
+    on, port = setting("doq_on") != "0", doq_port()
+    out = ["<div class='card'><h2>تنظیمات DoQ (DNS over QUIC)</h2>"
+           "<form method='post' action='/%s/doq-save'>"
+           "<label style='display:inline'><input type='checkbox' name='on' value='1'%s>"
+           " DoQ روشن باشد</label>"
+           "<div class='f'><label>پورت (UDP)</label>"
+           "<input name='port' dir='ltr' inputmode='numeric' size='6' value='%d'></div>"
+           "<button>ذخیره</button></form>" % (p, " checked" if on else "", port)]
+    rows = []
+    for ip in relay_list():
+        host, up = setting("doh_host:" + ip), setting("doq:" + ip) == "1"
+        have = setting("doq_port:" + ip) or str(DOQ_PORT)
+        if not host:
+            what = "<span class='muted'>دامنه و گواهی ندارد</span>"
+        elif up != on or (up and have != str(port)):
+            what = "<span class='muted'>هنوز اعمال نشده</span>"
+        elif up:
+            what = "<span class='ok'>✓ روشن</span> <code dir='ltr'>quic://%s%s</code>" % (
+                html.escape(host), "" if have == str(DOQ_PORT) else ":" + html.escape(have))
+        else:
+            what = "<span class='muted'>خاموش</span>"
+        rows.append("<tr><td dir='ltr'>%s</td><td>%s</td></tr>" % (html.escape(ip), what))
+    if rows:
+        out.append("<table><tr><th>رله</th><th>وضعیت</th></tr>%s</table>" % "".join(rows))
+    out.append("<p class='muted'>اگر UDP 853 روی اینترنتی بسته بود، پورت دیگری بگذارید، مثلاً "
+               "784 یا 8853. پورت 853 هم کنارش باز می‌ماند تا دستگاه‌هایی که قبلاً تنظیم "
+               "شده‌اند قطع نشوند. اگر رله فایروال بیرونی دارد، پورت تازه را روی UDP آنجا باز "
+               "کنید. خاموش که باشد، آدرس DoQ به مشتری نشان داده نمی‌شود؛ DoH و DoT کار "
+               "خودشان را می‌کنند. تا یکی دو دقیقه روی رله‌ها می‌نشیند؛ اگر بعد از آن هنوز "
+               "اعمال نشده بود، نصب‌کننده را روی آن رله دوباره اجرا کنید.</p></div>")
+    return "".join(out)
+
+
 def user_usage(uid):
     """The same numbers the customer's page is drawn from, straight from the
     panel's tables - this runs beside it, on the same database."""
@@ -2838,12 +2904,17 @@ RELAY_UDP_RESERVED = {53: "DNS", 3478: "STUN", 500: "L2TP/IPsec", 4500: "L2TP/IP
 
 
 def vpn_ports(proto=None):
-    """{port: what} the relays' own WireGuard (UDP) and OpenVPN listeners
-    take - on that protocol only, when one is given."""
+    """{port: what} the relays' own WireGuard (UDP), OpenVPN and extra DoQ
+    port take - on that protocol only, when one is given."""
     out = {}
     if proto in (None, "udp"):
         try:
             out[wg_port()] = "وایرگارد"
+        except Exception:
+            pass
+        try:
+            if doq_door():
+                out.setdefault(doq_door(), "DoQ")
         except Exception:
             pass
     for side in ("udp", "tcp"):
@@ -2861,7 +2932,7 @@ def vpn_ports(proto=None):
 def relay_port_taken(port, skip="", proto="tcp"):
     """What already listens on this port on the relays, on this protocol, or
     "": their own services, a tunnel that listens there, a custom tunnel port,
-    WireGuard ("wg" skips it) or OpenVPN ("ovpn" skips it). WireGuard, OpenVPN
+    WireGuard ("wg" skips it), OpenVPN ("ovpn") or DoQ ("doq"). WireGuard, OpenVPN
     and the tunnels were each checked only against their own kind, so two of
     them could be given one port and one of the two failed to start."""
     own = TUNNEL_RESERVED if proto == "tcp" else RELAY_UDP_RESERVED
@@ -2871,6 +2942,12 @@ def relay_port_taken(port, skip="", proto="tcp"):
         try:
             if port == wg_port():
                 return "وایرگارد"
+        except Exception:
+            pass
+    if skip != "doq" and proto == "udp":
+        try:
+            if port == doq_door():
+                return "DoQ"
         except Exception:
             pass
     if skip != "ovpn":
@@ -11596,7 +11673,7 @@ ACTION_SECTION = {
     "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
     "dns-bench": "settings", "dns-upstream": "settings", "dns-tuning": "settings",
     "exit-ports": "settings", "port-shares": "settings", "alert-silent": "nodes",
-    "doh-name": "settings",
+    "doh-name": "settings", "doq-save": "settings",
     "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
     "local-names": "settings", "admin-idle": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
 # Everything else - the owner's password, the panel's address, backups and
@@ -15297,6 +15374,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
 
         out.append(upstream_card())
         out.append(doh_name_card(p))
+        out.append(doq_card(p))
         if not one_server():
             out.append(ports_card(p))
 
@@ -17553,6 +17631,18 @@ class Admin(http.server.BaseHTTPRequestHandler):
                       " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (name,))
             return self.redirect("settings?m=ذخیره شد؛ رله تا یکی دو دقیقه دیگر گواهی %s را "
                                  "می‌گیرد — وضعیتش همین‌جاست" % name)
+
+        if rest == "doq-save":
+            raw = (one("port") or "").strip() or str(DOQ_PORT)
+            if not re.fullmatch(r"[0-9]{1,5}", raw):
+                return self.redirect("settings?m=!پورت را با عدد بنویسید")
+            why = doq_port_problem(int(raw))
+            if why:
+                return self.redirect("settings?m=!%s" % why)
+            put_setting("doq_port", int(raw))
+            put_setting("doq_on", "1" if one("on") == "1" else "0")
+            return self.redirect("settings?m=تنظیمات DoQ ذخیره شد؛ تا یکی دو دقیقه دیگر روی "
+                                 "رله‌ها می‌نشیند")
 
         if rest == "dns-bench":
             # The relays at their next sync, this machine now.
