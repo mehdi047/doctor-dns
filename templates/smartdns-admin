@@ -2500,25 +2500,29 @@ TUNNEL_TRANSPORTS = {
     # The last four are BackPack v2.1.0's tcpmux with an encryption (BP21_TRANSPORTS).
     "reverse": ("stealth", "wss", "wssmux", "tcp", "tcpmux", "kcp", "pck", "quic", "ws",
                 "wsmux", "xdi", "udp", "sudoku", "ledger", "tide", "chameleon"),
-    "direct": ("stealth", "wss", "tcp", "ws"),
     # BackPack's layer-3 direct tunnel: the relay dials, and the two machines
     # share a small network the ports ride on. Carriers, not transports.
-    # BackPack v2.0.0 removed its udp and quic carriers - a file that names
-    # one is refused at start - so they are not offered any more.
     "l3": ("xdi", "pck", "sni"),
 }
 # What a direction can carry, said when something else is picked.
 TRANSPORT_LIMIT = {
     "reverse": "این ترنسپورت در حالت معکوس نیست",
-    "direct": "مستقیم قدیمی فقط stealth، wss، tcp و ws را دارد",
-    "l3": "حالت مستقیم فقط xdi، pck و sni را دارد (udp و quic از BackPack 2.0.0 حذف شده‌اند)",
+    "l3": "حالت مستقیم فقط xdi، pck و sni را دارد",
 }
-# Direct is BackPack's direct as its own menu makes it now - the layer-3 one,
-# "l3" in the settings. The older direct engine ("direct") is not offered
-# for a new tunnel: one that has it keeps it, shown as the old direct, until
-# the admin moves it.
-DIRECTION_WORDS = {"reverse": "معکوس", "direct": "مستقیم قدیمی", "l3": "مستقیم"}
-OLD_DIRECT_GONE = "مستقیم قدیمی دیگر انتخاب نمی‌شود؛ معکوس یا مستقیم را انتخاب کنید"
+# Direct is BackPack's direct as its own menu makes it - the layer-3 one, "l3"
+# in the settings.
+DIRECTION_WORDS = {"reverse": "معکوس", "l3": "مستقیم"}
+# Kept from before BackPack dropped it (a restored backup): never run, and
+# said on its card until another is picked.
+TUNNEL_KIND_GONE = "BackPack دیگر این نوع تونل را ندارد؛ نوع دیگری انتخاب و ذخیره کنید"
+
+
+def tunnel_kind_gone(spec):
+    """Whether this BackPack tunnel is of a kind BackPack no longer has."""
+    return bool(spec) and spec.get("engine") not in ("ctunnel", "custom") \
+        and spec.get("transport") not in TUNNEL_TRANSPORTS.get(spec.get("direction"), ())
+
+
 # The version whose relays and nodes build a direct tunnel between them.
 NODE_L3_SINCE = "0.10.5"
 
@@ -3086,11 +3090,11 @@ KCP_TUNING = ("kcp_mtu = 1250\nkcp_interval = 10\nkcp_resend = 2\nkcp_nodelay = 
 
 
 # BackPack's performance presets, with its own numbers - tunnelspec/preset.go,
-# directpreset.go and l3preset.go in v1.8.5, the version installed - picked by
+# and l3preset.go, the same in v2.1.0, the version installed - picked by
 # the admin for a tunnel and written at both of its ends. None picked is the
 # tunnel as it always was. Which a kind of tunnel has is BackPack's too:
-# throughput on kcp alone, none of aggressive on the direct engine, none of
-# throughput on layer 3. The installer has the same table (tunnel_tuning).
+# throughput on kcp alone, and none of it on layer 3. The installer has the
+# same table (tunnel_tuning).
 TUNNEL_PRESETS = ("balance", "turbo", "aggressive", "throughput")
 # keepalive, heartbeat, channel size, pool, aggressive pool, socket buffers,
 # mux sessions, mux frame, mux receive and stream buffers, KCP window, parity
@@ -3100,10 +3104,6 @@ PRESET_REVERSE = {
     "aggressive": (60, 25, 8192, 16, True, 32 << 20, 16, 65535, 32 << 20, 16 << 20, 2048, 4),
     "throughput": (75, 40, 8192, 16, False, 32 << 20, 8, 65535, 64 << 20, 32 << 20, 4096, 1),
 }
-# mux frame, receive and stream buffers, sessions
-PRESET_DIRECT = {"balance": (32768, 4 << 20, 256 << 10, 1),
-                 "turbo": (32768, 16 << 20, 2 << 20, 1),
-                 "throughput": (65535, 32 << 20, 16 << 20, 4)}
 # interface queue, socket buffers
 PRESET_L3 = {"balance": (1024, 4 << 20), "turbo": (4096, 8 << 20), "aggressive": (16384, 32 << 20)}
 MUX_TRANSPORTS = ("tcpmux", "wsmux", "wssmux")
@@ -3113,8 +3113,6 @@ def preset_ok(direction, transport, preset):
     """Whether this kind of tunnel has this preset - none always."""
     if not preset:
         return True
-    if direction == "direct":
-        return preset in PRESET_DIRECT
     if direction == "l3":
         return preset in PRESET_L3
     return preset in PRESET_REVERSE and (preset != "throughput" or transport == "kcp")
@@ -3122,7 +3120,7 @@ def preset_ok(direction, transport, preset):
 
 def tunnel_tuning(spec, side):
     """The preset's lines for one end - server or client of a reverse tunnel,
-    either end of a direct or a layer-3 one. With none picked, a KCP
+    either end of a layer-3 one. With none picked, a KCP
     transport still gets its drive (KCP_TUNING), and every end TCP_NODELAY.
     Error correction comes with a preset only: it has to match at both ends,
     and a preset is written at both at once."""
@@ -3131,17 +3129,12 @@ def tunnel_tuning(spec, side):
         # TCP_NODELAY at every end, preset or none: BackPack leaves it off by
         # default, and Nagle then held a game's or a handshake's small packets
         # back for the next ACK - a round trip of the long link, as jitter.
-        if side not in ("server", "client", "direct"):
+        if side == "l3":
             return ""
-        return "nodelay = true\n" + (KCP_TUNING if side != "direct" and t in KCP_TRANSPORTS
-                                     else "")
+        return "nodelay = true\n" + (KCP_TUNING if t in KCP_TRANSPORTS else "")
     if side == "l3":
         q, b = PRESET_L3[p]
         return 'preset = "%s"\ntxqueuelen = %d\nsockbuf = %d\nqdisc = "fq_codel"\n' % (p, q, b)
-    if side == "direct":
-        f, r, st, se = PRESET_DIRECT[p]
-        return ("sessions = %d\nnodelay = true\nkeepalive_period = 75\nmux_framesize = %d\n"
-                "mux_recievebuffer = %d\nmux_streambuffer = %d\n" % (se, f, r, st))
     ka, hb, ch, pool, aggr, buf, mc, mf, mr, ms, wnd, par = PRESET_REVERSE[p]
     out = ['preset = "%s"\n' % p]
     if side == "server":
@@ -3201,7 +3194,7 @@ tunnelPick(document.currentScript.previousElementSibling);
 </script>"""
 
 
-def exit_tunnel_toml(ip, spec, secret, where):
+def exit_tunnel_toml(ip, spec, secret):
     out = ["# written by the doctor dns admin panel - its relays card changes it\n"]
     token = tunnel_token(secret, spec, ip, exit_address())
     if spec["direction"] == "l3":
@@ -3211,23 +3204,11 @@ def exit_tunnel_toml(ip, spec, secret, where):
                    % (spec["port"], mine, theirs, spec["transport"], iface, token))
         out.append(tunnel_tuning(spec, "l3"))
         return "".join(out)
-    if spec["direction"] == "reverse":
-        out.append('[client]\nremote_addr = "%s:%d"\n' % (ip, spec["port"]))
-    else:
-        out.append('[direct]\nrole = "kharej"\naddr = "0.0.0.0:%d"\n' % spec["port"])
-        if spec["transport"] in ("wss", "wssmux"):
-            c, k = where + "/tls.crt", where + "/tls.key"
-            if not os.path.exists(c):
-                subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                                "-days", "3650", "-subj", "/CN=localhost", "-keyout", k,
-                                "-out", c], capture_output=True, timeout=60)
-            out.append('tls_cert = "%s"\ntls_key = "%s"\n' % (c, k))
+    out.append('[client]\nremote_addr = "%s:%d"\n' % (ip, spec["port"]))
     out.append('transport = "%s"\ntoken = "%s"\n' % (bp_transport(spec), token))
     out.append(bp21_lines(spec))
-    out.append(tunnel_tuning(dict(spec, transport=bp_transport(spec)),
-                             "client" if spec["direction"] == "reverse" else "direct"))
-    if spec["direction"] == "reverse":
-        out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
+    out.append(tunnel_tuning(dict(spec, transport=bp_transport(spec)), "client"))
+    out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
     return "".join(out)
 
 
@@ -3248,6 +3229,8 @@ def exit_tunnel_problem(ip):
     if spec.get("engine") == "ctunnel":
         return "" if os.path.exists(TUNNEL_INSTANCE_UNIT) else \
             "سرویس تونل روی این سرور نیست؛ نصب‌کنندهٔ نسخهٔ تازه را دوباره اجرا کنید"
+    if tunnel_kind_gone(spec):
+        return TUNNEL_KIND_GONE
     if not os.access(BACKPACK_BIN, os.X_OK) or not os.path.exists(TUNNEL_INSTANCE_UNIT):
         return ("BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار "
                 "دیگر روی همین سرور اجرا کنید")
@@ -3282,6 +3265,8 @@ def apply_exit_tunnel(ip):
         if why:
             return why
     else:
+        if tunnel_kind_gone(spec):
+            return TUNNEL_KIND_GONE
         if not os.access(BACKPACK_BIN, os.X_OK) or not os.path.exists(TUNNEL_INSTANCE_UNIT):
             return ("BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار "
                     "دیگر روی همین سرور اجرا کنید")
@@ -3295,7 +3280,7 @@ def apply_exit_tunnel(ip):
             if os.path.exists(os.path.join(where, left)):
                 os.unlink(os.path.join(where, left))
         path = os.path.join(where, "tunnel.toml")
-        text = exit_tunnel_toml(ip, spec, secret, where)
+        text = exit_tunnel_toml(ip, spec, secret)
         changed = write_private(path, text) or changed
     if spec["direction"] != "reverse" and spec["port"]:
         # This end listens: its port answers that relay and nobody else.
@@ -3497,7 +3482,9 @@ def tunnel_block(p, ip, to):
                                          DIRECTION_WORDS.get(spec["direction"], ""),
                                          spec["port"]) + (
             "، " + spec["preset"] if spec.get("preset") else "")
-        if seen.get("error"):
+        if tunnel_kind_gone(spec):
+            state = "<span class='warn'>%s</span>" % TUNNEL_KIND_GONE
+        elif seen.get("error"):
             state = "<span class='warn'>رله: %s</span>" % html.escape(seen["error"])
         elif not seen.get("on"):
             state = "<span class='warn'>رله هنوز نگرفته است</span>"
@@ -3559,7 +3546,7 @@ def tunnel_block(p, ip, to):
         "<div class='t-bp'>"
         "<label style='display:block'>کدام سر وصل شود: <select name='direction'>"
         "<option value='reverse'%s>معکوس — سرور خارج به رله وصل می‌شود</option>"
-        "%s%s</select></label>"
+        "%s</select></label>"
         "<label style='display:block'>ترنسپورت: <select name='transport'>%s</select></label></div>"
         "<div class='t-port'><label style='display:block'>درگاه: <input name='port' value='%s' "
         "dir='ltr' style='width:90px'></label></div>"
@@ -3581,10 +3568,7 @@ def tunnel_block(p, ip, to):
            ctunnel_fields(dict(spec, relay=ip)) if main else "",
            " selected" if direction == "reverse" else "",
            "<option value='l3'%s>مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو "
-           "سرور</option>" % (" selected" if direction == "l3" else ""),
-           # The old direct, only for a tunnel that already has it.
-           "<option value='direct' selected>مستقیم قدیمی — دیگر انتخاب نمی‌شود</option>"
-           if direction == "direct" else "", options,
+           "سرور</option>" % (" selected" if direction == "l3" else ""), options,
            spec.get("port") or 8444, presets, bp21_fields(ip, spec) if main else "",
            custom_fields(spec),
            custom_ports_help() if main else "", TUNNEL_PICK))
@@ -3709,8 +3693,6 @@ def save_node_tunnel(ip, to, one):
         return ("nodes?m=تونل رلهٔ %s به %s خاموش شد؛ تا یک دقیقه دیگر "
                              "مستقیم وصل می‌شود" % (ip, to))
     direction, transport = one("direction"), one("transport")
-    if direction == "direct" and (relay_tunnel(ip, to) or {}).get("direction") != "direct":
-        return "nodes?m=!" + OLD_DIRECT_GONE
     if direction not in TUNNEL_TRANSPORTS:
         return "nodes?m=!جهت تونل را انتخاب کنید"
     if transport not in TUNNEL_TRANSPORTS[direction]:
@@ -3723,8 +3705,7 @@ def save_node_tunnel(ip, to, one):
         or preset_problem(direction, transport, one("preset"))
     if why:
         return ("nodes?m=!%s" % why)
-    # One from before builds it as another kind - the relay over its tunnel
-    # to the main exit's addresses, the node as the old direct.
+    # One from before builds it as another kind.
     if direction == "l3":
         for h in (ip, to):
             row = STORE.one("SELECT value FROM settings WHERE key = ?", ("version:" + h,))
@@ -17374,8 +17355,6 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 return self.redirect("nodes?m=تونل رلهٔ %s خاموش شد؛ رله تا یک دقیقه دیگر "
                                      "مستقیم وصل می‌شود" % ip)
             direction, transport = one("direction"), one("transport")
-            if direction == "direct" and (before or {}).get("direction") != "direct":
-                return self.redirect("nodes?m=!" + OLD_DIRECT_GONE)
             if direction not in TUNNEL_TRANSPORTS:
                 return self.redirect("nodes?m=!جهت تونل را انتخاب کنید")
             if transport not in TUNNEL_TRANSPORTS[direction]:

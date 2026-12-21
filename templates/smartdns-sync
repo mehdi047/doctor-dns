@@ -2808,10 +2808,9 @@ TUNNEL_TRANSPORTS = {
     # The last four are BackPack v2.1.0's tcpmux with an encryption (BP21_TRANSPORTS).
     "reverse": ("stealth", "wss", "wssmux", "tcp", "tcpmux", "kcp", "pck", "quic", "ws",
                 "wsmux", "xdi", "udp", "sudoku", "ledger", "tide", "chameleon"),
-    "direct": ("stealth", "wss", "tcp", "ws"),
     # BackPack's layer-3 direct tunnel: the relay dials, and the two machines
     # share a small network the ports ride on. Carriers, not transports.
-    "l3": ("xdi", "pck", "sni", "udp", "quic"),
+    "l3": ("xdi", "pck", "sni"),
 }
 
 
@@ -2997,11 +2996,11 @@ KCP_TUNING = ("kcp_mtu = 1250\nkcp_interval = 10\nkcp_resend = 2\nkcp_nodelay = 
 
 
 # BackPack's performance presets, with its own numbers - tunnelspec/preset.go,
-# directpreset.go and l3preset.go in v1.8.5, the version installed - picked by
+# and l3preset.go, the same in v2.1.0, the version installed - picked by
 # the admin for a tunnel and written at both of its ends. None picked is the
 # tunnel as it always was. Which a kind of tunnel has is BackPack's too:
-# throughput on kcp alone, none of aggressive on the direct engine, none of
-# throughput on layer 3. The installer has the same table (tunnel_tuning).
+# throughput on kcp alone, and none of it on layer 3. The installer has the
+# same table (tunnel_tuning).
 TUNNEL_PRESETS = ("balance", "turbo", "aggressive", "throughput")
 # keepalive, heartbeat, channel size, pool, aggressive pool, socket buffers,
 # mux sessions, mux frame, mux receive and stream buffers, KCP window, parity
@@ -3011,10 +3010,6 @@ PRESET_REVERSE = {
     "aggressive": (60, 25, 8192, 16, True, 32 << 20, 16, 65535, 32 << 20, 16 << 20, 2048, 4),
     "throughput": (75, 40, 8192, 16, False, 32 << 20, 8, 65535, 64 << 20, 32 << 20, 4096, 1),
 }
-# mux frame, receive and stream buffers, sessions
-PRESET_DIRECT = {"balance": (32768, 4 << 20, 256 << 10, 1),
-                 "turbo": (32768, 16 << 20, 2 << 20, 1),
-                 "throughput": (65535, 32 << 20, 16 << 20, 4)}
 # interface queue, socket buffers
 PRESET_L3 = {"balance": (1024, 4 << 20), "turbo": (4096, 8 << 20), "aggressive": (16384, 32 << 20)}
 MUX_TRANSPORTS = ("tcpmux", "wsmux", "wssmux")
@@ -3024,8 +3019,6 @@ def preset_ok(direction, transport, preset):
     """Whether this kind of tunnel has this preset - none always."""
     if not preset:
         return True
-    if direction == "direct":
-        return preset in PRESET_DIRECT
     if direction == "l3":
         return preset in PRESET_L3
     return preset in PRESET_REVERSE and (preset != "throughput" or transport == "kcp")
@@ -3033,7 +3026,7 @@ def preset_ok(direction, transport, preset):
 
 def tunnel_tuning(spec, side):
     """The preset's lines for one end - server or client of a reverse tunnel,
-    either end of a direct or a layer-3 one. With none picked, a KCP
+    either end of a layer-3 one. With none picked, a KCP
     transport still gets its drive (KCP_TUNING), and every end TCP_NODELAY.
     Error correction comes with a preset only: it has to match at both ends,
     and a preset is written at both at once."""
@@ -3042,17 +3035,12 @@ def tunnel_tuning(spec, side):
         # TCP_NODELAY at every end, preset or none: BackPack leaves it off by
         # default, and Nagle then held a game's or a handshake's small packets
         # back for the next ACK - a round trip of the long link, as jitter.
-        if side not in ("server", "client", "direct"):
+        if side == "l3":
             return ""
-        return "nodelay = true\n" + (KCP_TUNING if side != "direct" and t in KCP_TRANSPORTS
-                                     else "")
+        return "nodelay = true\n" + (KCP_TUNING if t in KCP_TRANSPORTS else "")
     if side == "l3":
         q, b = PRESET_L3[p]
         return 'preset = "%s"\ntxqueuelen = %d\nsockbuf = %d\nqdisc = "fq_codel"\n' % (p, q, b)
-    if side == "direct":
-        f, r, st, se = PRESET_DIRECT[p]
-        return ("sessions = %d\nnodelay = true\nkeepalive_period = 75\nmux_framesize = %d\n"
-                "mux_recievebuffer = %d\nmux_streambuffer = %d\n" % (se, f, r, st))
     ka, hb, ch, pool, aggr, buf, mc, mf, mr, ms, wnd, par = PRESET_REVERSE[p]
     out = ['preset = "%s"\n' % p]
     if side == "server":
@@ -3097,20 +3085,14 @@ def tunnel_toml_text(spec, exit_ip, secret, carried=None):
                       token))
         out.append(tunnel_tuning(spec, "l3"))
         return "".join(out)
-    if spec["direction"] == "reverse":
-        out.append('[server]\nbind_addr = "0.0.0.0:%d"\nports = [%s]\n%s'
-                   % (spec["port"], ports, udp))
-        if spec["transport"] in ("wss", "wssmux"):
-            out.append('tls_cert = "%s"\ntls_key = "%s"\n' % tunnel_cert())
-    else:
-        out.append('[direct]\nrole = "iran"\naddr = "%s:%d"\nports = [%s]\n%s'
-                   % (exit_ip, spec["port"], ports, udp))
+    out.append('[server]\nbind_addr = "0.0.0.0:%d"\nports = [%s]\n%s'
+               % (spec["port"], ports, udp))
+    if spec["transport"] in ("wss", "wssmux"):
+        out.append('tls_cert = "%s"\ntls_key = "%s"\n' % tunnel_cert())
     out.append('transport = "%s"\ntoken = "%s"\n' % (bp_transport(spec), token))
     out.append(bp21_lines(spec))
-    out.append(tunnel_tuning(dict(spec, transport=bp_transport(spec)),
-                             "server" if spec["direction"] == "reverse" else "direct"))
-    if spec["direction"] == "reverse":
-        out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
+    out.append(tunnel_tuning(dict(spec, transport=bp_transport(spec)), "server"))
+    out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
     return "".join(out)
 
 
@@ -4284,7 +4266,7 @@ def apply_node_tunnels(raw):
     NODE_TUNNEL_REPORT["state"] = states
 
 
-def exit_side_toml(relay, spec, secret, where):
+def exit_side_toml(relay, spec, secret):
     """A node's end of a relay's tunnel - the exit's, word for word."""
     out = ["# written by doctor dns: the admin panel's relays card\n"]
     me = (CFG or {}).get("SELF_IP") or ""
@@ -4296,21 +4278,10 @@ def exit_side_toml(relay, spec, secret, where):
                    % (spec["port"], mine, theirs, spec["transport"], iface, token))
         out.append(tunnel_tuning(spec, "l3"))
         return "".join(out)
-    if spec["direction"] == "reverse":
-        out.append('[client]\nremote_addr = "%s:%d"\n' % (relay, spec["port"]))
-    else:
-        out.append('[direct]\nrole = "kharej"\naddr = "0.0.0.0:%d"\n' % spec["port"])
-        if spec["transport"] in ("wss", "wssmux"):
-            c, k = where + "/tls.crt", where + "/tls.key"
-            os.makedirs(where, mode=0o700, exist_ok=True)
-            if not os.path.exists(c):
-                sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
-                   "-subj", "/CN=localhost", "-keyout", k, "-out", c)
-            out.append('tls_cert = "%s"\ntls_key = "%s"\n' % (c, k))
+    out.append('[client]\nremote_addr = "%s:%d"\n' % (relay, spec["port"]))
     out.append('transport = "%s"\ntoken = "%s"\n' % (spec["transport"], token))
-    out.append(tunnel_tuning(spec, "client" if spec["direction"] == "reverse" else "direct"))
-    if spec["direction"] == "reverse":
-        out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
+    out.append(tunnel_tuning(spec, "client"))
+    out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
     return "".join(out)
 
 
@@ -4329,8 +4300,7 @@ def apply_relay_tunnels(raw):
     drop_instances(want)
     states = {}
     for relay, spec in want.items():
-        where = os.path.join(RELAY_TUNNEL_DIR, relay)
-        states[relay] = run_instance(relay, exit_side_toml(relay, spec, CFG["SYNC_SECRET"], where),
+        states[relay] = run_instance(relay, exit_side_toml(relay, spec, CFG["SYNC_SECRET"]),
                                      spec["port"] if spec["direction"] != "reverse" else None)
     NODE_STATE["tunnels"] = states
 

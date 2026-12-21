@@ -48,7 +48,7 @@ admin = load("templates/smartdns-admin", "admin")
 
 print("TCP_NODELAY at every tunnel end")
 for name, mod in (("relay", sync), ("exit", admin)):
-    for side in ("server", "client", "direct"):
+    for side in ("server", "client"):
         out = mod.tunnel_tuning({"transport": "stealth"}, side)
         check("%s, %s end, no preset: nodelay on" % (name, side), out == "nodelay = true\n", out)
     kcp = mod.tunnel_tuning({"transport": "kcp"}, "server")
@@ -68,7 +68,7 @@ bash = shutil.which("bash")
 if bash:
     start = logic.index("tunnel_tuning() {")
     end = logic.index("\n}\n", start) + 3
-    for side, want in (("server", True), ("client", True), ("direct", True), ("l3", False)):
+    for side, want in (("server", True), ("client", True), ("l3", False)):
         r = subprocess.run([bash, "-c", logic[start:end] + "\nTUNNEL_TRANSPORT=tcp; tunnel_tuning %s" % side],
                            capture_output=True, text=True)
         check("  installer, %s end: %s" % (side, "nodelay on" if want else "nothing"),

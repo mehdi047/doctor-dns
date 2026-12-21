@@ -746,7 +746,7 @@ store.set_setting("relay_tunnel:198.51.100.1:93.184.216.20", json.dumps(
     {"transport": "stealth", "direction": "reverse", "port": 9555, "exit": "93.184.216.20",
      "slot": 1}))
 store.set_setting("relay_tunnel:198.51.100.2:93.184.216.30", json.dumps(
-    {"transport": "tcp", "direction": "direct", "port": 9666, "exit": "93.184.216.30", "slot": 2}))
+    {"transport": "pck", "direction": "l3", "port": 9666, "exit": "93.184.216.30", "slot": 2}))
 check("the panel knows each relay's tunnels to the nodes, and each node's",
       set(panel.node_tunnel_specs(store)) == {("198.51.100.1", "93.184.216.20"),
                                               ("198.51.100.2", "93.184.216.30")}
@@ -781,7 +781,7 @@ ran.clear()
 sync.apply_node_tunnels({"93.184.216.20": {"on": True, "transport": "stealth",
                                            "direction": "reverse", "port": 9555, "slot": 1},
                          "93.184.216.30": {"on": True, "transport": "kcp",
-                                           "direction": "direct", "port": 9666, "slot": 2}})
+                                           "direction": "l3", "port": 9666, "slot": 2}})
 toml = open(os.path.join(sync.RELAY_TUNNEL_DIR, "93.184.216.20", "tunnel.toml")).read()
 check("the relay runs one BackPack per node, on that node's own ports",
       '"127.0.0.1:20010=443", "127.0.0.1:20011=80", "127.0.0.1:20012=4070", "127.0.0.1:20013=1119"'
@@ -801,7 +801,7 @@ check("  and a tunnel taken off here goes", not os.listdir(sync.RELAY_TUNNEL_DIR
       and sync.NODE_TUNNELS == {})
 sync.apply_relay_tunnels({"198.51.100.1": {"transport": "stealth", "direction": "reverse",
                                            "port": 9555},
-                          "198.51.100.2": {"transport": "tcp", "direction": "direct", "port": 9666}})
+                          "198.51.100.2": {"transport": "pck", "direction": "l3", "port": 9666}})
 node_toml = open(os.path.join(sync.RELAY_TUNNEL_DIR, "198.51.100.1", "tunnel.toml")).read()
 check("a node dials a reverse relay, on the shared token",
       '[client]\nremote_addr = "198.51.100.1:9555"' in node_toml

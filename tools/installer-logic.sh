@@ -477,14 +477,6 @@ enable_service() {
 BACKPACK_VERSION="v2.1.0"
 BACKPACK_SHA_amd64="40085b14211e496b8f54888d17414544af3ee45e5bf95bef5dcbb858af7c7a38"
 BACKPACK_SHA_arm64="fb133132e818f73be0c9fbb93f8b51ad445232b843ff5cf47868e35410acc4cc"
-# v2.0.0 removed the old [direct] stream tunnel and the udp and quic carriers
-# of the direct (l3) one - a file that still names one is refused at start, by
-# both ends. A machine with such a tunnel stays on v1.8.5 until it is asked
-# again with --tunnel; see backpack_pick.
-BACKPACK_LEGACY_VERSION="v1.8.5"
-BACKPACK_LEGACY_SHA_amd64="e80c4da9bdcece9e7a82305e572fdfde9a395a68a985fdd835c1af8ff248b395"
-BACKPACK_LEGACY_SHA_arm64="9d9eaa951f8bd3f7b786be94916517c4ec900af0eeaac893b89d03d9867643f4"
-TUNNEL_L3_REMOVED="udp quic"
 # C-Tunnel (CIAUB, AGPL-3.0) - a second engine for the same tunnel: its own
 # engine binary alone, none of its menu or panel, checked against the hashes
 # its release published. Layer-4 reverse only: the exit dials the relay, which
@@ -581,39 +573,35 @@ TUNNEL_LOCAL_API=18843
 TUNNEL_LOCAL_SPOTIFY=14070
 # Battle.net's launcher, on 1119 - the same story as Spotify's port.
 TUNNEL_LOCAL_BLIZZARD=11119
-# Which transports each direction has. A direct tunnel has four. l3 is
-# BackPack's layer-3 direct tunnel - the relay dials, as in direct, but the two
-# machines get a small network of their own and the ports ride on it - and
-# what it has are carriers rather than transports. Its spoofing carrier wants
-# addresses forged on purpose and is not offered.
+# Which transports each direction has. l3 is BackPack's direct tunnel - the
+# relay dials, the two machines get a small network of their own and the
+# ports ride on it - and what it has are carriers rather than transports. Its
+# spoofing carrier wants addresses forged on purpose and is not offered.
 TUNNEL_REVERSE_TRANSPORTS="stealth wss wssmux tcp tcpmux kcp pck quic ws wsmux xdi udp"
-TUNNEL_DIRECT_TRANSPORTS="stealth wss tcp ws"
-TUNNEL_L3_TRANSPORTS="xdi pck sni udp quic"
+TUNNEL_L3_TRANSPORTS="xdi pck sni"
 
 tunnel_transport_ok() {
     local list="$TUNNEL_REVERSE_TRANSPORTS"
-    [ "$1" = direct ] && list="$TUNNEL_DIRECT_TRANSPORTS"
     [ "$1" = l3 ] && list="$TUNNEL_L3_TRANSPORTS"
     case " $list " in *" $2 "*) return 0 ;; esac
     return 1
 }
 
 # BackPack's performance presets - the admin panel's and smartdns-sync's
-# TUNNEL_PRESETS and tunnel_tuning: the same numbers, BackPack v1.8.5's own,
+# TUNNEL_PRESETS and tunnel_tuning: the same numbers, BackPack's own,
 # and the very same lines. None picked is the tunnel as it always was.
 tunnel_preset_ok() {
     case "$3" in "") return 0 ;; esac
     case "$1:$3" in
         reverse:balance|reverse:turbo|reverse:aggressive) return 0 ;;
         reverse:throughput) [ "$2" = kcp ] ;;
-        direct:balance|direct:turbo|direct:throughput) return 0 ;;
         l3:balance|l3:turbo|l3:aggressive) return 0 ;;
         *) return 1 ;;
     esac
 }
 
 # The preset's lines for one end: server or client of a reverse tunnel, or
-# either end of a direct or a layer-3 one. With none, a KCP transport still
+# either end of a layer-3 one. With none, a KCP transport still
 # gets its drive - Turbo's, less the error correction, which has to match at
 # both ends and comes with a preset only, written at both at once.
 tunnel_tuning() {
@@ -634,17 +622,6 @@ tunnel_tuning() {
         # shellcheck disable=SC2086
         set -- $v
         printf 'preset = "%s"\ntxqueuelen = %s\nsockbuf = %s\nqdisc = "fq_codel"\n' "$p" "$1" "$2"
-        return 0 ;;
-    direct)
-        case "$p" in
-            balance) v="32768 4194304 262144 1" ;;
-            turbo) v="32768 16777216 2097152 1" ;;
-            *) v="65535 33554432 16777216 4" ;;
-        esac
-        # shellcheck disable=SC2086
-        set -- $v
-        printf 'sessions = %s\nnodelay = true\nkeepalive_period = 75\nmux_framesize = %s\n' "$4" "$1"
-        printf 'mux_recievebuffer = %s\nmux_streambuffer = %s\n' "$2" "$3"
         return 0 ;;
     esac
     # keepalive, heartbeat, channel size, pool, aggressive pool, socket buffers,
@@ -747,10 +724,10 @@ parse_tunnel_spec() {
     # bp-xdi-8477-l-turbo: a preset, when the exit picked one.
     TUNNEL_PRESET=""
     case "$s" in *-balance|*-turbo|*-aggressive|*-throughput) TUNNEL_PRESET="${s##*-}"; s="${s%-*}" ;; esac
-    case "$s" in bp-*-*-[rdl]) ;; *) return 1 ;; esac
+    case "$s" in bp-*-*-[rl]) ;; *) return 1 ;; esac
     s="${s#bp-}"; d="${s##*-}"; s="${s%-*}"
     TUNNEL_PORT="${s##*-}"; TUNNEL_TRANSPORT="${s%-*}"
-    case "$d" in r) TUNNEL_DIRECTION=reverse ;; d) TUNNEL_DIRECTION=direct ;; *) TUNNEL_DIRECTION=l3 ;; esac
+    if [ "$d" = r ]; then TUNNEL_DIRECTION=reverse; else TUNNEL_DIRECTION=l3; fi
     tunnel_transport_ok "$TUNNEL_DIRECTION" "$TUNNEL_TRANSPORT" || return 1
     tunnel_preset_ok "$TUNNEL_DIRECTION" "$TUNNEL_TRANSPORT" "$TUNNEL_PRESET" || return 1
     [ -z "$(tunnel_port_problem "$TUNNEL_PORT")" ] || return 1
@@ -889,7 +866,7 @@ ask_tunnel() {
     elif [ "${CUR_TUNNEL:-}" = ctunnel ]; then
         printf '  now: C-Tunnel, %s, reverse, port %s\n\n' "${CUR_TRANSPORT:-?}" "${CUR_PORT:-?}"
     elif [ "${CUR_TUNNEL:-}" = backpack ]; then
-        case "${CUR_DIRECTION:-}" in l3) t=direct ;; direct) t="the old direct" ;; *) t="${CUR_DIRECTION:-?}" ;; esac
+        t="${CUR_DIRECTION:-?}"; [ "$t" = l3 ] && t=direct
         printf '  now: BackPack, %s, %s, port %s\n\n' "${CUR_TRANSPORT:-?}" "$t" "${CUR_PORT:-?}"
     elif [ -n "${CUR_TUNNEL:-}" ]; then
         printf '  now: direct TCP\n\n'
@@ -904,9 +881,8 @@ ask_tunnel() {
            custom_tunnel_ports; return 0 ;;
         *) die "answer 1, 2, 3 or 4" ;; esac
     if [ "$TUNNEL" = ctunnel ]; then ask_ctunnel; return 0; fi
-    # Direct is BackPack's direct as its own menu makes it now - the layer-3
-    # one, l3 here. The older direct engine is not offered any more; a
-    # machine that has it keeps it until it is asked again.
+    # Direct is BackPack's direct as its own menu makes it - the layer-3 one,
+    # l3 here.
     printf '\n  Which end dials the other?\n\n'
     printf '  1) reverse   this exit dials the relay - BackPack'"'"'s usual way\n'
     printf '  2) direct    the relay dials this exit, over a network of the two machines'"'"' own -\n'
@@ -920,11 +896,6 @@ ask_tunnel() {
     printf '\n  Transport:\n\n'
     while IFS='|' read -r t note; do
         tunnel_transport_ok "$TUNNEL_DIRECTION" "$t" || continue
-        # Gone from BackPack v2.0.0's direct tunnel: still read from a token
-        # or a machine that has them, never offered for a new one.
-        if [ "$TUNNEL_DIRECTION" = l3 ]; then
-            case " $TUNNEL_L3_REMOVED " in *" $t "*) continue ;; esac
-        fi
         i=$((i + 1)); list="$list $t"
         [ "$t" = "${CUR_TRANSPORT:-}" ] && d3=$i
         printf '  %2d) %-8s %s\n' "$i" "$t" "$note"
@@ -989,42 +960,34 @@ PRESETS
     fi
 }
 
+# What a tunnel here still uses that BackPack no longer has, or nothing: its
+# first direct engine, and the direct tunnel's udp and quic carriers. The
+# pinned version refuses to start such a tunnel, so the installer stops before
+# it changes anything. This run's tunnel, then the files of the tunnels the
+# admin panel set: on the exit one per relay, on a relay one per node.
+backpack_removed() {
+    local f
+    if [ "${TUNNEL:-}" = backpack ]; then
+        case "${TUNNEL_DIRECTION:-}:${TUNNEL_TRANSPORT:-}" in
+            direct:*) echo "the first direct engine"; return 0 ;;
+            l3:udp|l3:quic) echo "the direct tunnel's $TUNNEL_TRANSPORT carrier"; return 0 ;;
+        esac
+    fi
+    for f in "${RELAY_TUNNELS_DIR:-/etc/smart-dns/relay-tunnels}"/*/tunnel.toml; do
+        [ -f "$f" ] || continue
+        if grep -q '^\[direct\]' "$f"; then
+            echo "the first direct engine, in $f"; return 0
+        elif grep -q '^\[l3\]' "$f" && grep -Eq '^carrier = "(udp|quic)"' "$f"; then
+            echo "the direct tunnel's udp or quic carrier, in $f"; return 0
+        fi
+    done
+    return 0
+}
+
 # Fetch the pinned BackPack, or take it from BACKPACK_TARBALL. Refuses anything
 # whose hash does not match. Returns non-zero, having said why, on failure.
-backpack_legacy_needed() {
-    # This run's tunnel, then every tunnel file already on this machine: the
-    # installer's, each relay's to a node, the exit's to each relay.
-    local f
-    [ "${TUNNEL:-}" = backpack ] && [ "${TUNNEL_DIRECTION:-}" = direct ] && return 0
-    if [ "${TUNNEL:-}" = backpack ] && [ "${TUNNEL_DIRECTION:-}" = l3 ]; then
-        case " $TUNNEL_L3_REMOVED " in *" ${TUNNEL_TRANSPORT:-} "*) return 0 ;; esac
-    fi
-    for f in "$TUNNEL_DIR/tunnel.toml" /etc/smart-dns/relay-tunnels/*/tunnel.toml; do
-        [ -f "$f" ] || continue
-        grep -q '^\[direct\]' "$f" && return 0
-        if grep -q '^\[l3\]' "$f" && grep -Eq '^carrier = "(udp|quic)"' "$f"; then return 0; fi
-    done
-    return 1
-}
-
-# Which BackPack this machine gets: the current one, unless a tunnel here still
-# uses what v2.0.0 removed - then v1.8.5, which runs it, and the way out is said.
-backpack_pick() {
-    if backpack_legacy_needed; then
-        BACKPACK_VERSION="$BACKPACK_LEGACY_VERSION"
-        BACKPACK_SHA_amd64="$BACKPACK_LEGACY_SHA_amd64"
-        BACKPACK_SHA_arm64="$BACKPACK_LEGACY_SHA_arm64"
-        warn "a tunnel here uses the old direct engine or the udp/quic direct carrier,"
-        warn "which BackPack v2.0.0 removed - this machine stays on $BACKPACK_LEGACY_VERSION."
-        warn "To move to v2.1.0, pick another transport on both ends: on the exit"
-        warn "    sudo bash doctor-dns.sh --tunnel"
-        warn "then on the relay, or on the relay's tunnel card in the admin panel."
-    fi
-}
-
 install_backpack() {
     local arch sha tmp
-    backpack_pick
     case "$(uname -m)" in
         x86_64|amd64) arch=amd64 ;;
         aarch64|arm64) arch=arm64 ;;
@@ -1065,8 +1028,8 @@ install_backpack() {
     rm -rf "$tmp"
     info "BackPack $BACKPACK_VERSION installed, its hash checked"
     # A tunnel already running goes on running the old binary - the file
-    # replaced under it - until it is restarted: a relay upgraded to v1.8.5
-    # was still on v1.8.0 four days later, stuck the way v1.8.1 had fixed.
+    # replaced under it - until it is restarted: an upgraded relay was
+    # still on the old one four days later, stuck the way the new one had fixed.
     local unit
     for unit in $(systemctl list-units --plain --no-legend --state=active 'smartdns-tunnel*' \
                   2>/dev/null | awk '{print $1}'); do
@@ -1401,30 +1364,19 @@ tunnel_toml() {
         tunnel_tuning l3
         return 0
     fi
-    if [ "$TUNNEL_DIRECTION" = reverse ] && [ "$ROLE" = relay ]; then
+    if [ "$ROLE" = relay ]; then
         printf '[server]\nbind_addr = "0.0.0.0:%s"\n' "$TUNNEL_PORT"
         printf 'ports = ["127.0.0.1:%s=443", "127.0.0.1:%s=80", "127.0.0.1:%s=8443", "127.0.0.1:%s=4070", "127.0.0.1:%s=1119"]\n' \
                "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
         [ -n "$c" ] && printf 'tls_cert = "%s"\ntls_key = "%s"\n' "$c" "$k"
-    elif [ "$TUNNEL_DIRECTION" = reverse ]; then
-        printf '[client]\nremote_addr = "%s:%s"\n' "$RELAY_IP" "$TUNNEL_PORT"
-    elif [ "$ROLE" = relay ]; then
-        printf '[direct]\nrole = "iran"\naddr = "%s:%s"\n' "$EXIT_IP" "$TUNNEL_PORT"
-        printf 'ports = ["127.0.0.1:%s=443", "127.0.0.1:%s=80", "127.0.0.1:%s=8443", "127.0.0.1:%s=4070", "127.0.0.1:%s=1119"]\n' \
-               "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
     else
-        printf '[direct]\nrole = "kharej"\naddr = "0.0.0.0:%s"\n' "$TUNNEL_PORT"
-        [ -n "$c" ] && printf 'tls_cert = "%s"\ntls_key = "%s"\n' "$c" "$k"
+        printf '[client]\nremote_addr = "%s:%s"\n' "$RELAY_IP" "$TUNNEL_PORT"
     fi
     printf 'transport = "%s"\ntoken = "%s"\n' "$TUNNEL_TRANSPORT" "$token"
-    if [ "$TUNNEL_DIRECTION" = reverse ] && [ "$ROLE" = relay ]; then tunnel_tuning server
-    elif [ "$TUNNEL_DIRECTION" = reverse ]; then tunnel_tuning client
-    else tunnel_tuning direct; fi
+    if [ "$ROLE" = relay ]; then tunnel_tuning server; else tunnel_tuning client; fi
     # The reverse engine's own extras: no web panel, no kernel tuning of its
     # own, and a log at the level journald is read at.
-    if [ "$TUNNEL_DIRECTION" = reverse ]; then
-        printf 'web_port = 0\nskip_optz = true\nlog_level = "info"\n'
-    fi
+    printf 'web_port = 0\nskip_optz = true\nlog_level = "info"\n'
 }
 
 # Bring this end of the tunnel to what TUNNEL says, or take it down.
@@ -2494,11 +2446,21 @@ if [ "$TUNNEL" = ctunnel ]; then
         TUNNEL=off
     fi
 fi
+# Before anything is changed: a tunnel of a kind BackPack no longer has would
+# not start again after this, and its customers' traffic would lose it.
+gone="$(backpack_removed)"
+[ -z "$gone" ] || die "a BackPack tunnel here is of a kind BackPack $BACKPACK_VERSION no longer has:
+    $gone.
+    Nothing was changed. Pick another kind first, then run this again: for a
+    tunnel set in the admin panel, on the relay's tunnel card there; for the
+    installer's own, on the exit with
+        sudo bash doctor-dns.sh --tunnel
+    and then on the relay, with the pairing token it prints."
 if [ "$TUNNEL" = backpack ]; then
     TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-reverse}"
     TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-stealth}"
     TUNNEL_PORT="${TUNNEL_PORT:-8444}"
-    case "$TUNNEL_DIRECTION" in reverse|direct|l3) ;; *) die "TUNNEL_DIRECTION must be reverse, direct or l3" ;; esac
+    case "$TUNNEL_DIRECTION" in reverse|l3) ;; *) die "TUNNEL_DIRECTION must be reverse or l3" ;; esac
     tunnel_transport_ok "$TUNNEL_DIRECTION" "$TUNNEL_TRANSPORT" \
         || die "BackPack's $TUNNEL_DIRECTION tunnel has no transport called '$TUNNEL_TRANSPORT'"
     tunnel_preset_ok "$TUNNEL_DIRECTION" "$TUNNEL_TRANSPORT" "${TUNNEL_PRESET:-}" \
@@ -2531,7 +2493,7 @@ elif [ "$TUNNEL" = ctunnel ]; then
     if [ "$TUNNEL_PORT" = 0 ]; then TUNNEL_OUT="C-Tunnel, $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, no port"
     else TUNNEL_OUT="C-Tunnel, $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, port $TUNNEL_PORT"; fi
 elif [ "$TUNNEL" = backpack ]; then
-    case "$TUNNEL_DIRECTION" in l3) d=direct ;; direct) d="the old direct" ;; *) d="$TUNNEL_DIRECTION" ;; esac
+    d="$TUNNEL_DIRECTION"; [ "$d" = l3 ] && d=direct
     TUNNEL_OUT="BackPack, $TUNNEL_TRANSPORT, $d, port $TUNNEL_PORT${TUNNEL_PRESET:+, $TUNNEL_PRESET}"
 else
     TUNNEL_OUT="none - the relay reaches the exit directly"

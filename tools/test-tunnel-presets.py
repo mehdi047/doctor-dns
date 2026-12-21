@@ -2,7 +2,7 @@
 """BackPack's performance presets, picked by the admin for a tunnel.
 
 What has to hold: balance, turbo, aggressive and throughput are BackPack's
-own presets with its own numbers (v1.8.5's), and each kind of tunnel has
+own presets with its own numbers, and each kind of tunnel has
 the ones BackPack gives it - throughput on kcp alone among the reverse
 transports, no aggressive on the direct engine, no throughput on layer 3.
 The installer, the admin panel and the relay's sync write the very same
@@ -68,8 +68,6 @@ check("reverse: balance, turbo, aggressive - and throughput on kcp alone",
       all(("reverse", t, p) in ok for t in sync.TUNNEL_TRANSPORTS["reverse"]
           for p in ("", "balance", "turbo", "aggressive"))
       and {t for d, t, p in ok if d == "reverse" and p == "throughput"} == {"kcp"})
-check("direct: balance, turbo, throughput - no aggressive",
-      {p for d, t, p in ok if d == "direct"} == {"", "balance", "turbo", "throughput"})
 check("l3: balance, turbo, aggressive - no throughput",
       {p for d, t, p in ok if d == "l3"} == {"", "balance", "turbo", "aggressive"})
 check("the admin panel and the relay agree on it",
@@ -77,7 +75,7 @@ check("the admin panel and the relay agree on it",
           for d in sync.TUNNEL_TRANSPORTS for t in sync.TUNNEL_TRANSPORTS[d] for p in PRESETS))
 
 print("the same lines everywhere")
-sides = {"reverse": ("server", "client"), "direct": ("direct",), "l3": ("l3",)}
+sides = {"reverse": ("server", "client"), "l3": ("l3",)}
 combos = [(d, t, p, side) for d, t, p in sorted(ok) for side in sides[d]]
 py = {c: sync.tunnel_tuning({"direction": c[0], "transport": c[1], "preset": c[2]}, c[3])
       for c in combos}
@@ -116,7 +114,7 @@ def ends(direction, transport, preset):
     if preset:
         spec["preset"] = preset
     relay = tomllib.loads(sync.tunnel_toml_text(spec, "203.0.113.9", "s3cret"))
-    exit_ = tomllib.loads(admin.exit_tunnel_toml("198.51.100.7", spec, "s3cret", "/tmp/x"))
+    exit_ = tomllib.loads(admin.exit_tunnel_toml("198.51.100.7", spec, "s3cret"))
     return list(relay.values())[0], list(exit_.values())[0]
 
 
@@ -136,9 +134,6 @@ r, e = ends("reverse", "wssmux", "turbo")
 check("a mux transport: its mux at both ends, under each end's own name",
       r["mux_con"] == 8 and e["mux_session"] == 8
       and r["mux_streambuffer"] == e["mux_streambuffer"] == 2 << 20)
-r, e = ends("direct", "stealth", "throughput")
-check("the direct engine: its sessions and mux", r["sessions"] == e["sessions"] == 4
-      and r["mux_recievebuffer"] == 32 << 20)
 r, e = ends("l3", "xdi", "aggressive")
 check("layer 3: the interface's queue and the carrier's buffers, at both ends",
       r["txqueuelen"] == e["txqueuelen"] == 16384 and r["sockbuf"] == 32 << 20
@@ -158,7 +153,7 @@ if BASH:
         h = os.path.join(tmp, "h.sh")
         names = ("tunnel_transport_ok", "tunnel_preset_ok", "tunnel_port_problem",
                  "parse_tunnel_spec")
-        variables = "\n".join(re.findall(r"^TUNNEL_(?:REVERSE|DIRECT|L3)_TRANSPORTS=.*$|"
+        variables = "\n".join(re.findall(r"^TUNNEL_(?:REVERSE|L3)_TRANSPORTS=.*$|"
                                          r"^TUNNEL_LOCAL_\w+=.*$", LOGIC, re.M))
         with open(h, "w", newline="\n", encoding="utf-8") as fh:
             fh.write("set -u\n" + variables + "\n")
@@ -175,7 +170,7 @@ if BASH:
           and sh('parse_tunnel_spec bp-stealth-8444-r && echo "[$TUNNEL_PRESET]"') == "[]")
     check("  and one this kind does not have is not taken",
           sh('parse_tunnel_spec bp-xdi-8477-l-throughput || echo refused') == "refused"
-          and sh('parse_tunnel_spec bp-stealth-8444-d-aggressive || echo refused') == "refused")
+          and sh('parse_tunnel_spec bp-stealth-8444-d-turbo || echo refused') == "refused")
 check("the installer makes the token with it, and keeps it across runs",
       '${TUNNEL_PRESET:+-$TUNNEL_PRESET}"' in LOGIC
       and 'set_env_key /etc/smart-dns/panel.env TUNNEL_PRESET' in LOGIC
@@ -191,7 +186,7 @@ check("the relay takes the panel's, and none it does not have",
 print("the admin panel")
 check("refused with the reason",
       "throughput" in admin.preset_problem("reverse", "xdi", "throughput")
-      and "aggressive" in admin.preset_problem("direct", "tcp", "aggressive")
+      and "throughput" in admin.preset_problem("l3", "xdi", "throughput")
       and admin.preset_problem("l3", "xdi", "turbo") == ""
       and admin.preset_problem("reverse", "tcp", "fast") != "")
 asrc = open(os.path.join(ROOT, "templates", "smartdns-admin"), encoding="utf-8").read()
@@ -214,8 +209,8 @@ card = admin.tunnel_block("p", "203.0.113.5", "198.51.100.1")
 said = dict(re.findall(r"<option value='([a-z]+)' data-d='([a-z0-9 ]*)'", card))
 check("the form shows only what the direction picked has: direct, not reverse's transports",
       said.get("xdi") == "reverse l3" and said.get("sni") == "l3"
-      and said.get("kcp") == "reverse" and said.get("stealth") == "reverse direct"
-      and said.get("aggressive") == "reverse l3" and said.get("throughput") == "reverse direct"
+      and said.get("kcp") == "reverse" and said.get("stealth") == "reverse"
+      and said.get("aggressive") == "reverse l3" and said.get("throughput") == "reverse"
       and "onchange='tunnelPick(this)'" in card
       and card.index("</form><script>") < card.index("tunnelPick(document.currentScript"))
 

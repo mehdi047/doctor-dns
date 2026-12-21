@@ -105,7 +105,7 @@ if bash:
               got == sync.exit_conf_text("203.0.113.9", tunnel), got)
     toml = func(logic, "tunnel_toml") + func(logic, "tunnel_tuning")
     tok = func(logic, "tunnel_token") + func(logic, "tunnel_pair_token")
-    for direction, transport in (("reverse", "stealth"), ("direct", "tcp"), ("reverse", "kcp")):
+    for direction, transport in (("reverse", "stealth"), ("reverse", "tcp"), ("reverse", "kcp")):
         got = installer(consts + "\n" + tok + toml + "\nROLE=relay\nEXIT_IP=203.0.113.9\n"
                         "TUNNEL_DIRECTION=%s\nTUNNEL_TRANSPORT=%s\nTUNNEL_PORT=8444\n"
                         "tunnel_toml s3cret\n" % (direction, transport))
@@ -167,7 +167,8 @@ check("None leaves it alone; off; a good one; nonsense refused",
       sync.clean_tunnel(None) is None and sync.clean_tunnel({"on": False}) == {}
       and sync.clean_tunnel({"on": True, "direction": "reverse", "transport": "kcp", "port": "9000"})
       == {"direction": "reverse", "transport": "kcp", "port": 9000}
-      and sync.clean_tunnel({"on": True, "direction": "direct", "transport": "kcp", "port": 9000}) is None
+      and all(sync.clean_tunnel({"on": True, "direction": d, "transport": t, "port": 9000}) is None
+              for d, t in (("l3", "kcp"), ("direct", "tcp"), ("l3", "udp"), ("l3", "quic")))
       and sync.clean_tunnel({"on": True, "direction": "reverse", "transport": "tcp", "port": 70000}) is None)
 
 etc = os.path.join(tmp, "relay")
@@ -235,7 +236,7 @@ ran.clear()
 sync.apply_tunnel(spec)
 check("the same again changes nothing and restarts nothing",
       ("systemctl", "restart", "smartdns-tunnel") not in ran and ("nginx", "-t") not in ran, repr(ran))
-spec2 = dict(spec, direction="direct", transport="tcp", port=9100)
+spec2 = dict(spec, direction="l3", transport="pck", port=9100)
 sync.apply_tunnel(spec2)
 check("direct: the relay dials the exit, and nothing listens here to guard",
       'addr = "203.0.113.9:9100"' in open(sync.TUNNEL_TOML).read()
@@ -270,7 +271,7 @@ admin.tunnel_nft_path = lambda ip: os.path.join(tmp, "41-%s.conf" % ip)
 admin.CFG = {"ADMIN_PORT": "2053"}
 with open(admin.PANEL_ENV, "w") as fh:
     fh.write("SYNC_SECRET=s3cret\nRELAY_IP=198.51.100.1,198.51.100.2,198.51.100.3\n"
-             "TUNNEL=backpack\nTUNNEL_TRANSPORT=stealth\nTUNNEL_DIRECTION=direct\nTUNNEL_PORT=8444\n")
+             "TUNNEL=backpack\nTUNNEL_TRANSPORT=pck\nTUNNEL_DIRECTION=l3\nTUNNEL_PORT=8444\n")
 with open(admin.INSTALL_STATE, "w") as fh:
     fh.write("exit-ip 203.0.113.9\n")
 admin.STORE = admin.Store(db)
@@ -288,7 +289,7 @@ check("ports: not a port, one of ours, this panel's, the installer's own direct 
       and admin.tunnel_port_problem(8443, "198.51.100.2", "reverse")
       and admin.tunnel_port_problem(2053, "198.51.100.2", "reverse")
       and admin.tunnel_port_problem(5301, "198.51.100.2", "reverse")
-      and admin.tunnel_port_problem(8444, "198.51.100.2", "direct")
+      and admin.tunnel_port_problem(8444, "198.51.100.2", "l3")
       and not admin.tunnel_port_problem(8444, "198.51.100.2", "reverse"))
 
 
@@ -331,11 +332,11 @@ check("a good one hands the installer's tunnel to the panel, then saves it",
 admin.STORE.run("DELETE FROM settings WHERE key = 'relay_tunnel:198.51.100.1'")
 admin.release_installer_tunnel = _release
 check("a direct transport there is none of is refused",
-      act(ip="198.51.100.2", on="1", direction="direct", transport="kcp",
+      act(ip="198.51.100.2", on="1", direction="l3", transport="kcp",
           port="9000").startswith("nodes?m=!"))
-check("the old direct engine is not taken for a new tunnel",
-      "مستقیم قدیمی دیگر انتخاب نمی‌شود" in act(ip="198.51.100.2", on="1", direction="direct",
-                                                transport="stealth", port="9000"))
+check("a kind BackPack no longer has is not taken",
+      all(act(ip="198.51.100.2", on="1", direction=d, transport=t, port="9000").startswith("nodes?m=!")
+          for d, t in (("direct", "stealth"), ("l3", "udp"), ("l3", "quic"))))
 got = act(ip="198.51.100.2", on="1", direction="l3", transport="xdi", port="9000")
 saved = admin.relay_tunnel("198.51.100.2")
 where = os.path.join(admin.RELAY_TUNNELS, "198.51.100.2")
@@ -360,14 +361,17 @@ check("  but a reverse one may - that port is on the relay",
 cell = admin.tunnel_cell("p", "198.51.100.2")
 check("the card shows it, with the relay's word on it",
       "xdi، مستقیم، درگاه 9000" in cell and "رله هنوز نگرفته است" in cell
-      and "action='/p/relay-tunnel'" in cell and "مستقیم قدیمی — دیگر انتخاب نمی‌شود" not in cell)
+      and "action='/p/relay-tunnel'" in cell and "<option value='direct'" not in cell.split("ct_direction")[0]
+      and admin.TUNNEL_KIND_GONE not in cell)
 admin.STORE.run("UPDATE settings SET value = ? WHERE key = 'relay_tunnel:198.51.100.2'",
                 (json.dumps({"transport": "stealth", "direction": "direct", "port": 9000,
                              "exit": "203.0.113.9"}),))
-check("a tunnel that has the old direct keeps it, shown as such, and may be saved as it is",
-      "<option value='direct' selected>مستقیم قدیمی" in admin.tunnel_cell("p", "198.51.100.2")
-      and not act(ip="198.51.100.2", on="1", direction="direct", transport="stealth",
-                  port="9000").startswith("nodes?m=!"))
+before_toml = open(os.path.join(where, "tunnel.toml")).read()
+check("one kept from before BackPack dropped it: said on its card, and never written or started",
+      admin.TUNNEL_KIND_GONE in admin.tunnel_cell("p", "198.51.100.2")
+      and admin.exit_tunnel_problem("198.51.100.2") == admin.TUNNEL_KIND_GONE
+      and admin.apply_exit_tunnel("198.51.100.2") == admin.TUNNEL_KIND_GONE
+      and open(os.path.join(where, "tunnel.toml")).read() == before_toml)
 act(ip="198.51.100.2", on="1", direction="l3", transport="xdi", port="9000")
 admin.STORE.run("INSERT INTO settings (key, value) VALUES ('relay_tunnel_state:198.51.100.2', ?)",
                 (json.dumps({"on": True, "running": True, "error": ""}),))
@@ -440,7 +444,7 @@ print("BackPack v2.1.0: encryption, splash, Stripe and the experimental transpor
 spec21 = {"transport": "tcpmux", "direction": "reverse", "port": 9100, "encryption": "stealth+",
           "splash": True, "stripe": 8}
 relay_toml = sync.tunnel_toml_text(spec21, "203.0.113.9", "s3cret")
-exit_toml = admin.exit_tunnel_toml("198.51.100.2", dict(spec21), "s3cret", tmp)
+exit_toml = admin.exit_tunnel_toml("198.51.100.2", dict(spec21), "s3cret")
 want = 'encryption = "stealth+"\nsplash = true\nspeed = "stripe"\nstripe_conns = 8\n'
 check("both ends write the same encryption, splash and Stripe, in their own table",
       want in relay_toml and want in exit_toml and relay_toml.index("[server]") < relay_toml.index(want)
