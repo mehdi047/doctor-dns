@@ -112,7 +112,12 @@ check("a method it does not have is refused", sh("parse_tunnel_spec ct-stealth-8
 check("a BackPack spec still reads as BackPack",
       sh('parse_tunnel_spec bp-stealth-8444-r && echo "$TUNNEL"') == "backpack")
 check("the exit writes the spec that way, its direction's first letter last",
-      'TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf \'%.1s\' "$TUNNEL_DIRECTION")"' in LOGIC)
+      'TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf \'%.1s\' "$TUNNEL_DIRECTION")$(' in LOGIC)
+check("  and a profile other than ECO after it, which the relay reads",
+      sh('parse_tunnel_spec ct-pck-8460-r-turbo && echo "$TUNNEL $TUNNEL_TRANSPORT $TUNNEL_PORT $CTUNNEL_PROFILE"')
+      == "ctunnel pck 8460 turbo"
+      and sh('parse_tunnel_spec ct-pck-8460-r && echo "$CTUNNEL_PROFILE"') == "eco"
+      and sh('parse_tunnel_spec ct-pck-8460-r-warp || echo no') == "no")
 
 print("the questions on the exit")
 got = sh('ask_ctunnel >/dev/null; echo "$TUNNEL_DIRECTION $TUNNEL_TRANSPORT $TUNNEL_PORT"', "\n\n")

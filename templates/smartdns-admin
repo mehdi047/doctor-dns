@@ -2367,6 +2367,36 @@ def ct_auto_forget(name):
         pass
 
 
+# The installer's own tunnel on AUTO: its settings carry the mark, and the
+# tier is changed in them directly - no panel spec to apply again.
+CT_INSTALLER_FILES = ("/etc/smart-dns/ctunnel/tunnels/ddns.env", "/etc/smart-dns/tunnel/tunnel.env")
+CT_AUTO_MARK = "# doctor dns: profile auto"
+
+
+def ct_auto_installer():
+    path = next((p for p in CT_INSTALLER_FILES if os.path.exists(p)), None)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except (OSError, TypeError):
+        text = ""
+    if CT_AUTO_MARK not in text.splitlines():
+        if "ddns" in CT_AUTO_STATE:
+            ct_auto_forget("ddns")
+        return None
+    new = ct_auto_step("ddns", "smartdns-tunnel.service",
+                       "ct-ddns" if path == CT_INSTALLER_FILES[0] else "")
+    if new:
+        log(INFO, "C-Tunnel AUTO (the installer's tunnel): %s (%.1f Mbps) - the engine restarts on it"
+            % (new.upper(), CT_AUTO_STATE["ddns"].get("mbps", 0)))
+        tmp = path + ".auto"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(re.sub(r'^PROFILE="[a-z]*"$', 'PROFILE="%s"' % new, text, flags=re.M))
+        os.replace(tmp, path)
+        subprocess.run(["systemctl", "restart", "smartdns-tunnel"], capture_output=True, timeout=60)
+    return new
+
 def ctunnel_helper(cmd, relay, spec, *args):
     env = dict(os.environ, ROLE="exit", RELAY_IP=relay, EXIT_IP=exit_address(),
                TUNNEL_TRANSPORT=spec["transport"], TUNNEL_DIRECTION=spec["direction"],
@@ -2550,7 +2580,7 @@ def installer_tunnel():
         return None
     return {"transport": env.get("TUNNEL_TRANSPORT") or "", "port": env.get("TUNNEL_PORT") or "",
             "direction": env.get("TUNNEL_DIRECTION") or "", "relay": (relay_list() or [""])[0],
-            "engine": env.get("TUNNEL")}
+            "engine": env.get("TUNNEL"), "profile": env.get("CTUNNEL_PROFILE") or "eco"}
 
 
 # What the installer's tunnel leaves on the exit - its own unit, not one of
@@ -2559,7 +2589,7 @@ INSTALLER_TUNNEL_DIR = "/etc/smart-dns/tunnel"
 INSTALLER_TUNNEL_NFT = "/etc/nftables.d/40-smartdns-tunnel.conf"
 INSTALLER_TUNNEL_DROPIN = "/etc/systemd/system/smartdns-tunnel.service.d/engine.conf"
 INSTALLER_TUNNEL_KEYS = ("TUNNEL", "TUNNEL_TRANSPORT", "TUNNEL_DIRECTION", "TUNNEL_PORT",
-                         "TUNNEL_PRESET", "CTUNNEL_INDEX")
+                         "TUNNEL_PRESET", "CTUNNEL_INDEX", "CTUNNEL_PROFILE")
 
 
 def installer_spec(mine):
@@ -2571,6 +2601,8 @@ def installer_spec(mine):
     spec = {"transport": mine["transport"], "direction": mine["direction"], "port": port}
     if mine["engine"] == "ctunnel":
         spec["engine"] = "ctunnel"
+        if mine.get("profile") in CT_PROFILES and mine.get("profile") != "eco":
+            spec["profile"] = mine["profile"]
     return spec
 
 
@@ -2674,6 +2706,8 @@ def ct_auto_tick():
     """This exit's end of each relay's C-Tunnel tunnel on AUTO."""
     if one_server():
         return
+    if (installer_tunnel() or {}).get("engine") == "ctunnel":
+        ct_auto_installer()
     for ip in relay_list():
         spec = relay_tunnel(ip)
         name = ctunnel_name(ip)

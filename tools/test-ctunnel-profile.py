@@ -93,10 +93,51 @@ else:
     print("  (bash not here - the helper's part skipped)")
 
 logic = open(os.path.join(ROOT, "tools", "installer-logic.sh"), encoding="utf-8").read()
-check("the installer keeps its tunnel's profile, and leaves AUTO to the panel's tunnels",
+check("the installer keeps its tunnel's profile at both ends",
       "set_env_key /etc/smart-dns/sync.env CTUNNEL_PROFILE" in logic
-      and "set_env_key /etc/smart-dns/panel.env CTUNNEL_PROFILE" in logic
-      and "CTUNNEL_PROFILE=auto is for a tunnel set from the admin panel" in logic)
+      and "set_env_key /etc/smart-dns/panel.env CTUNNEL_PROFILE" in logic)
+check("  asks it on the exit, after the method, and hands the relay its AUTO tier on a rerun",
+      "    ask_ctunnel_profile\n}" in logic and logic.count('CTUNNEL_LIVE="$(cat "/var/lib/smart-dns/ctunnel-tier/$CTUNNEL_NAME"') == 2)
+if BASH:
+    import re as _re
+    body = _re.search(r"^ask_ctunnel_profile\(\) \{.*?^\}", logic, _re.M | _re.S).group(0)
+    l4 = _re.search(r"^ctunnel_l4\(\) .*$", logic, _re.M).group(0)
+    us = _re.search(r"^ctunnel_userspace\(\) .*$", logic, _re.M).group(0)
+    lists = "\n".join(_re.findall(r"^CTUNNEL_(?:L4|USERSPACE)\w*=.*$", logic, _re.M))
+    def ask(transport, direction, answer, cur=""):
+        code = ('die() { echo DIE; exit 1; }\n%s\n%s\n%s\n%s\nTUNNEL_TRANSPORT=%s TUNNEL_DIRECTION=%s '
+                'CUR_PROFILE=%s\nask_ctunnel_profile >/dev/null; echo "$CTUNNEL_PROFILE"'
+                % (lists, l4, us, body, transport, direction, cur))
+        r = subprocess.run([BASH, "-c", code], input=answer.encode(), capture_output=True, timeout=60)
+        return r.stdout.decode().strip()
+    check("  enter: AUTO; 3: TURBO; a rerun's enter keeps what it had",
+          ask("pck", "reverse", "\n") == "auto" and ask("pck", "reverse", "3\n") == "turbo"
+          and ask("pck", "reverse", "\n", "hyper") == "hyper", [ask("pck", "reverse", "\n")])
+    check("  a kernel tunnel run direct is not asked: ECO", ask("gre", "direct", "") == "eco")
+
+print("the installer's own tunnel on AUTO")
+d = tempfile.mkdtemp()
+f = os.path.join(d, "tunnel.env")
+open(f, "w").write('NAME="ddns"\nPROFILE="eco"\n# doctor dns: profile auto\n')
+sync.CT_INSTALLER_FILES = (os.path.join(d, "none.env"), f)
+restarts = []
+saved_run = sync.subprocess.run
+sync.subprocess.run = lambda cmd, **kw: restarts.append(cmd) or type(
+    "R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+real_step = sync.ct_auto_step
+sync.ct_auto_step = lambda name, unit, dev, now=None: (
+    sync.CT_AUTO_STATE.setdefault(name, {"mbps": 40}) and "turbo")
+sync.ct_auto_installer()
+check("a new tier: written into its settings, the tunnel restarted",
+      'PROFILE="turbo"' in open(f).read() and "# doctor dns: profile auto" in open(f).read()
+      and restarts and restarts[-1][:2] == ["systemctl", "restart"], restarts)
+open(f, "w").write('NAME="ddns"\nPROFILE="turbo"\n')
+restarts.clear()
+sync.ct_auto_installer()
+check("  without the mark (not on AUTO): left alone", 'PROFILE="turbo"' in open(f).read() and not restarts)
+sync.subprocess.run = saved_run
+sync.ct_auto_step = real_step
+sync.CT_AUTO_STATE.clear()
 
 print("AUTO's rules, C-Tunnel's")
 st = {"tier": "eco"}

@@ -726,7 +726,12 @@ parse_tunnel_spec() {
         TUNNEL=custom; TUNNEL_TRANSPORT=""; TUNNEL_DIRECTION=""; TUNNEL_PORT=""; TUNNEL_PRESET=""
         return 0
     fi
-    # ct-tcpmux-8444-r: C-Tunnel, reverse, on that method and port.
+    # ct-tcpmux-8444-r: C-Tunnel, reverse, on that method and port - and
+    # ct-tcpmux-8444-r-auto with a profile other than ECO, when the exit picked one.
+    case "$s" in ct-*-*-[rd]-auto|ct-*-*-[rd]-turbo|ct-*-*-[rd]-hyper)
+        CTUNNEL_PROFILE="${s##*-}"; s="${s%-*}" ;;
+        ct-*) CTUNNEL_PROFILE=eco ;;
+    esac
     case "$s" in ct-*-*-r|ct-*-*-d)
         d="${s##*-}"; s="${s#ct-}"; s="${s%-*}"
         TUNNEL_PORT="${s##*-}"; TUNNEL_TRANSPORT="${s%-*}"; TUNNEL_PRESET=""
@@ -844,6 +849,28 @@ NOTES
     else
         info "$TUNNEL_TRANSPORT is the kernel's own tunnel - its IP protocol has to pass both ways"
     fi
+    ask_ctunnel_profile
+}
+
+# C-Tunnel's performance profile, as its own menu offers it. Not for a kernel
+# tunnel with no engine: that one is ECO (ctunnel_profile_lines).
+ask_ctunnel_profile() {
+    local a d=1 cur="${CUR_PROFILE:-${CTUNNEL_PROFILE:-auto}}"
+    CTUNNEL_PROFILE=eco
+    if ! ctunnel_l4 "$TUNNEL_TRANSPORT" && ! ctunnel_userspace "$TUNNEL_TRANSPORT" \
+            && [ "$TUNNEL_DIRECTION" != reverse ]; then
+        return 0
+    fi
+    case "$cur" in eco) d=2 ;; turbo) d=3 ;; hyper) d=4 ;; esac
+    printf '\n  Performance profile (both ends):\n\n'
+    printf '  1) AUTO    ECO when idle, TURBO or HYPER under load - recommended\n'
+    printf '             (each change restarts the tunnel for a moment)\n'
+    printf '  2) ECO     lowest CPU and RAM, standard speed\n'
+    printf '  3) TURBO   more resources, high speed - steady for games\n'
+    printf '  4) HYPER   most CPU and RAM, top speed\n\n'
+    read -r -p "  choice [$d]: " a
+    case "${a:-$d}" in 1) CTUNNEL_PROFILE=auto ;; 2) CTUNNEL_PROFILE=eco ;;
+        3) CTUNNEL_PROFILE=turbo ;; 4) CTUNNEL_PROFILE=hyper ;; *) die "answer 1 to 4" ;; esac
 }
 
 ask_tunnel() {
@@ -1455,7 +1482,8 @@ apply_tunnel() {
         # and for a kernel tunnel run direct, no engine at all.
         mkdir -p "$CTUNNEL_DIR/tunnels"; chmod 700 "$CTUNNEL_DIR"
         note_file "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
-        ctunnel_iface_env "$secret" > "$tmp"
+        CTUNNEL_LIVE="$(cat "/var/lib/smart-dns/ctunnel-tier/$CTUNNEL_NAME" 2>/dev/null || true)" \
+            ctunnel_iface_env "$secret" > "$tmp"
         cmp -s "$tmp" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env" || changed=1
         install -m 600 "$tmp" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.toml" "$TUNNEL_DIR/tunnel.env"
         local run
@@ -1474,7 +1502,8 @@ apply_tunnel() {
     elif [ "$TUNNEL" = ctunnel ]; then
         # The same service, running C-Tunnel's engine from its own file.
         note_file "$TUNNEL_DIR/tunnel.env"
-        ctunnel_env "$secret" > "$tmp"
+        CTUNNEL_LIVE="$(cat "/var/lib/smart-dns/ctunnel-tier/$CTUNNEL_NAME" 2>/dev/null || true)" \
+            ctunnel_env "$secret" > "$tmp"
         cmp -s "$tmp" "$TUNNEL_DIR/tunnel.env" || changed=1
         install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.env"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.toml" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
         if [ "$TUNNEL_TRANSPORT" = quic-datagram ] && [ "$ROLE" = relay ]; then
@@ -1493,8 +1522,8 @@ apply_tunnel() {
         mkdir -p "$(dirname "$TUNNEL_DROPIN")"
         note_file "$TUNNEL_DROPIN"
         tmp="$(mktemp)"
-        printf '# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\nDescription=doctor dns tunnel between the relay and the exit (C-Tunnel)\n[Service]\nExecStart=\nExecStart=%s -config %s/tunnel.env\nLimitNOFILE=1048576\n' \
-               "$CTUNNEL_BIN" "$TUNNEL_DIR" > "$tmp"
+        printf '# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\nDescription=doctor dns tunnel between the relay and the exit (C-Tunnel)\n[Service]\nExecStart=\nExecStart=%s -config %s/tunnel.env\nLimitNOFILE=1048576\n%s' \
+               "$CTUNNEL_BIN" "$TUNNEL_DIR" "$([ "$CTUNNEL_PROFILE" = auto ] && printf 'IPAccounting=yes\n')" > "$tmp"
         cmp -s "$tmp" "$TUNNEL_DROPIN" || changed=1
         install -m 644 "$tmp" "$TUNNEL_DROPIN"; rm -f "$tmp"
     else
@@ -1599,7 +1628,7 @@ case "${1:-}" in
         printf '                 (l3 is BackPack'"'"'s direct, as its menu makes it now)\n'
         printf '  TUNNEL_PORT=8444     the tunnel between relay and exit, asked on the exit\n'
         printf '  TUNNEL_PRESET=turbo  balance|turbo|aggressive|throughput - BackPack'"'"'s, or none\n'
-        printf '  CTUNNEL_PROFILE=turbo  eco|turbo|hyper - C-Tunnel'"'"'s (auto: from the admin panel)\n'
+        printf '  CTUNNEL_PROFILE=auto   auto|eco|turbo|hyper - C-Tunnel'"'"'s, asked on the exit\n'
         printf '  ROLE=node PANEL_IP=<main exit> SYNC_TOKEN=<token>   another exit, joined to\n'
         printf '                 that panel - the token is on its admin panel'"'"'s Node page\n'
         printf '  ROLE=single PANEL_IP=<main exit> SYNC_TOKEN=<token>   a single server in\n'
@@ -2384,6 +2413,7 @@ if [ -n "${ASK_TUNNEL:-}" ] && [ -z "$TUNNEL" ]; then
         CUR_DIRECTION="$(env_get /etc/smart-dns/panel.env TUNNEL_DIRECTION)"
         CUR_PORT="$(env_get /etc/smart-dns/panel.env TUNNEL_PORT)"
         CUR_PRESET="$(env_get /etc/smart-dns/panel.env TUNNEL_PRESET)"
+        CUR_PROFILE="$(env_get /etc/smart-dns/panel.env CTUNNEL_PROFILE)"
         ask_tunnel
     elif [ -z "${SYNC_TOKEN:-}" ]; then
         printf '\n%sTunnel%s\n\n' "$B" "$N"
@@ -2477,19 +2507,18 @@ if [ "$TUNNEL" = backpack ]; then
     fi
 fi
 [ "$TUNNEL" = backpack ] && TUNNEL_SPEC="bp-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")${TUNNEL_PRESET:+-$TUNNEL_PRESET}"
-[ "$TUNNEL" = ctunnel ] && TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")"
+# C-Tunnel's profile for the installer's tunnel: AUTO, ECO, TURBO or HYPER -
+# asked on the exit, carried to the relay in the pairing token. AUTO is done
+# at each end by smartdns-sync and the admin panel (ct_auto_tick there).
+case "${CTUNNEL_PROFILE:-}" in auto|turbo|hyper) ;; *) CTUNNEL_PROFILE=eco ;; esac
+if [ "$TUNNEL" != ctunnel ] || { ! ctunnel_l4 "$TUNNEL_TRANSPORT" \
+        && ! ctunnel_userspace "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; }; then
+    CTUNNEL_PROFILE=eco
+fi
+export CTUNNEL_PROFILE
+[ "$TUNNEL" = ctunnel ] && TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")$([ "$CTUNNEL_PROFILE" = eco ] || printf -- '-%s' "$CTUNNEL_PROFILE")"
 [ "$TUNNEL" = custom ] && TUNNEL_SPEC="custom"
 [ "$TUNNEL" = backpack ] || TUNNEL_PRESET=""
-# C-Tunnel's profile for the installer's tunnel: ECO, TURBO or HYPER. AUTO
-# needs the agent that measures the tunnel - the admin panel's tunnels have it.
-case "${CTUNNEL_PROFILE:-}" in
-    turbo|hyper) ;;
-    auto) info "CTUNNEL_PROFILE=auto is for a tunnel set from the admin panel - this one runs ECO"
-          CTUNNEL_PROFILE=eco ;;
-    *) CTUNNEL_PROFILE=eco ;;
-esac
-[ "$TUNNEL" = ctunnel ] || CTUNNEL_PROFILE=eco
-export CTUNNEL_PROFILE
 if [ "$TUNNEL" = custom ]; then
     TUNNEL_OUT="your own tunnel - it carries the ports listed below"
 elif [ "$TUNNEL" = ctunnel ]; then
@@ -18550,6 +18579,36 @@ exit 0
 #        pass
 #
 #
+## The installer's own tunnel on AUTO: its settings carry the mark, and the
+## tier is changed in them directly - no panel spec to apply again.
+#CT_INSTALLER_FILES = ("/etc/smart-dns/ctunnel/tunnels/ddns.env", "/etc/smart-dns/tunnel/tunnel.env")
+#CT_AUTO_MARK = "# doctor dns: profile auto"
+#
+#
+#def ct_auto_installer():
+#    path = next((p for p in CT_INSTALLER_FILES if os.path.exists(p)), None)
+#    try:
+#        with open(path, encoding="utf-8") as fh:
+#            text = fh.read()
+#    except (OSError, TypeError):
+#        text = ""
+#    if CT_AUTO_MARK not in text.splitlines():
+#        if "ddns" in CT_AUTO_STATE:
+#            ct_auto_forget("ddns")
+#        return None
+#    new = ct_auto_step("ddns", "smartdns-tunnel.service",
+#                       "ct-ddns" if path == CT_INSTALLER_FILES[0] else "")
+#    if new:
+#        log(INFO, "C-Tunnel AUTO (the installer's tunnel): %s (%.1f Mbps) - the engine restarts on it"
+#            % (new.upper(), CT_AUTO_STATE["ddns"].get("mbps", 0)))
+#        tmp = path + ".auto"
+#        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+#        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+#            fh.write(re.sub(r'^PROFILE="[a-z]*"$', 'PROFILE="%s"' % new, text, flags=re.M))
+#        os.replace(tmp, path)
+#        subprocess.run(["systemctl", "restart", "smartdns-tunnel"], capture_output=True, timeout=60)
+#    return new
+#
 #def ctunnel_helper(cmd, spec, exit_ip, *args):
 #    """Run the C-Tunnel helper for this relay's end of the tunnel."""
 #    env = dict(os.environ, ROLE="relay", RELAY_IP=CFG.get("SELF_IP") or "", EXIT_IP=exit_ip,
@@ -18649,6 +18708,10 @@ exit 0
 #
 #def ct_auto_tick():
 #    raw = CT_LAST["raw"]
+#    if raw is None:
+#        if not is_single():
+#            ct_auto_installer()
+#        return
 #    spec = clean_tunnel(raw) if isinstance(raw, dict) else None
 #    if not spec or spec.get("engine") != "ctunnel" or ct_profile(spec) != "auto" \
 #            or not ct_engine_runs(spec):
@@ -29763,6 +29826,36 @@ exit 0
 #        pass
 #
 #
+## The installer's own tunnel on AUTO: its settings carry the mark, and the
+## tier is changed in them directly - no panel spec to apply again.
+#CT_INSTALLER_FILES = ("/etc/smart-dns/ctunnel/tunnels/ddns.env", "/etc/smart-dns/tunnel/tunnel.env")
+#CT_AUTO_MARK = "# doctor dns: profile auto"
+#
+#
+#def ct_auto_installer():
+#    path = next((p for p in CT_INSTALLER_FILES if os.path.exists(p)), None)
+#    try:
+#        with open(path, encoding="utf-8") as fh:
+#            text = fh.read()
+#    except (OSError, TypeError):
+#        text = ""
+#    if CT_AUTO_MARK not in text.splitlines():
+#        if "ddns" in CT_AUTO_STATE:
+#            ct_auto_forget("ddns")
+#        return None
+#    new = ct_auto_step("ddns", "smartdns-tunnel.service",
+#                       "ct-ddns" if path == CT_INSTALLER_FILES[0] else "")
+#    if new:
+#        log(INFO, "C-Tunnel AUTO (the installer's tunnel): %s (%.1f Mbps) - the engine restarts on it"
+#            % (new.upper(), CT_AUTO_STATE["ddns"].get("mbps", 0)))
+#        tmp = path + ".auto"
+#        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+#        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+#            fh.write(re.sub(r'^PROFILE="[a-z]*"$', 'PROFILE="%s"' % new, text, flags=re.M))
+#        os.replace(tmp, path)
+#        subprocess.run(["systemctl", "restart", "smartdns-tunnel"], capture_output=True, timeout=60)
+#    return new
+#
 #def ctunnel_helper(cmd, relay, spec, *args):
 #    env = dict(os.environ, ROLE="exit", RELAY_IP=relay, EXIT_IP=exit_address(),
 #               TUNNEL_TRANSPORT=spec["transport"], TUNNEL_DIRECTION=spec["direction"],
@@ -29946,7 +30039,7 @@ exit 0
 #        return None
 #    return {"transport": env.get("TUNNEL_TRANSPORT") or "", "port": env.get("TUNNEL_PORT") or "",
 #            "direction": env.get("TUNNEL_DIRECTION") or "", "relay": (relay_list() or [""])[0],
-#            "engine": env.get("TUNNEL")}
+#            "engine": env.get("TUNNEL"), "profile": env.get("CTUNNEL_PROFILE") or "eco"}
 #
 #
 ## What the installer's tunnel leaves on the exit - its own unit, not one of
@@ -29955,7 +30048,7 @@ exit 0
 #INSTALLER_TUNNEL_NFT = "/etc/nftables.d/40-smartdns-tunnel.conf"
 #INSTALLER_TUNNEL_DROPIN = "/etc/systemd/system/smartdns-tunnel.service.d/engine.conf"
 #INSTALLER_TUNNEL_KEYS = ("TUNNEL", "TUNNEL_TRANSPORT", "TUNNEL_DIRECTION", "TUNNEL_PORT",
-#                         "TUNNEL_PRESET", "CTUNNEL_INDEX")
+#                         "TUNNEL_PRESET", "CTUNNEL_INDEX", "CTUNNEL_PROFILE")
 #
 #
 #def installer_spec(mine):
@@ -29967,6 +30060,8 @@ exit 0
 #    spec = {"transport": mine["transport"], "direction": mine["direction"], "port": port}
 #    if mine["engine"] == "ctunnel":
 #        spec["engine"] = "ctunnel"
+#        if mine.get("profile") in CT_PROFILES and mine.get("profile") != "eco":
+#            spec["profile"] = mine["profile"]
 #    return spec
 #
 #
@@ -30070,6 +30165,8 @@ exit 0
 #    """This exit's end of each relay's C-Tunnel tunnel on AUTO."""
 #    if one_server():
 #        return
+#    if (installer_tunnel() or {}).get("engine") == "ctunnel":
+#        ct_auto_installer()
 #    for ip in relay_list():
 #        spec = relay_tunnel(ip)
 #        name = ctunnel_name(ip)

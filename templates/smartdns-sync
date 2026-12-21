@@ -2620,6 +2620,36 @@ def ct_auto_forget(name):
         pass
 
 
+# The installer's own tunnel on AUTO: its settings carry the mark, and the
+# tier is changed in them directly - no panel spec to apply again.
+CT_INSTALLER_FILES = ("/etc/smart-dns/ctunnel/tunnels/ddns.env", "/etc/smart-dns/tunnel/tunnel.env")
+CT_AUTO_MARK = "# doctor dns: profile auto"
+
+
+def ct_auto_installer():
+    path = next((p for p in CT_INSTALLER_FILES if os.path.exists(p)), None)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except (OSError, TypeError):
+        text = ""
+    if CT_AUTO_MARK not in text.splitlines():
+        if "ddns" in CT_AUTO_STATE:
+            ct_auto_forget("ddns")
+        return None
+    new = ct_auto_step("ddns", "smartdns-tunnel.service",
+                       "ct-ddns" if path == CT_INSTALLER_FILES[0] else "")
+    if new:
+        log(INFO, "C-Tunnel AUTO (the installer's tunnel): %s (%.1f Mbps) - the engine restarts on it"
+            % (new.upper(), CT_AUTO_STATE["ddns"].get("mbps", 0)))
+        tmp = path + ".auto"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(re.sub(r'^PROFILE="[a-z]*"$', 'PROFILE="%s"' % new, text, flags=re.M))
+        os.replace(tmp, path)
+        subprocess.run(["systemctl", "restart", "smartdns-tunnel"], capture_output=True, timeout=60)
+    return new
+
 def ctunnel_helper(cmd, spec, exit_ip, *args):
     """Run the C-Tunnel helper for this relay's end of the tunnel."""
     env = dict(os.environ, ROLE="relay", RELAY_IP=CFG.get("SELF_IP") or "", EXIT_IP=exit_ip,
@@ -2719,6 +2749,10 @@ CT_LAST = {"raw": None}
 
 def ct_auto_tick():
     raw = CT_LAST["raw"]
+    if raw is None:
+        if not is_single():
+            ct_auto_installer()
+        return
     spec = clean_tunnel(raw) if isinstance(raw, dict) else None
     if not spec or spec.get("engine") != "ctunnel" or ct_profile(spec) != "auto" \
             or not ct_engine_runs(spec):
