@@ -825,6 +825,7 @@ oaiusercontent.com
 objectcache.pro
 objectstore-cloud-prod-rex.egcp.demonware.net
 objectstore-publishers-cod.prod.demonware.net
+objectstore-publishers-content-in-cloud-media-prod-rex.egcp.demonware.net
 objectstore-publishers-rex.prod.demonware.net
 obsidian.md
 offworldindustries.com

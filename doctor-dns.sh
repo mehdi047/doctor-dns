@@ -51526,6 +51526,7 @@ exit 0
 #objectcache.pro
 #objectstore-cloud-prod-rex.egcp.demonware.net
 #objectstore-publishers-cod.prod.demonware.net
+#objectstore-publishers-content-in-cloud-media-prod-rex.egcp.demonware.net
 #objectstore-publishers-rex.prod.demonware.net
 #obsidian.md
 #offworldindustries.com
@@ -52330,6 +52331,7 @@ exit 0
 #          "key": "cod-https",
 #          "label": "Call of Duty — object storage",
 #          "domains": [
+#            "objectstore-publishers-content-in-cloud-media-prod-rex.egcp.demonware.net",
 #            "objectstore-publishers-rex.prod.demonware.net"
 #          ]
 #        }

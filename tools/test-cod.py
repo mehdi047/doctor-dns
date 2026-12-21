@@ -40,11 +40,14 @@ print("Demonware")
 check("the main resolver asks for it directly",
       "server=/demonware.net/#" in read("common/bypass.conf").splitlines())
 OBJECT_STORE = "objectstore-publishers-rex.prod.demonware.net"
+# The game's content, asked for as it starts (seen 2026-12-21 on a PC): the
+# same object store, on Google's cloud - direct, it answers Iran with nothing.
+CONTENT_STORE = "objectstore-publishers-content-in-cloud-media-prod-rex.egcp.demonware.net"
 LOGIN = "rex-steam-loginservice.prod.demonware.net"
 listed = [l.strip() for l in read("domains/domains.txt").splitlines()]
 COD_HTTPS = {"user-consent.prod.demonware.net", "objectstore-publishers-cod.prod.demonware.net",
         "objectstore-cloud-prod-rex.egcp.demonware.net", "rex-gvs.prod.demonware.net",
-        OBJECT_STORE}
+        OBJECT_STORE, CONTENT_STORE}
 # Five Demonware names are plain HTTPS on 443 and answer Iran with 403 (#17):
 # those are routed, as longer matches than the bypass; nothing else is.
 check("only its HTTPS names are on the shared routed list",
@@ -63,7 +66,7 @@ check("while Call of Duty's sites and accounts stay routed",
 https = next(g for s in services if s["key"] == "blizzard" for g in s["groups"]
              if g["key"] == "cod-https")
 check("the object store is its own group, routed by default and not locked",
-      https["domains"] == [OBJECT_STORE] and not https.get("opt_in") and not https.get("locked"))
+      https["domains"] == [CONTENT_STORE, OBJECT_STORE] and not https.get("opt_in") and not https.get("locked"))
 cod_game = next(g for g in json.loads(read("domains/games.json"))["games"] if g["key"] == "cod")
 check("and ticking Call of Duty ticks it", "blizzard/cod-https" in cod_game["needs"])
 
@@ -82,7 +85,8 @@ def answered_by(name, rules):
 
 rules = ["address=/%s/203.0.113.1" % d for d in listed] + [
     l.strip() for l in read("common/bypass.conf").splitlines() if l.startswith("server=/")]
-check("the object store goes through the relay", answered_by(OBJECT_STORE, rules) == "relay")
+check("the object store goes through the relay", answered_by(OBJECT_STORE, rules) == "relay"
+      and answered_by(CONTENT_STORE, rules) == "relay")
 check("the login service and the rest of Demonware stay direct",
       answered_by(LOGIN, rules) == "direct"
       and answered_by("lsg.prod.demonware.net", rules) == "direct")
