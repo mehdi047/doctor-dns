@@ -1222,8 +1222,14 @@ ctunnel_bridge_text() {
         for line in "$TUNNEL_LOCAL_HTTPS 443" "$TUNNEL_LOCAL_HTTP 80" "$TUNNEL_LOCAL_API 8443" \
                     "$TUNNEL_LOCAL_SPOTIFY 4070" "$TUNNEL_LOCAL_BLIZZARD 1119"; do
             set -- $line
-            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 10s;\n    proxy_timeout 10m;\n    proxy_pass %s:%s;\n}\n' \
-                   "$1" "$L3_EXIT" "$2"
+            # Across the tunnel first, the exit's own address when that does
+            # not connect: nginx listens on the local port itself, so the
+            # backup in smartdns-exit.conf never sees the tunnel down - this
+            # one does. A failed try keeps the tunnel's side off for 15s.
+            printf 'upstream ct_bridge_%s {\n    server %s:%s max_fails=1 fail_timeout=15s;\n    server %s:%s backup;\n}\n' \
+                   "$2" "$L3_EXIT" "$2" "$EXIT_IP" "$2"
+            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 4s;\n    proxy_timeout 10m;\n    proxy_pass ct_bridge_%s;\n}\n' \
+                   "$1" "$2"
         done
     fi
 }

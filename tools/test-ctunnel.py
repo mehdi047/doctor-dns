@@ -227,8 +227,12 @@ if len(bridge_file) > 1 and bridge_file[1] == ":":
 b = sh(base + "CTUNNEL_BRIDGE=%s; TUNNEL=ctunnel; TUNNEL_TRANSPORT=icmp; ctunnel_bridge; cat %s"
        % (bridge_file, bridge_file))
 check("a network method: nginx carries each local port to the exit's own, inside the tunnel",
-      all(("listen 127.0.0.1:%s;" % lp) in b and ("proxy_pass %s:%s;" % (l3[1], rp)) in b
+      all(("listen 127.0.0.1:%s;" % lp) in b and ("proxy_pass ct_bridge_%s;" % rp) in b
+          and ("server %s:%s max_fails=1" % (l3[1], rp)) in b
           for lp, rp in (("18443", 443), ("18080", 80), ("18843", 8443), ("14070", 4070), ("11119", 1119))), b)
+check("  and the exit's own address when the tunnel does not connect - nginx's own port never refuses",
+      all(("server 203.0.113.2:%s backup;" % rp) in b for rp in (443, 80, 8443, 4070, 1119))
+      and "proxy_connect_timeout 4s;" in b, b)
 b = sh(base + "CTUNNEL_BRIDGE=%s; TUNNEL=ctunnel; TUNNEL_TRANSPORT=pck; ctunnel_bridge; cat %s"
        % (bridge_file, bridge_file))
 check("  a port-forwarding method or BackPack: empty, they listen there themselves", "server {" not in b)
