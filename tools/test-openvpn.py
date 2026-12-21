@@ -182,6 +182,20 @@ store.set_setting("ovpn_relays", '["%s"]' % OTHER)
 check("a relay the admin left off is told off", panel.ovpn_spec(store, RELAY) == {"on": False})
 store.set_setting("ovpn_relays", "")
 
+print("the plans that have it")
+store.set_setting("ovpn_plans", '["9"]')
+check("a plan the admin did not tick: not offered, no profile, none on the relay",
+      not panel.ovpn_offered(store, ali, relays) and not panel.ovpn_view(store, ali, relays)["on"]
+      and panel.ovpn_handout_all(store, ali, relays).get("error") == "ovpn_plan"
+      and panel.ovpn_spec(store, RELAY)["clients"] == [])
+store.set_setting("ovpn_plans", "")
+check("  all plans again: back as it was", panel.ovpn_offered(store, ali, relays)
+      and len(panel.ovpn_spec(store, RELAY)["clients"]) == 1)
+asrc_plans = open(os.path.join(ROOT, "templates", "smartdns-admin"), encoding="utf-8").read()
+check("the admin's OpenVPN tab has the plans, saved as WireGuard's and L2TP's are",
+      "<h3>پلن‌هایی که OpenVPN دارند</h3>" in asrc_plans and '"ovpn_plans": "" if one("plans_mode")'
+      in asrc_plans and 'only = wg_list("ovpn_plans")' in asrc_plans)
+
 print("on the relay")
 work = tempfile.mkdtemp()
 sync.OVPN_BIN = sys.executable          # something that exists, for os.access

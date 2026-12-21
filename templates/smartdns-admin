@@ -9680,8 +9680,12 @@ def ovpn_create(uid, relay=None):
     one: its sentence, starting with ! when it was refused."""
     if not ovpn_on(STORE):
         return "!OpenVPN خاموش است؛ اول در تب OpenVPN روشنش کنید"
-    if not STORE.one("SELECT id FROM users WHERE id = ?", (uid,)):
+    user = STORE.one("SELECT id, plan_id FROM users WHERE id = ?", (uid,))
+    if not user:
         return "!این کاربر پیدا نشد"
+    only = wg_list("ovpn_plans")
+    if only is not None and str(user["plan_id"]) not in only:
+        return "!پلن این کاربر OpenVPN ندارد؛ در تب OpenVPN تیکش بزنید"
     have = {r["relay"] for r in ovpn_devices_of(STORE, uid)}
     ready = ovpn_ready_relays()
     if relay and relay not in ready:
@@ -9731,6 +9735,13 @@ def ovpn_admin_page(p):
                     % (html.escape(r, quote=True), " checked" if picked is None or r in picked
                        else "", html.escape(r), state))
     endpoint = ovpn_setting(STORE, "ovpn_endpoint") or "ip"
+    picked_plans = wg_list("ovpn_plans")
+    plan_rows = "".join(
+        "<label class='tick'><input type='checkbox' name='plan' value='%d'%s><span>%s</span></label>"
+        % (x["id"], " checked" if picked_plans is None or str(x["id"]) in picked_plans else "",
+           html.escape(x["name"]))
+        for x in STORE.q("SELECT id, name FROM plans WHERE is_trial = 0 ORDER BY active DESC, price")
+    ) or "<span class='muted'>هنوز پلنی نیست</span>"
     out.append(
         "<div class='card'><h2>🔒 تنظیمات OpenVPN</h2>"
         "<form method='post' action='/%s/ovpn-save' class='settings'>"
@@ -9739,6 +9750,12 @@ def ovpn_admin_page(p):
         "</small></span><input type='checkbox' name='on' value='1'%s></label></div>"
         "<div class='set-group'><h3>رله‌هایی که OpenVPN دارند</h3>"
         "<div class='set-list'>%s</div></div>"
+        "<div class='set-group'><h3>پلن‌هایی که OpenVPN دارند</h3>"
+        "<div class='seg'><label><input type='radio' name='plans_mode' value='all'%s>"
+        "همهٔ پلن‌ها</label><label><input type='radio' name='plans_mode' value='some'%s>"
+        "فقط این‌ها</label></div><div class='set-list'>%s</div>"
+        "<small class='muted'>پلنی که برداشته شود، پروفایل‌های مشتری‌هایش روی رله کار نمی‌کند "
+        "تا دوباره تیکش بزنید.</small></div>"
         "<div class='set-group'><h3>پروفایل</h3>"
         "<label class='set-row'><span>پورت UDP<small>صفر یعنی بدون UDP</small></span>"
         "<input name='udp' value='%d' size='6' dir='ltr' inputmode='numeric'></label>"
@@ -9762,6 +9779,8 @@ def ovpn_admin_page(p):
         "می‌گیرد، یا شما از «کاربران ← 📱 دستگاه‌ها».</p></details></div>"
         % (p, " checked" if on else "",
            "".join(rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
+           " checked" if picked_plans is None else "", " checked" if picked_plans is not None else "",
+           plan_rows,
            ovpn_port(STORE, "udp"), ovpn_port(STORE, "tcp"),
            " checked" if endpoint != "domain" else "", " checked" if endpoint == "domain" else ""))
     devs = STORE.q("SELECT d.*, u.username, u.phone, u.telegram_id FROM ovpn_devices d"
@@ -16890,7 +16909,10 @@ class Admin(http.server.BaseHTTPRequestHandler):
             settings = {"ovpn_on": "1" if one("on") == "1" else "0",
                         "ovpn_udp": ports["udp"], "ovpn_tcp": ports["tcp"],
                         "ovpn_endpoint": "domain" if one("endpoint") == "domain" else "ip",
-                        "ovpn_relays": "" if set(ticked) == set(known) else json.dumps(ticked)}
+                        "ovpn_relays": "" if set(ticked) == set(known) else json.dumps(ticked),
+                        "ovpn_plans": "" if one("plans_mode") != "some" else json.dumps(
+                            [x for x in params.get("plan", [])
+                             if x in {str(r["id"]) for r in STORE.q("SELECT id FROM plans")}])}
             for key, value in settings.items():
                 STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
                           " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))

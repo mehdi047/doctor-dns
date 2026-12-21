@@ -9826,6 +9826,11 @@ exit 0
 #               pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
 #
 #
+#def ovpn_plan_allows(store, user):
+#    only = wg_list(store, "ovpn_plans")
+#    return only is None or (user["plan_id"] is not None and str(user["plan_id"]) in only)
+#
+#
 #def ovpn_relays_for(store, user, relays):
 #    """The relays this customer may have a profile on: those they are given
 #    as DNS addresses, in the same order, where the admin left OpenVPN on."""
@@ -9834,7 +9839,7 @@ exit 0
 #
 #
 #def ovpn_offered(store, user, relays):
-#    return bool(ovpn_on(store) and user["status"] != "suspended"
+#    return bool(ovpn_on(store) and user["status"] != "suspended" and ovpn_plan_allows(store, user)
 #                and (ovpn_port(store, "udp") or ovpn_port(store, "tcp"))
 #                and ovpn_relays_for(store, user, relays))
 #
@@ -9848,7 +9853,8 @@ exit 0
 #    shown = shown_relays(store, user, relays)
 #    devices = sorted(devices, key=lambda d: (shown.index(d["relay"]) if d["relay"] in shown
 #                                             else len(shown), d["id"]))
-#    return {"on": ovpn_offered(store, user, relays) or bool(devices and ovpn_on(store)),
+#    return {"on": ovpn_offered(store, user, relays)
+#            or bool(devices and ovpn_on(store) and ovpn_plan_allows(store, user)),
 #            "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
 #            "devices": [{"id": d["id"], "relay": d["relay"],
 #                         "server": wg_server_label(store, d["relay"], relays, shown),
@@ -9865,6 +9871,8 @@ exit 0
 #        return refused("ovpn_off", "OpenVPN روی این سرویس روشن نیست")
 #    if user["status"] == "suspended":
 #        return refused("suspended", "این حساب مسدود است")
+#    if not ovpn_plan_allows(store, user):
+#        return refused("ovpn_plan", "پلن این حساب OpenVPN ندارد")
 #    have = {d["relay"] for d in ovpn_devices_of(store, user["id"])}
 #    for r in ovpn_relays_for(store, user, relays):
 #        if r not in have:
@@ -9919,8 +9927,12 @@ exit 0
 #    # listeners and cuts off a profile used from anywhere else. Unbound, a
 #    # profile worked from any address in the world.
 #    bind = wg_bind(store)
-#    rows = store.q("SELECT cn, address, address_tcp, user_id FROM ovpn_devices"
-#                   " WHERE relay = ? ORDER BY id", (relay,))
+#    # A plan the admin took OpenVPN from: its customers' profiles are not the
+#    # relay's any more (ccd-exclusive refuses them), as L2TP's accounts.
+#    rows = [r for r in store.q("SELECT d.cn, d.address, d.address_tcp, d.user_id, u.plan_id"
+#                               " FROM ovpn_devices d JOIN users u ON u.id = d.user_id"
+#                               " WHERE d.relay = ? ORDER BY d.id", (relay,))
+#            if ovpn_plan_allows(store, r)]
 #    typed = {}
 #    if bind:
 #        for r in store.q("SELECT i.user_id, i.ip FROM ips i JOIN ovpn_devices d"
@@ -14427,8 +14439,8 @@ exit 0
 #        # already theirs to fetch.
 #        "wg_on": bool(wg_on(store) and (wg_offered(store, user, relays)
 #                                        or wg_devices_of(store, user["id"]))),
-#        "ovpn_on": bool(ovpn_on(store) and (ovpn_offered(store, user, relays)
-#                                            or ovpn_devices_of(store, user["id"]))),
+#        "ovpn_on": bool(ovpn_on(store) and ovpn_plan_allows(store, user)
+#                        and (ovpn_offered(store, user, relays) or ovpn_devices_of(store, user["id"]))),
 #        "l2tp_on": l2tp_offered(store, user, relays),
 #        "max_ips": user["max_ips"],
 #        "extra_devices": user["extra_devices"] or 0,
@@ -37139,8 +37151,12 @@ exit 0
 #    one: its sentence, starting with ! when it was refused."""
 #    if not ovpn_on(STORE):
 #        return "!OpenVPN خاموش است؛ اول در تب OpenVPN روشنش کنید"
-#    if not STORE.one("SELECT id FROM users WHERE id = ?", (uid,)):
+#    user = STORE.one("SELECT id, plan_id FROM users WHERE id = ?", (uid,))
+#    if not user:
 #        return "!این کاربر پیدا نشد"
+#    only = wg_list("ovpn_plans")
+#    if only is not None and str(user["plan_id"]) not in only:
+#        return "!پلن این کاربر OpenVPN ندارد؛ در تب OpenVPN تیکش بزنید"
 #    have = {r["relay"] for r in ovpn_devices_of(STORE, uid)}
 #    ready = ovpn_ready_relays()
 #    if relay and relay not in ready:
@@ -37190,6 +37206,13 @@ exit 0
 #                    % (html.escape(r, quote=True), " checked" if picked is None or r in picked
 #                       else "", html.escape(r), state))
 #    endpoint = ovpn_setting(STORE, "ovpn_endpoint") or "ip"
+#    picked_plans = wg_list("ovpn_plans")
+#    plan_rows = "".join(
+#        "<label class='tick'><input type='checkbox' name='plan' value='%d'%s><span>%s</span></label>"
+#        % (x["id"], " checked" if picked_plans is None or str(x["id"]) in picked_plans else "",
+#           html.escape(x["name"]))
+#        for x in STORE.q("SELECT id, name FROM plans WHERE is_trial = 0 ORDER BY active DESC, price")
+#    ) or "<span class='muted'>هنوز پلنی نیست</span>"
 #    out.append(
 #        "<div class='card'><h2>🔒 تنظیمات OpenVPN</h2>"
 #        "<form method='post' action='/%s/ovpn-save' class='settings'>"
@@ -37198,6 +37221,12 @@ exit 0
 #        "</small></span><input type='checkbox' name='on' value='1'%s></label></div>"
 #        "<div class='set-group'><h3>رله‌هایی که OpenVPN دارند</h3>"
 #        "<div class='set-list'>%s</div></div>"
+#        "<div class='set-group'><h3>پلن‌هایی که OpenVPN دارند</h3>"
+#        "<div class='seg'><label><input type='radio' name='plans_mode' value='all'%s>"
+#        "همهٔ پلن‌ها</label><label><input type='radio' name='plans_mode' value='some'%s>"
+#        "فقط این‌ها</label></div><div class='set-list'>%s</div>"
+#        "<small class='muted'>پلنی که برداشته شود، پروفایل‌های مشتری‌هایش روی رله کار نمی‌کند "
+#        "تا دوباره تیکش بزنید.</small></div>"
 #        "<div class='set-group'><h3>پروفایل</h3>"
 #        "<label class='set-row'><span>پورت UDP<small>صفر یعنی بدون UDP</small></span>"
 #        "<input name='udp' value='%d' size='6' dir='ltr' inputmode='numeric'></label>"
@@ -37221,6 +37250,8 @@ exit 0
 #        "می‌گیرد، یا شما از «کاربران ← 📱 دستگاه‌ها».</p></details></div>"
 #        % (p, " checked" if on else "",
 #           "".join(rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
+#           " checked" if picked_plans is None else "", " checked" if picked_plans is not None else "",
+#           plan_rows,
 #           ovpn_port(STORE, "udp"), ovpn_port(STORE, "tcp"),
 #           " checked" if endpoint != "domain" else "", " checked" if endpoint == "domain" else ""))
 #    devs = STORE.q("SELECT d.*, u.username, u.phone, u.telegram_id FROM ovpn_devices d"
@@ -44349,7 +44380,10 @@ exit 0
 #            settings = {"ovpn_on": "1" if one("on") == "1" else "0",
 #                        "ovpn_udp": ports["udp"], "ovpn_tcp": ports["tcp"],
 #                        "ovpn_endpoint": "domain" if one("endpoint") == "domain" else "ip",
-#                        "ovpn_relays": "" if set(ticked) == set(known) else json.dumps(ticked)}
+#                        "ovpn_relays": "" if set(ticked) == set(known) else json.dumps(ticked),
+#                        "ovpn_plans": "" if one("plans_mode") != "some" else json.dumps(
+#                            [x for x in params.get("plan", [])
+#                             if x in {str(r["id"]) for r in STORE.q("SELECT id FROM plans")}])}
 #            for key, value in settings.items():
 #                STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
 #                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
@@ -59212,7 +59246,9 @@ exit 0
 #"پلن": "Plan",
 #"پلن «": "Plan “",
 #"پلن انتخاب‌شده فوراً فعال می‌شود و قیمتش از کیف پول کم می‌شود؛ رسید لازم نیست.": "The chosen plan is activated at once and its price comes off the wallet; no receipt needed.",
+#"پلن این حساب OpenVPN ندارد": "This account's plan has no OpenVPN",
 #"پلن این حساب وایرگارد ندارد": "This account's plan has no WireGuard",
+#"پلن این کاربر OpenVPN ندارد؛ در تب OpenVPN تیکش بزنید": "This user's plan has no OpenVPN; tick it in the OpenVPN tab",
 #"پلن این کاربر وایرگارد ندارد؛ در تب وایرگارد پلن‌ها را عوض کنید": "This customer's plan has no WireGuard; change the plans on the WireGuard tab",
 #"پلن تازه": "New plan",
 #"پلن تست رایگان ساخته شد؛ مشتری‌ها با تلگرام وصل‌شده یک بار می‌گیرندش": "Free trial plan created; customers with a linked Telegram get it once",
@@ -59234,12 +59270,14 @@ exit 0
 #"پلن نمونه": "Sample plan",
 #"پلن:": "Plan:",
 #"پلنی که انتخاب کرده بود حذف شده؛ بعد از تأیید، سهمیه و زمان را خودتان بگذارید": "The plan they chose was deleted; after approving, set the quota and time yourself",
+#"پلنی که برداشته شود، پروفایل‌های مشتری‌هایش روی رله کار نمی‌کند تا دوباره تیکش بزنید.": "When a plan is unticked, its customers' profiles stop working on the relays until you tick it again.",
 #"پلن‌ها": "Plans",
 #"پلن‌ها (": "Plans (",
 #"پلن‌ها و پرداخت": "Plans and payment",
 #"پلن‌های در فروش، با کلاس‌های dd-plans، dd-plan، dd-plan-name، dd-plan-size، dd-plan-days، dd-plan-price، dd-plan-buy": "The plans on sale, with the classes dd-plans, dd-plan, dd-plan-name, dd-plan-size, dd-plan-days, dd-plan-price, dd-plan-buy",
 #"پلن‌هایی این قالب را می‌فروشند؛ اول آن‌ها را حذف کنید یا قالبشان را عوض کنید": "Plans sell this template; delete them or change their template first",
 #"پلن‌هایی که L2TP دارند": "Plans with L2TP",
+#"پلن‌هایی که OpenVPN دارند": "Plans that have OpenVPN",
 #"پلن‌هایی که فروخته می‌شوند: حجم، مدت و قیمت": "The plans on sale: quota, days and price",
 #"پلن‌هایی که وایرگارد دارند": "Plans with WireGuard",
 #"پلی‌استیشن": "PlayStation Network",

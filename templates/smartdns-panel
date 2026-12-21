@@ -3768,6 +3768,11 @@ def ovpn_config(store, dev, proto):
                pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
 
 
+def ovpn_plan_allows(store, user):
+    only = wg_list(store, "ovpn_plans")
+    return only is None or (user["plan_id"] is not None and str(user["plan_id"]) in only)
+
+
 def ovpn_relays_for(store, user, relays):
     """The relays this customer may have a profile on: those they are given
     as DNS addresses, in the same order, where the admin left OpenVPN on."""
@@ -3776,7 +3781,7 @@ def ovpn_relays_for(store, user, relays):
 
 
 def ovpn_offered(store, user, relays):
-    return bool(ovpn_on(store) and user["status"] != "suspended"
+    return bool(ovpn_on(store) and user["status"] != "suspended" and ovpn_plan_allows(store, user)
                 and (ovpn_port(store, "udp") or ovpn_port(store, "tcp"))
                 and ovpn_relays_for(store, user, relays))
 
@@ -3790,7 +3795,8 @@ def ovpn_view(store, user, relays):
     shown = shown_relays(store, user, relays)
     devices = sorted(devices, key=lambda d: (shown.index(d["relay"]) if d["relay"] in shown
                                              else len(shown), d["id"]))
-    return {"on": ovpn_offered(store, user, relays) or bool(devices and ovpn_on(store)),
+    return {"on": ovpn_offered(store, user, relays)
+            or bool(devices and ovpn_on(store) and ovpn_plan_allows(store, user)),
             "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
             "devices": [{"id": d["id"], "relay": d["relay"],
                          "server": wg_server_label(store, d["relay"], relays, shown),
@@ -3807,6 +3813,8 @@ def ovpn_handout_all(store, user, relays):
         return refused("ovpn_off", "OpenVPN روی این سرویس روشن نیست")
     if user["status"] == "suspended":
         return refused("suspended", "این حساب مسدود است")
+    if not ovpn_plan_allows(store, user):
+        return refused("ovpn_plan", "پلن این حساب OpenVPN ندارد")
     have = {d["relay"] for d in ovpn_devices_of(store, user["id"])}
     for r in ovpn_relays_for(store, user, relays):
         if r not in have:
@@ -3861,8 +3869,12 @@ def ovpn_spec(store, relay):
     # listeners and cuts off a profile used from anywhere else. Unbound, a
     # profile worked from any address in the world.
     bind = wg_bind(store)
-    rows = store.q("SELECT cn, address, address_tcp, user_id FROM ovpn_devices"
-                   " WHERE relay = ? ORDER BY id", (relay,))
+    # A plan the admin took OpenVPN from: its customers' profiles are not the
+    # relay's any more (ccd-exclusive refuses them), as L2TP's accounts.
+    rows = [r for r in store.q("SELECT d.cn, d.address, d.address_tcp, d.user_id, u.plan_id"
+                               " FROM ovpn_devices d JOIN users u ON u.id = d.user_id"
+                               " WHERE d.relay = ? ORDER BY d.id", (relay,))
+            if ovpn_plan_allows(store, r)]
     typed = {}
     if bind:
         for r in store.q("SELECT i.user_id, i.ip FROM ips i JOIN ovpn_devices d"
@@ -8369,8 +8381,8 @@ def user_view(store, user, relays):
         # already theirs to fetch.
         "wg_on": bool(wg_on(store) and (wg_offered(store, user, relays)
                                         or wg_devices_of(store, user["id"]))),
-        "ovpn_on": bool(ovpn_on(store) and (ovpn_offered(store, user, relays)
-                                            or ovpn_devices_of(store, user["id"]))),
+        "ovpn_on": bool(ovpn_on(store) and ovpn_plan_allows(store, user)
+                        and (ovpn_offered(store, user, relays) or ovpn_devices_of(store, user["id"]))),
         "l2tp_on": l2tp_offered(store, user, relays),
         "max_ips": user["max_ips"],
         "extra_devices": user["extra_devices"] or 0,
