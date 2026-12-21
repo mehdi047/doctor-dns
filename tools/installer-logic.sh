@@ -1171,7 +1171,7 @@ ctunnel_iface_env() {
             printf 'PADDING="16"\n' ;;
     esac
     if [ "$TUNNEL_DIRECTION" = reverse ]; then printf 'REVERSE="1"\n'; else printf 'REVERSE="0"\n'; fi
-    printf 'PROFILE="eco"\n'
+    ctunnel_profile_lines
     if [ "$TUNNEL_TRANSPORT" = wireguard ]; then
         read -r wg _ <<<"$(ctunnel_wg_keys "$secret|$role")"
         printf 'WG_PRIVATE="%s"\nWG_PEER_PUBLIC="%s"\n' "$wg" "$(ctunnel_wg_keys "$secret|$peerrole" | cut -d' ' -f2)"
@@ -1258,6 +1258,31 @@ PY
 # C-Tunnel's settings for this end, on stdout: the relay listens (iran), the
 # exit dials it (kharej), and each forwarded port on the relay reaches the
 # exit's own port on its loopback - the same five as BackPack's.
+# C-Tunnel's performance profile, CTUNNEL_PROFILE: eco (its default), turbo,
+# hyper, or auto. AUTO is the work of C-Tunnel's own manager, which doctor dns
+# does not run: our agent at each end (smartdns-sync on the relay, the admin
+# panel on the exit) measures the tunnel and passes the tier it picked as
+# CTUNNEL_LIVE - each end on its own, as C-Tunnel's does, since both carry the
+# same bytes. A kernel tunnel with no engine stays on ECO: TURBO and HYPER
+# carry it differently, and both ends would have to change at once.
+ctunnel_profile_lines() {
+    local want="${CTUNNEL_PROFILE:-eco}" tier
+    case "$want" in eco|turbo|hyper|auto) ;; *) want=eco ;; esac
+    if [ "${1:-}" != l4 ] && ! ctunnel_userspace "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; then
+        want=eco
+    fi
+    tier="$want"
+    if [ "$want" = auto ]; then
+        tier="${CTUNNEL_LIVE:-eco}"
+        case "$tier" in eco|turbo|hyper) ;; *) tier=eco ;; esac
+    fi
+    # A port-forwarding tunnel on ECO as it always was: no line, the engine's default.
+    if [ "${1:-}" = l4 ] && [ "$want" = eco ]; then return 0; fi
+    printf 'PROFILE="%s"\n' "$tier"
+    if [ "$want" = auto ]; then printf '# doctor dns: profile auto\n'; fi
+    return 0
+}
+
 ctunnel_env() {
     local role peer
     if [ "$ROLE" = relay ]; then role=iran; peer="$EXIT_IP"; else role=kharej; peer="$RELAY_IP"; fi
@@ -1269,6 +1294,7 @@ ctunnel_env() {
     fi
     printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
            "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
+    ctunnel_profile_lines l4
 }
 
 # The relay's way to the exit, which its nginx.conf includes: through the
@@ -1573,6 +1599,7 @@ case "${1:-}" in
         printf '                 (l3 is BackPack'"'"'s direct, as its menu makes it now)\n'
         printf '  TUNNEL_PORT=8444     the tunnel between relay and exit, asked on the exit\n'
         printf '  TUNNEL_PRESET=turbo  balance|turbo|aggressive|throughput - BackPack'"'"'s, or none\n'
+        printf '  CTUNNEL_PROFILE=turbo  eco|turbo|hyper - C-Tunnel'"'"'s (auto: from the admin panel)\n'
         printf '  ROLE=node PANEL_IP=<main exit> SYNC_TOKEN=<token>   another exit, joined to\n'
         printf '                 that panel - the token is on its admin panel'"'"'s Node page\n'
         printf '  ROLE=single PANEL_IP=<main exit> SYNC_TOKEN=<token>   a single server in\n'
@@ -2376,6 +2403,7 @@ if [ -z "$TUNNEL" ]; then
         TUNNEL_PORT="${TUNNEL_PORT:-$(env_get /etc/smart-dns/panel.env TUNNEL_PORT)}"
         CTUNNEL_INDEX="${CTUNNEL_INDEX:-$(env_get /etc/smart-dns/panel.env CTUNNEL_INDEX)}"
         TUNNEL_PRESET="${TUNNEL_PRESET-$(env_get /etc/smart-dns/panel.env TUNNEL_PRESET)}"
+        CTUNNEL_PROFILE="${CTUNNEL_PROFILE-$(env_get /etc/smart-dns/panel.env CTUNNEL_PROFILE)}"
     elif [ "$ROLE" = relay ]; then
         spec="$(printf '%s' "${SYNC_TOKEN:-}" | cut -s -d. -f3)"
         if [ -n "$spec" ]; then
@@ -2391,6 +2419,7 @@ if [ -z "$TUNNEL" ]; then
         CTUNNEL_INDEX="${CTUNNEL_INDEX:-$(env_get /etc/smart-dns/sync.env CTUNNEL_INDEX)}"
             TUNNEL_PRESET="${TUNNEL_PRESET-$(env_get /etc/smart-dns/sync.env TUNNEL_PRESET)}"
         fi
+        CTUNNEL_PROFILE="${CTUNNEL_PROFILE-$(env_get /etc/smart-dns/sync.env CTUNNEL_PROFILE)}"
     fi
 fi
 if [ "$ROLE" = exit ] && [ -z "$TUNNEL" ] && [ -z "${ASSUME_YES:-}" ] && [ -z "$UPGRADE" ]; then
@@ -2451,6 +2480,16 @@ fi
 [ "$TUNNEL" = ctunnel ] && TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")"
 [ "$TUNNEL" = custom ] && TUNNEL_SPEC="custom"
 [ "$TUNNEL" = backpack ] || TUNNEL_PRESET=""
+# C-Tunnel's profile for the installer's tunnel: ECO, TURBO or HYPER. AUTO
+# needs the agent that measures the tunnel - the admin panel's tunnels have it.
+case "${CTUNNEL_PROFILE:-}" in
+    turbo|hyper) ;;
+    auto) info "CTUNNEL_PROFILE=auto is for a tunnel set from the admin panel - this one runs ECO"
+          CTUNNEL_PROFILE=eco ;;
+    *) CTUNNEL_PROFILE=eco ;;
+esac
+[ "$TUNNEL" = ctunnel ] || CTUNNEL_PROFILE=eco
+export CTUNNEL_PROFILE
 if [ "$TUNNEL" = custom ]; then
     TUNNEL_OUT="your own tunnel - it carries the ports listed below"
 elif [ "$TUNNEL" = ctunnel ]; then
@@ -3304,6 +3343,7 @@ EOF
     set_env_key /etc/smart-dns/panel.env TUNNEL_PORT "${TUNNEL_PORT:-}"
     set_env_key /etc/smart-dns/panel.env CTUNNEL_INDEX "${CTUNNEL_INDEX:-}"
     set_env_key /etc/smart-dns/panel.env TUNNEL_PRESET "${TUNNEL_PRESET:-}"
+    set_env_key /etc/smart-dns/panel.env CTUNNEL_PROFILE "${CTUNNEL_PROFILE:-eco}"
     umask 022
     chmod 600 /etc/smart-dns/panel.env
 
@@ -3637,6 +3677,7 @@ EOF
     set_env_key /etc/smart-dns/sync.env TUNNEL_PORT "${TUNNEL_PORT:-}"
     set_env_key /etc/smart-dns/sync.env CTUNNEL_INDEX "${CTUNNEL_INDEX:-}"
     set_env_key /etc/smart-dns/sync.env TUNNEL_PRESET "${TUNNEL_PRESET:-}"
+    set_env_key /etc/smart-dns/sync.env CTUNNEL_PROFILE "${CTUNNEL_PROFILE:-eco}"
     umask 022
     chmod 600 /etc/smart-dns/sync.env
 

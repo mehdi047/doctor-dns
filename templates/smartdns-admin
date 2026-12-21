@@ -2242,11 +2242,137 @@ def ctunnel_dropin(relay):
     return "/etc/systemd/system/smartdns-tunnel@%s.service.d/engine.conf" % relay
 
 
+# ---------------------------------------------------------- C-Tunnel AUTO
+# C-Tunnel's performance profiles: ECO, TURBO, HYPER - and AUTO, which in
+# C-Tunnel is its own manager's work: ECO while the tunnel is quiet, TURBO
+# under sustained load, HYPER under heavy load on a big enough machine, back
+# to ECO after a quiet minute, never two changes within 90 seconds. doctor dns
+# runs C-Tunnel's engine without that manager, so this is the same, here:
+# each end on its own, as C-Tunnel's do - both carry the same bytes. A change
+# of tier rewrites the engine's settings and restarts it, a second's break,
+# as C-Tunnel's own does. A kernel tunnel with no engine is ECO only.
+CT_PROFILES = ("auto", "eco", "turbo", "hyper")
+CT_TIERS = ("eco", "turbo", "hyper")
+CT_TIER_DIR = "/var/lib/smart-dns/ctunnel-tier"
+CT_TURBO_MBPS, CT_HYPER_MBPS, CT_QUIET_MBPS = 15, 120, 5
+CT_UP_AFTER, CT_DOWN_AFTER, CT_COOLDOWN = 15, 60, 90
+CT_AUTO_STATE = {}
+CT_AUTO_LOCK = threading.Lock()
+
+
+def ct_profile(spec):
+    p = (spec or {}).get("profile") or "eco"
+    return p if p in CT_PROFILES else "eco"
+
+
+def ct_engine_runs(spec):
+    """Whether C-Tunnel's engine carries this tunnel - the only kind the
+    profile changes."""
+    return (spec["transport"] in CTUNNEL_L4 or spec["transport"] in CTUNNEL_USERSPACE
+            or spec.get("direction") == "reverse")
+
+
+def ct_live(name):
+    """The tier AUTO picked for this tunnel - ECO until it has picked."""
+    try:
+        with open(os.path.join(CT_TIER_DIR, name), encoding="utf-8") as fh:
+            tier = fh.read().strip()
+    except OSError:
+        return "eco"
+    return tier if tier in CT_TIERS else "eco"
+
+
+def ct_set_live(name, tier):
+    os.makedirs(CT_TIER_DIR, exist_ok=True)
+    with open(os.path.join(CT_TIER_DIR, name), "w", encoding="utf-8") as fh:
+        fh.write(tier + "\n")
+
+
+def ct_big_host():
+    """HYPER's bar, C-Tunnel's: four CPUs and 3.5 GiB."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            kb = int(re.search(r"MemTotal:\s+(\d+)", fh.read()).group(1))
+    except (OSError, AttributeError, ValueError):
+        return False
+    return (os.cpu_count() or 1) >= 4 and kb >= 3.5 * 1024 * 1024
+
+
+def ct_bytes(unit, dev):
+    """What the tunnel has carried each way: its interface's counters, or
+    for a port-forwarding one its engine's (IPAccounting in its drop-in)."""
+    base = "/sys/class/net/%s/statistics/" % dev
+    if dev and os.path.isdir(base):
+        try:
+            with open(base + "rx_bytes") as a, open(base + "tx_bytes") as b:
+                return int(a.read()), int(b.read())
+        except (OSError, ValueError):
+            return None
+    try:
+        out = subprocess.run(["systemctl", "show", "-p", "IPIngressBytes", "-p",
+                              "IPEgressBytes", unit], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    got = dict(re.findall(r"^(IP\w+Bytes)=(\d+)$", out, re.M))
+    if len(got) != 2:
+        return None
+    return int(got["IPIngressBytes"]), int(got["IPEgressBytes"])
+
+
+def ct_auto_decide(st, now, mbps, big):
+    """The tier to move to now, or None. `st` keeps the timers."""
+    rank = {t: i for i, t in enumerate(CT_TIERS)}
+    tier = st.setdefault("tier", "eco")
+    want = "hyper" if big and mbps >= CT_HYPER_MBPS else "turbo" if mbps >= CT_TURBO_MBPS else None
+    cool = now - st.get("changed", -CT_COOLDOWN) >= CT_COOLDOWN
+    if want and rank[want] > rank[tier]:
+        st["down_since"] = None
+        st["up_since"] = st.get("up_since") or now
+        return want if now - st["up_since"] >= CT_UP_AFTER and cool else None
+    st["up_since"] = None
+    if tier != "eco" and mbps < CT_QUIET_MBPS:
+        st["down_since"] = st.get("down_since") or now
+        return "eco" if now - st["down_since"] >= CT_DOWN_AFTER and cool else None
+    st["down_since"] = None
+    return None
+
+
+def ct_auto_step(name, unit, dev, now=None):
+    """One look at a tunnel on AUTO: the tier it should move to, or None."""
+    now = time.monotonic() if now is None else now
+    st = CT_AUTO_STATE.setdefault(name, {"tier": ct_live(name)})
+    seen = ct_bytes(unit, dev)
+    if seen is None:
+        return None
+    last, st["last"] = st.get("last"), (now, seen)
+    if not last or now <= last[0]:
+        return None
+    dt = now - last[0]
+    # The busier way; a counter that went back (a restart) counts as nothing.
+    mbps = max(max(seen[0] - last[1][0], 0), max(seen[1] - last[1][1], 0)) * 8 / dt / 1e6
+    st["mbps"] = round(mbps, 1)
+    new = ct_auto_decide(st, now, mbps, ct_big_host())
+    if new:
+        st["tier"], st["changed"] = new, now
+        ct_set_live(name, new)
+    return new
+
+
+def ct_auto_forget(name):
+    CT_AUTO_STATE.pop(name, None)
+    try:
+        os.unlink(os.path.join(CT_TIER_DIR, name))
+    except OSError:
+        pass
+
+
 def ctunnel_helper(cmd, relay, spec, *args):
     env = dict(os.environ, ROLE="exit", RELAY_IP=relay, EXIT_IP=exit_address(),
                TUNNEL_TRANSPORT=spec["transport"], TUNNEL_DIRECTION=spec["direction"],
                TUNNEL_PORT=str(spec["port"]), CTUNNEL_NAME=ctunnel_name(relay),
-               CTUNNEL_INDEX=str(ctunnel_index(relay)))
+               CTUNNEL_INDEX=str(ctunnel_index(relay)),
+               CTUNNEL_PROFILE=ct_profile(spec), CTUNNEL_LIVE=ct_live(ctunnel_name(relay)))
     return subprocess.run([CTUNNEL_HELPER, cmd] + list(args), capture_output=True, text=True,
                           timeout=60, env=env)
 
@@ -2310,7 +2436,8 @@ def apply_exit_ctunnel(ip, spec, where):
         changed = write_private(os.path.join(where, "tunnel.env"), made.stdout)
         run = "%s -config %s/tunnel.env" % (CTUNNEL_BIN, where)
         dropin = ("# written by the doctor dns admin panel: this tunnel runs on C-Tunnel\n"
-                  "[Service]\nExecStart=\nExecStart=%s\nLimitNOFILE=1048576\n" % run)
+                  "[Service]\nExecStart=\nExecStart=%s\nLimitNOFILE=1048576\n%s"
+                  % (run, "IPAccounting=yes\n" if ct_profile(spec) == "auto" else ""))
     else:
         os.makedirs(os.path.join(CTUNNEL_DIR, "tunnels"), mode=0o700, exist_ok=True)
         changed = write_private(os.path.join(CTUNNEL_DIR, "tunnels", name + ".env"), made.stdout)
@@ -2523,7 +2650,8 @@ def handover_tick(now=None):
             continue
         if setting("installer_tunnel_teardown"):
             teardown_installer_tunnel()
-        why = apply_exit_tunnel(ip)
+        with CT_AUTO_LOCK:
+            why = apply_exit_tunnel(ip)
         STORE.run("DELETE FROM settings WHERE key = ?", (r["key"],))
         log(WARN if why else INFO, "tunnel to relay %s: %s" % (
             ip, why or "the relay has its new setting - this end follows"))
@@ -2536,6 +2664,31 @@ def handover_loop():
             handover_tick()
         except Exception as e:
             log(WARN, "tunnel handover: %r" % e)
+        try:
+            ct_auto_tick()
+        except Exception as e:
+            log(WARN, "C-Tunnel AUTO: %r" % e)
+
+
+def ct_auto_tick():
+    """This exit's end of each relay's C-Tunnel tunnel on AUTO."""
+    if one_server():
+        return
+    for ip in relay_list():
+        spec = relay_tunnel(ip)
+        name = ctunnel_name(ip)
+        if not spec or spec.get("engine") != "ctunnel" or ct_profile(spec) != "auto" \
+                or not ct_engine_runs(spec) or handover_pending(ip):
+            if name in CT_AUTO_STATE or os.path.exists(os.path.join(CT_TIER_DIR, name)):
+                ct_auto_forget(name)
+            continue
+        dev = "" if spec["transport"] in CTUNNEL_L4 else "ct-" + name
+        new = ct_auto_step(name, "smartdns-tunnel@%s.service" % ip, dev)
+        if new:
+            log(INFO, "C-Tunnel AUTO to relay %s: %s (%.1f Mbps) - the engine restarts on it"
+                % (ip, new.upper(), CT_AUTO_STATE[name].get("mbps", 0)))
+            with CT_AUTO_LOCK:
+                apply_exit_tunnel(ip)
 
 
 def relay_tunnel(ip, to=None):
@@ -3295,9 +3448,12 @@ def tunnel_block(p, ip, to):
                             ("node_tunnel_state:%s:%s" % (to, ip),))
             there = bool(row and row["value"] == "1")
         if spec.get("engine") == "ctunnel":
-            summary = "C-Tunnel، %s، %s%s" % (
+            prof = ct_profile(spec) if ct_engine_runs(spec) else "eco"
+            summary = "C-Tunnel، %s، %s%s، %s" % (
                 spec["transport"], "معکوس" if spec["direction"] == "reverse" else "مستقیم",
-                "، درگاه %d" % spec["port"] if spec["port"] else "")
+                "، درگاه %d" % spec["port"] if spec["port"] else "",
+                "AUTO → %s" % ct_live(ctunnel_name(ip)).upper() if prof == "auto"
+                else prof.upper())
         else:
             summary = ""
         summary = summary or "%s، %s، درگاه %d" % (spec["transport"],
@@ -3385,7 +3541,7 @@ def tunnel_block(p, ip, to):
         "<button class='ghost'>ذخیرهٔ تونل</button></form>%s</details>"
         % (" open" if custom else "", label, summary, "",
            p, ip, html.escape(to), choices,
-           ctunnel_fields(spec) if main else "",
+           ctunnel_fields(dict(spec, relay=ip)) if main else "",
            " selected" if direction == "reverse" else "",
            "<option value='l3'%s>مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو "
            "سرور</option>" % (" selected" if direction == "l3" else ""),
@@ -3459,17 +3615,38 @@ def ctunnel_fields(spec):
             for m in ms))
         for g, ms in groups)
     d = spec.get("direction") if ct else "reverse"
+    # A new tunnel on AUTO, C-Tunnel's own pick; one from before as it was.
+    prof = ct_profile(spec) if ct else "auto"
+    profiles = "".join("<option value='%s'%s>%s</option>" % (k, " selected" if k == prof else "",
+                                                            CT_PROFILE_WORDS[k])
+                       for k in CT_PROFILES)
+    live = ""
+    if ct and prof == "auto" and spec.get("relay"):
+        live = " — الان %s" % ct_live(ctunnel_name(spec["relay"])).upper()
     return (
         "<div class='t-ct'>"
         "<label style='display:block'>روش C-Tunnel: <select name='ct_method'>%s</select></label>"
+        "<label style='display:block'>پروفایل سرعت: <select name='ct_profile'>%s</select>%s</label>"
+        "<p class='muted'>پروفایل‌های خود C-Tunnel. AUTO وقتی تونل بیکار است ECO می‌ماند و زیر "
+        "بار به TURBO یا HYPER می‌رود؛ هر تغییرش تونل را یک لحظه ری‌استارت می‌کند، پس برای "
+        "بازی‌ای که وسطش قطع شدن مهم است TURBO ثابت بهتر است. تونل‌های کرنلی بدون موتور "
+        "(مستقیم، بیرون از روش‌های موتوردار) همیشه ECO‌اند.</p>"
         "<label style='display:block'>کدام سر شروع کند: <select name='ct_direction'>"
         "<option value='reverse'%s>معکوس — سرور خارج به رله وصل می‌شود</option>"
         "<option value='direct'%s>مستقیم — رله وصل می‌شود، یا تونل کرنل در دو سر</option>"
         "</select></label>"
         "<p class='muted'>روش‌های «پورت‌ها» فقط معکوس‌اند. icmp و تونل‌های کرنلی که مستقیم "
         "می‌روند درگاه نمی‌خواهند؛ درگاه پایین برای بقیه است.</p></div>"
-        % (options, " selected" if d == "reverse" else "",
+        % (options, profiles, live, " selected" if d == "reverse" else "",
            " selected" if d == "direct" else ""))
+
+
+CT_PROFILE_WORDS = {
+    "auto": "AUTO — خودکار: بیکار ECO، زیر بار TURBO یا HYPER (پیشنهادی)",
+    "eco": "ECO — کمترین مصرف CPU و رم، سرعت معمولی",
+    "turbo": "TURBO — منابع بیشتر، سرعت بالا",
+    "hyper": "HYPER — بیشترین CPU و رم، بیشترین سرعت",
+}
 
 
 def preset_problem(direction, transport, preset):
@@ -17016,6 +17193,11 @@ class Admin(http.server.BaseHTTPRequestHandler):
                         return self.redirect("nodes?m=!%s" % why)
                 spec = {"engine": "ctunnel", "transport": method, "direction": direction,
                         "port": port, "exit": exit_address()}
+                prof = one("ct_profile") or "eco"
+                if prof not in CT_PROFILES:
+                    return self.redirect("nodes?m=!پروفایل C-Tunnel را از فهرست انتخاب کنید")
+                if prof != "eco":
+                    spec["profile"] = prof
                 if taking:
                     release_installer_tunnel()
                 STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"

@@ -2495,11 +2495,137 @@ def ctunnel_index(relay):
                    .hexdigest()[:4], 16) % 240
 
 
+# ---------------------------------------------------------- C-Tunnel AUTO
+# C-Tunnel's performance profiles: ECO, TURBO, HYPER - and AUTO, which in
+# C-Tunnel is its own manager's work: ECO while the tunnel is quiet, TURBO
+# under sustained load, HYPER under heavy load on a big enough machine, back
+# to ECO after a quiet minute, never two changes within 90 seconds. doctor dns
+# runs C-Tunnel's engine without that manager, so this is the same, here:
+# each end on its own, as C-Tunnel's do - both carry the same bytes. A change
+# of tier rewrites the engine's settings and restarts it, a second's break,
+# as C-Tunnel's own does. A kernel tunnel with no engine is ECO only.
+CT_PROFILES = ("auto", "eco", "turbo", "hyper")
+CT_TIERS = ("eco", "turbo", "hyper")
+CT_TIER_DIR = "/var/lib/smart-dns/ctunnel-tier"
+CT_TURBO_MBPS, CT_HYPER_MBPS, CT_QUIET_MBPS = 15, 120, 5
+CT_UP_AFTER, CT_DOWN_AFTER, CT_COOLDOWN = 15, 60, 90
+CT_AUTO_STATE = {}
+CT_AUTO_LOCK = threading.Lock()
+
+
+def ct_profile(spec):
+    p = (spec or {}).get("profile") or "eco"
+    return p if p in CT_PROFILES else "eco"
+
+
+def ct_engine_runs(spec):
+    """Whether C-Tunnel's engine carries this tunnel - the only kind the
+    profile changes."""
+    return (spec["transport"] in CTUNNEL_L4 or spec["transport"] in CTUNNEL_USERSPACE
+            or spec.get("direction") == "reverse")
+
+
+def ct_live(name):
+    """The tier AUTO picked for this tunnel - ECO until it has picked."""
+    try:
+        with open(os.path.join(CT_TIER_DIR, name), encoding="utf-8") as fh:
+            tier = fh.read().strip()
+    except OSError:
+        return "eco"
+    return tier if tier in CT_TIERS else "eco"
+
+
+def ct_set_live(name, tier):
+    os.makedirs(CT_TIER_DIR, exist_ok=True)
+    with open(os.path.join(CT_TIER_DIR, name), "w", encoding="utf-8") as fh:
+        fh.write(tier + "\n")
+
+
+def ct_big_host():
+    """HYPER's bar, C-Tunnel's: four CPUs and 3.5 GiB."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            kb = int(re.search(r"MemTotal:\s+(\d+)", fh.read()).group(1))
+    except (OSError, AttributeError, ValueError):
+        return False
+    return (os.cpu_count() or 1) >= 4 and kb >= 3.5 * 1024 * 1024
+
+
+def ct_bytes(unit, dev):
+    """What the tunnel has carried each way: its interface's counters, or
+    for a port-forwarding one its engine's (IPAccounting in its drop-in)."""
+    base = "/sys/class/net/%s/statistics/" % dev
+    if dev and os.path.isdir(base):
+        try:
+            with open(base + "rx_bytes") as a, open(base + "tx_bytes") as b:
+                return int(a.read()), int(b.read())
+        except (OSError, ValueError):
+            return None
+    try:
+        out = subprocess.run(["systemctl", "show", "-p", "IPIngressBytes", "-p",
+                              "IPEgressBytes", unit], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    got = dict(re.findall(r"^(IP\w+Bytes)=(\d+)$", out, re.M))
+    if len(got) != 2:
+        return None
+    return int(got["IPIngressBytes"]), int(got["IPEgressBytes"])
+
+
+def ct_auto_decide(st, now, mbps, big):
+    """The tier to move to now, or None. `st` keeps the timers."""
+    rank = {t: i for i, t in enumerate(CT_TIERS)}
+    tier = st.setdefault("tier", "eco")
+    want = "hyper" if big and mbps >= CT_HYPER_MBPS else "turbo" if mbps >= CT_TURBO_MBPS else None
+    cool = now - st.get("changed", -CT_COOLDOWN) >= CT_COOLDOWN
+    if want and rank[want] > rank[tier]:
+        st["down_since"] = None
+        st["up_since"] = st.get("up_since") or now
+        return want if now - st["up_since"] >= CT_UP_AFTER and cool else None
+    st["up_since"] = None
+    if tier != "eco" and mbps < CT_QUIET_MBPS:
+        st["down_since"] = st.get("down_since") or now
+        return "eco" if now - st["down_since"] >= CT_DOWN_AFTER and cool else None
+    st["down_since"] = None
+    return None
+
+
+def ct_auto_step(name, unit, dev, now=None):
+    """One look at a tunnel on AUTO: the tier it should move to, or None."""
+    now = time.monotonic() if now is None else now
+    st = CT_AUTO_STATE.setdefault(name, {"tier": ct_live(name)})
+    seen = ct_bytes(unit, dev)
+    if seen is None:
+        return None
+    last, st["last"] = st.get("last"), (now, seen)
+    if not last or now <= last[0]:
+        return None
+    dt = now - last[0]
+    # The busier way; a counter that went back (a restart) counts as nothing.
+    mbps = max(max(seen[0] - last[1][0], 0), max(seen[1] - last[1][1], 0)) * 8 / dt / 1e6
+    st["mbps"] = round(mbps, 1)
+    new = ct_auto_decide(st, now, mbps, ct_big_host())
+    if new:
+        st["tier"], st["changed"] = new, now
+        ct_set_live(name, new)
+    return new
+
+
+def ct_auto_forget(name):
+    CT_AUTO_STATE.pop(name, None)
+    try:
+        os.unlink(os.path.join(CT_TIER_DIR, name))
+    except OSError:
+        pass
+
+
 def ctunnel_helper(cmd, spec, exit_ip, *args):
     """Run the C-Tunnel helper for this relay's end of the tunnel."""
     env = dict(os.environ, ROLE="relay", RELAY_IP=CFG.get("SELF_IP") or "", EXIT_IP=exit_ip,
                TUNNEL_TRANSPORT=spec["transport"], TUNNEL_DIRECTION=spec["direction"],
                TUNNEL_PORT=str(spec["port"]), CTUNNEL_NAME="ddns",
+               CTUNNEL_PROFILE=ct_profile(spec), CTUNNEL_LIVE=ct_live("ddns"),
                CTUNNEL_INDEX=str(ctunnel_index(CFG.get("SELF_IP") or "")))
     return subprocess.run([CTUNNEL_HELPER, cmd] + list(args), capture_output=True, text=True,
                           timeout=60, env=env)
@@ -2512,8 +2638,10 @@ def ctunnel_dropin_text(spec):
     if spec["transport"] in CTUNNEL_L4:
         return ("# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\n"
                 "Description=doctor dns tunnel between the relay and the exit (C-Tunnel)\n"
-                "[Service]\nExecStart=\nExecStart=%s -config %s/tunnel.env\nLimitNOFILE=1048576\n"
-                % (CTUNNEL_BIN, TUNNEL_DIR))
+                "[Service]\nExecStart=\nExecStart=%s -config %s/tunnel.env\nLimitNOFILE=1048576\n%s"
+                % (CTUNNEL_BIN, TUNNEL_DIR,
+                   # AUTO's measure of a tunnel with no interface to count on.
+                   "IPAccounting=yes\n" if ct_profile(spec) == "auto" else ""))
     userspace = ctunnel_helper_userspace(spec["transport"]) or spec["direction"] == "reverse"
     run = ("%s -config %s/tunnels/ddns.env" % (CTUNNEL_BIN, CTUNNEL_DIR)) if userspace \
         else "/bin/sleep infinity"
@@ -2583,6 +2711,36 @@ def apply_ctunnel(spec, exit_ip):
             return changed, "nginx پل C-Tunnel را نپذیرفت"
     return changed, ""
 
+
+
+# The panel's last word on the tunnel, for AUTO to apply it again with a new tier.
+CT_LAST = {"raw": None}
+
+
+def ct_auto_tick():
+    raw = CT_LAST["raw"]
+    spec = clean_tunnel(raw) if isinstance(raw, dict) else None
+    if not spec or spec.get("engine") != "ctunnel" or ct_profile(spec) != "auto" \
+            or not ct_engine_runs(spec):
+        if "ddns" in CT_AUTO_STATE or os.path.exists(os.path.join(CT_TIER_DIR, "ddns")):
+            ct_auto_forget("ddns")
+        return
+    dev = "" if spec["transport"] in CTUNNEL_L4 else "ct-ddns"
+    new = ct_auto_step("ddns", "smartdns-tunnel.service", dev)
+    if new:
+        log(INFO, "C-Tunnel AUTO: %s (%.1f Mbps) - the engine restarts on it"
+            % (new.upper(), CT_AUTO_STATE["ddns"].get("mbps", 0)))
+        with CT_AUTO_LOCK:
+            apply_tunnel(CT_LAST["raw"])
+
+
+def ct_auto_loop():
+    while True:
+        time.sleep(5)
+        try:
+            ct_auto_tick()
+        except Exception as e:
+            log(WARN, "C-Tunnel AUTO: %r" % e)
 
 def tunnel_engine_on():
     """Whether this relay has a tunnel to its exit, on either engine."""
@@ -2948,8 +3106,11 @@ def clean_tunnel(spec):
                                                           "bareudp", "vxlan", "geneve"))
         if needs and not 1 <= port <= 65535:
             return None
-        return {"engine": "ctunnel", "direction": direction, "transport": transport,
-                "port": port if needs else 0}
+        out = {"engine": "ctunnel", "direction": direction, "transport": transport,
+               "port": port if needs else 0}
+        if spec.get("profile") in CT_PROFILES and spec.get("profile") != "eco":
+            out["profile"] = spec["profile"]
+        return out
     direction = spec.get("direction")
     transport = spec.get("transport")
     try:
@@ -5514,7 +5675,9 @@ def sync_once():
     except Exception as e:
         log_exception("EA QoS leftovers not removed: %s" % e)
     try:
-        apply_tunnel(answer.get("tunnel"))
+        with CT_AUTO_LOCK:
+            CT_LAST["raw"] = answer.get("tunnel")
+            apply_tunnel(answer.get("tunnel"))
     except Exception as e:
         TUNNEL_REPORT["state"] = {"on": False, "error": str(e)[:300]}
         log_exception("tunnel not applied: %s" % e)
@@ -9993,6 +10156,7 @@ def main():
         sys.exit("%s is missing - run the installer first" % ACL)
     threading.Thread(target=sync_loop, daemon=True).start()
     threading.Thread(target=serve_portal, daemon=True).start()
+    threading.Thread(target=ct_auto_loop, daemon=True).start()
 
     # Over TLS or not at all. This panel asks for a password and hands back a
     # session cookie, and there is no version of that which is safe over plain

@@ -26,7 +26,7 @@ vars_ = ["TUNNEL_LOCAL_HTTPS", "TUNNEL_LOCAL_HTTP", "TUNNEL_LOCAL_API", "TUNNEL_
          "TUNNEL_LOCAL_BLIZZARD", "CTUNNEL_L4", "CTUNNEL_IFACE", "CTUNNEL_LEGACY", "CTUNNEL_TRANSPORTS",
          "CTUNNEL_USERSPACE", "CTUNNEL_KERNEL_PORT"]
 funcs = ["l3_block", "tunnel_token", "ctunnel_transport_ok", "ctunnel_l4", "ctunnel_userspace",
-         "ctunnel_kernel_port", "ctunnel_needs_port", "ctunnel_env", "ctunnel_iface_env",
+         "ctunnel_kernel_port", "ctunnel_needs_port", "ctunnel_profile_lines", "ctunnel_env", "ctunnel_iface_env",
          "ctunnel_wg_keys", "ctunnel_quic_key", "ctunnel_bridge_text"]
 body = "\n".join(var(v) for v in vars_) + "\n\n" + "\n".join(func(f) for f in funcs)
 helper = '''#!/bin/bash
@@ -46,7 +46,8 @@ helper = '''#!/bin/bash
 #   smartdns-ctunnel bridge                  the relay's nginx bridge
 #
 # Read from the environment: ROLE (relay or exit), RELAY_IP, EXIT_IP,
-# TUNNEL_TRANSPORT, TUNNEL_DIRECTION, TUNNEL_PORT, CTUNNEL_NAME, CTUNNEL_INDEX.
+# TUNNEL_TRANSPORT, TUNNEL_DIRECTION, TUNNEL_PORT, CTUNNEL_NAME, CTUNNEL_INDEX,
+# CTUNNEL_PROFILE and CTUNNEL_LIVE (the profile, and AUTO's tier now).
 set -euo pipefail
 CTUNNEL_NAME="${CTUNNEL_NAME:-ddns}"
 TUNNEL=ctunnel

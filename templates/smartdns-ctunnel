@@ -15,7 +15,8 @@
 #   smartdns-ctunnel bridge                  the relay's nginx bridge
 #
 # Read from the environment: ROLE (relay or exit), RELAY_IP, EXIT_IP,
-# TUNNEL_TRANSPORT, TUNNEL_DIRECTION, TUNNEL_PORT, CTUNNEL_NAME, CTUNNEL_INDEX.
+# TUNNEL_TRANSPORT, TUNNEL_DIRECTION, TUNNEL_PORT, CTUNNEL_NAME, CTUNNEL_INDEX,
+# CTUNNEL_PROFILE and CTUNNEL_LIVE (the profile, and AUTO's tier now).
 set -euo pipefail
 CTUNNEL_NAME="${CTUNNEL_NAME:-ddns}"
 TUNNEL=ctunnel
@@ -55,6 +56,24 @@ ctunnel_needs_port() {
     ctunnel_userspace "$1" || ctunnel_kernel_port "$1"
 }
 
+ctunnel_profile_lines() {
+    local want="${CTUNNEL_PROFILE:-eco}" tier
+    case "$want" in eco|turbo|hyper|auto) ;; *) want=eco ;; esac
+    if [ "${1:-}" != l4 ] && ! ctunnel_userspace "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; then
+        want=eco
+    fi
+    tier="$want"
+    if [ "$want" = auto ]; then
+        tier="${CTUNNEL_LIVE:-eco}"
+        case "$tier" in eco|turbo|hyper) ;; *) tier=eco ;; esac
+    fi
+    # A port-forwarding tunnel on ECO as it always was: no line, the engine's default.
+    if [ "${1:-}" = l4 ] && [ "$want" = eco ]; then return 0; fi
+    printf 'PROFILE="%s"\n' "$tier"
+    if [ "$want" = auto ]; then printf '# doctor dns: profile auto\n'; fi
+    return 0
+}
+
 ctunnel_env() {
     local role peer
     if [ "$ROLE" = relay ]; then role=iran; peer="$EXIT_IP"; else role=kharej; peer="$RELAY_IP"; fi
@@ -66,6 +85,7 @@ ctunnel_env() {
     fi
     printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
            "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
+    ctunnel_profile_lines l4
 }
 
 ctunnel_iface_env() {
@@ -93,7 +113,7 @@ ctunnel_iface_env() {
             printf 'PADDING="16"\n' ;;
     esac
     if [ "$TUNNEL_DIRECTION" = reverse ]; then printf 'REVERSE="1"\n'; else printf 'REVERSE="0"\n'; fi
-    printf 'PROFILE="eco"\n'
+    ctunnel_profile_lines
     if [ "$TUNNEL_TRANSPORT" = wireguard ]; then
         read -r wg _ <<<"$(ctunnel_wg_keys "$secret|$role")"
         printf 'WG_PRIVATE="%s"\nWG_PEER_PUBLIC="%s"\n' "$wg" "$(ctunnel_wg_keys "$secret|$peerrole" | cut -d' ' -f2)"

@@ -85,7 +85,7 @@ names = ["tunnel_on", "ctunnel_transport_ok", "ctunnel_l4", "ctunnel_userspace",
          "ctunnel_quic_key",
          "ctunnel_needs_port", "tunnel_transport_ok", "tunnel_preset_ok", "tunnel_port_problem",
          "parse_tunnel_spec", "tunnel_token", "ctunnel_env", "ask_ctunnel", "l3_block",
-         "ctunnel_wg_keys", "ctunnel_iface_env", "ctunnel_bridge_text", "ctunnel_bridge"]
+         "ctunnel_wg_keys", "ctunnel_profile_lines", "ctunnel_iface_env", "ctunnel_bridge_text", "ctunnel_bridge"]
 bodies = [function(n) for n in names]
 check("the functions are in the installer", all(bodies), [n for n, b in zip(names, bodies) if not b])
 HARNESS = os.path.join(tmp, "harness.sh")
@@ -350,7 +350,7 @@ check("  its local ports answer loopback only", 'iif != "lo" tcp dport { 18443, 
 
 src = read("templates", "smartdns-admin")
 check("the admin panel's tunnel card offers C-Tunnel, every method, on the main exit's line",
-      "value='ct'" in src and "ctunnel_fields(spec) if main else" in src and "name='ct_method'" in src)
+      "value='ct'" in src and "ctunnel_fields(dict(spec, relay=ip)) if main else" in src and "name='ct_method'" in src)
 form = admin.ctunnel_fields({})
 check("  all 47 methods in the form", all(("<option value='%s'" % m) in form for m in l4 + iface))
 check("the exit's end through the same helper, the engine picked for that relay by a drop-in",
