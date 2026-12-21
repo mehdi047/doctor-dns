@@ -4499,11 +4499,11 @@ def record_dns(store, relay, seen):
 
 
 def record_doh(store, stats):
-    """smartdns-doh's counts from a relay: DoH by account, DoT by address."""
+    """smartdns-doh's counts from a relay: DoH by account, DoT and DoQ by address."""
     if not isinstance(stats, dict):
         return
     day = usage_buckets()["1d"]
-    totals = {"doh": 0, "dot": 0}
+    totals = {"doh": 0, "dot": 0, "doq": 0}
     users = set()
     for uid, n in list((stats.get("doh") or {}).items())[:5000]:
         try:
@@ -4513,12 +4513,13 @@ def record_doh(store, stats):
         totals["doh"] += max(0, n)
         if uid > 0:
             users.add(uid)
-    for ip, n in list((stats.get("dot") or {}).items())[:5000]:
+    for kind, ip, n in ([("dot",) + x for x in list((stats.get("dot") or {}).items())[:5000]]
+                        + [("doq",) + x for x in list((stats.get("doq") or {}).items())[:5000]]):
         try:
             n = int(n)
         except (TypeError, ValueError):
             continue
-        totals["dot"] += max(0, n)
+        totals[kind] += max(0, n)
         owner = store.one("SELECT user_id FROM ips WHERE ip = ?", (str(ip),))
         if owner:
             users.add(owner["user_id"])

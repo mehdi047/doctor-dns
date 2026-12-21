@@ -1401,7 +1401,7 @@ def qlog_card(user):
 
 
 def doh_card():
-    """DoH and DoT over the last week: queries of each, and how many
+    """DoH, DoT and DoQ over the last week: queries of each, and how many
     customers used them at all. Counts only - nothing of what was asked."""
     since = (datetime.now(TEHRAN) - timedelta(days=6)).strftime("%Y-%m-%d")
     try:
@@ -1414,7 +1414,7 @@ def doh_card():
     except sqlite3.OperationalError:
         return ""          # a panel that has not made the tables yet
     if not rows:
-        return ("<div class='card'><h2>DNS امن (DoH و DoT)</h2><p class='muted'>در ۷ روز "
+        return ("<div class='card'><h2>DNS امن (DoH، DoT و DoQ)</h2><p class='muted'>در ۷ روز "
                 "اخیر کسی از DNS امن استفاده نکرده.</p></div>")
     by = {}
     for r in rows:
@@ -1422,16 +1422,19 @@ def doh_card():
     users = {r["day"]: r["c"] for r in people}
     doh = sum(v.get("doh", 0) for v in by.values())
     dot = sum(v.get("dot", 0) for v in by.values())
-    out = ["<div class='card'><h2>DNS امن (DoH و DoT) — ۷ روز اخیر</h2><div class='grid'>"]
+    doq = sum(v.get("doq", 0) for v in by.values())
+    out = ["<div class='card'><h2>DNS امن (DoH، DoT و DoQ) — ۷ روز اخیر</h2><div class='grid'>"]
     for n, l in ((week, "مشتری"), (format(doh, ","), "کوئری DoH"),
-                 (format(dot, ","), "کوئری DoT")):
+                 (format(dot, ","), "کوئری DoT"), (format(doq, ","), "کوئری DoQ")):
         out.append("<div class='stat'><div class='n'>%s</div><div class='l'>%s</div></div>"
                    % (n, l))
-    out.append("</div><table><tr><th>روز</th><th>DoH</th><th>DoT</th><th>مشتری</th></tr>")
+    out.append("</div><table><tr><th>روز</th><th>DoH</th><th>DoT</th><th>DoQ</th>"
+               "<th>مشتری</th></tr>")
     for day in sorted(by, reverse=True):
-        out.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>"
+        out.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>"
                    % (day, format(by[day].get("doh", 0), ","),
-                      format(by[day].get("dot", 0), ","), users.get(day, 0)))
+                      format(by[day].get("dot", 0), ","), format(by[day].get("doq", 0), ","),
+                      users.get(day, 0)))
     out.append("</table><p class='muted'>فقط تعداد؛ اینکه چه اسمی پرسیده شد جایی نگه "
                "داشته نمی‌شود. روز به وقت تهران.</p></div>")
     return "".join(out)

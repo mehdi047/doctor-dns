@@ -84,8 +84,9 @@ check("a registered address is answered, framed as RFC 9250 sends it",
       out is not None and struct.unpack("!H", out[:2])[0] == len(out) - 2 and out[4] & 0x80)
 check("  from its own template's resolver, as DoT", asked[-1:] == [5301])
 check("  the message ID kept at zero", out[2:4] == b"\x00\x00")
-check("  counted with DoT, by address - the same customer",
-      doh.STATS.take()["dot"].get(CUSTOMER) == 1)
+got = doh.STATS.take()
+check("  counted as DoQ, by address - on its own, not with DoT",
+      got["doq"].get(CUSTOMER) == 1 and not got["dot"].get(CUSTOMER))
 gate = []
 doh.gate_answer = lambda q, kind, who: gate.append((kind, who)) or doh.refused(q)
 before = len(asked)

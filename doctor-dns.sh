@@ -10563,11 +10563,11 @@ exit 0
 #
 #
 #def record_doh(store, stats):
-#    """smartdns-doh's counts from a relay: DoH by account, DoT by address."""
+#    """smartdns-doh's counts from a relay: DoH by account, DoT and DoQ by address."""
 #    if not isinstance(stats, dict):
 #        return
 #    day = usage_buckets()["1d"]
-#    totals = {"doh": 0, "dot": 0}
+#    totals = {"doh": 0, "dot": 0, "doq": 0}
 #    users = set()
 #    for uid, n in list((stats.get("doh") or {}).items())[:5000]:
 #        try:
@@ -10577,12 +10577,13 @@ exit 0
 #        totals["doh"] += max(0, n)
 #        if uid > 0:
 #            users.add(uid)
-#    for ip, n in list((stats.get("dot") or {}).items())[:5000]:
+#    for kind, ip, n in ([("dot",) + x for x in list((stats.get("dot") or {}).items())[:5000]]
+#                        + [("doq",) + x for x in list((stats.get("doq") or {}).items())[:5000]]):
 #        try:
 #            n = int(n)
 #        except (TypeError, ValueError):
 #            continue
-#        totals["dot"] += max(0, n)
+#        totals[kind] += max(0, n)
 #        owner = store.one("SELECT user_id FROM ips WHERE ip = ?", (str(ip),))
 #        if owner:
 #            users.add(owner["user_id"])
@@ -18200,7 +18201,7 @@ exit 0
 ## What smartdns-doh counted: how many queries each customer made, never
 ## which names. Read, delivered, then gone, like the usage lines.
 #DOH_STATS_DIR = "/run/smartdns-doh-stats"
-#DOH_PENDING = {"doh": {}, "dot": {}}
+#DOH_PENDING = {"doh": {}, "dot": {}, "doq": {}}
 #
 #
 ## ---------------------------------------------------------------- DNS report
@@ -18276,7 +18277,7 @@ exit 0
 #        try:
 #            with open(path, encoding="utf-8") as fh:
 #                got = json.load(fh)
-#            for kind in ("doh", "dot"):
+#            for kind in ("doh", "dot", "doq"):
 #                for key, count in (got.get(kind) or {}).items():
 #                    DOH_PENDING[kind][key] = DOH_PENDING[kind].get(key, 0) + int(count)
 #            for key, per in (got.get("qlog") or {}).items():
@@ -21498,7 +21499,7 @@ exit 0
 #    except Exception as e:
 #        log(WARN, "DNS counters not read: %s" % e)
 #    doh_stats = take_doh_stats()
-#    if doh_stats["doh"] or doh_stats["dot"]:
+#    if doh_stats["doh"] or doh_stats["dot"] or doh_stats["doq"]:
 #        payload["doh_stats"] = doh_stats
 #    qlog = take_qlog()
 #    if qlog:
@@ -21602,6 +21603,7 @@ exit 0
 #    if "doh_stats" in payload:
 #        DOH_PENDING["doh"].clear()
 #        DOH_PENDING["dot"].clear()
+#        DOH_PENDING["doq"].clear()
 #    if "qlog" in payload:
 #        with QLOG["lock"]:
 #            QLOG["unsent"] = {}
@@ -26613,11 +26615,11 @@ exit 0
 #
 #class Stats:
 #    """How many queries each customer made since the last flush: DoH by
-#    account, DoT by address. Counts only, never names."""
+#    account, DoT and DoQ by address. Counts only, never names."""
 #
 #    def __init__(self):
 #        self.lock = threading.Lock()
-#        self.doh, self.dot = {}, {}
+#        self.doh, self.dot, self.doq = {}, {}, {}
 #        # For the customers who asked for it, and only them: which names,
 #        # and where each answer sent them. {key: {"name\tverdict": [first,
 #        # last, hits]}}, handed over like the counts.
@@ -26625,7 +26627,7 @@ exit 0
 #
 #    def count(self, kind, key):
 #        with self.lock:
-#            table = self.doh if kind == "doh" else self.dot
+#            table = {"doh": self.doh, "doq": self.doq}.get(kind, self.dot)
 #            table[key] = table.get(key, 0) + 1
 #
 #    def note(self, key, name, verdict):
@@ -26641,8 +26643,8 @@ exit 0
 #
 #    def take(self):
 #        with self.lock:
-#            out = {"doh": self.doh, "dot": self.dot, "qlog": self.qlog}
-#            self.doh, self.dot, self.qlog = {}, {}, {}
+#            out = {"doh": self.doh, "dot": self.dot, "doq": self.doq, "qlog": self.qlog}
+#            self.doh, self.dot, self.doq, self.qlog = {}, {}, {}, {}
 #        return out
 #
 #
@@ -26651,7 +26653,7 @@ exit 0
 #
 #def flush_stats(directory=STATS_DIR):
 #    got = STATS.take()
-#    if not got["doh"] and not got["dot"] and not got["qlog"]:
+#    if not got["doh"] and not got["dot"] and not got["doq"] and not got["qlog"]:
 #        return
 #    os.makedirs(directory, exist_ok=True)
 #    name = os.path.join(directory, "%d-%d" % (time.time() * 1000, os.getpid()))
@@ -26989,12 +26991,13 @@ exit 0
 #    address they come from: answered from that address's template, held to
 #    its rate, counted and reported - or, for an address not let in, from the
 #    gate's resolver, the customer panel's names and this relay for the rest.
-#    DoQ counts and is held with DoT: both are the same customer's address."""
+#    DoQ is held with DoT - both are the same customer's address - and
+#    counted on its own."""
 #    if not ok:
 #        return gate_answer(query, kind, ip)
 #    if not LIMIT.allow("dot:" + ip, "%s, %s" % ("DoQ" if kind == "doq" else "DoT", ip)):
 #        return refused(query)
-#    STATS.count("dot", ip)
+#    STATS.count("doq" if kind == "doq" else "dot", ip)
 #    try:
 #        reply = ask(query, port)
 #    except (OSError, ConnectionError) as e:
@@ -28878,7 +28881,7 @@ exit 0
 #
 #
 #def doh_card():
-#    """DoH and DoT over the last week: queries of each, and how many
+#    """DoH, DoT and DoQ over the last week: queries of each, and how many
 #    customers used them at all. Counts only - nothing of what was asked."""
 #    since = (datetime.now(TEHRAN) - timedelta(days=6)).strftime("%Y-%m-%d")
 #    try:
@@ -28891,7 +28894,7 @@ exit 0
 #    except sqlite3.OperationalError:
 #        return ""          # a panel that has not made the tables yet
 #    if not rows:
-#        return ("<div class='card'><h2>DNS امن (DoH و DoT)</h2><p class='muted'>در ۷ روز "
+#        return ("<div class='card'><h2>DNS امن (DoH، DoT و DoQ)</h2><p class='muted'>در ۷ روز "
 #                "اخیر کسی از DNS امن استفاده نکرده.</p></div>")
 #    by = {}
 #    for r in rows:
@@ -28899,16 +28902,19 @@ exit 0
 #    users = {r["day"]: r["c"] for r in people}
 #    doh = sum(v.get("doh", 0) for v in by.values())
 #    dot = sum(v.get("dot", 0) for v in by.values())
-#    out = ["<div class='card'><h2>DNS امن (DoH و DoT) — ۷ روز اخیر</h2><div class='grid'>"]
+#    doq = sum(v.get("doq", 0) for v in by.values())
+#    out = ["<div class='card'><h2>DNS امن (DoH، DoT و DoQ) — ۷ روز اخیر</h2><div class='grid'>"]
 #    for n, l in ((week, "مشتری"), (format(doh, ","), "کوئری DoH"),
-#                 (format(dot, ","), "کوئری DoT")):
+#                 (format(dot, ","), "کوئری DoT"), (format(doq, ","), "کوئری DoQ")):
 #        out.append("<div class='stat'><div class='n'>%s</div><div class='l'>%s</div></div>"
 #                   % (n, l))
-#    out.append("</div><table><tr><th>روز</th><th>DoH</th><th>DoT</th><th>مشتری</th></tr>")
+#    out.append("</div><table><tr><th>روز</th><th>DoH</th><th>DoT</th><th>DoQ</th>"
+#               "<th>مشتری</th></tr>")
 #    for day in sorted(by, reverse=True):
-#        out.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>"
+#        out.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>"
 #                   % (day, format(by[day].get("doh", 0), ","),
-#                      format(by[day].get("dot", 0), ","), users.get(day, 0)))
+#                      format(by[day].get("dot", 0), ","), format(by[day].get("doq", 0), ","),
+#                      users.get(day, 0)))
 #    out.append("</table><p class='muted'>فقط تعداد؛ اینکه چه اسمی پرسیده شد جایی نگه "
 #               "داشته نمی‌شود. روز به وقت تهران.</p></div>")
 #    return "".join(out)
@@ -56811,8 +56817,8 @@ exit 0
 #"Cloudflare — خانواده": "Cloudflare — family",
 #"DNS آماده": "DNS ready",
 #"DNS آماده است": "DNS is ready",
-#"DNS امن (DoH و DoT)": "Secure DNS (DoH and DoT)",
-#"DNS امن (DoH و DoT) — ۷ روز اخیر": "Secure DNS (DoH and DoT) — last 7 days",
+#"DNS امن (DoH، DoT و DoQ)": "Secure DNS (DoH, DoT and DoQ)",
+#"DNS امن (DoH، DoT و DoQ) — ۷ روز اخیر": "Secure DNS (DoH, DoT and DoQ) — last 7 days",
 #"DNS امن تا یک دقیقه دیگر به نام خود رله برمی‌گردد": "Secure DNS goes back to the relay’s own name within a minute",
 #"DNS امن — DoH و DoT": "Secure DNS — DoH and DoT",
 #"DNS اول": "DNS 1",
@@ -59566,6 +59572,7 @@ exit 0
 #"کنید؛ تلگرام فقط به ادمین می‌گوید چه کسی عضو است. کانال عمومی را با @ بنویسید؛ کانال خصوصی را با آیدی عددی‌اش (با -100 شروع می‌شود) و لینک دعوتش. خالی بگذارید تا خاموش شود.": "of the channel; Telegram tells only an admin who is in it. Write a public channel with @, a private one by its number (it starts with -100) and its invitation link. Leave it empty to turn this off.",
 #"که فقط مشتری‌ها، پلن‌ها و کارت شما را می‌بیند": "that sees only your customers, plans and card",
 #"کوئری DoH": "DoH query",
+#"کوئری DoQ": "DoQ queries",
 #"کوئری DoT": "DoT query",
 #"کونان اگزایلز و Dune": "Conan Exiles / Dune",
 #"کپی": "Copy",

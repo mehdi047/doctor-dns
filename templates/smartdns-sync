@@ -2223,7 +2223,7 @@ def dns_seen():
 # What smartdns-doh counted: how many queries each customer made, never
 # which names. Read, delivered, then gone, like the usage lines.
 DOH_STATS_DIR = "/run/smartdns-doh-stats"
-DOH_PENDING = {"doh": {}, "dot": {}}
+DOH_PENDING = {"doh": {}, "dot": {}, "doq": {}}
 
 
 # ---------------------------------------------------------------- DNS report
@@ -2299,7 +2299,7 @@ def take_doh_stats():
         try:
             with open(path, encoding="utf-8") as fh:
                 got = json.load(fh)
-            for kind in ("doh", "dot"):
+            for kind in ("doh", "dot", "doq"):
                 for key, count in (got.get(kind) or {}).items():
                     DOH_PENDING[kind][key] = DOH_PENDING[kind].get(key, 0) + int(count)
             for key, per in (got.get("qlog") or {}).items():
@@ -5521,7 +5521,7 @@ def sync_once():
     except Exception as e:
         log(WARN, "DNS counters not read: %s" % e)
     doh_stats = take_doh_stats()
-    if doh_stats["doh"] or doh_stats["dot"]:
+    if doh_stats["doh"] or doh_stats["dot"] or doh_stats["doq"]:
         payload["doh_stats"] = doh_stats
     qlog = take_qlog()
     if qlog:
@@ -5625,6 +5625,7 @@ def sync_once():
     if "doh_stats" in payload:
         DOH_PENDING["doh"].clear()
         DOH_PENDING["dot"].clear()
+        DOH_PENDING["doq"].clear()
     if "qlog" in payload:
         with QLOG["lock"]:
             QLOG["unsent"] = {}

@@ -259,11 +259,11 @@ def gate_answer(query, kind, who):
 
 class Stats:
     """How many queries each customer made since the last flush: DoH by
-    account, DoT by address. Counts only, never names."""
+    account, DoT and DoQ by address. Counts only, never names."""
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.doh, self.dot = {}, {}
+        self.doh, self.dot, self.doq = {}, {}, {}
         # For the customers who asked for it, and only them: which names,
         # and where each answer sent them. {key: {"name\tverdict": [first,
         # last, hits]}}, handed over like the counts.
@@ -271,7 +271,7 @@ class Stats:
 
     def count(self, kind, key):
         with self.lock:
-            table = self.doh if kind == "doh" else self.dot
+            table = {"doh": self.doh, "doq": self.doq}.get(kind, self.dot)
             table[key] = table.get(key, 0) + 1
 
     def note(self, key, name, verdict):
@@ -287,8 +287,8 @@ class Stats:
 
     def take(self):
         with self.lock:
-            out = {"doh": self.doh, "dot": self.dot, "qlog": self.qlog}
-            self.doh, self.dot, self.qlog = {}, {}, {}
+            out = {"doh": self.doh, "dot": self.dot, "doq": self.doq, "qlog": self.qlog}
+            self.doh, self.dot, self.doq, self.qlog = {}, {}, {}, {}
         return out
 
 
@@ -297,7 +297,7 @@ STATS = Stats()
 
 def flush_stats(directory=STATS_DIR):
     got = STATS.take()
-    if not got["doh"] and not got["dot"] and not got["qlog"]:
+    if not got["doh"] and not got["dot"] and not got["doq"] and not got["qlog"]:
         return
     os.makedirs(directory, exist_ok=True)
     name = os.path.join(directory, "%d-%d" % (time.time() * 1000, os.getpid()))
@@ -635,12 +635,13 @@ def answer_by_address(kind, ip, ok, port, query, state):
     address they come from: answered from that address's template, held to
     its rate, counted and reported - or, for an address not let in, from the
     gate's resolver, the customer panel's names and this relay for the rest.
-    DoQ counts and is held with DoT: both are the same customer's address."""
+    DoQ is held with DoT - both are the same customer's address - and
+    counted on its own."""
     if not ok:
         return gate_answer(query, kind, ip)
     if not LIMIT.allow("dot:" + ip, "%s, %s" % ("DoQ" if kind == "doq" else "DoT", ip)):
         return refused(query)
-    STATS.count("dot", ip)
+    STATS.count("doq" if kind == "doq" else "dot", ip)
     try:
         reply = ask(query, port)
     except (OSError, ConnectionError) as e:
