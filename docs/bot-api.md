@@ -358,6 +358,7 @@ curl -s -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
 | `wallet.changed` | ادمین دستی موجودی را عوض کرد | `amount` (منفی یعنی کم شد)، `balance` |
 | `plan.extended` | ادمین روز به پایان اشتراک اضافه کرد | `days`، `revived`، `expires_at` |
 | `plan.quota_added` | ادمین حجم به حساب اضافه کرد | `gb`، `quota_bytes`، `reactivated` |
+| `account.guide` | ادمین برای مشتری‌ای که ثبت‌نام کرده ولی هیچ‌وقت وصل نشده «راهنمای اتصال» فرستاد | `text`، `manual` |
 | `broadcast` | ادمین «پیام همگانی» فرستاد؛ برای هر گیرنده یک خبر | `broadcast_id`، `text` (ممکن است خالی باشد)، و اگر عکس یا فیلم دارد `media`: فهرست نوع‌ها به ترتیب، مثل `["photo", "video"]` |
 | `ping` | دکمهٔ «ارسال آزمایشی» | — (`telegram_id` خالی است) |
 

@@ -189,6 +189,35 @@ check("the reminder reaches those ending soon, with their days",
 check("  and not the others", not events(later, "plan.expiring") and not events(soon5, "plan.expiring"))
 check("  days out of range refused", act("users-remind", days=0).startswith("users?m=!"))
 
+print("never connected")
+fresh = account(5201)
+seen = account(5202)
+admin.STORE.run("UPDATE users SET last_seen = ? WHERE id = ?", (iso(stamp), seen))
+used = account(5203, used=1)
+gone = account(5204, status="suspended")
+ids = {r["id"] for r in admin.STORE.q("SELECT u.id FROM users u WHERE " + admin.NEVER_COND)}
+check("the list: signed up, nothing ever counted, never seen - not suspended ones",
+      fresh in ids and seen not in ids and used not in ids and gone not in ids)
+check("  from the page's address", admin.never_connected("/p/users?never=1")
+      and not admin.never_connected("/p/users"))
+check("the bar offers the guide only while the list is shown, with somebody on it",
+      "users-guide" in admin.never_bar("p", True, 3) and "users-guide" not in admin.never_bar("p", False, 3)
+      and "users-guide" not in admin.never_bar("p", True, 0))
+page = Rec()
+page.path = "/p/users?never=1"
+page.headers = {}
+html_out = admin.Admin.users(page)
+check("the users page lists only them, with the guide",
+      "users-guide" in html_out and "u5201" in html_out and "u5202" not in html_out)
+said = act("users-guide", text="راهنمای اتصال")
+check("the guide reaches them through the bot",
+      events(fresh, "account.guide") and events(fresh, "account.guide")[-1]["data"]["text"]
+      == "راهنمای اتصال" and not events(seen, "account.guide") and not events(gone, "account.guide"),
+      said)
+again = act("users-guide", text="راهنمای اتصال")
+check("  pressed again the same day: not sent twice", len(events(fresh, "account.guide")) == 1
+      and again.startswith("users?never=1&m=!"), again)
+
 shutil.rmtree(tmp, ignore_errors=True)
 print()
 print("%d FAILED: %s" % (len(fails), "; ".join(fails)) if fails else "all checks passed")

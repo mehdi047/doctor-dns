@@ -39057,6 +39057,7 @@ exit 0
 #    "user-plan": "users", "user-reset": "users", "user-delete": "users",
 #    "users-purge": "users", "user-reserve-cancel": "users",
 #    "user-extend": "users", "user-quota": "users", "user-ip": "users", "users-remind": "users",
+#    "users-guide": "users",
 #    "users-extend-all": "users", "users-quota-all": "users",
 #    "user-relays": "users", "user-exit": "users", "user-devices": "users",
 #    "user-password-reset": "users", "user-unlink-telegram": "users", "wallet-adjust": "users",
@@ -39348,6 +39349,66 @@ exit 0
 #            "<button>فرستادن</button></form></details>"
 #            % (found, p, found, days, html.escape(REMIND_DEFAULT)))
 #    return "".join(out)
+#
+#
+## Signed up, never connected: no traffic ever counted and never seen online.
+## Suspended accounts aside - nothing to guide them to.
+#NEVER_COND = ("u.last_seen IS NULL AND u.used_bytes = 0 AND u.status != 'suspended'")
+#GUIDE_DEFAULT = (
+#    "سلام! حساب شما آماده است ولی هنوز یک بار هم وصل نشده‌اید. برای وصل شدن:\n"
+#    "۱. از «🌐 ثبت آی‌پی» آی‌پی اینترنت فعلی‌تان را ثبت کنید.\n"
+#    "۲. از «📡 DNSها» آدرس DNS را بگیرید و در گوشی یا مودم بگذارید "
+#    "(یا DoH/DoT، یا کانفیگ وایرگارد و OpenVPN اگر دارید).\n"
+#    "۳. اگر وصل نشد، از «🎫 پشتیبانی» به ما بگویید.")
+## Once a day at most to the same customer, however often the button is pressed.
+#GUIDE_AGAIN = 86400
+#
+#
+#def never_connected(path):
+#    return (urllib.parse.parse_qs(urllib.parse.urlparse(path or "").query).get("never")
+#            or [""])[0] == "1"
+#
+#
+#def never_bar(p, on, found):
+#    """Under the search: the accounts that signed up and never connected,
+#    and - while they are shown - the guide sent to just them by the bot."""
+#    out = ["<div class='row'><a href='/%s/users%s'%s>🔌 ثبت‌نام کرده‌اند ولی هیچ‌وقت وصل "
+#           "نشده‌اند</a>%s</div>"
+#           % (p, "" if on else "?never=1", " class='on'" if on else "",
+#              " <a href='/%s/users'>همه</a>" % p if on else "")]
+#    if on and found and seller() is None:
+#        out.append(
+#            "<details class='card'><summary>📖 فرستادن راهنمای اتصال برای همین %d نفر</summary>"
+#            "<form method='post' action='/%s/users-guide'"
+#            " onsubmit=\"return confirm('راهنمای اتصال برای %d نفر از راه ربات فرستاده شود؟')\">"
+#            "<label>متن پیام <textarea name='text' rows='6'>%s</textarea></label>"
+#            "<p class='muted'>فقط به کسانی می‌رسد که تلگرامشان وصل است، و به هر نفر "
+#            "روزی یک بار.</p>"
+#            "<button>فرستادن</button></form></details>"
+#            % (found, p, found, html.escape(GUIDE_DEFAULT)))
+#    return "".join(out)
+#
+#
+#def guide_never_connected(text):
+#    """The connection guide to each account that never connected, through
+#    its bot: (sent, skipped for no Telegram, skipped as sent within a day)."""
+#    extra, args = mine()
+#    sent = no_tg = recent = 0
+#    stamp = time.time()
+#    for u in STORE.q("SELECT u.id, u.telegram_id FROM users u WHERE " + NEVER_COND + extra, args):
+#        if not u["telegram_id"]:
+#            no_tg += 1
+#            continue
+#        key = "guide_sent:%d" % u["id"]
+#        last = setting(key)
+#        if last.isdigit() and stamp - int(last) < GUIDE_AGAIN:
+#            recent += 1
+#            continue
+#        emit("account.guide", u["id"], {"text": text, "manual": True})
+#        STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+#                  " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(int(stamp))))
+#        sent += 1
+#    return sent, no_tg, recent
 #
 #
 #def remind_expiring(days, text):
@@ -41600,6 +41661,9 @@ exit 0
 #        if soon_days:
 #            cond, cargs = expiring_cond(soon_days)
 #            find, find_args = find + " AND " + cond, find_args + cargs
+#        never = never_connected(path)
+#        if never:
+#            find = find + " AND " + NEVER_COND
 #        # The order asked for, else the one this browser picked last.
 #        asked = (urllib.parse.parse_qs(urllib.parse.urlparse(path).query).get("sort")
 #                 or [""])[0]
@@ -41613,7 +41677,7 @@ exit 0
 #        sort, order = user_order(asked)
 #        total = STORE.one("SELECT count(*) c FROM users u WHERE 1 = 1" + extra, args)["c"]
 #        found = STORE.one("SELECT count(*) c FROM users u WHERE 1 = 1" + extra + find,
-#                          args + find_args)["c"] if q or soon_days else total
+#                          args + find_args)["c"] if q or soon_days or never else total
 #        given = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
 #
 #        def number(key):
@@ -41635,7 +41699,7 @@ exit 0
 #        out = []
 #        if not rows_only:
 #            out.append("<div class='card wide'><h2>کاربران (%s)</h2>"
-#                       % ("%d از %d" % (found, total) if q or soon_days else total))
+#                       % ("%d از %d" % (found, total) if q or soon_days or never else total))
 #            if not total:
 #                return "".join(out) + "<p class='muted'>هنوز کسی ثبت‌نام نکرده.</p></div>"
 #            out.append(purge_card(CFG["ADMIN_PATH"]))
@@ -41643,9 +41707,11 @@ exit 0
 #                out.append(compensation_card(CFG["ADMIN_PATH"]))
 #            out.append(user_search_box(CFG["ADMIN_PATH"], q, sort))
 #            out.append(expiring_bar(CFG["ADMIN_PATH"], soon_days, found))
+#            out.append(never_bar(CFG["ADMIN_PATH"], never, found))
 #            if not rows:
 #                return "".join(out) + ("<p class='muted'>%s</p></div>" % (
-#                    "در این %d روز دورهٔ کسی تمام نمی‌شود." % soon_days if soon_days and not q
+#                    "همه دست‌کم یک بار وصل شده‌اند." if never and not q and not soon_days
+#                    else "در این %d روز دورهٔ کسی تمام نمی‌شود." % soon_days if soon_days and not q
 #                    else "کسی با «%s» پیدا نشد." % html.escape(q)))
 #            # Above the table: below it is wherever the last rows fetched end.
 #            out.append(USERS_HELP)
@@ -41795,6 +41861,7 @@ exit 0
 #                           "/%s/users-rows?%s" % (p, urllib.parse.urlencode(
 #                               [("q", q), ("sort", sort)]
 #                               + ([("expiring", soon_days)] if soon_days else [])
+#                               + ([("never", "1")] if never else [])
 #                               + [("from", "")])), quote=True),
 #                           len(rows), found))
 #        out.append(USERS_SCRIPT + "</div>")
@@ -43712,6 +43779,21 @@ exit 0
 #            if view in dict(USER_VIEWS):
 #                put_setting(users_layout_key(), view)
 #            return self.redirect("users")
+#
+#        if rest == "users-guide":
+#            text = one("text").strip()[:3000] or GUIDE_DEFAULT
+#            if not bot_keys(seller_id()):
+#                return self.redirect("users?never=1&m=!رباتی به پنل وصل نیست")
+#            sent, no_tg, recent = guide_never_connected(text)
+#            log(INFO, "connection guide to %d customers who never connected" % sent)
+#            why = []
+#            if no_tg:
+#                why.append("%d نفر تلگرام وصل ندارند" % no_tg)
+#            if recent:
+#                why.append("%d نفر امروز گرفته بودند" % recent)
+#            return self.redirect("users?never=1&m=%s" % (
+#                ("راهنما برای %d نفر در صف فرستادن است" % sent) + ("؛ " + "، ".join(why) if why else "")
+#                if sent else "!برای کسی فرستاده نشد" + ("؛ " + "، ".join(why) if why else "")))
 #
 #        if rest == "users-remind":
 #            days = int(one("days") or 0) if one("days").isdigit() else 0
@@ -57437,6 +57519,7 @@ exit 0
 #"برای کار کردن، این‌ها هم باید روشن باشند:": "For it to work, these must be on too:",
 #"برای کانال خصوصی، لینک دعوت کانال را هم بنویسید (مثل https://t.me/+AbCd...)": "For a private channel, write its invitation link too (like https://t.me/+AbCd...)",
 #"برای کدام خریدها": "For which purchases",
+#"برای کسی فرستاده نشد": "Sent to nobody",
 #"برای گرفتن کانفیگ وایرگارد به پشتیبانی پیام بدهید.": "Message support for a WireGuard config.",
 #"بردارید": "first",
 #"برداشتن": "Remove",
@@ -58137,7 +58220,9 @@ exit 0
 #"راه نیفتاد:": "did not come up:",
 #"راه گوگل روی IPv6": "Google’s path over IPv6",
 #"راهنما": "Guide",
+#"راهنما برای": "Guide queued for",
 #"راهنما بسته شد؛ از تنظیمات دوباره باز می‌شود": "Guide closed; the settings bring it back",
+#"راهنمای اتصال برای": "Send the connection guide to",
 #"راهنمای شروع کار": "Getting-started guide",
 #"راهنمای شروع کار بسته شود؟ از تنظیمات دوباره باز می‌شود.": "Close the getting-started guide? The settings bring it back.",
 #"راهنمای شروع کار دوباره روی صفحهٔ خانه است": "The getting-started guide is back on the home page",
@@ -58482,6 +58567,7 @@ exit 0
 #"سقف حجم کل مشتری‌ها (گیگ)": "Total traffic cap for their customers (GB)",
 #"سقف ماهانه (گیگ):": "Monthly cap (GB):",
 #"سقف و روز را عددی بنویسید": "Write the cap and the day as numbers",
+#"سلام! حساب شما آماده است ولی هنوز یک بار هم وصل نشده‌اید. برای وصل شدن:": "Hi! Your account is ready, but you have not connected even once yet. To connect:",
 #"سلام! 👋 به ربات خوش آمدید.": "Hello! 👋 Welcome to the bot.",
 #"سهم": "Share",
 #"سهم هر کدام": "Each one’s share",
@@ -58649,6 +58735,7 @@ exit 0
 #"فقط این‌ها": "Only these",
 #"فقط برای این پلن‌ها (هیچ‌کدام = همه):": "Only for these plans (none = all):",
 #"فقط برای کسانی که مشتری DNS نیستند؛ ۸۰ مشتری‌ها همچنان کامل به سرور خارج می‌رود. قفل رله باید روشن باشد.": "Only for people who are not DNS customers; customers' 80 still goes whole to the exit. The relay's lock must be on.",
+#"فقط به کسانی می‌رسد که تلگرامشان وصل است، و به هر نفر روزی یک بار.": "Only reaches those with Telegram linked, and each person once a day.",
 #"فقط تعداد؛ اینکه چه اسمی پرسیده شد جایی نگه داشته نمی‌شود. روز به وقت تهران.": "Counts only; which names were asked is not kept anywhere. Days in Tehran time.",
 #"فقط حساب‌های فعالی که دوره‌شان تمام نشده؛ حجم فقط برای پلن‌های حجمی.": "Only active accounts whose period has not ended; data only for plans with an allowance.",
 #"فقط خروجی": "Outgoing only",
@@ -58971,9 +59058,11 @@ exit 0
 #"نصب‌کننده‌ای روی این سرور نگه داشته نشده": "No installer has been kept on this server",
 #"نفر": "people",
 #"نفر از راه ربات فرستاده شود؟": "people through the bot?",
+#"نفر امروز گرفته بودند": "people already got it today",
 #"نفر با لینک شما آمده‌اند و": "people have come with your link and",
 #"نفر به‌خاطر کیف پول یا رسید منتظر ماندند": "kept for a wallet or a waiting receipt",
 #"نفر تا ۳ روز دیگر تمام می‌شود": "people end within 3 days",
+#"نفر تلگرام وصل ندارند": "people have no Telegram linked",
 #"نفر در صف فرستادن است": "people queued for sending",
 #"نفر دیگر تلگرام ندارند)": "more have no Telegram)",
 #"نفر دیگر.": "more.",
@@ -59050,6 +59139,7 @@ exit 0
 #"همان، روی چند اتصال مشترک": "The same, over several shared connections",
 #"همه": "All",
 #"همه (": "All (",
+#"همه دست‌کم یک بار وصل شده‌اند.": "Everyone has connected at least once.",
 #"همه، از جمله سرویس‌هایی که بعداً اضافه شوند": "All, including services added later",
 #"همهٔ ادمین‌ها": "All admins",
 #"همهٔ این‌ها فقط روی اینترنتی کار می‌کنند که آی‌پی‌اش را ثبت کرده‌اید.": "All of these work only on the internet connection whose IP you registered.",
@@ -59557,6 +59647,7 @@ exit 0
 #"۱ تا ۹۰": "1 to 90",
 #"۱ دقیقه": "1 minute",
 #"۱ گیگ": "1 GB",
+#"۱. از «🌐 ثبت آی‌پی» آی‌پی اینترنت فعلی‌تان را ثبت کنید.": "1. Register your current internet IP from «🌐 Register IP».",
 #"۱. برنامهٔ": "1. Install the",
 #"۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.": "1. Install OpenVPN Connect from the App Store or Google Play.",
 #"۱. برنامهٔ WireGuard را از App Store یا Google Play نصب کنید.": "1. Install the WireGuard app from the App Store or Google Play.",
@@ -59565,6 +59656,7 @@ exit 0
 #"۱۴ روز": "14 days",
 #"۲ دقیقه": "2 minutes",
 #"۲ گیگ": "2 GB",
+#"۲. از «📡 DNSها» آدرس DNS را بگیرید و در گوشی یا مودم بگذارید (یا DoH/DoT، یا کانفیگ وایرگارد و OpenVPN اگر دارید).": "2. Get the DNS address from «📡 DNS» and set it on your phone or router (or DoH/DoT, or the WireGuard and OpenVPN configs if you have them).",
 #"۲. در برنامه + را بزنید و QR کد را اسکن کنید، یا فایل کانفیگ را باز کنید.": "2. In the app tap + and scan the QR code, or open the config file.",
 #"۲. در برنامه + را بزنید و QR کد را اسکن کنید؛ یا فایل کانفیگ را دانلود کنید و در برنامه «Import from file» / «Create from file» را بزنید.": "2. In the app tap + and scan the QR code; or download the config file and choose “Import from file” / “Create from file” in the app.",
 #"۲. فایل UDP را با OpenVPN Connect باز کنید (Import)؛ اگر وصل نشد، فایل TCP را.": "2. Open the UDP file with OpenVPN Connect (Import); if it does not connect, the TCP file.",
@@ -59572,6 +59664,7 @@ exit 0
 #"۲۰۰ خط آخر": "Last 200 lines",
 #"۳ تا ۳۲ حرف انگلیسی کوچک، عدد، . - _": "3 to 32 lower-case English letters, digits, . - _",
 #"۳ تا ۳۲ حرف انگلیسی کوچک، عدد، نقطه، خط تیره یا زیرخط. از روی سرور هم:": "3 to 32 lower-case English letters, digits, dots, dashes or underscores. From the server too:",
+#"۳. اگر وصل نشد، از «🎫 پشتیبانی» به ما بگویید.": "3. If it does not connect, tell us from «🎫 Support».",
 #"۳. تونل را روشن کنید.": "3. Turn the tunnel on.",
 #"۳. پروفایل را روشن کنید.": "3. Turn the profile on.",
 #"۳۰ روز": "30 days",
@@ -59770,6 +59863,7 @@ exit 0
 #"📊 نمودار مصرف و سرعت": "📊 Usage and speed charts",
 #"📌 پلن فعلی:": "📌 Current plan:",
 #"📌 پلن فعلی: ندارد": "📌 Current plan: none",
+#"📖 فرستادن راهنمای اتصال برای همین": "📖 Send the connection guide to these",
 #"📝 کپی شماره کارت": "📝 Copy card number",
 #"📝 کپی مبلغ (تومان)": "📝 Copy sum (toman)",
 #"📝 کپی مبلغ (ریال)": "📝 Copy sum (rial)",
@@ -59801,6 +59895,7 @@ exit 0
 #"🔄 رمز تازه": "🔄 New password",
 #"🔄 رمز تازهٔ پنل:": "🔄 New panel password:",
 #"🔋 حجم:": "🔋 Data:",
+#"🔌 ثبت‌نام کرده‌اند ولی هیچ‌وقت وصل نشده‌اند": "🔌 Signed up but never connected",
 #"🔎 گزارش DNS برای پشتیبانی": "🔎 DNS report for support",
 #"🔐 L2TP — ثبت خودکار آی‌پی": "🔐 L2TP — automatic IP registration",
 #"🔐 تنظیمات L2TP": "🔐 L2TP settings",
