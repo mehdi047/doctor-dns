@@ -6021,6 +6021,7 @@ exit 0
 #import re
 #import secrets
 #import signal
+#import socket
 #import shutil
 #import sqlite3
 #import ssl
@@ -12001,8 +12002,13 @@ exit 0
 #                else "#%d" % user["id"]))
 #
 #
-## How long a relay or node may go without a report before the operator is told.
-#ALERT_SILENT = 180
+## How long a relay or node may go without a report before the operator is told
+## - the admin panel's setting, in minutes. Three minutes was too eager (#28):
+## the way from Iran to the panel drops for a few minutes now and then while
+## the relay serves its customers all along, and the operator got "down" and
+## "back" for nothing.
+#ALERT_SILENT = 360
+#ALERT_SILENT_RANGE = (2, 120)
 ## How long a relay may report without the panel's answers reaching it.
 #ALERT_UNANSWERED = 300
 #
@@ -12054,8 +12060,28 @@ exit 0
 #          else "✅ %s %s دوباره جواب پنل را می‌گیرد." % (kind, relay))
 #
 #
+#def silent_after(store):
+#    """Seconds without a report before a server is called quiet."""
+#    raw = store.setting("alert_silent_minutes") or ""
+#    low, high = ALERT_SILENT_RANGE
+#    return int(raw) * 60 if raw.isdigit() and low <= int(raw) <= high else ALERT_SILENT
+#
+#
+#def server_answers(ip, port=443, timeout=4):
+#    """The server takes a connection from here - it is up, whatever has
+#    become of its reports."""
+#    try:
+#        socket.create_connection((ip, port), timeout=timeout).close()
+#        return True
+#    except OSError:
+#        return False
+#
+#
 #def check_servers(store, relays, nodes):
-#    """A relay or node that has stopped reporting, or started again."""
+#    """A relay or node that has stopped reporting, or started again. Before
+#    calling one down, the panel knocks on it itself: a server that answers
+#    is up, and what is lost is only the way its reports come by."""
+#    wait = silent_after(store)
 #    for kind, ips in (("رله", relays), ("نود", nodes)):
 #        for ip in ips:
 #            if kind == "رله" and store.setting("single:" + ip) == "1":
@@ -12066,10 +12092,23 @@ exit 0
 #            seen = parse_ts(row["at"]) if row and row["at"] else None
 #            if not seen:
 #                continue            # never reported: not installed yet
-#            quiet = (datetime.now(timezone.utc) - seen).total_seconds() > ALERT_SILENT
-#            alert(store, "silent:" + ip, not quiet,
-#                  "⚠️ %s %s بیش از ۳ دقیقه است گزارش نداده." % (kind_here, ip) if quiet
-#                  else "✅ %s %s دوباره وصل است." % (kind_here, ip))
+#            gone = (datetime.now(timezone.utc) - seen).total_seconds()
+#            quiet = gone > wait
+#            if not quiet:
+#                alert(store, "silent:" + ip, True, "✅ %s %s دوباره وصل است." % (kind_here, ip))
+#                continue
+#            if store.setting("alert_state:silent:" + ip) == "down":
+#                continue            # said already; no knocking every pass
+#            minutes = int(gone) // 60
+#            if server_answers(ip):
+#                text = ("⚠️ %s %s روشن است و از سرور خارج جواب می‌دهد، ولی %d دقیقه است "
+#                        "گزارشش به پنل نرسیده؛ احتمالاً راه بین این سرور و پنل قطع و وصل "
+#                        "می‌شود. مشتری‌ها معمولاً مشکلی ندارند، ولی کاربرها و تنظیمات تازه "
+#                        "تا وصل شدن دوباره به آن نمی‌رسند." % (kind_here, ip, minutes))
+#            else:
+#                text = ("⚠️ %s %s %d دقیقه است گزارش نداده و از سرور خارج هم جواب "
+#                        "نمی‌دهد." % (kind_here, ip, minutes))
+#            alert(store, "silent:" + ip, False, text)
 #
 #
 #def cap_config(store, host):
@@ -30861,10 +30900,30 @@ exit 0
 #    out.append("<p class='muted'>هر رله هر نیم دقیقه از راه هر سرور خارج یک سایت را "
 #               "امتحان می‌کند؛ اگر دو بار پشت هم جواب نگیرد، آن سرور را برای مشتری‌هایش "
 #               "آخر صف می‌گذارد تا وقتی دوباره جواب بدهد. این‌ها هم این‌جا می‌آیند: سروری "
-#               "که ۳ دقیقه گزارش ندهد، دیسک بالای ۹۰٪، جدول اتصال‌ها بالای ۸۰٪، گواهی HTTPS "
+#               "که %d دقیقه گزارش ندهد، دیسک بالای ۹۰٪، جدول اتصال‌ها بالای ۸۰٪، گواهی HTTPS "
 #               "که کمتر از ۱۴ روز مانده و تمدید نشده، و رم یا پردازندهٔ بالای ۹۰٪ در ۱۰ دقیقه. "
-#               "هر تغییر یک بار به ادمین‌های ربات هم فرستاده می‌شود.</p></div>")
+#               "هر تغییر یک بار به ادمین‌های ربات هم فرستاده می‌شود.</p>" % silent_minutes())
+#    if not always:
+#        return "".join(out) + "</div>"
+#    out.append("<form method='post' action='/%s/alert-silent' class='row'><label>هشدار "
+#               "«گزارش نداده» بعد از</label><input name='minutes' type='number' min='%d' "
+#               "max='%d' value='%d' dir='ltr' style='width:80px'><span class='muted'>دقیقه</span>"
+#               "<button class='ghost'>ذخیره</button></form>"
+#               "<p class='muted'>پیش از هشدار، پنل خودش هم به آن سرور وصل می‌شود؛ اگر جواب "
+#               "بدهد، هشدار می‌گوید سرور روشن است و فقط راه گزارشش قطع شده.</p></div>"
+#               % ((CFG or {}).get("ADMIN_PATH", ""), SILENT_RANGE[0], SILENT_RANGE[1],
+#                  silent_minutes()))
 #    return "".join(out)
+#
+#
+#SILENT_RANGE = (2, 120)
+#
+#
+#def silent_minutes():
+#    """The panel's wait before "has not reported" (smartdns-panel's
+#    silent_after), in minutes."""
+#    raw = str(setting("alert_silent_minutes") or "")
+#    return int(raw) if raw.isdigit() and SILENT_RANGE[0] <= int(raw) <= SILENT_RANGE[1] else 6
 #
 #
 #INSTALLER_COPY = "/var/lib/smart-dns/installer/doctor-dns.sh"
@@ -38512,7 +38571,7 @@ exit 0
 #    "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
 #    "dns-bench": "settings", "dns-upstream": "settings", "dns-tuning": "settings",
-#    "exit-ports": "settings", "port-shares": "settings",
+#    "exit-ports": "settings", "port-shares": "settings", "alert-silent": "nodes",
 #    "doh-name": "settings",
 #    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
 #    "local-names": "settings", "admin-idle": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
@@ -44433,6 +44492,13 @@ exit 0
 #                "DNS بالادستی: %s. رله‌ها ظرف یک دقیقه خودشان امتحان و اعمال می‌کنند"
 #                % " و ".join("DNS خود سرورها" if ip == LOCAL_PICK
 #                             else "%s (%s)" % (ip, resolver_name(ip)) for ip in picks)))
+#
+#        if rest == "alert-silent":
+#            raw = one("minutes").strip()
+#            if not raw.isdigit() or not SILENT_RANGE[0] <= int(raw) <= SILENT_RANGE[1]:
+#                return self.redirect("nodes?m=!عددی از %d تا %d دقیقه بنویسید" % SILENT_RANGE)
+#            put_setting("alert_silent_minutes", int(raw))
+#            return self.redirect("nodes?m=هشدار «گزارش نداده» بعد از %s دقیقه" % raw)
 #
 #        if rest == "exit-ports":
 #            if one_server():
@@ -56902,7 +56968,6 @@ exit 0
 #"بگذارید. اگر DNS دوم هم می‌خواهد،": ". If it also wants a DNS 2,",
 #"بگیرید.": "get it.",
 #"بیش از": "more than",
-#"بیش از ۳ دقیقه است گزارش نداده.": "has not reported for more than 3 minutes.",
 #"بیش از ۵۰ اسم نمی‌شود": "No more than 50 names",
 #"بیش از ۸۰٪ سهمیه‌تان مصرف شده —": "More than 80% of your quota is used —",
 #"بیش از ۹۵٪ سهمیه‌تان مصرف شده —": "More than 95% of your quota is used —",
@@ -57434,14 +57499,18 @@ exit 0
 #"دقیقه": "minutes",
 #"دقیقه · یک‌بار": "min · once",
 #"دقیقه است جواب پنل به آن نمی‌رسد؛ کاربرها و تنظیمات تازه روی آن اعمال نمی‌شوند. راه بین این سرور و پنل را بررسی کنید.": "minutes the panel's answers have not reached it; new customers and settings are not applied there. Check the road between this server and the panel.",
+#"دقیقه است گزارش نداده و از سرور خارج هم جواب نمی‌دهد.": "minutes it has not reported, and it does not answer the exit either.",
+#"دقیقه است گزارشش به پنل نرسیده؛ احتمالاً راه بین این سرور و پنل قطع و وصل می‌شود. مشتری‌ها معمولاً مشکلی ندارند، ولی کاربرها و تنظیمات تازه تا وصل شدن دوباره به آن نمی‌رسند.": "minutes its reports have not reached the panel; the way between this server and the panel is probably dropping. Customers usually have no trouble, but new users and settings do not reach it until it reconnects.",
 #"دقیقه اعتبار دارد و یک بار کار می‌کند)": "minutes and works once)",
 #"دقیقه اعتبار دارد.": "minutes.",
 #"دقیقه اعتبار دارد. اگر خودتان درخواست نکرده‌اید، این پیام را نادیده بگیرید.": "minutes. If you did not ask for this, ignore this message.",
+#"دقیقه بنویسید": "minutes",
 #"دقیقه بی‌کاری": "idle minutes",
 #"دقیقه بی‌کاری خروج خودکار": "idle minutes, automatic sign-out",
 #"دقیقه دیگر امتحان کنید.": "minutes.",
 #"دقیقه دیگر.": "minutes.",
 #"دقیقه پیش": "minutes ago",
+#"دقیقه گزارش ندهد، دیسک بالای ۹۰٪، جدول اتصال‌ها بالای ۸۰٪، گواهی HTTPS که کمتر از ۱۴ روز مانده و تمدید نشده، و رم یا پردازندهٔ بالای ۹۰٪ در ۱۰ دقیقه. هر تغییر یک بار به ادمین‌های ربات هم فرستاده می‌شود.": "minutes, disk over 90%, the connection table over 80%, an HTTPS certificate with under 14 days left and not renewed, and RAM or CPU over 90% for 10 minutes. Each change is also sent once to the bot's admins.",
 #"دقیقهٔ دیگر خودش خاموش می‌شود": "minutes it turns itself off",
 #"دلتا فورس": "Delta Force",
 #"دلخواه": "Custom",
@@ -57697,6 +57766,7 @@ exit 0
 #"روشن / تیره": "Light / dark",
 #"روشن از": "Up for",
 #"روشن است": "is on",
+#"روشن است و از سرور خارج جواب می‌دهد، ولی": "is up and answers the exit, but for",
 #"روشن تا": "On until",
 #"روشن در هر دو سر": "On at both ends",
 #"روشن روی سرور خارج": "Running on the exit",
@@ -57934,6 +58004,7 @@ exit 0
 #"عدد سهمیه درست نیست": "The quota number is not valid",
 #"عدد مثبت به موجودی اضافه می‌کند و عدد منفی از آن کم می‌کند؛ موجودی کمتر از صفر نمی‌شود. به مشتری هم پیام می‌رود.": "A positive number adds to the balance and a negative one takes from it; the balance never goes below zero. The customer is told too.",
 #"عددها را درست بنویسید": "Write the numbers correctly",
+#"عددی از": "A number from",
 #"عددی از ۱ تا ۶۵۵۳۵ است و پورت‌های رله را نمی‌گیرد": "is a number from 1 to 65535 and cannot take the relay's ports",
 #"عددی بین ۰ تا ۱۴۴۰ دقیقه": "A number from 0 to 1440 minutes",
 #"عضویت اجباری در کانال (اختیاری)": "Channel to join first (optional)",
@@ -58401,7 +58472,7 @@ exit 0
 #"هر درگاه روی رله باز می‌شود و از تونل به همان درگاه روی سرور خارج می‌رود؛ با = مقصد دیگری بدهید (8080=80 یا 2096=1.2.3.4:443). درگاه‌هایی که خود سرویس روی رله دارد (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳ و…) را نمی‌شود گرفت. UDP فقط در حالت معکوس.": "Each port opens on the relay and goes through the tunnel to the same port on the server abroad; give another destination with = (8080=80 or 2096=1.2.3.4:443). The ports the service itself uses on the relay (53, 80, 443, 853, 8443 and so on) cannot be taken. UDP in reverse only.",
 #"هر ردیف یک تیک دارد: زدنش یعنی همهٔ دامنه‌های آن از رله می‌رود، از جمله دامنه‌هایی که بعداً اضافه شوند. کشو را باز کنید تا خود دامنه‌ها را ببینید و یکی‌یکی انتخاب کنید.": "Each row has one tick: ticking it means all its domains go through the relay, including domains added later. Open the drawer to see the domains themselves and pick them one by one.",
 #"هر رله از سرور خارجی که برایش انتخاب شده می‌رود؛ اگر آن سرور در دسترس نباشد، خودکار از بقیه می‌رود. مشتری‌ها و حجمشان بین همه مشترک است. سرور خارج تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، از ستون «سرور خارج» جدول رله‌ها رله‌هایی را که باید از آن بروند انتخاب کنید.": "Each relay goes out through the server abroad picked for it; if that one is down, through the others. Customers and their quota are shared by all. Add a new server abroad from the Add server card at the top; once it is connected, pick in the relays table's Exit column which relays go through it.",
-#"هر رله هر نیم دقیقه از راه هر سرور خارج یک سایت را امتحان می‌کند؛ اگر دو بار پشت هم جواب نگیرد، آن سرور را برای مشتری‌هایش آخر صف می‌گذارد تا وقتی دوباره جواب بدهد. این‌ها هم این‌جا می‌آیند: سروری که ۳ دقیقه گزارش ندهد، دیسک بالای ۹۰٪، جدول اتصال‌ها بالای ۸۰٪، گواهی HTTPS که کمتر از ۱۴ روز مانده و تمدید نشده، و رم یا پردازندهٔ بالای ۹۰٪ در ۱۰ دقیقه. هر تغییر یک بار به ادمین‌های ربات هم فرستاده می‌شود.": "Every half minute each relay tries a site through each exit server; if it gets no answer twice in a row, it puts that server last for its customers until it answers again. These also show here: a server silent for 3 minutes, a disk over 90%, a connection table over 80%, an HTTPS certificate with less than 14 days left and not renewed, and RAM or CPU over 90% for 10 minutes. Each change is also sent once to the bot’s admins.",
+#"هر رله هر نیم دقیقه از راه هر سرور خارج یک سایت را امتحان می‌کند؛ اگر دو بار پشت هم جواب نگیرد، آن سرور را برای مشتری‌هایش آخر صف می‌گذارد تا وقتی دوباره جواب بدهد. این‌ها هم این‌جا می‌آیند: سروری که": "Every half minute each relay tries a site through each exit; if it gets no answer twice in a row, it puts that exit last for its customers until it answers again. These show here too: a server that has not reported for",
 #"هر رله یک در ورود مشتری‌هاست؛ همهٔ رله‌ها مشتری‌ها و حجم مشترک دارند. مشتری می‌تواند یکی را DNS اول و دیگری را DNS دوم بگذارد. رلهٔ تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، اگر تونل می‌خواهد، از ستون «تونل» روشنش کنید.": "Each relay is a way in for customers; all relays share customers and quota. A customer can set one as the first DNS and another as the second. Add a new relay from the Add server card at the top; once it is connected, turn its tunnel on from the Tunnel column if it needs one.",
 #"هر سرور نصب‌کننده را از همین پنل می‌گیرد، هشش را چک می‌کند و اجرایش می‌کند. سرور بعدی فقط وقتی شروع می‌شود که قبلی موفق شده باشد. اگر یکی خطا بدهد یا ۲۰ دقیقه جواب ندهد، کار متوقف می‌شود و هشدار می‌آید. نسخهٔ قدیمی‌تر هیچ‌وقت روی نسخهٔ جدیدتر نصب نمی‌شود.": "Each server takes the installer from this panel, checks its hash and runs it. The next server starts only after the previous one succeeded. If one fails or does not answer for 20 minutes, the job stops and you are alerted. An older version is never installed over a newer one.",
 #"هر ماه شروع می‌شود": "starts every month",
@@ -58418,6 +58489,7 @@ exit 0
 #"هر کس با لینک شما حساب بسازد و پلن بخرد،": "When someone makes an account with your link and buys a plan,",
 #"هرگز": "Never",
 #"هست": "exists",
+#"هشدار «گزارش نداده» بعد از": "The \"has not reported\" alert after",
 #"هشدار باز": "open alerts",
 #"هشدارها": "Alerts",
 #"هشدارهای هستهٔ لینوکس — سرور خارج": "Linux kernel warnings — exit server",
@@ -58711,6 +58783,7 @@ exit 0
 #"پیام‌هایتان زیاد شده؛ کمی بعد دوباره بنویسید": "You have sent many messages; write again a little later",
 #"پیش از ذخیره از همین سرور آزموده می‌شوند — اگر جواب ندهند، همان قبلی می‌ماند.": "They are tested from this server before saving — if they do not answer, the previous ones stay.",
 #"پیش از ذخیره از همین سرور آزموده می‌شوند، و هر رله هم پیش از اعمال، خودش از ایران امتحان می‌کند — اگر جواب ندهد همان قبلی را نگه می‌دارد.": "They are tested from this server before saving, and each relay also tries them from Iran before applying — if they do not answer, it keeps the previous ones.",
+#"پیش از هشدار، پنل خودش هم به آن سرور وصل می‌شود؛ اگر جواب بدهد، هشدار می‌گوید سرور روشن است و فقط راه گزارشش قطع شده.": "Before alerting, the panel connects to that server itself; if it answers, the alert says the server is up and only the way its reports come is cut.",
 #"پیش‌فرض": "default",
 #"پیش‌فرض خاموش —": "Off by default —",
 #"پیش‌فرض خاموش: روی بیشتر اپراتورها مستقیم بهتر کار می‌کند": "off by default: works better direct on most operators",

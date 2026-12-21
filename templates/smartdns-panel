@@ -33,6 +33,7 @@ import os
 import re
 import secrets
 import signal
+import socket
 import shutil
 import sqlite3
 import ssl
@@ -6013,8 +6014,13 @@ def who_label(user):
                 else "#%d" % user["id"]))
 
 
-# How long a relay or node may go without a report before the operator is told.
-ALERT_SILENT = 180
+# How long a relay or node may go without a report before the operator is told
+# - the admin panel's setting, in minutes. Three minutes was too eager (#28):
+# the way from Iran to the panel drops for a few minutes now and then while
+# the relay serves its customers all along, and the operator got "down" and
+# "back" for nothing.
+ALERT_SILENT = 360
+ALERT_SILENT_RANGE = (2, 120)
 # How long a relay may report without the panel's answers reaching it.
 ALERT_UNANSWERED = 300
 
@@ -6066,8 +6072,28 @@ def record_unanswered(store, relay, seconds):
           else "✅ %s %s دوباره جواب پنل را می‌گیرد." % (kind, relay))
 
 
+def silent_after(store):
+    """Seconds without a report before a server is called quiet."""
+    raw = store.setting("alert_silent_minutes") or ""
+    low, high = ALERT_SILENT_RANGE
+    return int(raw) * 60 if raw.isdigit() and low <= int(raw) <= high else ALERT_SILENT
+
+
+def server_answers(ip, port=443, timeout=4):
+    """The server takes a connection from here - it is up, whatever has
+    become of its reports."""
+    try:
+        socket.create_connection((ip, port), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
 def check_servers(store, relays, nodes):
-    """A relay or node that has stopped reporting, or started again."""
+    """A relay or node that has stopped reporting, or started again. Before
+    calling one down, the panel knocks on it itself: a server that answers
+    is up, and what is lost is only the way its reports come by."""
+    wait = silent_after(store)
     for kind, ips in (("رله", relays), ("نود", nodes)):
         for ip in ips:
             if kind == "رله" and store.setting("single:" + ip) == "1":
@@ -6078,10 +6104,23 @@ def check_servers(store, relays, nodes):
             seen = parse_ts(row["at"]) if row and row["at"] else None
             if not seen:
                 continue            # never reported: not installed yet
-            quiet = (datetime.now(timezone.utc) - seen).total_seconds() > ALERT_SILENT
-            alert(store, "silent:" + ip, not quiet,
-                  "⚠️ %s %s بیش از ۳ دقیقه است گزارش نداده." % (kind_here, ip) if quiet
-                  else "✅ %s %s دوباره وصل است." % (kind_here, ip))
+            gone = (datetime.now(timezone.utc) - seen).total_seconds()
+            quiet = gone > wait
+            if not quiet:
+                alert(store, "silent:" + ip, True, "✅ %s %s دوباره وصل است." % (kind_here, ip))
+                continue
+            if store.setting("alert_state:silent:" + ip) == "down":
+                continue            # said already; no knocking every pass
+            minutes = int(gone) // 60
+            if server_answers(ip):
+                text = ("⚠️ %s %s روشن است و از سرور خارج جواب می‌دهد، ولی %d دقیقه است "
+                        "گزارشش به پنل نرسیده؛ احتمالاً راه بین این سرور و پنل قطع و وصل "
+                        "می‌شود. مشتری‌ها معمولاً مشکلی ندارند، ولی کاربرها و تنظیمات تازه "
+                        "تا وصل شدن دوباره به آن نمی‌رسند." % (kind_here, ip, minutes))
+            else:
+                text = ("⚠️ %s %s %d دقیقه است گزارش نداده و از سرور خارج هم جواب "
+                        "نمی‌دهد." % (kind_here, ip, minutes))
+            alert(store, "silent:" + ip, False, text)
 
 
 def cap_config(store, host):

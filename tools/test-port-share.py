@@ -149,6 +149,19 @@ admin.STORE.run("UPDATE settings SET value = '8444' WHERE key = 'exit_https_port
 store = panel.Store(db)
 check("the nodes are told", panel.exit_ports_spec(store) == {"https": 8444, "http": 80})
 
+print("the wait before \"has not reported\" (#28)")
+check("six minutes until the admin says", admin.silent_minutes() == 6)
+got = act("alert-silent", minutes="10")
+check("  set from the servers page", got.startswith("nodes?m=") and not got.startswith("nodes?m=!")
+      and admin.silent_minutes() == 10
+      and panel.silent_after(panel.Store(db)) == 600, got)
+check("  held to its range", act("alert-silent", minutes="1").startswith("nodes?m=!")
+      and act("alert-silent", minutes="500").startswith("nodes?m=!"))
+admin.relay_list = admin.node_list = lambda: []
+admin.exit_address = lambda: ""
+check("  the card offers it", "alert-silent" in admin.alerts_card()
+      and "alert-silent" not in admin.alerts_card(always=False))
+
 print("sharing the relays' 443 and 80")
 got = act("port-shares", tls="vpn.example.com 2083\nReality.Example.org:2053", http="ws.example.com 8080")
 shares = json.loads(admin.setting("port_shares"))

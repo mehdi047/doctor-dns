@@ -3709,10 +3709,30 @@ def alerts_card(always=True):
     out.append("<p class='muted'>هر رله هر نیم دقیقه از راه هر سرور خارج یک سایت را "
                "امتحان می‌کند؛ اگر دو بار پشت هم جواب نگیرد، آن سرور را برای مشتری‌هایش "
                "آخر صف می‌گذارد تا وقتی دوباره جواب بدهد. این‌ها هم این‌جا می‌آیند: سروری "
-               "که ۳ دقیقه گزارش ندهد، دیسک بالای ۹۰٪، جدول اتصال‌ها بالای ۸۰٪، گواهی HTTPS "
+               "که %d دقیقه گزارش ندهد، دیسک بالای ۹۰٪، جدول اتصال‌ها بالای ۸۰٪، گواهی HTTPS "
                "که کمتر از ۱۴ روز مانده و تمدید نشده، و رم یا پردازندهٔ بالای ۹۰٪ در ۱۰ دقیقه. "
-               "هر تغییر یک بار به ادمین‌های ربات هم فرستاده می‌شود.</p></div>")
+               "هر تغییر یک بار به ادمین‌های ربات هم فرستاده می‌شود.</p>" % silent_minutes())
+    if not always:
+        return "".join(out) + "</div>"
+    out.append("<form method='post' action='/%s/alert-silent' class='row'><label>هشدار "
+               "«گزارش نداده» بعد از</label><input name='minutes' type='number' min='%d' "
+               "max='%d' value='%d' dir='ltr' style='width:80px'><span class='muted'>دقیقه</span>"
+               "<button class='ghost'>ذخیره</button></form>"
+               "<p class='muted'>پیش از هشدار، پنل خودش هم به آن سرور وصل می‌شود؛ اگر جواب "
+               "بدهد، هشدار می‌گوید سرور روشن است و فقط راه گزارشش قطع شده.</p></div>"
+               % ((CFG or {}).get("ADMIN_PATH", ""), SILENT_RANGE[0], SILENT_RANGE[1],
+                  silent_minutes()))
     return "".join(out)
+
+
+SILENT_RANGE = (2, 120)
+
+
+def silent_minutes():
+    """The panel's wait before "has not reported" (smartdns-panel's
+    silent_after), in minutes."""
+    raw = str(setting("alert_silent_minutes") or "")
+    return int(raw) if raw.isdigit() and SILENT_RANGE[0] <= int(raw) <= SILENT_RANGE[1] else 6
 
 
 INSTALLER_COPY = "/var/lib/smart-dns/installer/doctor-dns.sh"
@@ -11360,7 +11380,7 @@ ACTION_SECTION = {
     "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
     "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
     "dns-bench": "settings", "dns-upstream": "settings", "dns-tuning": "settings",
-    "exit-ports": "settings", "port-shares": "settings",
+    "exit-ports": "settings", "port-shares": "settings", "alert-silent": "nodes",
     "doh-name": "settings",
     "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
     "local-names": "settings", "admin-idle": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
@@ -17281,6 +17301,13 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 "DNS بالادستی: %s. رله‌ها ظرف یک دقیقه خودشان امتحان و اعمال می‌کنند"
                 % " و ".join("DNS خود سرورها" if ip == LOCAL_PICK
                              else "%s (%s)" % (ip, resolver_name(ip)) for ip in picks)))
+
+        if rest == "alert-silent":
+            raw = one("minutes").strip()
+            if not raw.isdigit() or not SILENT_RANGE[0] <= int(raw) <= SILENT_RANGE[1]:
+                return self.redirect("nodes?m=!عددی از %d تا %d دقیقه بنویسید" % SILENT_RANGE)
+            put_setting("alert_silent_minutes", int(raw))
+            return self.redirect("nodes?m=هشدار «گزارش نداده» بعد از %s دقیقه" % raw)
 
         if rest == "exit-ports":
             if one_server():

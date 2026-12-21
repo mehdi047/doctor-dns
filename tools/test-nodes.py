@@ -699,10 +699,41 @@ check("  and one when it is back", len(events) == 2 and events[1][0] == "server.
 store.run("INSERT INTO metrics (host, at) VALUES ('198.51.100.2', ?)",
           ((panel.datetime.now(panel.timezone.utc) - panel.timedelta(minutes=10))
            .isoformat(timespec="seconds"),))
+panel.server_answers = lambda ip, port=443, timeout=4: False
 panel.check_servers(store, ("198.51.100.2", "198.51.100.77"), ())
 check("a relay quiet for minutes is an alert; one never installed is not",
       any("198.51.100.2" in t and "گزارش نداده" in t for _, t in events)
       and not any("198.51.100.77" in t for _, t in events))
+print("a quiet server, and whether it is really down (#28)")
+panel.server_answers = lambda ip, port=443, timeout=4: True
+store.run("INSERT INTO metrics (host, at) VALUES ('198.51.100.3', ?)",
+          ((panel.datetime.now(panel.timezone.utc) - panel.timedelta(minutes=4))
+           .isoformat(timespec="seconds"),))
+events.clear()
+panel.check_servers(store, ("198.51.100.3",), ())
+check("  four minutes quiet is no alert any more - six by default", not events, events)
+store.set_setting("alert_silent_minutes", "3")
+panel.check_servers(store, ("198.51.100.3",), ())
+check("  the admin's own wait: then it is",
+      events and "198.51.100.3" in events[-1][1], events)
+check("  and one that still answers here is said to be up, its reports lost on the way",
+      events and "روشن است" in events[-1][1] and "گزارشش به پنل نرسیده" in events[-1][1], events)
+knocks = []
+panel.server_answers = lambda ip, port=443, timeout=4: knocks.append(ip) or True
+panel.check_servers(store, ("198.51.100.3",), ())
+check("  said once, not knocked on again every pass", not knocks and len(events) == 1)
+store.set_setting("alert_silent_minutes", "")
+panel.server_answers = lambda ip, port=443, timeout=4: False
+store.set_setting("alert_state:silent:198.51.100.3", "ok")
+store.set_setting("alert_silent_minutes", "3")
+panel.check_servers(store, ("198.51.100.3",), ())
+check("  one that answers nobody: has not reported, and does not answer either",
+      "گزارش نداده" in events[-1][1] and "جواب نمی‌دهد" in events[-1][1], events)
+store.set_setting("alert_silent_minutes", "")
+store.run("DELETE FROM settings WHERE key = 'alert_state:silent:198.51.100.3'")
+store.run("DELETE FROM metrics WHERE host = '198.51.100.3'")
+store.run("DELETE FROM alerts WHERE key = 'silent:198.51.100.3'")
+events.clear()
 card = admin.alerts_card()
 check("the admin panel shows what is wrong now, and what changed",
       "هشدارها" in card and "198.51.100.2" in card and "رویدادهای اخیر" in card)
