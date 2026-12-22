@@ -56,7 +56,7 @@ store = panel.Store(db)
 admin.DB = db
 admin.CFG = {"ADMIN_PATH": "p"}
 admin.STORE = admin.Store(db)
-RELAY = "5.57.38.216"
+RELAY = "198.51.100.77"
 
 print("the relay")
 sync.note_tunnel(False, 140)
