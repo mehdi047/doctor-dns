@@ -85,8 +85,6 @@ for name in ("save_template_names", "save_user_names", "apply_custom_domains",
     setattr(sync, name, lambda *a, **k: False)
 sync.apply_profiles = lambda *a, **k: None
 sync.apply_gate_dns = lambda: False
-sync.apply_doq = lambda raw: None
-sync.doq_door = lambda: 0
 sync.current_state = lambda: []
 sync.HEALTH = type("H", (), {"sample": staticmethod(lambda: {})})()
 sync.LOG_SENT[0] = 0.0

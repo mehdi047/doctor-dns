@@ -11177,18 +11177,6 @@ exit 0
 #            "dot_host": host}
 #
 #
-#def doq_suffix(store, ip):
-#    """":port" for a relay whose DoQ is offered on another port than its own."""
-#    port = store.setting("doq_port:" + ip) or "853"
-#    return "" if port == "853" else ":" + port
-#
-#
-#def doq_spec(store):
-#    """The admin panel's DoQ settings, for the relays."""
-#    port = store.setting("doq_port") or ""
-#    return {"on": store.setting("doq_on") != "0", "port": int(port) if port.isdigit() else 853}
-#
-#
 #def customer_servers(store, user, relays):
 #    """Every server this customer is shown, with all three ways to use it:
 #    its address for plain DNS, and - once it has a name and a certificate -
@@ -11203,7 +11191,7 @@ exit 0
 #                    "single": store.setting("single:" + ip) == "1",
 #                    "dot": host or None,
 #                    "doh": "https://%s/dns-query/%s" % (host, token) if host else None,
-#                    "doq": "quic://%s%s" % (host, doq_suffix(store, ip))
+#                    "doq": "quic://%s" % host
 #                    if host and store.setting("doq:" + ip) == "1" else None})
 #    return out
 #
@@ -13419,10 +13407,6 @@ exit 0
 #            doq = "1" if doh_host and body.get("doq") is True else "0"
 #            if self.store.setting("doq:" + who) != doq:
 #                self.store.set_setting("doq:" + who, doq)
-#            port = body.get("doq_port")
-#            port = str(port) if type(port) is int and 1 <= port <= 65535 else "853"
-#            if (self.store.setting("doq_port:" + who) or "853") != port:
-#                self.store.set_setting("doq_port:" + who, port)
 #            # Which resolvers the relay asks and how the admin's last pick
 #            # went there, for the settings page. Written only when it changes.
 #            # How the admin panel's name for DoH is going on this relay.
@@ -13597,8 +13581,6 @@ exit 0
 #                                    "qlog": qlog_wanted(self.store),
 #                                    # The name the admin panel gave DoH, if any.
 #                                    "doh_name": self.store.setting("doh_name") or "",
-#                                    # DNS over QUIC: on or off, and its port.
-#                                    "doq": doq_spec(self.store),
 #                                    # Public DNS: open to everyone, no allowlist.
 #                                    "public": self.store.setting("public_dns") == "1",
 #                                    # The resolvers to time, and when last asked.
@@ -17756,60 +17738,6 @@ exit 0
 #QLOG_WANT = {"uids": [], "ips": []}
 #
 #
-## DNS over QUIC as the admin panel set it: on or off, and the port customers
-## are given. smartdns-doh always listens on UDP 853; another port is sent there
-## by the firewall, so an address already in a device keeps working, and the
-## customer is billed and told apart exactly as on 853.
-#DOQ_PORT = 853
-#DOQ_CHAIN = "doqdoor"
-#DOQ_WANT = {"on": True, "port": DOQ_PORT}
-## This relay's own UDP ports, and 443: browsers try HTTP/3 there.
-#DOQ_NEVER = {53, 443, 500, 1701, 3478, 4500, 5335}
-#
-#
-#def doq_port_ok(port):
-#    return (isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
-#            and port not in DOQ_NEVER and not 5299 <= port <= 5999
-#            and not 20000 <= port < 21000)
-#
-#
-#def doq_door():
-#    """The extra port the firewall sends to DoQ now, or 0."""
-#    try:
-#        listed = nft("list", "chain", "inet", "smartdns", DOQ_CHAIN)
-#    except OSError:
-#        return 0
-#    if listed.returncode != 0:
-#        return 0
-#    m = re.search(r"udp dport (\d+) redirect to :%d\b" % DOQ_PORT, listed.stdout or "")
-#    return int(m.group(1)) if m else 0
-#
-#
-#def apply_doq(raw):
-#    """The panel's DoQ settings. A panel from before them sends none: on, 853."""
-#    raw = raw if isinstance(raw, dict) else {}
-#    DOQ_WANT["on"] = raw.get("on") is not False
-#    port = raw.get("port", DOQ_PORT)
-#    if not doq_port_ok(port):
-#        log(WARN, "DoQ port %r refused - %d is used" % (port, DOQ_PORT))
-#        port = DOQ_PORT
-#    DOQ_WANT["port"] = port
-#    door = port if DOQ_WANT["on"] and port != DOQ_PORT else 0
-#    if doq_door() == door:
-#        return
-#    nft("add", "chain", "inet", "smartdns", DOQ_CHAIN,
-#        "{ type nat hook prerouting priority -115 ; policy accept ; }")
-#    nft("flush", "chain", "inet", "smartdns", DOQ_CHAIN)
-#    if door:
-#        r = nft("add", "rule", "inet", "smartdns", DOQ_CHAIN,
-#                *('iifname != "lo" udp dport %d redirect to :%d' % (door, DOQ_PORT)).split())
-#        if r.returncode != 0:
-#            log(WARN, "DoQ port %d not opened: %s" % (door, (r.stderr or "").strip()))
-#            return
-#    log(INFO, "DoQ: %s" % ("also on udp %d" % door if door else "on udp %d only" % DOQ_PORT
-#                           if DOQ_WANT["on"] else "off"))
-#
-#
 #def write_doh_state(tokens, ports, assignment, allowed):
 #    ips = {ip: ports[prof] for ip, prof in assignment.items() if prof in ports}
 #    state = {
@@ -17827,7 +17755,6 @@ exit 0
 #        "qlog_uids": sorted(QLOG_WANT["uids"]),
 #        "qlog_ips": sorted(QLOG_WANT["ips"]),
 #        "self": sorted({CFG.get("SELF_IP"), answer_ip()} - {None, ""}),
-#        "doq": DOQ_WANT["on"],
 #    }
 #    text = json.dumps(state, sort_keys=True)
 #    try:
@@ -21474,8 +21401,6 @@ exit 0
 #               # Whether smartdns-doh serves DNS over QUIC here, with that
 #               # name's certificate - the panel offers quic:// only then.
 #               "doq": doq_on(),
-#               # The port to offer it on: the admin panel's, once it is open.
-#               "doq_port": doq_door() or DOQ_PORT,
 #               # How the admin panel's name for DoH is going here.
 #               "doh_name": doh_name_report(),
 #               # Upload and download apart, for the customer's charts. The
@@ -21737,10 +21662,6 @@ exit 0
 #        apply_local_names(answer.get("local_names"))
 #    except Exception as e:
 #        log_exception("names that leave from here not applied: %s" % e)
-#    try:
-#        apply_doq(answer.get("doq"))
-#    except Exception as e:
-#        log_exception("DoQ settings not applied: %s" % e)
 #    if not is_single():
 #        try:
 #            apply_shares(answer.get("shares"))
@@ -24271,12 +24192,6 @@ exit 0
 #    return bool(doh_public_name()) and os.path.exists(DOQ_FLAG)
 #
 #
-#def doq_url(host):
-#    """quic:// on this relay, with the port only when it is not DoQ's own."""
-#    port = doq_door() or DOQ_PORT
-#    return "quic://" + host + ("" if port == DOQ_PORT else ":%d" % port)
-#
-#
 #def doh_public_name():
 #    """The name customers are given for DoH and DoT: the admin panel's, once
 #    this relay has it working, and its own until then."""
@@ -24438,8 +24353,7 @@ exit 0
 #                re.fullmatch(r"[a-z0-9.-]{3,253}", host) and url.startswith("https://%s/" % host):
 #            doq = str(s.get("doq") or "")
 #            out.append({"ip": ip, "dot": host, "doh": url, "n": int(s.get("n") or 0),
-#                        "doq": doq if re.fullmatch("quic://" + re.escape(host) + r"(:\d{1,5})?", doq)
-#                        else "",
+#                        "doq": doq if doq == "quic://" + host else "",
 #                        "single": bool(s.get("single")),
 #                        "note": str(s.get("note") or "")[:120]})
 #    return out
@@ -24705,8 +24619,8 @@ exit 0
 #        "که DoT دارند؛ بعضی‌ها آن را به شکل <code>tls://%s</code> می‌خواهند.</p>"
 #        % html.escape(host) +
 #        # DoQ, when this relay serves it: the same name, over QUIC.
-#        (("<h3>DoQ — DNS over QUIC</h3>" + copy_field(doq_url(host), "DoQ") +
-#          "<p class='note'>روی UDP. سریع‌تر از DoT روی اینترنت ناپایدار؛ برای "
+#        (("<h3>DoQ — DNS over QUIC</h3>" + copy_field("quic://" + host, "DoQ") +
+#          "<p class='note'>پورت ۸۵۳ روی UDP. سریع‌تر از DoT روی اینترنت ناپایدار؛ برای "
 #          "برنامه‌ها و مودم‌هایی که DoQ دارند. مثل DoT، از روی آی‌پی ثبت‌شده کار "
 #          "می‌کند.</p>") if doq_on() else "") +
 #        "<h3>آیفون و آیپد</h3>"
@@ -26485,7 +26399,7 @@ exit 0
 #DOQ_IDLE = 30
 #DOQ_CERT_CONF = "/etc/nginx/smartdns-doh-cert.conf"
 #DOQ_FLAG = "/run/smartdns-doq"
-#DOQ_RECHECK = 10
+#DOQ_RECHECK = 60
 #MAX_QUERY = 4096
 #TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 ## nginx on this machine: every DoH request arrives from here, after the gate
@@ -26565,10 +26479,6 @@ exit 0
 #        data = self.current()
 #        return str(key) in set(map(str, data.get("qlog_uids" if kind == "doh" else "qlog_ips")
 #                                   or ()))
-#
-#    def doq_wanted(self):
-#        """The admin panel's switch for DoQ; on until it says otherwise."""
-#        return self.current().get("doq", True) is not False
 #
 #    def self_ips(self):
 #        return set(self.current().get("self") or ())
@@ -27182,11 +27092,11 @@ exit 0
 #            self.transmit()
 #
 #    async def doq_serve():
-#        """Serve DoQ while there is a certificate and the admin panel has it
-#        on; start again on a renewed one, and stop while there is none."""
+#        """Serve DoQ while there is a certificate; start again on a renewed
+#        one, and stop serving while there is none."""
 #        server, using = None, None
 #        while True:
-#            pair = doq_cert() if STATE_NOW.doq_wanted() else None
+#            pair = doq_cert()
 #            stamp = None
 #            if pair:
 #                try:
@@ -28992,72 +28902,6 @@ exit 0
 #    return "".join(out)
 #
 #
-#DOQ_PORT = 853
-#
-#
-#def doq_port():
-#    """The port customers are given for DoQ."""
-#    raw = setting("doq_port")
-#    return int(raw) if raw.isdigit() else DOQ_PORT
-#
-#
-#def doq_door():
-#    """The extra UDP port DoQ takes on the relays, or 0: 853 is its own."""
-#    port = doq_port()
-#    return port if port != DOQ_PORT and setting("doq_on") != "0" else 0
-#
-#
-#def doq_port_problem(port):
-#    """Why DoQ cannot be offered on this UDP port of the relays, or ""."""
-#    if port == DOQ_PORT:
-#        return ""
-#    if not 1 <= port <= 65535:
-#        return "پورت باید عددی بین ۱ و ۶۵۵۳۵ باشد"
-#    if port == 443:
-#        return "پورت ۴۴۳ نمی‌شود؛ مرورگرها روی آن HTTP/3 را امتحان می‌کنند"
-#    if 5299 <= port <= 5999:
-#        return "پورت‌های ۵۲۹۹ تا ۵۹۹۹ مال DNS قالب‌ها روی رله است"
-#    if NODE_TUNNEL_BASE <= port < NODE_TUNNEL_BASE + 1000:
-#        return "پورت‌های ۲۰۰۰۰ تا ۲۰۹۹۹ مال سر تونل نودها روی رله است"
-#    what = relay_port_taken(port, "doq", "udp")
-#    return "پورت %d روی رله مال %s است" % (port, what) if what else ""
-#
-#
-#def doq_card(p):
-#    """The settings page's card for DNS over QUIC."""
-#    on, port = setting("doq_on") != "0", doq_port()
-#    out = ["<div class='card'><h2>تنظیمات DoQ (DNS over QUIC)</h2>"
-#           "<form method='post' action='/%s/doq-save'>"
-#           "<label style='display:inline'><input type='checkbox' name='on' value='1'%s>"
-#           " DoQ روشن باشد</label>"
-#           "<div class='f'><label>پورت (UDP)</label>"
-#           "<input name='port' dir='ltr' inputmode='numeric' size='6' value='%d'></div>"
-#           "<button>ذخیره</button></form>" % (p, " checked" if on else "", port)]
-#    rows = []
-#    for ip in relay_list():
-#        host, up = setting("doh_host:" + ip), setting("doq:" + ip) == "1"
-#        have = setting("doq_port:" + ip) or str(DOQ_PORT)
-#        if not host:
-#            what = "<span class='muted'>دامنه و گواهی ندارد</span>"
-#        elif up != on or (up and have != str(port)):
-#            what = "<span class='muted'>هنوز اعمال نشده</span>"
-#        elif up:
-#            what = "<span class='ok'>✓ روشن</span> <code dir='ltr'>quic://%s%s</code>" % (
-#                html.escape(host), "" if have == str(DOQ_PORT) else ":" + html.escape(have))
-#        else:
-#            what = "<span class='muted'>خاموش</span>"
-#        rows.append("<tr><td dir='ltr'>%s</td><td>%s</td></tr>" % (html.escape(ip), what))
-#    if rows:
-#        out.append("<table><tr><th>رله</th><th>وضعیت</th></tr>%s</table>" % "".join(rows))
-#    out.append("<p class='muted'>اگر UDP 853 روی اینترنتی بسته بود، پورت دیگری بگذارید، مثلاً "
-#               "784 یا 8853. پورت 853 هم کنارش باز می‌ماند تا دستگاه‌هایی که قبلاً تنظیم "
-#               "شده‌اند قطع نشوند. اگر رله فایروال بیرونی دارد، پورت تازه را روی UDP آنجا باز "
-#               "کنید. خاموش که باشد، آدرس DoQ به مشتری نشان داده نمی‌شود؛ DoH و DoT کار "
-#               "خودشان را می‌کنند. تا یکی دو دقیقه روی رله‌ها می‌نشیند؛ اگر بعد از آن هنوز "
-#               "اعمال نشده بود، نصب‌کننده را روی آن رله دوباره اجرا کنید.</p></div>")
-#    return "".join(out)
-#
-#
 #def user_usage(uid):
 #    """The same numbers the customer's page is drawn from, straight from the
 #    panel's tables - this runs beside it, on the same database."""
@@ -30406,17 +30250,12 @@ exit 0
 #
 #
 #def vpn_ports(proto=None):
-#    """{port: what} the relays' own WireGuard (UDP), OpenVPN and extra DoQ
-#    port take - on that protocol only, when one is given."""
+#    """{port: what} the relays' own WireGuard (UDP) and OpenVPN listeners
+#    take - on that protocol only, when one is given."""
 #    out = {}
 #    if proto in (None, "udp"):
 #        try:
 #            out[wg_port()] = "وایرگارد"
-#        except Exception:
-#            pass
-#        try:
-#            if doq_door():
-#                out.setdefault(doq_door(), "DoQ")
 #        except Exception:
 #            pass
 #    for side in ("udp", "tcp"):
@@ -30434,7 +30273,7 @@ exit 0
 #def relay_port_taken(port, skip="", proto="tcp"):
 #    """What already listens on this port on the relays, on this protocol, or
 #    "": their own services, a tunnel that listens there, a custom tunnel port,
-#    WireGuard ("wg" skips it), OpenVPN ("ovpn") or DoQ ("doq"). WireGuard, OpenVPN
+#    WireGuard ("wg" skips it) or OpenVPN ("ovpn" skips it). WireGuard, OpenVPN
 #    and the tunnels were each checked only against their own kind, so two of
 #    them could be given one port and one of the two failed to start."""
 #    own = TUNNEL_RESERVED if proto == "tcp" else RELAY_UDP_RESERVED
@@ -30444,12 +30283,6 @@ exit 0
 #        try:
 #            if port == wg_port():
 #                return "وایرگارد"
-#        except Exception:
-#            pass
-#    if skip != "doq" and proto == "udp":
-#        try:
-#            if port == doq_door():
-#                return "DoQ"
 #        except Exception:
 #            pass
 #    if skip != "ovpn":
@@ -39175,7 +39008,7 @@ exit 0
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
 #    "dns-bench": "settings", "dns-upstream": "settings", "dns-tuning": "settings",
 #    "exit-ports": "settings", "port-shares": "settings", "alert-silent": "nodes",
-#    "doh-name": "settings", "doq-save": "settings",
+#    "doh-name": "settings",
 #    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
 #    "local-names": "settings", "admin-idle": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
 ## Everything else - the owner's password, the panel's address, backups and
@@ -42876,7 +42709,6 @@ exit 0
 #
 #        out.append(upstream_card())
 #        out.append(doh_name_card(p))
-#        out.append(doq_card(p))
 #        if not one_server():
 #            out.append(ports_card(p))
 #
@@ -45133,18 +44965,6 @@ exit 0
 #                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (name,))
 #            return self.redirect("settings?m=ذخیره شد؛ رله تا یکی دو دقیقه دیگر گواهی %s را "
 #                                 "می‌گیرد — وضعیتش همین‌جاست" % name)
-#
-#        if rest == "doq-save":
-#            raw = (one("port") or "").strip() or str(DOQ_PORT)
-#            if not re.fullmatch(r"[0-9]{1,5}", raw):
-#                return self.redirect("settings?m=!پورت را با عدد بنویسید")
-#            why = doq_port_problem(int(raw))
-#            if why:
-#                return self.redirect("settings?m=!%s" % why)
-#            put_setting("doq_port", int(raw))
-#            put_setting("doq_on", "1" if one("on") == "1" else "0")
-#            return self.redirect("settings?m=تنظیمات DoQ ذخیره شد؛ تا یکی دو دقیقه دیگر روی "
-#                                 "رله‌ها می‌نشیند")
 #
 #        if rest == "dns-bench":
 #            # The relays at their next sync, this machine now.
@@ -56936,7 +56756,6 @@ exit 0
 #"DNSهای این مشتری ذخیره شد": "This customer’s DNS servers saved",
 #"DoH (آیفون، ویندوز، مرورگر):": "DoH (iPhone, Windows, browser):",
 #"DoQ (برنامه‌ها و مودم‌هایی که دارند):": "DoQ (apps and routers that have it):",
-#"DoQ روشن باشد": "DoQ is on",
 #"DoT (اندروید ← DNS خصوصی)": "DoT (Android → Private DNS)",
 #"DoT (اندروید ← DNS خصوصی):": "DoT (Android → Private DNS):",
 #"DoT و DoQ": "DoT and DoQ",
@@ -57383,7 +57202,6 @@ exit 0
 #"اپیک گیمز": "Epic Games Store",
 #"اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود.": "If Send All Traffic stays on, the rest of your internet stops.",
 #"اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود. DNS گوشی را مثل همیشه روی آدرس‌های DNS سرویس بگذارید.": "If Send All Traffic stays on, the rest of your internet stops. Set the phone's DNS to the service's DNS addresses as always.",
-#"اگر UDP 853 روی اینترنتی بسته بود، پورت دیگری بگذارید، مثلاً 784 یا 8853. پورت 853 هم کنارش باز می‌ماند تا دستگاه‌هایی که قبلاً تنظیم شده‌اند قطع نشوند. اگر رله فایروال بیرونی دارد، پورت تازه را روی UDP آنجا باز کنید. خاموش که باشد، آدرس DoQ به مشتری نشان داده نمی‌شود؛ DoH و DoT کار خودشان را می‌کنند. تا یکی دو دقیقه روی رله‌ها می‌نشیند؛ اگر بعد از آن هنوز اعمال نشده بود، نصب‌کننده را روی آن رله دوباره اجرا کنید.": "If UDP 853 is blocked on some connection, set another port, 784 or 8853 for example. Port 853 stays open beside it, so devices already set up are not cut off. If the relay has an outside firewall, open the new port there on UDP. While off, customers are not shown the DoQ address; DoH and DoT carry on. It reaches the relays in a minute or two; if it is still not applied after that, run the installer again on that relay.",
 #"اگر آدرس به دست کس دیگری افتاده. آدرس قبلی تا یک دقیقه بعد دیگر کار نمی‌کند.": "if the address got into someone else’s hands. The old address stops working within a minute.",
 #"اگر آی‌پی سرور ربات ثابت است، آن را بنویسید: کلیدی که لو برود از جای دیگر کار نمی‌کند. برای کلید ادمین این کار را حتماً بکنید.": "If the bot server has a fixed IP, write it: a leaked key will not work from anywhere else. Always do this for an admin key.",
 #"اگر این آی‌پی اینترنت خانه یا موبایل شما": "If this IP is your home or mobile internet",
@@ -57821,8 +57639,6 @@ exit 0
 #"تنظیم در گوشی": "Setting up the phone",
 #"تنظیمات": "Settings",
 #"تنظیمات C-Tunnel ساخته نشد:": "C-Tunnel's settings were not made:",
-#"تنظیمات DoQ (DNS over QUIC)": "DoQ settings (DNS over QUIC)",
-#"تنظیمات DoQ ذخیره شد؛ تا یکی دو دقیقه دیگر روی رله‌ها می‌نشیند": "DoQ settings saved; they reach the relays in a minute or two",
 #"تنظیمات L2TP ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "L2TP settings saved; they reach the relays within a minute",
 #"تنظیمات OpenVPN ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "OpenVPN settings saved; the relays apply them within a minute",
 #"تنظیمات unbound (TTL و بافر)": "unbound settings (TTL and buffers)",
@@ -58098,7 +57914,6 @@ exit 0
 #"دامنه (DoH و DoT)": "Domain (DoH and DoT)",
 #"دامنه درست نیست": "The domain is not valid",
 #"دامنه درست نیست؛ مثل dns.example.ir بنویسید، بدون http": "The domain is not right; write it like dns.example.ir, without http",
-#"دامنه و گواهی ندارد": "no domain or certificate",
 #"دامنه: اول یک رکورد A بسازید که به آی‌پی همان سرور اشاره کند و پورت‌های ۸۰، ۴۴۳ و ۸۵۳ آن را باز کنید؛ بعد دامنه را این‌جا بنویسید و ذخیره کنید. سرور تا یک دقیقه خودش گواهی می‌گیرد و DoH و DoT را روی آن روشن می‌کند (چند دقیقه‌ای طول می‌کشد، و دانلود کنسول‌ها روی همان سرور حدود بیست ثانیه مکث می‌کند)؛ بعد به مشتری‌ها نشان داده می‌شود. اگر رکورد هنوز درست نباشد، همین‌جا گفته می‌شود و ربع ساعت بعد دوباره امتحان می‌شود.": "Domain: first make an A record pointing at that server’s IP and open its ports 80, 443 and 853; then write the domain here and save. Within a minute the server gets a certificate by itself and turns DoH and DoT on for it (it takes a few minutes, and console downloads on that server pause for about twenty seconds); then customers are shown it. If the record is not right yet, it says so here and tries again a quarter of an hour later.",
 #"دامنهٔ داخلش پاک شوند؟": "domains in it?",
 #"دامنهٔ دلخواهی که بعداً اضافه کنید، در قالبی که دست‌کم یکی از این‌ها تیک خورده، خودکار از رله می‌رود.": "A custom domain you add later goes through the relay automatically in a template where at least one of these is ticked.",
@@ -58536,7 +58351,6 @@ exit 0
 #"روش‌های «پورت‌ها»ی C-Tunnel فقط معکوس‌اند": "C-Tunnel's “ports” methods are reverse only",
 #"روی": "on",
 #"روی UDP — در آزمایش ما وصل نشد": "Over UDP — did not connect in our test",
-#"روی UDP. سریع‌تر از DoT روی اینترنت ناپایدار؛ برای برنامه‌ها و مودم‌هایی که DoQ دارند. مثل DoT، از روی آی‌پی ثبت‌شده کار می‌کند.": "Over UDP. Faster than DoT on an unsteady connection; for apps and routers that have DoQ. Like DoT, it works from the registered IP.",
 #"روی UDP، برای مسیری که بسته گم می‌کند": "Over UDP, for a path that loses packets",
 #"روی این رله OpenVPN روشن نیست": "OpenVPN is not on for this relay",
 #"روی این رله وایرگارد آماده نیست": "WireGuard is not ready on that relay",
@@ -59290,7 +59104,6 @@ exit 0
 #"هنوز آنلاین نشده": "Not online yet",
 #"هنوز ادمینی نساخته‌اید.": "You have not made any admins yet.",
 #"هنوز استفاده‌ای دیده نشده": "No usage seen yet",
-#"هنوز اعمال نشده": "not applied yet",
 #"هنوز تمام نشده؛ این پلن رزرو می‌شود و بعد از تمام شدن آن خودکار فعال می‌شود.": "has not ended; this plan is reserved and starts by itself when it ends.",
 #"هنوز تیکتی ندارید.": "You have no tickets yet.",
 #"هنوز تیکتی نفرستاده‌اید.": "You have not sent any tickets yet.",
@@ -59506,21 +59319,17 @@ exit 0
 #"پنل‌ها": "Panels",
 #"پنهان": "Hidden",
 #"پورت": "Port",
-#"پورت (UDP)": "Port (UDP)",
 #"پورت TCP": "TCP port",
 #"پورت UDP": "UDP port",
 #"پورت باید از ۱۰۲۴ تا ۶۵۵۳۵ باشد": "The port must be from 1024 to 65535",
 #"پورت باید عددی بین ۱ تا ۶۵۵۳۵ باشد": "The port must be a number from 1 to 65535",
-#"پورت باید عددی بین ۱ و ۶۵۵۳۵ باشد": "The port must be a number from 1 to 65535",
 #"پورت را با عدد بنویسید": "Enter the port as a number",
 #"پورت را که عوض کنید، پنل روی پورت تازه بالا می‌آید — ولی اگر سرور فایروال یا security group دارد (روی AWS، Hetzner و مانندش) باید پورت تازه را": "When you change the port, the panel comes up on the new port — but if the server has a firewall or security group (on AWS, Hetzner and the like) you must open the new port",
 #"پورت وایرگارد عددی از ۱ تا ۶۵۵۳۵ است": "The WireGuard port is a number from 1 to 65535",
-#"پورت ۴۴۳ نمی‌شود؛ مرورگرها روی آن HTTP/3 را امتحان می‌کنند": "Port 443 will not do; browsers try HTTP/3 on it",
+#"پورت ۸۵۳ روی UDP. سریع‌تر از DoT روی اینترنت ناپایدار؛ برای برنامه‌ها و مودم‌هایی که DoQ دارند. مثل DoT، از روی آی‌پی ثبت‌شده کار می‌کند.": "Port 853 over UDP. Faster than DoT on an unsteady connection; for apps and routers that have DoQ. Like DoT, it works from the registered IP.",
 #"پورت ۸۵۳. برای Private DNS اندروید، و برنامه‌ها و مودم‌هایی که DoT دارند؛ بعضی‌ها آن را به شکل": "Port 853. For Android’s Private DNS, and apps and routers that have DoT; some want it in the form",
 #"پورت‌ها — بدون شبکه": "ports — no network",
 #"پورت‌های رله (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳، ۴۰۷۰، ۱۱۱۹، ۵۲۹۹ تا ۵۹۹۹، ۲۰۰۰۰ تا ۲۰۹۹۹ و پورت‌های تونل) را نمی‌شود گرفت. UDP و TCP می‌توانند یک عدد باشند. پورت و آدرس در پروفایل‌های ساخته‌شده هم هست: بعد از عوض کردنشان، مشتری‌ها باید فایل را دوباره بگیرند. پروفایل‌ها را مشتری خودش از پنل یا ربات می‌گیرد، یا شما از «کاربران ← 📱 دستگاه‌ها».": "The relay's own ports (53, 80, 443, 853, 8443, 4070, 1119, 5299 to 5999, 20000 to 20999 and the tunnel ports) cannot be used. UDP and TCP may share a number. The port and address are written into profiles already made: after changing them, customers must fetch their files again. Customers get their profiles themselves from the panel or the bot, or you make them under Users → 📱 Devices.",
-#"پورت‌های ۲۰۰۰۰ تا ۲۰۹۹۹ مال سر تونل نودها روی رله است": "Ports 20000 to 20999 belong to the nodes’ tunnel ends on the relay",
-#"پورت‌های ۵۲۹۹ تا ۵۹۹۹ مال DNS قالب‌ها روی رله است": "Ports 5299 to 5999 belong to the templates’ DNS on the relay",
 #"پورسانت دعوت": "Invitation commission",
 #"پورسانت گرفته (تومان)": "Commission earned (Toman)",
 #"پورن": "Porn",
@@ -59908,7 +59717,6 @@ exit 0
 #"✍️ پیام تازه": "✍️ New message",
 #"✓ DoH و DoT روشن": "✓ DoH and DoT on",
 #"✓ از رله می‌رود": "✓ goes through the relay",
-#"✓ روشن": "✓ on",
 #"✓ روی": "✓ on",
 #"✓ همه (": "✓ All (",
 #"✔️ بستن": "✔️ Close",
