@@ -260,6 +260,7 @@ check("the card shows the name customers get, and each relay's progress",
       "users.example.com" in card and "در حال گرفتن گواهی" in card
       and "challenge failed" in card and "value='dns.example.net'" in card
       and "برگشت به نام خود رله" in card, card[:500])
+check("  and that DoQ goes with the name too", card.count("DoH، DoT و DoQ") == 2)
 act(name="")
 check("and clearing it goes back",
       not admin.STORE.one("SELECT 1 FROM settings WHERE key = 'doh_name'"))

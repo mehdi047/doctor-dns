@@ -28853,12 +28853,12 @@ exit 0
 #
 #
 #def doh_name_card(p):
-#    """The settings page's card for the name DoH and DoT answer on."""
+#    """The settings page's card for the name DoH, DoT and DoQ answer on."""
 #    row = STORE.one("SELECT value FROM settings WHERE key = 'doh_name'")
 #    want = row["value"] if row and row["value"] else ""
 #    row = STORE.one("SELECT value FROM settings WHERE key = 'doh_host'")
 #    given = row["value"] if row and row["value"] else ""
-#    out = ["<div class='card'><h2>نام DNS امن (DoH و DoT)</h2>"]
+#    out = ["<div class='card'><h2>نام DNS امن (DoH، DoT و DoQ)</h2>"]
 #    if not given:
 #        out.append("<p class='muted'>هیچ رله‌ای هنوز DNS امن را روشن نکرده؛ رله برای این کار "
 #                   "به دامنه و گواهی نیاز دارد.</p></div>")
@@ -28896,7 +28896,7 @@ exit 0
 #    out.append("<p class='muted'>برای روزی که نام فعلی در ایران فیلتر شود. اول یک رکورد A برای "
 #               "نام تازه بسازید که به آی‌پی رله اشاره کند؛ بعد اینجا ذخیره کنید. رله برای نام تازه "
 #               "گواهی می‌گیرد (حدود بیست ثانیه پورت ۸۰ به Let's Encrypt داده می‌شود و دانلود "
-#               "کنسول‌ها همان مدت مکث می‌کند) و از آن به بعد آدرس DoH و DoT مشتری‌ها با نام تازه "
+#               "کنسول‌ها همان مدت مکث می‌کند) و از آن به بعد آدرس DoH، DoT و DoQ مشتری‌ها با نام تازه "
 #               "نشان داده می‌شود. تا وقتی نام قبلی هنوز به رله اشاره کند، در همان گواهی می‌ماند و "
 #               "دستگاه‌هایی که با آن تنظیم شده‌اند از کار نمی‌افتند.</p></div>")
 #    return "".join(out)
@@ -56831,7 +56831,7 @@ exit 0
 #"nginx — سرور خارج": "nginx — exit server",
 #"nginx.conf خوانده نشد:": "nginx.conf could not be read:",
 #"openvpn روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "openvpn is not installed on this relay; run the installer on the relay once more",
-#"s Encrypt داده می‌شود و دانلود کنسول‌ها همان مدت مکث می‌کند) و از آن به بعد آدرس DoH و DoT مشتری‌ها با نام تازه نشان داده می‌شود. تا وقتی نام قبلی هنوز به رله اشاره کند، در همان گواهی می‌ماند و دستگاه‌هایی که با آن تنظیم شده‌اند از کار نمی‌افتند.": "s Encrypt, and console downloads pause for that long) and from then on customers are shown DoH and DoT addresses with the new name. While the old name still points at the relay it stays on the same certificate, so devices set up with it keep working.",
+#"s Encrypt داده می‌شود و دانلود کنسول‌ها همان مدت مکث می‌کند) و از آن به بعد آدرس DoH، DoT و DoQ مشتری‌ها با نام تازه نشان داده می‌شود. تا وقتی نام قبلی هنوز به رله اشاره کند، در همان گواهی می‌ماند و دستگاه‌هایی که با آن تنظیم شده‌اند از کار نمی‌افتند.": "s Encrypt, and console downloads pause for that long) and from then on customers are shown DoH, DoT and DoQ addresses with the new name. While the old name still points at the relay it stays on the same certificate, so devices set up with it keep working.",
 #"scrap — شبیه آپلود HTTP؛ هر غریبه جواب nginx می‌گیرد (فقط tcp و tcpmux)": "scrap - looks like an HTTP upload; any stranger gets nginx's answer (tcp and tcpmux only)",
 #"status باید active یا suspended باشد": "status must be active or suspended",
 #"status یکی از open، answered، closed یا all است": "status is one of open, answered, closed or all",
@@ -58922,7 +58922,7 @@ exit 0
 #"می‌فرستد.": "sends.",
 #"نام": "Name",
 #"نام (برای خودتان، مثلاً «ربات فروش»)": "Name (for yourself, e.g. “Sales bot”)",
-#"نام DNS امن (DoH و DoT)": "Secure DNS name (DoH and DoT)",
+#"نام DNS امن (DoH، DoT و DoQ)": "Secure DNS name (DoH, DoT and DoQ)",
 #"نام DoT": "DoT name",
 #"نام از خود رله خارج می‌شود؛ رله‌ها تا یک دقیقه دیگر می‌گیرند": "name(s) leave from the relay itself; the relays take it within a minute",
 #"نام حداکثر ۴۰ نویسه": "The name is 40 characters at most",
