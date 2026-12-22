@@ -313,6 +313,7 @@ dji.com
 dl-ssl.google.com
 dl.delivery.mp.microsoft.com
 dl.google.com
+dl.playstation.net
 dlassets-ssl.xboxlive.com
 dlassets.xboxlive.com
 dlink.com
@@ -348,6 +349,7 @@ dyn.riotcdn.net
 ea.com
 ea.com.cn
 eaaccess.com
+eaaccounts.akamaized.net
 eaassets-a.akamaihd.net
 eac-cdn.com
 eacdn.com
@@ -1284,6 +1286,7 @@ vscode.dev
 vuejs.org
 vuetifyjs.com
 vuforia.com
+vulcan.dl.playstation.net
 vultr.com
 wandb.ai
 warframe.com

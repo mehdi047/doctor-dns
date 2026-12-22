@@ -50931,6 +50931,7 @@ exit 0
 #dl-ssl.google.com
 #dl.delivery.mp.microsoft.com
 #dl.google.com
+#dl.playstation.net
 #dlassets-ssl.xboxlive.com
 #dlassets.xboxlive.com
 #dlink.com
@@ -50966,6 +50967,7 @@ exit 0
 #ea.com
 #ea.com.cn
 #eaaccess.com
+#eaaccounts.akamaized.net
 #eaassets-a.akamaihd.net
 #eac-cdn.com
 #eacdn.com
@@ -51902,6 +51904,7 @@ exit 0
 #vuejs.org
 #vuetifyjs.com
 #vuforia.com
+#vulcan.dl.playstation.net
 #vultr.com
 #wandb.ai
 #warframe.com
@@ -51999,13 +52002,15 @@ exit 0
 #            "playstationnetwork.com",
 #            "pscdn.co",
 #            "sie.com",
-#            "sonyentertainmentnetwork.com"
+#            "sonyentertainmentnetwork.com",
+#            "vulcan.dl.playstation.net"
 #          ]
 #        },
 #        {
 #          "key": "download",
 #          "label": "دانلود بازی",
 #          "domains": [
+#            "dl.playstation.net",
 #            "gst.prod.dl.playstation.net",
 #            "ps5cel.np.dl.playstation.net",
 #            "psn.dl.playstation.net",
@@ -52165,6 +52170,7 @@ exit 0
 #            "ea.com",
 #            "ea.com.cn",
 #            "eaaccess.com",
+#            "eaaccounts.akamaized.net",
 #            "eaassets-a.akamaihd.net",
 #            "eacdn.com",
 #            "eafc.com",

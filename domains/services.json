@@ -14,13 +14,15 @@
             "playstationnetwork.com",
             "pscdn.co",
             "sie.com",
-            "sonyentertainmentnetwork.com"
+            "sonyentertainmentnetwork.com",
+            "vulcan.dl.playstation.net"
           ]
         },
         {
           "key": "download",
           "label": "دانلود بازی",
           "domains": [
+            "dl.playstation.net",
             "gst.prod.dl.playstation.net",
             "ps5cel.np.dl.playstation.net",
             "psn.dl.playstation.net",
@@ -180,6 +182,7 @@
             "ea.com",
             "ea.com.cn",
             "eaaccess.com",
+            "eaaccounts.akamaized.net",
             "eaassets-a.akamaihd.net",
             "eacdn.com",
             "eafc.com",

@@ -98,6 +98,47 @@ check("all three Spotify domains bypassed",
       all(d in bypass for d in ("scdn.co", "spotify.com", "spotifycdn.com")),
       str(bypass))
 
+print("a template without PlayStation downloads (#48)")
+import json
+REAL = json.load(open(os.path.join(HERE, "..", "domains", "services.json"), encoding="utf-8"))["services"]
+LISTED = open(os.path.join(HERE, "..", "domains", "domains.txt"), encoding="utf-8").read().split()
+
+
+def routed(name, groups):
+    """Whether the relay carries a name on a template with these groups: the
+    longest name that matches decides, as in dnsmasq."""
+    t = store.run("INSERT INTO templates (name, is_default, created_at) VALUES ('ps', 0, ?)",
+                  (panel.now(),)).lastrowid
+    for g in groups:
+        store.run("INSERT INTO template_services (template_id, service_key, group_key)"
+                  " VALUES (?, ?, ?)", (t,) + g)
+    direct = set(store.bypass_for(t, REAL))
+    store.run("DELETE FROM template_services WHERE template_id = ?", (t,))
+    store.run("DELETE FROM templates WHERE id = ?", (t,))
+    parts = name.split(".")
+    for i in range(len(parts)):
+        d = ".".join(parts[i:])
+        if d in direct:
+            return False
+        if d in LISTED:
+            return True
+    return False
+
+
+ONLINE, DOWNLOAD = ("playstation", "online"), ("playstation", "download")
+hosts = ("gs2.ww.prod.dl.playstation.net", "gst.prod.dl.playstation.net", "new.dl.playstation.net")
+check("no download host goes through the relay, listed by name or not",
+      not any(routed(h, [ONLINE]) for h in hosts))
+check("  the store and sign-in still do", routed("store.playstation.com", [ONLINE])
+      and routed("ca.account.sony.com", [ONLINE]) == routed("sony.com", [ONLINE])
+      and routed("vulcan.dl.playstation.net", [ONLINE]))
+check("with downloads ticked, all of them do, as before",
+      all(routed(h, [ONLINE, DOWNLOAD]) for h in hosts))
+check("EA's sign-in page files go with EA (#47), and only they",
+      routed("eaaccounts.akamaized.net", [("ea", "main")])
+      and not routed("eaaccounts.akamaized.net", [ONLINE])
+      and not routed("other.akamaized.net", [("ea", "main")]))
+
 print("the default template is still everything")
 check("default bypasses nothing", store.bypass_for(default, CATALOGUE) == [])
 
