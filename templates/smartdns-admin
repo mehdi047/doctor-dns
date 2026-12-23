@@ -10728,7 +10728,7 @@ def http_probe(host, address=None, timeout=6.0):
 
 
 # The names the exit forwards on port 80: its server_name there, the same.
-CONSOLE_HTTP = re.compile(r"^(.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
+CONSOLE_HTTP = re.compile(r"^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
 
 
 def check_host(host, address=None):

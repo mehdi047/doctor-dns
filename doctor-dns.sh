@@ -4379,12 +4379,19 @@ exit 0
 #    # stayed blank and Warzone stopped at "Applying Update". Scoped to these
 #    # domains deliberately: the relay's port 80 is open to the internet, and a
 #    # forward proxy that accepted any Host would be an open proxy.
+#    #
+#    # So where a request goes is $host, the very name server_name matched, and
+#    # never $http_host: with a full address in the request line nginx matches
+#    # on that and leaves the Host header as it came, which may say anything -
+#    # another site, another port, this machine's own loopback. And the names
+#    # are letters, digits, dots, - and _ only: "example.com?.playstation.net"
+#    # ends like a console's name and, put in an address, is example.com.
 #    server {
 #        # Port 80, or the one the admin panel moved this exit's door to so the
 #        # operator's own service can have 80 (smartdns-admin writes the file;
 #        # the relays and the tunnel still knock on 80 and are sent on to it).
 #        include /etc/nginx/smartdns-exit-http.conf;
-#        server_name ~^(.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$;
+#        server_name ~^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$;
 #        # The relays this exit serves, one allow line each: written by the
 #        # installer and rewritten by the admin panel when a relay is added
 #        # or taken off - so a second relay no longer means re-running the
@@ -4396,8 +4403,8 @@ exit 0
 #        deny all;
 #
 #        location / {
-#            proxy_pass http://$http_host$request_uri;
-#            proxy_set_header Host $http_host;
+#            proxy_pass http://$host:80$request_uri;
+#            proxy_set_header Host $host;
 #            proxy_http_version 1.1;
 #            proxy_set_header Connection "";
 #            # Game data is large and range-requested; buffering it here would
@@ -4418,20 +4425,25 @@ exit 0
 #        }
 #
 #        location @https_redirect {
-#            return 301 https://$http_host$request_uri;
+#            return 301 https://$host$request_uri;
 #        }
 #    }
 #
 #    # Battle.net's patch servers, which the launcher asks for its version on
 #    # 1119 in plain HTTP - see the 1119 block in the stream section. Loopback
 #    # only: nothing reaches this but that block. Blizzard's names only, so it
-#    # is no proxy to anywhere else.
+#    # is no proxy to anywhere else - $host and plain names, as above. The
+#    # launcher writes the port in its Host header; it is passed on as written.
+#    map $http_host $blizzard_port {
+#        ~:1119$  ":1119";
+#        default  "";
+#    }
 #    server {
 #        listen 127.0.0.1:18119;
-#        server_name ~^.*\.(battle\.net|blizzard\.com)$;
+#        server_name ~^[a-z0-9._-]+\.(battle\.net|blizzard\.com)$;
 #        location / {
 #            proxy_pass http://$host:1119$request_uri;
-#            proxy_set_header Host $http_host;
+#            proxy_set_header Host $host$blizzard_port;
 #            proxy_http_version 1.1;
 #            proxy_set_header Connection "";
 #            proxy_buffering off;
@@ -17326,7 +17338,7 @@ exit 0
 #
 #
 ## The names the exit forwards on port 80: its server_name there, the same.
-#CONSOLE_HTTP = re.compile(r"^(.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
+#CONSOLE_HTTP = re.compile(r"^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
 #
 #
 #def check_host(host, address=None):
@@ -38104,7 +38116,7 @@ exit 0
 #
 #
 ## The names the exit forwards on port 80: its server_name there, the same.
-#CONSOLE_HTTP = re.compile(r"^(.*\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
+#CONSOLE_HTTP = re.compile(r"^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
 #
 #
 #def check_host(host, address=None):
