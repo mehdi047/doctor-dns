@@ -7,8 +7,7 @@ DNS then sees the relay's Iranian subnet and refuses it - Tencent's games get
 upstreams, so with Google among them the refusal came and went, which is the
 worst kind of fault to chase. 1.1.1.1 and 9.9.9.9 send no subnet.
 
-epic-pin is the exception, on purpose: it asks for addresses that answer from
-here, and the subnet helps it find them. It does not answer customers.
+No part of the program is an exception.
 """
 import os
 import re
@@ -58,10 +57,6 @@ cli = text("templates/smartdns")
 check("and smartdns bypass adds new ones the same way",
       "server=/%s/#" in cli
       and not GOOGLE.search(cli[cli.index("  bypass)"):cli.index("  unbypass)")]))
-
-print("the exception")
-check("epic-pin still asks Google, on purpose",
-      GOOGLE.search(text("templates/epic-pin")) is not None)
 
 print()
 if fails:

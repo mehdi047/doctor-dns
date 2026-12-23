@@ -1867,13 +1867,6 @@ class Store:
                 # route them simply has no rule for them anywhere. One of them
                 # switched off inside the template is left out the same way.
                 "custom": self.custom_for(tid),
-                # Whether this profile still wants epic-pin's work. Those pins
-                # name exact hosts, so they beat any rule that routes the
-                # parent domain - which means a template that has ticked the
-                # backend group would tick it and see nothing happen. The
-                # relay leaves the pins out of a profile that asked to route
-                # them, and keeps them everywhere else.
-                "pins": ("bypass", "epic") not in self.template_groups(tid),
             }
             # The operator's blocks and forwards for this template, which the
             # relay writes into its resolver alone.

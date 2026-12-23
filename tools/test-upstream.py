@@ -8,8 +8,7 @@ the pick to the relays; a relay takes it only if the first one answers from
 there, drops a second that does not, and does not try a failed pick again
 every half minute. Every place that asked 1.1.1.1 by name - the bypasses, a
 template's resolver, `smartdns bypass`, the exit's nginx - now asks whatever
-was picked, and an upgrade does not put the defaults back. epic-pin is the
-exception, as it was before: it asks Google on purpose.
+was picked, and an upgrade does not put the defaults back. 
 """
 import importlib.machinery
 import importlib.util
@@ -193,9 +192,6 @@ check("the shipped bypasses ask the usual resolvers",
 cmd = read("templates/smartdns")
 check("so does `smartdns bypass`, and it knows a bypass of either form",
       "server=/%s/#" in cmd and 'grep -q "^server=/$d/"' in cmd and "1.1.1.1" not in cmd)
-# epic-pin is left alone: it asks Google on purpose (test-no-google-dns.py),
-# for the subnet, and it answers no customer.
-check("epic-pin keeps its own resolvers", "upstream.conf" not in read("templates/epic-pin"))
 logic = read("tools/installer-logic.sh")
 check("the installer keeps the upstream out of the file it rewrites",
       "server=1.1.1.1\\nserver=9.9.9.9\\n'\n        printf 'cache-size" not in logic

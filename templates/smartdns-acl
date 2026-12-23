@@ -285,10 +285,9 @@ enforce)
 # There is deliberately no rule for SSH: getting the allowlist wrong must never
 # cost you access to the machine.
 
-# The machine talks to its own resolver: epic-pin probes it every ten minutes,
-# and the installer's checks query it directly. Neither is a customer and
-# neither is in the allowlist, so without this line switching enforcement on
-# would quietly break both.
+# The machine talks to its own resolver: the installer's checks query it
+# directly. It is no customer and not in the allowlist, so without this line
+# switching enforcement on would quietly break them.
 add rule inet smartdns gate iif "lo" accept
 
 add rule inet smartdns gate ip saddr != @allowed udp dport 53 drop

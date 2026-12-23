@@ -353,7 +353,7 @@ install_payload() {
     # MODULE_PATH is filled in here, not with a sed -i afterwards, so that what
     # we compare against the installed file is the finished article. Doing it
     # after the comparison meant every run saw a difference and rewrote
-    # nginx.conf - the same needless-restart trap epic-pin fell into. MOD is
+    # nginx.conf - the same needless-restart trap an old timer fell into. MOD is
     # empty for the payloads written before it is discovered, and none of those
     # contain the placeholder.
     payload "$name" \
@@ -3013,6 +3013,18 @@ if is_relay; then
     step "dnsmasq: names that must NOT be routed"
     install_payload BYPASS /etc/dnsmasq.d/bypass.conf && DNSMASQ_CHANGED=1 || true
     rm -f /etc/dnsmasq.d/ea-bypass.conf   # superseded filename from an earlier build
+    # Up to 0.11 a timer pinned Epic's names to addresses it had checked, and
+    # Fortnite then never found a server. The timer goes before its file, so a
+    # run in progress cannot write it back.
+    if [ -e /etc/systemd/system/epic-pin.timer ] || [ -e /etc/dnsmasq.d/epic-pins.conf ]; then
+        systemctl disable --now epic-pin.timer >/dev/null 2>&1 || true
+        systemctl stop epic-pin.service >/dev/null 2>&1 || true
+        rm -f /usr/local/bin/epic-pin /etc/systemd/system/epic-pin.service \
+              /etc/systemd/system/epic-pin.timer /etc/dnsmasq.d/epic-pins.conf
+        systemctl daemon-reload
+        info "removed epic-pin; Fortnite's names resolve normally now"
+        DNSMASQ_CHANGED=1
+    fi
 
     step "dnsmasq: stop AAAA answers routing clients around us"
     install_payload NO_AAAA /etc/dnsmasq.d/no-aaaa.conf && DNSMASQ_CHANGED=1 || true
@@ -3109,23 +3121,6 @@ if is_relay; then
     chmod +x /usr/local/bin/smartdns-watch
     info "try: smartdns-watch <username or address>"
 
-    step "epic-pin, keeping Epic's backend on addresses that answer from here"
-    # epic-pins.conf is written later by epic-pin itself, but it is ours either
-    # way and uninstall needs to know to take it with us.
-    for f in /usr/local/bin/epic-pin \
-             /etc/systemd/system/epic-pin.service \
-             /etc/systemd/system/epic-pin.timer \
-             /etc/dnsmasq.d/epic-pins.conf
-    do
-        note_file "$f"
-    done
-    payload EPIC_PIN > /usr/local/bin/epic-pin
-    chmod +x /usr/local/bin/epic-pin
-    payload EPIC_PIN_SERVICE > /etc/systemd/system/epic-pin.service
-    payload EPIC_PIN_TIMER   > /etc/systemd/system/epic-pin.timer
-    systemctl daemon-reload
-    enable_service epic-pin.timer
-    systemctl start epic-pin.timer  >/dev/null 2>&1 || true
 fi
 
 # ------------------------------------------------------------------- TLS
@@ -3762,7 +3757,6 @@ else systemctl reload nginx 2>/dev/null || systemctl start nginx; fi
 if is_relay; then
     if [ "$DNSMASQ_CHANGED" = 1 ]; then systemctl restart dnsmasq
     else systemctl start dnsmasq 2>/dev/null || true; fi
-    /usr/local/bin/epic-pin || warn "epic-pin failed this run; the timer will retry"
 fi
 
 # ---------------------------------------------------------------- verify

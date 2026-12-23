@@ -914,7 +914,7 @@ sync.kernel_log = lambda lines: "kernel: Out of memory: Killed process 123 (ngin
 parts = sync.log_parts(sync.RELAY_LOG_PARTS)
 keys = [k for k, _, _ in parts]
 check("a relay sends each part of itself apart, the kernel's warnings among them",
-      keys == ["sync", "dnsmasq", "templates", "doh", "nginx", "coturn", "epic", "acl", "cert",
+      keys == ["sync", "dnsmasq", "templates", "doh", "nginx", "coturn", "acl", "cert",
                "unbound", "ovpn", "l2tp", "kernel"] and "smartdns-sync: 80 lines" in parts[0][2]
       and "Out of memory" in parts[-1][2])
 check("  a node its own parts", [k for k, _, _ in sync.log_parts(sync.NODE_LOG_PARTS)]

@@ -353,7 +353,7 @@ install_payload() {
     # MODULE_PATH is filled in here, not with a sed -i afterwards, so that what
     # we compare against the installed file is the finished article. Doing it
     # after the comparison meant every run saw a difference and rewrote
-    # nginx.conf - the same needless-restart trap epic-pin fell into. MOD is
+    # nginx.conf - the same needless-restart trap an old timer fell into. MOD is
     # empty for the payloads written before it is discovered, and none of those
     # contain the placeholder.
     payload "$name" \
@@ -3013,6 +3013,18 @@ if is_relay; then
     step "dnsmasq: names that must NOT be routed"
     install_payload BYPASS /etc/dnsmasq.d/bypass.conf && DNSMASQ_CHANGED=1 || true
     rm -f /etc/dnsmasq.d/ea-bypass.conf   # superseded filename from an earlier build
+    # Up to 0.11 a timer pinned Epic's names to addresses it had checked, and
+    # Fortnite then never found a server. The timer goes before its file, so a
+    # run in progress cannot write it back.
+    if [ -e /etc/systemd/system/epic-pin.timer ] || [ -e /etc/dnsmasq.d/epic-pins.conf ]; then
+        systemctl disable --now epic-pin.timer >/dev/null 2>&1 || true
+        systemctl stop epic-pin.service >/dev/null 2>&1 || true
+        rm -f /usr/local/bin/epic-pin /etc/systemd/system/epic-pin.service \
+              /etc/systemd/system/epic-pin.timer /etc/dnsmasq.d/epic-pins.conf
+        systemctl daemon-reload
+        info "removed epic-pin; Fortnite's names resolve normally now"
+        DNSMASQ_CHANGED=1
+    fi
 
     step "dnsmasq: stop AAAA answers routing clients around us"
     install_payload NO_AAAA /etc/dnsmasq.d/no-aaaa.conf && DNSMASQ_CHANGED=1 || true
@@ -3109,23 +3121,6 @@ if is_relay; then
     chmod +x /usr/local/bin/smartdns-watch
     info "try: smartdns-watch <username or address>"
 
-    step "epic-pin, keeping Epic's backend on addresses that answer from here"
-    # epic-pins.conf is written later by epic-pin itself, but it is ours either
-    # way and uninstall needs to know to take it with us.
-    for f in /usr/local/bin/epic-pin \
-             /etc/systemd/system/epic-pin.service \
-             /etc/systemd/system/epic-pin.timer \
-             /etc/dnsmasq.d/epic-pins.conf
-    do
-        note_file "$f"
-    done
-    payload EPIC_PIN > /usr/local/bin/epic-pin
-    chmod +x /usr/local/bin/epic-pin
-    payload EPIC_PIN_SERVICE > /etc/systemd/system/epic-pin.service
-    payload EPIC_PIN_TIMER   > /etc/systemd/system/epic-pin.timer
-    systemctl daemon-reload
-    enable_service epic-pin.timer
-    systemctl start epic-pin.timer  >/dev/null 2>&1 || true
 fi
 
 # ------------------------------------------------------------------- TLS
@@ -3762,7 +3757,6 @@ else systemctl reload nginx 2>/dev/null || systemctl start nginx; fi
 if is_relay; then
     if [ "$DNSMASQ_CHANGED" = 1 ]; then systemctl restart dnsmasq
     else systemctl start dnsmasq 2>/dev/null || true; fi
-    /usr/local/bin/epic-pin || warn "epic-pin failed this run; the timer will retry"
 fi
 
 # ---------------------------------------------------------------- verify
@@ -4164,20 +4158,22 @@ exit 0
 ##    not when they are routed - matchmaking has to come from the same address the
 ##    console later plays from, or the game server ignores the gameplay packets.
 ##
-##    I reverted this once on the strength of a capture that seemed to disprove
-##    it. The capture was confounded: the bypass had left the console on an Epic
-##    address that is unreachable from Iran, so the test failed for an unrelated
-##    reason. Epic round-robins each name across many addresses and a few are
-##    dead from here - one in thirty-three when sampled - which is why Fortnite
-##    worked on some attempts and not others. epic-pin handles that by probing
-##    each address and pinning only the ones that answer.
+##    Three of those zones went direct for months and the rest stayed routed,
+##    and sixteen of the names were pinned to fixed addresses checked from the
+##    relay, by a program called epic-pin. A PS5 on that reached the lobby and
+##    sat on "Finding server" for good, while the same console on another DNS
+##    got a match. Epic's own changing addresses for all of it, and nothing
+##    pinned, put it in a match at once (December 2026). So: every zone the game
+##    asks for, whole, and never an address of our own choosing.
 ##
-##      ol.epicgames.com                   account, fortnite, datarouter, fngw
-##      ogs.live.on.epicgames.com          habanero, discovery
-##      edea.live.use1a.on.epicgames.com   prm-dialogue
+##      ol.epicgames.com            account, party, friends, datarouter, fngw
+##      on.epicgames.com            discovery, content-service, ds, profile, tv
+##      ak.epicgames.com            the same account and data hosts, on Akamai
+##      game-social.epicgames.com   profile, postparty
+##      api, connect.epicgames.dev  Epic Online Services, the console's sign-in
 ##
 ##    Still routed on purpose: epicgames.com itself (www and store are 403 from
-##    Iran), cdn2.unrealengine.com and cdn-0001.qstv.on.epicgames.com.
+##    Iran) and cdn2.unrealengine.com.
 ##
 ##    core.windows.net is a third kind again: routing it is *demonstrably* broken.
 ##    A ClientHello for any *.core.windows.net name arrives at the exit with the SNI
@@ -4202,8 +4198,11 @@ exit 0
 #server=/np.dl.playstation.net/#
 #server=/stun.playstation.net/#
 #server=/ol.epicgames.com/#
-#server=/ogs.live.on.epicgames.com/#
-#server=/edea.live.use1a.on.epicgames.com/#
+#server=/on.epicgames.com/#
+#server=/ak.epicgames.com/#
+#server=/game-social.epicgames.com/#
+#server=/api.epicgames.dev/#
+#server=/connect.epicgames.dev/#
 #server=/core.windows.net/#
 #
 ## Logins that refuse an address other than the game's own: Rockstar sees the
@@ -5579,10 +5578,9 @@ exit 0
 ## There is deliberately no rule for SSH: getting the allowlist wrong must never
 ## cost you access to the machine.
 #
-## The machine talks to its own resolver: epic-pin probes it every ten minutes,
-## and the installer's checks query it directly. Neither is a customer and
-## neither is in the allowlist, so without this line switching enforcement on
-## would quietly break both.
+## The machine talks to its own resolver: the installer's checks query it
+## directly. It is no customer and not in the allowlist, so without this line
+## switching enforcement on would quietly break them.
 #add rule inet smartdns gate iif "lo" accept
 #
 #add rule inet smartdns gate ip saddr != @allowed udp dport 53 drop
@@ -7893,13 +7891,6 @@ exit 0
 #                # route them simply has no rule for them anywhere. One of them
 #                # switched off inside the template is left out the same way.
 #                "custom": self.custom_for(tid),
-#                # Whether this profile still wants epic-pin's work. Those pins
-#                # name exact hosts, so they beat any rule that routes the
-#                # parent domain - which means a template that has ticked the
-#                # backend group would tick it and see nothing happen. The
-#                # relay leaves the pins out of a profile that asked to route
-#                # them, and keeps them everywhere else.
-#                "pins": ("bypass", "epic") not in self.template_groups(tid),
 #            }
 #            # The operator's blocks and forwards for this template, which the
 #            # relay writes into its resolver alone.
@@ -16410,8 +16401,6 @@ exit 0
 #DNSMASQ_D = "/etc/dnsmasq.d"
 #
 #
-#EPIC_PINS = "/etc/dnsmasq.d/epic-pins.conf"
-#
 ## The templates' names, as the panel knows them. Only smartdns-rules reads this
 ## - the resolvers go by number - but "test" means something to an operator
 ## where "profile 2" does not.
@@ -16466,28 +16455,12 @@ exit 0
 #    return True
 #
 #
-#def epic_pin_lines():
-#    """epic-pin's rules, to be written into the profiles that still want them.
-#
-#    Read rather than symlinked, because they are the one thing a profile may
-#    need to be without: they name exact hosts, so they outrank any rule that
-#    routes the parent domain, and a template that has chosen to route Epic's
-#    backend has to be able to actually do it.
-#    """
-#    try:
-#        with open(EPIC_PINS) as fh:
-#            return [l.rstrip("\n") for l in fh
-#                    if l.startswith("address=") or l.startswith("server=")]
-#    except OSError:
-#        return []
-#
-#
 #def sync_base_dir():
-#    """Keep BASE_DIR mirroring /etc/dnsmasq.d, minus two files.
+#    """Keep BASE_DIR mirroring /etc/dnsmasq.d, minus three files.
 #
 #    Symlinks rather than copies, so `smartdns add` still reaches every
 #    resolver on the machine without knowing this directory exists. Three files
-#    are left out - the operator's own domains, epic-pin's pins, and the
+#    are left out - the operator's own domains, the hijack list, and the
 #    bypass list - because each is decided per template, and absence is the
 #    only mechanism that works when the rules would otherwise name the same
 #    host. The panel sends every bypass this profile needs, so nothing is lost
@@ -16497,7 +16470,6 @@ exit 0
 #    want = {f for f in os.listdir(DNSMASQ_D)
 #            if f.endswith(".conf")
 #            and f not in (os.path.basename(CUSTOM_CONF),
-#                          os.path.basename(EPIC_PINS),
 #                          os.path.basename(BYPASS_CONF),
 #                          os.path.basename(HIJACK_CONF))}
 #    have = set(os.listdir(BASE_DIR))
@@ -16645,7 +16617,7 @@ exit 0
 ## The default template's own resolver, when it has blocks or forwards. Those
 ## are per template, so they cannot go in /etc/dnsmasq.d, which every resolver
 ## reads; and the main resolver on :53 reads the installer's own files - the
-## hijack list, the bypasses, Epic's pins - which are not this program's to
+## hijack list, the bypasses - which are not this program's to
 ## edit, and whose rules for a name would beat a block or a forward of it. So
 ## the default template's customers are moved to a resolver of their own with
 ## the same rules less those names, and go back to :53 when it has none.
@@ -16658,7 +16630,7 @@ exit 0
 #    if not rules.get("blocked") and not rules.get("forwards") and not rules.get("lists"):
 #        return None
 #    return {"raw": rule_lines(HIJACK_CONF) + rule_lines(BYPASS_CONF), "custom": list(custom),
-#            "pins": True, "blocked": rules.get("blocked") or [],
+#            "blocked": rules.get("blocked") or [],
 #            "forwards": rules.get("forwards") or {}, "lists": rules.get("lists") or {}}
 #
 #
@@ -16835,7 +16807,7 @@ exit 0
 #    os.replace(tmp, path)
 #
 #
-#def apply_profile(key, spec, port, epic_pins, settings, names, restart):
+#def apply_profile(key, spec, port, settings, names, restart):
 #    """One template's resolver: its config written whole or not at all, and the
 #    resolver restarted when that changed it."""
 #    body = ["# generated by smartdns-sync - do not edit",
@@ -16878,12 +16850,6 @@ exit 0
 #    # "#" is dnsmasq's "the usual resolvers": whatever upstream.conf says.
 #    body += ["server=/%s/#" % d for d in spec.get("bypass", [])
 #             if not is_overridden(d, taken)]
-#    # Epic's pins, unless this template asked to route that backend. They
-#    # come last and are address= rules, so where they appear they win -
-#    # which is the point: a bypass sends the name to a public resolver,
-#    # while a pin sends it to an address checked to answer from here.
-#    if spec.get("pins", True):
-#        body += drop_overridden(epic_pins, taken)
 #    conf = os.path.join(PROFILE_DIR, "%s.conf" % key)
 #    text = "\n".join(body) + "\n"
 #    old = None
@@ -16936,8 +16902,7 @@ exit 0
 #        ports[key] = PROFILE_BASE_PORT + i
 #    profiles = {k: v for k, v in profiles.items() if k in ports}
 #
-#    # Read once: every profile that wants them gets the same lines.
-#    epic_pins = epic_pin_lines()
+#    # Read once: every profile gets the same lines.
 #    settings = base_settings()
 #
 #    wanted_units = set()
@@ -16947,7 +16912,7 @@ exit 0
 #        # below as one nobody is on.
 #        wanted_units.add("smartdns-dns@%s" % key)
 #        try:
-#            apply_profile(key, spec, ports[key], epic_pins, settings, names, restart)
+#            apply_profile(key, spec, ports[key], settings, names, restart)
 #        except Exception as e:
 #            log_exception("%s not rebuilt, its last good config stays: %s"
 #                          % (template_label(key, names), e))
@@ -17157,7 +17122,7 @@ exit 0
 #LOG_EVERY = 300
 #LOG_LINES = 150
 #LOG_MAX = 40000
-#LOG_UNITS = ("smartdns-sync", "smartdns-doh", "dnsmasq", "nginx", "coturn", "epic-pin",
+#LOG_UNITS = ("smartdns-sync", "smartdns-doh", "dnsmasq", "nginx", "coturn",
 #             "smartdns-acl-save", "smartdns-cert", "smartdns-dns@*")
 ## The tunnel's own lines go separately: the operator looking for why the link
 ## to the exit dropped should not have to find them among DNS and nginx.
@@ -17181,7 +17146,6 @@ exit 0
 #    ("doh", "DNS امن — DoH و DoT", ("smartdns-doh",), 40),
 #    ("nginx", "nginx", ("nginx",), 40),
 #    ("coturn", "STUN — coturn", ("coturn",), 30),
-#    ("epic", "epic-pin", ("epic-pin",), 20),
 #    ("acl", "ذخیرهٔ فهرست مشتری‌ها", ("smartdns-acl-save",), 20),
 #    ("cert", "تمدید گواهی HTTPS", ("smartdns-cert",), 20),
 #    # Each only when it runs here - a part with nothing in it is left out.
@@ -27181,8 +27145,8 @@ exit 0
 #[Service]
 #Type=simple
 ## /etc/smartdns-base mirrors /etc/dnsmasq.d by symlink, minus the operator's
-## custom domains. Sharing by symlink means `smartdns add` and epic-pin still
-## reach every resolver; leaving the custom file out is what lets a template
+## custom domains. Sharing by symlink means `smartdns add` still
+## reaches every resolver; leaving the custom file out is what lets a template
 ## not route those domains, since they cannot be un-routed by rule.
 #ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/dev/null \
 #    --conf-dir=/etc/smartdns-base --conf-file=/etc/smartdns-profiles/%i.conf
@@ -46020,8 +45984,8 @@ exit 0
 #fi
 #if [ -f "$ETC/sync.env" ]; then
 #    if [ "$role" = exit ]; then role=single; ng=""; else role=relay; ng=" nginx"; fi
-#    status="$status smartdns-sync smartdns-doh dnsmasq$ng coturn epic-pin.timer smartdns-acl-save.timer"
-#    logs="$logs smartdns-sync smartdns-doh dnsmasq$ng coturn epic-pin smartdns-acl-save"
+#    status="$status smartdns-sync smartdns-doh dnsmasq$ng coturn smartdns-acl-save.timer"
+#    logs="$logs smartdns-sync smartdns-doh dnsmasq$ng coturn smartdns-acl-save"
 #    # A relay renews its own certificate - the customer panel's and DoH's.
 #    # A single machine has it already, from the exit's list.
 #    if [ "$role" = relay ] && [ -f /etc/systemd/system/smartdns-cert.timer ]; then
@@ -47994,196 +47958,6 @@ exit 0
 #fi
 #exit 0
 #__END_SMARTDNS_API_GUARD__
-
-#__BEGIN_EPIC_PIN__
-##!/usr/bin/env python3
-#"""Pin Epic's backend names to the addresses that are actually reachable here.
-#
-#Epic's game backend must NOT be routed through the exit: matchmaking has to come
-#from the same address the console later plays from, or the game server ignores
-#the gameplay packets. See docs/fortnite-udp.md.
-#
-#But letting it resolve normally has its own failure. Epic round-robins each name
-#across many addresses and a few are unreachable from Iran - one in thirty-three
-#when sampled. A console that draws a dead one stalls on that service, which is
-#why Fortnite worked on some attempts and not others.
-#
-#So pin each name to addresses verified reachable. Those address= entries are more
-#specific than the server= bypass rule, so dnsmasq prefers them.
-#
-#The important part is knowing when NOT to act. Epic's address sets rotate
-#constantly, so the first version of this rewrote the file on nearly every run -
-#and since dnsmasq cannot re-read its config without a restart, that meant
-#restarting the resolver every ten minutes, all day. Each restart is a brief DNS
-#outage and a full cache flush, which is its own source of exactly the
-#intermittent breakage this script exists to prevent. It made a day of test
-#results untrustworthy.
-#
-#So: probe only the addresses already pinned. If they all still answer, do nothing
-#at all. Re-resolve and rewrite only when a pinned address has actually died, or
-#when there are no pins yet. In the steady state this touches nothing.
-#"""
-#import concurrent.futures as cf
-#import os
-#import socket
-#import subprocess
-#import sys
-#
-#CONF = "/etc/dnsmasq.d/epic-pins.conf"
-#RESOLVERS = ("1.1.1.1", "8.8.8.8")
-#PROBE_PORT = 443
-#PROBE_TIMEOUT = 2.5
-#
-#HOSTS = [
-#    "account-public-service-prod.ol.epicgames.com",
-#    "datarouter.ol.epicgames.com",
-#    "launcher-public-service-prod06.ol.epicgames.com",
-#    "links-public-service-live.ol.epicgames.com",
-#    "events-public-service-live.ol.epicgames.com",
-#    "datastorage-public-service-live.ol.epicgames.com",
-#    "data-asset-directory-public-service-prod.ol.epicgames.com",
-#    "fortnitecontent-website-prod07.ol.epicgames.com",
-#    "fortnite-public-service-prod11.ol.epicgames.com",
-#    "mcp-gc.live.fngw.ol.epicgames.com",
-#    "gc.svc.live.fngw.ol.epicgames.com",
-#    "ds.svc.live.fngw.ol.epicgames.com",
-#    "fngw-svc-ds-livefn.ol.epicgames.com",
-#    "fn-service-habanero-live-public.ogs.live.on.epicgames.com",
-#    "fn-service-discovery-live-public.ogs.live.on.epicgames.com",
-#    "prm-dialogue-public-api-prod.edea.live.use1a.on.epicgames.com",
-#]
-#
-#
-#def resolve(host):
-#    for r in RESOLVERS:
-#        try:
-#            out = subprocess.run(
-#                ["dig", "+short", "+time=3", "+tries=1", "@" + r, host, "A"],
-#                capture_output=True, text=True, timeout=8).stdout
-#        except Exception:
-#            continue
-#        ips = [l.strip() for l in out.splitlines()
-#               if l.strip() and l.strip()[0].isdigit() and l.count(".") == 3]
-#        if ips:
-#            return ips
-#    return []
-#
-#
-#def alive(ip):
-#    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-#    s.settimeout(PROBE_TIMEOUT)
-#    try:
-#        s.connect((ip, PROBE_PORT))
-#        return True
-#    except Exception:
-#        return False
-#    finally:
-#        s.close()
-#
-#
-#def read_pins():
-#    """host -> [addresses], from the file we last wrote."""
-#    pins = {}
-#    if not os.path.exists(CONF):
-#        return pins
-#    for line in open(CONF):
-#        line = line.strip()
-#        if not line.startswith("address=/"):
-#            continue
-#        parts = line.split("/")
-#        if len(parts) >= 3:
-#            pins.setdefault(parts[1], []).append(parts[2])
-#    return pins
-#
-#
-#def main():
-#    pins = read_pins()
-#
-#    # Steady state: everything already pinned still answers, so leave the
-#    # resolver alone. Restarting it to write a file that differs only by Epic's
-#    # rotation is how this script used to cause the problem it prevents.
-#    if pins and set(pins) == set(HOSTS):
-#        addrs = sorted({a for v in pins.values() for a in v})
-#        with cf.ThreadPoolExecutor(max_workers=16) as ex:
-#            health = dict(zip(addrs, ex.map(alive, addrs)))
-#        dead = [a for a in addrs if not health[a]]
-#        if not dead:
-#            print("epic-pin: all %d pinned addresses still healthy, nothing to do"
-#                  % len(addrs))
-#            return 0
-#        print("epic-pin: %d pinned address(es) died (%s), refreshing"
-#              % (len(dead), ", ".join(dead[:4])))
-#
-#    lines = ["# generated by epic-pin - do not edit, changes are overwritten",
-#             "# only addresses that answered on tcp/%d from this host" % PROBE_PORT,
-#             ""]
-#    total = good = 0
-#    with cf.ThreadPoolExecutor(max_workers=16) as ex:
-#        resolved = dict(zip(HOSTS, ex.map(resolve, HOSTS)))
-#        every = sorted({ip for ips in resolved.values() for ip in ips})
-#        health = dict(zip(every, ex.map(alive, every)))
-#
-#    for host in HOSTS:
-#        ips = [ip for ip in resolved.get(host, []) if health.get(ip)]
-#        total += len(resolved.get(host, []))
-#        good += len(ips)
-#        if not ips:
-#            # Nothing verified: say nothing and let the bypass resolve it live.
-#            # A wrong pin is worse than no pin.
-#            continue
-#        for ip in ips:
-#            lines.append("address=/%s/%s" % (host, ip))
-#
-#    with open(CONF, "w") as fh:
-#        fh.write("\n".join(lines) + "\n")
-#
-#    check = subprocess.run(["dnsmasq", "--test", "-C", "/etc/dnsmasq.conf"],
-#                           capture_output=True, text=True)
-#    if check.returncode != 0:
-#        os.remove(CONF)
-#        print("epic-pin: dnsmasq rejected the file, removed it\n" + check.stderr,
-#              file=sys.stderr)
-#        return 1
-#
-#    # A reload only clears the cache; dnsmasq does not re-read /etc/dnsmasq.d
-#    # without a restart. That is why the syntax check above runs first, and why
-#    # reaching this line at all should be rare.
-#    subprocess.run(["systemctl", "restart", "dnsmasq"], check=False)
-#    print("epic-pin: rewrote pins and restarted dnsmasq (%d/%d healthy)"
-#          % (good, total))
-#    return 0
-#
-#
-#if __name__ == "__main__":
-#    sys.exit(main())
-#__END_EPIC_PIN__
-
-#__BEGIN_EPIC_PIN_SERVICE__
-#[Unit]
-#Description=Pin Epic backend names to reachable addresses
-#After=network-online.target dnsmasq.service
-#Wants=network-online.target
-#
-#[Service]
-#Type=oneshot
-#ExecStart=/usr/local/bin/epic-pin
-#TimeoutStartSec=120
-#__END_EPIC_PIN_SERVICE__
-
-#__BEGIN_EPIC_PIN_TIMER__
-#[Unit]
-#Description=Refresh Epic backend address pins
-#
-#[Timer]
-## Epic's address sets rotate, and a pin that has gone stale is worse than none,
-## so refresh often and start shortly after boot rather than waiting a full cycle.
-#OnBootSec=2min
-#OnUnitActiveSec=10min
-#AccuracySec=30s
-#
-#[Install]
-#WantedBy=timers.target
-#__END_EPIC_PIN_TIMER__
 
 #__BEGIN_OPERATORS__
 ##!/usr/bin/env python3
@@ -54723,22 +54497,12 @@ exit 0
 #          "opt_in": true,
 #          "note": "روشن کردنش matchmaking فورتنایت را می‌شکند",
 #          "domains": [
-#            "account-public-service-prod.ol.epicgames.com",
-#            "data-asset-directory-public-service-prod.ol.epicgames.com",
-#            "datarouter.ol.epicgames.com",
-#            "datastorage-public-service-live.ol.epicgames.com",
-#            "ds.svc.live.fngw.ol.epicgames.com",
-#            "events-public-service-live.ol.epicgames.com",
-#            "fn-service-discovery-live-public.ogs.live.on.epicgames.com",
-#            "fn-service-habanero-live-public.ogs.live.on.epicgames.com",
-#            "fngw-svc-ds-livefn.ol.epicgames.com",
-#            "fortnite-public-service-prod11.ol.epicgames.com",
-#            "fortnitecontent-website-prod07.ol.epicgames.com",
-#            "gc.svc.live.fngw.ol.epicgames.com",
-#            "launcher-public-service-prod06.ol.epicgames.com",
-#            "links-public-service-live.ol.epicgames.com",
-#            "mcp-gc.live.fngw.ol.epicgames.com",
-#            "prm-dialogue-public-api-prod.edea.live.use1a.on.epicgames.com"
+#            "ak.epicgames.com",
+#            "api.epicgames.dev",
+#            "connect.epicgames.dev",
+#            "game-social.epicgames.com",
+#            "ol.epicgames.com",
+#            "on.epicgames.com"
 #          ]
 #        },
 #        {

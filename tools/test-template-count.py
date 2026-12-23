@@ -113,7 +113,6 @@ open(os.path.join(d_main, "smart-dns.conf"), "w").write("no-resolv\n")
 sync.DNSMASQ_D, sync.BASE_DIR, sync.PROFILE_DIR = d_main, d_base, d_prof
 sync.HIJACK_CONF = os.path.join(d_main, "smart-dns.conf")
 sync.BYPASS_CONF = os.path.join(d_main, "none.conf")
-sync.EPIC_PINS = os.path.join(d_main, "none2.conf")
 sync.CFG = {"SELF_IP": "198.51.100.1"}
 sync.sync_base_dir = lambda: False
 

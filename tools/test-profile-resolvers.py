@@ -46,7 +46,6 @@ os.makedirs(d_prof)
 sync.PROFILE_DIR = d_prof
 sync.sync_base_dir = lambda: False
 sync.base_settings = lambda: []
-sync.epic_pin_lines = lambda: []
 sync.CFG = {"SELF_IP": "198.51.100.1"}
 
 
