@@ -235,7 +235,11 @@ except ImportError:
     pty = None
     print("  --   no terminals to open here - skipped")
 if pty:
-    def keys(etc, *presses):
+    import fcntl
+    import struct
+    import termios
+
+    def keys(etc, *presses, size=(24, 80)):
         """Each press sent once the screen has gone quiet; all that was drawn."""
         if os.path.exists(CALLS):
             os.remove(CALLS)
@@ -244,6 +248,7 @@ if pty:
             os.environ.update(PATH=fake + ":" + os.environ["PATH"], SMARTDNS_ETC=etc, CALLS=CALLS,
                               SMARTDNS_VERSION_FILE=vfile, TERM="xterm-256color", LC_ALL="C.UTF-8")
             os.execv(BASH, [BASH, TOOL])
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))
         out = b""
 
         def drain(quiet=0.7):
@@ -273,10 +278,15 @@ if pty:
     status, out, calls = keys(RELAY, *str(n), "\r", "\n", "q")
     check("so does its number", "smartdns-doctor" in calls, calls)
     check("the hint of the chosen one is under the list", "finds what is wrong" in out)
+    check("the name is on top, small in a small window", "╔╦╗╔═╗╔═╗" in out and "██████╗" not in out)
+    big = keys(RELAY, "q", size=(45, 120))[1].split("\x1b[H")[-2]
+    check("  and as the installer draws it in a large one", "██████╗" in big and "Uninstall" in big, repr(big[:400]))
     check("the cursor is given back", out.rstrip().endswith("\x1b[?25h"), repr(out[-60:]))
 
 print("every command it runs is installed")
 logic = open(os.path.join(HERE, "installer-logic.sh"), encoding="utf-8").read()
+name = re.findall(r"^ +' ( *[█╚][^']*)'", SRC, re.M)
+check("the large name is the installer's own", len(name) == 6 and all("'  " + n in logic for n in name), str(name))
 ran = set(re.findall(r"\b(smartdns(?:-[a-z-]+)?) (?:\"\$@\"|[a-z-]+)", "\n".join(
     l for l in SRC.splitlines() if re.match(r"do_|    smartdns", l)))) - {"smartdns-dns"}
 check("it runs the tools it should", {"smartdns", "smartdns-acl", "smartdns-logs", "smartdns-restart",

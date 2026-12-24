@@ -48412,6 +48412,33 @@ exit 0
 #    *[Uu][Tt][Ff]*) BAR="▌"; DOT="●"; ON="▰"; OFF="▱"; UPDOWN="↑↓"; SEP="·"; GO="›" ;;
 #esac
 #
+## The name, as the installer draws it, and a small one for a small window.
+## Empty where the terminal cannot show it.
+#LOGO_BIG=(); LOGO_SMALL=()
+#if [ "$DOT" = "●" ] && [ -t 1 ]; then
+#    LOGO_BIG=(
+#    ' ██████╗   ██████╗   ██████╗ ████████╗  ██████╗  ██████╗     ██████╗  ███╗   ██╗ ███████╗'
+#    ' ██╔══██╗ ██╔═══██╗ ██╔════╝ ╚══██╔══╝ ██╔═══██╗ ██╔══██╗    ██╔══██╗ ████╗  ██║ ██╔════╝'
+#    ' ██║  ██║ ██║   ██║ ██║         ██║    ██║   ██║ ██████╔╝    ██║  ██║ ██╔██╗ ██║ ███████╗'
+#    ' ██║  ██║ ██║   ██║ ██║         ██║    ██║   ██║ ██╔══██╗    ██║  ██║ ██║╚██╗██║ ╚════██║'
+#    ' ██████╔╝ ╚██████╔╝ ╚██████╗    ██║    ╚██████╔╝ ██║  ██║    ██████╔╝ ██║ ╚████║ ███████║'
+#    ' ╚═════╝   ╚═════╝   ╚═════╝    ╚═╝     ╚═════╝  ╚═╝  ╚═╝    ╚═════╝  ╚═╝  ╚═══╝ ╚══════╝'
+#    )
+#    LOGO_SMALL=(
+#    ' ╔╦╗╔═╗╔═╗╔╦╗╔═╗╦═╗  ╔╦╗╔╗╔╔═╗'
+#    '  ║║║ ║║   ║ ║ ║╠╦╝   ║║║║║╚═╗'
+#    ' ═╩╝╚═╝╚═╝ ╩ ╚═╝╩╚═  ═╩╝╝╚╝╚═╝'
+#    )
+#fi
+## The small one, with a few words beside it; just the words without it.
+#small_logo() {
+#    local i
+#    if [ "${#LOGO_SMALL[@]}" = 0 ]; then printf ' %s%s%s %s%s%s\n' "$GREEN" "$BAR" "$N" "$B" "$1" "$N"; return; fi
+#    for i in 0 1 2; do
+#        printf '%s%s%s%s\n' "$GREEN" "${LOGO_SMALL[i]}" "$N" "$([ "$i" != 1 ] || printf '   %s%s%s' "$B" "$1" "$N")"
+#    done
+#}
+#
 #die() { printf '%s\n' "$*" >&2; exit 1; }
 #relayish() { [ "$role" = relay ] || [ "$role" = single ]; }
 #exitish()  { [ "$role" = exit ] || [ "$role" = single ]; }
@@ -48420,7 +48447,7 @@ exit 0
 #line() { printf '    %s%-26s%s %s\n' "$YEL" "$1" "$N" "$2"; }
 #head_() { printf '\n  %s%s%s\n' "$GREEN" "$1" "$N"; }
 #usage() {
-#    printf '\n %s%s%s %sd-dns%s  doctor dns %s%s\n' "$GREEN" "$BAR" "$N" "$B" "$N" "$VERSION" "${role:+ - $role}"
+#    echo; small_logo "d-dns $VERSION${role:+   $role}"
 #    printf '\n  usage: sudo d-dns [command]      with no command: the menu\n'
 #    head_ "Service"
 #    line "status" "what runs here, and how it is doing"
@@ -48514,7 +48541,8 @@ exit 0
 #
 ## choose TITLE ROW...   CHOICE is the row's place among the items (1 up), 0 for
 ## back. HEADER names a function whose lines go on top, drawn again now and then.
-#HEADER=""; BACK=back; START=1
+## LOGO=1 puts the name above it all.
+#HEADER=""; BACK=back; START=1; LOGO=""
 #choose() {
 #    local title="$1"; shift
 #    local -a label=() hint=() at=() heads=()
@@ -48527,12 +48555,13 @@ exit 0
 #        esac
 #    done
 #    CHOICE=0
-#    local back="$BACK" header="$HEADER" sel="$START"
-#    BACK=back; HEADER=""; START=1
+#    local back="$BACK" header="$HEADER" sel="$START" logo="$LOGO"
+#    BACK=back; HEADER=""; START=1; LOGO=""
 #    [ "$sel" -ge 1 ] && [ "$sel" -le "$n" ] || sel=1
 #
 #    if [ -z "$FANCY" ]; then
-#        printf '\n%s%s%s\n' "$B" "$title" "$N"
+#        if [ -n "$logo" ]; then echo; small_logo "$title"
+#        else printf '\n%s%s%s\n' "$B" "$title" "$N"; fi
 #        [ -z "$header" ] || "$header"
 #        for ((i = 1; i <= n; i++)); do
 #            [ -z "${heads[i]}" ] || printf '\n  %s\n' "${heads[i]}"
@@ -48574,8 +48603,21 @@ exit 0
 #        done
 #        frame=" ${GREEN}${BAR}${N} ${B}${title}${N}"$'\e[K\n\e[K\n'
 #        room=$((rows - 6))
+#        i=0; [ -z "$head_text" ] || i=$(($(printf '%s\n' "$head_text" | wc -l) + 1))
+#        if [ -n "$logo" ] && [ "${#LOGO_BIG[@]}" -gt 0 ]; then
+#            # The large one where everything still fits under it.
+#            if [ "$cols" -ge 90 ] && [ "$((room - i - 7))" -ge "${#body[@]}" ]; then
+#                text=""
+#                for row in "${LOGO_BIG[@]}"; do text+="${GREEN}${row}${N}"$'\e[K\n'; done
+#                frame="$text"$'\e[K\n'"$frame"; room=$((room - 7))
+#            elif [ "$cols" -ge "$((36 + ${#title}))" ] && [ "$rows" -ge 20 ]; then
+#                frame=""
+#                while IFS= read -r row; do frame+="$row"$'\e[K\n'; done < <(small_logo "$title")
+#                frame+=$'\e[K\n'; room=$((room - 2))
+#            fi
+#        fi
 #        if [ -n "$head_text" ]; then
-#            i=$(printf '%s\n' "$head_text" | wc -l)
+#            i=$((i - 1))
 #            # On a short screen the list matters more than the figures.
 #            if [ "$((room - i - 1))" -ge 8 ]; then
 #                room=$((room - i - 1))
@@ -48622,9 +48664,9 @@ exit 0
 #
 ## menu TITLE ROW...  a menu that stays until somebody goes back.
 #menu() {
-#    local title="$1" back="$BACK" header="$HEADER" last=1 row i; shift
+#    local title="$1" back="$BACK" header="$HEADER" logo="$LOGO" last=1 row i; shift
 #    while :; do
-#        BACK="$back" HEADER="$header" START="$last"
+#        BACK="$back" HEADER="$header" START="$last" LOGO="$logo"
 #        choose "$title" "$@"
 #        case "$CHOICE" in 0) return 0 ;; none) continue ;; esac
 #        last=$CHOICE; i=0
@@ -49022,7 +49064,7 @@ exit 0
 #        'Update|install the latest version|run update; again'
 #        '!Uninstall|remove doctor dns from this machine|run uninstall; again'
 #    )
-#    HEADER=dashboard BACK=quit
+#    HEADER=dashboard BACK=quit LOGO=1
 #    menu "d-dns $VERSION   $role" "${rows[@]}"
 #}
 #
