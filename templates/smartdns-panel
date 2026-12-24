@@ -7807,6 +7807,10 @@ class API(http.server.BaseHTTPRequestHandler):
             return self.reply(200, self.do_user_password_login(body))
         if self.path == "/user-receipt":
             return self.reply(200, self.do_user_receipt(body))
+        if self.path == "/user-logout":
+            self.store.run("DELETE FROM panel_sessions WHERE token = ?",
+                           (token_key(str(body.get("session") or "")),))
+            return self.reply(200, {"ok": True})
         if self.path == "/user-password":
             return self.reply(200, self.do_user_password(body))
         if self.path == "/user-password-first":

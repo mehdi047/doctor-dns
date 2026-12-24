@@ -13864,6 +13864,10 @@ exit 0
 #            return self.reply(200, self.do_user_password_login(body))
 #        if self.path == "/user-receipt":
 #            return self.reply(200, self.do_user_receipt(body))
+#        if self.path == "/user-logout":
+#            self.store.run("DELETE FROM panel_sessions WHERE token = ?",
+#                           (token_key(str(body.get("session") or "")),))
+#            return self.reply(200, {"ok": True})
 #        if self.path == "/user-password":
 #            return self.reply(200, self.do_user_password(body))
 #        if self.path == "/user-password-first":
@@ -24282,7 +24286,8 @@ exit 0
 #    """Who did it, in the customer's words."""
 #    if (by or "").startswith("admin"):
 #        return "پشتیبانی"
-#    return {"customer": "خودتان", "bot": "ربات", "system": "خودکار"}.get(by, by or "")
+#    # "api:<the key's name>": the name is the operator's own business.
+#    return {"customer": "خودتان", "system": "خودکار"}.get(by, "ربات" if by else "")
 #
 #
 #def ip_manage_box(info):
@@ -25526,6 +25531,11 @@ exit 0
 #            return self.send_html(register_ip_page(self.client_ip(), self.banner()))
 #
 #        if path == "/logout":
+#            # Ended at the panel too: a copy of the cookie must not go on
+#            # opening the account. Should the panel not answer, this browser
+#            # is signed out all the same.
+#            if self.session():
+#                self.ask_panel("/user-logout", {})
 #            return self.send("", 303, {"Location": "/",
 #                                       "Set-Cookie": "sdu=; Path=/; Max-Age=0"})
 #
@@ -29159,7 +29169,7 @@ exit 0
 #                   "<td>%d</td><td>%s</td></tr>"
 #                   % (html.escape(r["name"]), verdict,
 #                      html.escape(("%s — %s" % (svc, why)) if svc else why),
-#                      {"dns": "DNS", "doh": "DoH", "dot": "DoT"}.get(r["via"], r["via"]),
+#                      html.escape({"dns": "DNS", "doh": "DoH", "dot": "DoT"}.get(r["via"], r["via"] or "")),
 #                      r["hits"], r["last_at"][11:16]))
 #    out.append("</table></div>")
 #    return "".join(out)
@@ -36962,7 +36972,7 @@ exit 0
 #    if hist:
 #        out.append("<details><summary>تاریخچهٔ آی‌پی‌ها</summary>%s</details>" % "".join(
 #            "<label><code dir='ltr'>%s</code> %s · %s · <small>%s</small></label>"
-#            % (html.escape(h["ip"]), IP_ACTION.get(h["action"], h["action"]),
+#            % (html.escape(h["ip"]), html.escape(IP_ACTION.get(h["action"], h["action"])),
 #               html.escape(ip_by_label(h["by"])), show_date(h["at"], True)) for h in hist))
 #    return "".join(out)
 #

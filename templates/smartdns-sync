@@ -8125,7 +8125,8 @@ def ip_by(by):
     """Who did it, in the customer's words."""
     if (by or "").startswith("admin"):
         return "پشتیبانی"
-    return {"customer": "خودتان", "bot": "ربات", "system": "خودکار"}.get(by, by or "")
+    # "api:<the key's name>": the name is the operator's own business.
+    return {"customer": "خودتان", "system": "خودکار"}.get(by, "ربات" if by else "")
 
 
 def ip_manage_box(info):
@@ -9369,6 +9370,11 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
             return self.send_html(register_ip_page(self.client_ip(), self.banner()))
 
         if path == "/logout":
+            # Ended at the panel too: a copy of the cookie must not go on
+            # opening the account. Should the panel not answer, this browser
+            # is signed out all the same.
+            if self.session():
+                self.ask_panel("/user-logout", {})
             return self.send("", 303, {"Location": "/",
                                        "Set-Cookie": "sdu=; Path=/; Max-Age=0"})
 

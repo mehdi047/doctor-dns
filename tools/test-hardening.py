@@ -679,7 +679,58 @@ check("a rule that did not load is said, at both ends",
       '["nft", "-f", nft_path], capture_output=True, timeout=30).returncode' in A
       and "return unguarded" in A and "UNGUARDED.add(peer)" in S and "if node in UNGUARDED" in S)
 
-for s in (web, api_srv, bot, rel, hook):
+print("16. signing out, and who changed an address")
+gone = user("signsout")
+mine, other = store.open_session(gone["id"]), store.open_session(gone["id"])
+panel.API.store, panel.API.secret = store, "s16"
+back = http.server.ThreadingHTTPServer(("127.0.0.1", 0), panel.API)
+threading.Thread(target=back.serve_forever, daemon=True).start()
+
+
+def to_panel(path, payload, **_):
+    c = http.client.HTTPConnection("127.0.0.1", back.server_port, timeout=20)
+    c.request("POST", path, json.dumps(payload), {"Authorization": "Bearer s16"})
+    return json.loads(c.getresponse().read())
+
+
+site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), sync.UserPanel)
+threading.Thread(target=site.serve_forever, daemon=True).start()
+
+
+def leave():
+    c = http.client.HTTPConnection("127.0.0.1", site.server_port, timeout=20)
+    c.request("GET", "/logout", headers={"Cookie": "sdu=" + mine})
+    r = c.getresponse()
+    return r.status, r.getheader("Set-Cookie") or ""
+
+
+was, sync.post = sync.post, to_panel
+code, cookie = leave()
+left = [r["token"] for r in store.q("SELECT token FROM panel_sessions WHERE user_id = ?",
+                                    (gone["id"],))]
+check("signing out ends that session at the panel, and only that one",
+      code == 303 and "Max-Age=0" in cookie and left == [panel.token_key(other)], (code, left))
+
+
+def no_panel(*a, **k):
+    raise OSError("not reachable")
+
+
+sync.post = no_panel
+code, cookie = leave()
+check("and this browser is out though the panel does not answer",
+      code == 303 and "Max-Age=0" in cookie, code)
+sync.post = was
+BAD = "<img src=x onerror=a(1)>"
+store.run("INSERT INTO ip_history (user_id, ip, action, by, at) VALUES (?, '9.9.9.1', ?, ?, ?)",
+          (gone["id"], BAD, "api:" + BAD, panel.now()))
+box = admin.ips_manage("p", gone["id"], ["9.9.9.1"])
+check("the address history is text, for the operator", "onerror" in box and "<img" not in box)
+box = sync.ip_manage_box({"ip_history": [{"ip": "9.9.9.1", "action": "add", "by": "api:" + BAD,
+                                          "at": panel.now()}]})
+check("and the customer is not told the key's name", "onerror" not in box and "ربات" in box)
+
+for s in (web, api_srv, bot, rel, hook, back, site):
     s.shutdown()
 shutil.rmtree(tmp, ignore_errors=True)
 print()

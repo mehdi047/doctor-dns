@@ -1463,7 +1463,7 @@ def qlog_card(user):
                    "<td>%d</td><td>%s</td></tr>"
                    % (html.escape(r["name"]), verdict,
                       html.escape(("%s — %s" % (svc, why)) if svc else why),
-                      {"dns": "DNS", "doh": "DoH", "dot": "DoT"}.get(r["via"], r["via"]),
+                      html.escape({"dns": "DNS", "doh": "DoH", "dot": "DoT"}.get(r["via"], r["via"] or "")),
                       r["hits"], r["last_at"][11:16]))
     out.append("</table></div>")
     return "".join(out)
@@ -9266,7 +9266,7 @@ def ips_manage(p, uid, ips):
     if hist:
         out.append("<details><summary>تاریخچهٔ آی‌پی‌ها</summary>%s</details>" % "".join(
             "<label><code dir='ltr'>%s</code> %s · %s · <small>%s</small></label>"
-            % (html.escape(h["ip"]), IP_ACTION.get(h["action"], h["action"]),
+            % (html.escape(h["ip"]), html.escape(IP_ACTION.get(h["action"], h["action"])),
                html.escape(ip_by_label(h["by"])), show_date(h["at"], True)) for h in hist))
     return "".join(out)
 
