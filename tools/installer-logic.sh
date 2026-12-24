@@ -3385,6 +3385,9 @@ EOF
     if /usr/local/bin/smartdns-panel --make-key; then :; else
         warn "the pictures' sealing key is missing - see the admin panel's settings"
     fi
+    # The customers' database is root's alone; the panel closes the file
+    # itself as it starts, and this closes the folder before that.
+    chmod 700 "$STATE_DIR"
     systemctl daemon-reload
     enable_service smartdns-panel.service
     systemctl restart smartdns-panel.service

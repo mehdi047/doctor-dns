@@ -3385,6 +3385,9 @@ EOF
     if /usr/local/bin/smartdns-panel --make-key; then :; else
         warn "the pictures' sealing key is missing - see the admin panel's settings"
     fi
+    # The customers' database is root's alone; the panel closes the file
+    # itself as it starts, and this closes the folder before that.
+    chmod 700 "$STATE_DIR"
     systemctl daemon-reload
     enable_service smartdns-panel.service
     systemctl restart smartdns-panel.service
@@ -6081,6 +6084,7 @@ exit 0
 #import hmac
 #import html
 #import http.server
+#import contextlib
 #import ipaddress
 #import json
 #import os
@@ -7069,13 +7073,9 @@ exit 0
 #    """How fast each resolver answered a relay or node, as it measured."""
 #    if not isinstance(timed, dict) or not isinstance(timed.get("ms"), dict):
 #        return
-#    try:
-#        at = int(timed.get("at") or 0)
-#    except (TypeError, ValueError):
-#        return
-#    text = json.dumps({"at": at,
-#                       "ms": {str(k)[:15]: (int(v) if isinstance(v, (int, float)) else None)
-#                              for k, v in list(timed["ms"].items())[:32]}},
+#    text = json.dumps({"at": report_int(timed.get("at"), most=time.time() + 86400) or 0,
+#                       "ms": {k: report_int(v, most=600000)
+#                              for k, v in list(timed["ms"].items())[:32] if valid_ip(k)}},
 #                      sort_keys=True)
 #    if store.setting("resolver_bench:" + who) != text:
 #        store.set_setting("resolver_bench:" + who, text)
@@ -7088,7 +7088,7 @@ exit 0
 #WARNED_EXPIRING = 4
 #EXPIRING_DAYS = 3
 #
-#IPV4 = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
+#IPV4 = re.compile(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})")
 #
 #
 #class Throttle:
@@ -7105,7 +7105,7 @@ exit 0
 #
 #    def _prune(self, key, window):
 #        cutoff = time.time() - window
-#        kept = [t for t in self.hits.get(key, []) if t > cutoff]
+#        kept = [h for h in self.hits.get(key, []) if h[0] > cutoff]
 #        if kept:
 #            self.hits[key] = kept
 #        else:
@@ -7118,15 +7118,31 @@ exit 0
 #            kept = self._prune(key, window)
 #            if len(kept) < limit:
 #                return True, 0
-#            return False, int(window - (time.time() - kept[0])) + 1
+#            return False, int(window - (time.time() - kept[0][0])) + 1
+#
+#    def take(self, key, limit, window, tag=None):
+#        """check and hit in one step, before the guess is looked at: counted
+#        after, any number sent at once would all have been let through."""
+#        with self.lock:
+#            kept = self._prune(key, window)
+#            if len(kept) >= limit:
+#                return False, int(window - (time.time() - kept[0][0])) + 1
+#            self.hits.setdefault(key, []).append((time.time(), tag))
+#            return True, 0
 #
 #    def hit(self, key):
 #        with self.lock:
-#            self.hits.setdefault(key, []).append(time.time())
+#            self.hits.setdefault(key, []).append((time.time(), None))
 #
-#    def clear(self, key):
+#    def clear(self, key, tag=None):
+#        """Forget a key's hits - or only those of one tag, so signing in to
+#        an account of one's own does not wipe the guesses at another's."""
 #        with self.lock:
-#            self.hits.pop(key, None)
+#            left = [h for h in self.hits.get(key, []) if tag is not None and h[1] != tag]
+#            if left:
+#                self.hits[key] = left
+#            else:
+#                self.hits.pop(key, None)
 #
 #
 #THROTTLE = Throttle()
@@ -7218,8 +7234,45 @@ exit 0
 #
 #
 #def valid_ip(s):
-#    m = IPV4.match(s or "")
-#    return bool(m) and all(0 <= int(p) <= 255 for p in m.groups())
+#    """An IPv4 address written the one way it is written: no leading zeros
+#    and no other digits, or one address could be on two accounts."""
+#    try:
+#        return isinstance(s, str) and str(ipaddress.IPv4Address(s)) == s
+#    except ValueError:
+#        return False
+#
+#
+#def tidy_ips(db):
+#    """Addresses an older version took in another spelling - 198.51.100.009,
+#    or in Persian digits - put the one way; a second copy goes."""
+#    for row in db.execute("SELECT id, ip FROM ips").fetchall():
+#        m = None if valid_ip(row["ip"]) else IPV4.fullmatch((row["ip"] or "").strip())
+#        if not m:
+#            continue
+#        ip = ".".join(str(int(p)) for p in m.groups())
+#        if valid_ip(ip) and not db.execute("SELECT 1 FROM ips WHERE ip = ?", (ip,)).fetchone():
+#            db.execute("UPDATE ips SET ip = ? WHERE id = ?", (ip, row["id"]))
+#        else:
+#            db.execute("DELETE FROM ips WHERE id = ?", (row["id"],))
+#
+#
+#def report_num(v, least=-2 ** 62, most=2 ** 62):
+#    """A number out of a server's report, or None for anything else - text,
+#    NaN, or one the database cannot hold."""
+#    if isinstance(v, bool) or not isinstance(v, (int, float)):
+#        return None
+#    return v if least <= v <= most else None        # NaN is neither
+#
+#
+#def report_int(v, least=0, most=2 ** 62):
+#    v = report_num(v, least, most)
+#    return None if v is None else int(v)
+#
+#
+#def one_line(text):
+#    """Text somebody else wrote, on one line: a name with line breaks in it
+#    could add lines of its own to a receipt the operator reads."""
+#    return " ".join(re.sub("[\u202a-\u202e\u2066-\u2069]", "", str(text or "")).split())
 #
 #
 #def normal_phone(s):
@@ -7272,10 +7325,55 @@ exit 0
 #
 #
 #def check_password(user, password):
-#    if not user["password_hash"] or not user["password_salt"]:
+#    """`user` may be None. A name nobody has takes as long to refuse as a
+#    wrong password does, or the time would tell which names have accounts."""
+#    if not user or not user["password_hash"] or not user["password_salt"]:
+#        hash_password(password, "00" * 16)
 #        return False
 #    return hmac.compare_digest(
 #        hash_password(password, user["password_salt"]), user["password_hash"])
+#
+#
+#def token_key(token):
+#    """What the database keeps of a session: enough to know it again, not
+#    enough to sign in with."""
+#    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+#
+#
+#class StoreLock:
+#    """The store's one lock. An error inside rolls back whatever was written:
+#    left alone, half a job would be saved by the next one's commit. The same
+#    thread may take it again, to read a setting in the middle of a job."""
+#
+#    def __init__(self, store):
+#        self._lock, self._store = threading.RLock(), store
+#
+#    def __enter__(self):
+#        self._lock.acquire()
+#        return self
+#
+#    def __exit__(self, kind, value, tb):
+#        try:
+#            if kind is not None and self._store.db.in_transaction:
+#                self._store.db.rollback()
+#        finally:
+#            self._lock.release()
+#
+#
+#def keep_private(path):
+#    """The database, its journal and its folder: root's alone. It holds the
+#    customers, and the installer made it readable to every local user."""
+#    for name in (path, path + "-wal", path + "-shm"):
+#        try:
+#            os.chmod(name, 0o600)
+#        except OSError:
+#            pass
+#    folder = os.path.dirname(os.path.abspath(path))
+#    if os.path.basename(folder) == "smart-dns":
+#        try:
+#            os.chmod(folder, 0o700)
+#        except OSError:
+#            pass
 #
 #
 #def human(n):
@@ -7601,7 +7699,7 @@ exit 0
 #    """
 #
 #    def __init__(self, path):
-#        self.lock = threading.Lock()
+#        self.lock = StoreLock(self)
 #        self.db = sqlite3.connect(path, check_same_thread=False)
 #        self.db.row_factory = sqlite3.Row
 #        self.db.execute("PRAGMA foreign_keys = ON")
@@ -7628,6 +7726,22 @@ exit 0
 #                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
 #                    (key, value),
 #                )
+#            tidy_ips(self.db)
+#            # Sessions an older version kept as they are, not as a hash.
+#            for row in self.db.execute("SELECT token FROM panel_sessions"
+#                                       " WHERE length(token) != 64").fetchall():
+#                self.db.execute("UPDATE panel_sessions SET token = ? WHERE token = ?",
+#                                (token_key(row["token"]), row["token"]))
+#            self.db.commit()
+#        keep_private(path)
+#
+#    @contextlib.contextmanager
+#    def tx(self):
+#        """Several writes that are one: all of them, or on any error none.
+#        The admin panel's process waits too, from the first read on."""
+#        with self.lock:
+#            self.db.execute("BEGIN IMMEDIATE")
+#            yield self.db
 #            self.db.commit()
 #
 #    def setting(self, key, default=""):
@@ -7678,7 +7792,7 @@ exit 0
 #            " (telegram_id, username, first_name, created_at, status,"
 #            "  quota_bytes, quota_mode, quota_reset_at, expires_at)"
 #            " VALUES (?, ?, ?, ?, 'pending', 0, 'oneoff', NULL, NULL)",
-#            (tg_id, username, first_name, now()),
+#            (tg_id, username, one_line(first_name) or None, now()),
 #        )
 #        return self.user_by_telegram(tg_id)
 #
@@ -7703,7 +7817,7 @@ exit 0
 #            "  created_at, status, quota_bytes, quota_mode, quota_reset_at,"
 #            "  expires_at)"
 #            " VALUES (NULL, ?, ?, ?, ?, ?, 'pending', 0, 'oneoff', NULL, NULL)",
-#            (username, hash_password(password, salt), salt, first_name, now()),
+#            (username, hash_password(password, salt), salt, one_line(first_name), now()),
 #        )
 #        return self.user_by_username(username)
 #
@@ -7720,7 +7834,7 @@ exit 0
 #        self.run(
 #            "INSERT INTO panel_sessions (token, user_id, created_at, expires_at)"
 #            " VALUES (?, ?, ?, ?)",
-#            (token, user_id, now(),
+#            (token_key(token), user_id, now(),
 #             (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(
 #                 timespec="seconds")))
 #        return token
@@ -8012,10 +8126,12 @@ exit 0
 #        """
 #        path = "/tmp/smartdns-backup-%s.db" % datetime.now(timezone.utc).strftime(
 #            "%Y%m%d-%H%M%S")
+#        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
 #        with self.lock:
 #            self.db.execute("VACUUM INTO ?", (path,))
 #        copy = sqlite3.connect(path)
 #        copy.execute("DELETE FROM metrics")
+#        copy.execute("DELETE FROM admin_sessions")
 #        copy.commit()
 #        copy.execute("VACUUM")
 #        copy.close()
@@ -8059,7 +8175,11 @@ exit 0
 #    def record_metrics(self, host, sample):
 #        if not isinstance(sample, dict) or "error" in sample:
 #            return
-#        cols = [f for f in METRIC_FIELDS if sample.get(f) is not None]
+#        # Each figure on its own: one that is no number is left out, and the
+#        # rest of the report still counts.
+#        sample = {f: report_num(sample.get(f), least=-36500 if f == "cert_days" else 0)
+#                  for f in METRIC_FIELDS}
+#        cols = [f for f in METRIC_FIELDS if sample[f] is not None]
 #        # An empty sample builds "INSERT INTO metrics (host, at, ) VALUES ..",
 #        # which sqlite rejects and which took the whole sync request down with
 #        # it - a relay running an older agent sends no metrics at all, and that
@@ -8135,8 +8255,9 @@ exit 0
 #                # both beside the total; one that does not is an older relay,
 #                # and its growth goes down as download rather than nowhere.
 #                pair = (split or {}).get(ip)
-#                if pair:
-#                    up, down = int(pair[0]), int(pair[1])
+#                pair = [report_int(n) for n in pair] if isinstance(pair, list) else []
+#                if len(pair) == 2 and None not in pair:
+#                    up, down = pair
 #                    old = self.db.execute(
 #                        "SELECT last_up, last_down FROM ip_counters"
 #                        " WHERE ip = ? AND relay = ?", (ip, relay)).fetchone()
@@ -8743,10 +8864,17 @@ exit 0
 #def start_reserved(store, user, stamp=None):
 #    """The running plan has ended: start the next reserved one, fresh, and
 #    tell the customer. Its sentence, or None when nothing was reserved - a
-#    reserved plan deleted since is passed over."""
+#    reserved plan deleted since is passed over. The account is read again
+#    here: more days or gigabytes given a moment ago, and nothing has ended."""
 #    stamp = stamp or datetime.now(timezone.utc)
 #    while True:
-#        with store.lock:
+#        with store.tx():
+#            fresh = store.db.execute("SELECT * FROM users WHERE id = ?",
+#                                     (user["id"],)).fetchone()
+#            ends = parse_ts(fresh["expires_at"]) if fresh else None
+#            if not fresh or not (ends and ends <= stamp) and not (
+#                    fresh["quota_bytes"] and fresh["used_bytes"] >= fresh["quota_bytes"]):
+#                return None
 #            row = store.db.execute("SELECT * FROM reserved_plans WHERE user_id = ?"
 #                                   " ORDER BY id LIMIT 1", (user["id"],)).fetchone()
 #            if not row:
@@ -8758,7 +8886,6 @@ exit 0
 #                    "UPDATE users SET reserve_done_plan = (SELECT name FROM plans WHERE id = ?),"
 #                    " reserve_done_at = ? WHERE id = ?",
 #                    (row["plan_id"], stamp.isoformat(timespec="seconds"), user["id"]))
-#            store.db.commit()
 #        if done:
 #            break
 #    log(INFO, "user #%d: reserved plan #%d started" % (user["id"], row["plan_id"]))
@@ -8819,13 +8946,26 @@ exit 0
 #    return max(0, price - off), row, None
 #
 #
-#def use_discount(db, code_id, user_id, tid):
-#    """A code counted as used, inside the purchase's transaction."""
+#def use_discount(db, code_id, user_id, tid, strict=False):
+#    """A code counted as used, inside the purchase's transaction. `strict`:
+#    only if it still may be - two purchases at once both saw it unused - and
+#    False when not. A receipt being approved was paid with it already."""
 #    if not code_id:
-#        return
+#        return True
+#    if strict:
+#        row = db.execute("SELECT * FROM discount_codes WHERE id = ?", (code_id,)).fetchone()
+#        if not row or not row["active"] or row["max_uses"] and row["uses"] >= row["max_uses"]:
+#            return False
+#        if row["once"] and (
+#                db.execute("SELECT 1 FROM discount_uses WHERE code_id = ? AND user_id = ?",
+#                           (code_id, user_id)).fetchone()
+#                or db.execute("SELECT 1 FROM transactions WHERE code_id = ? AND user_id = ?"
+#                              " AND status = 'pending'", (code_id, user_id)).fetchone()):
+#            return False
 #    db.execute("INSERT INTO discount_uses (code_id, user_id, transaction_id, at)"
 #               " VALUES (?, ?, ?, ?)", (code_id, user_id, tid, now()))
 #    db.execute("UPDATE discount_codes SET uses = uses + 1 WHERE id = ?", (code_id,))
+#    return True
 #
 #
 #def discount_view(store, user, raw):
@@ -8855,7 +8995,7 @@ exit 0
 #        return refused("telegram_required", "برای خرید، اول حسابتان را به تلگرام وصل کنید")
 #    try:
 #        pid = int(plan_id or 0)
-#    except (TypeError, ValueError):
+#    except (TypeError, ValueError, OverflowError):
 #        pid = 0
 #    if not pid:
 #        return refused("plan_required", "اول پلن را انتخاب کنید")
@@ -8869,7 +9009,7 @@ exit 0
 #    price, row, why = discount_for(store, user, plan, code)
 #    if why:
 #        return refused("bad_code", why)
-#    with store.lock:
+#    with store.tx():
 #        cur = store.db.execute(
 #            "INSERT INTO transactions (user_id, amount, kind, note, status, created_at,"
 #            " decided_at, plan_id, code_id, list_price)"
@@ -8877,7 +9017,10 @@ exit 0
 #            (user["id"], price, now(), now(), plan["id"], row["id"] if row else None,
 #             plan["price"] if row else None))
 #        tid = cur.lastrowid
-#        use_discount(store.db, row["id"] if row else None, user["id"], tid)
+#        if not use_discount(store.db, row["id"] if row else None, user["id"], tid, strict=True):
+#            store.db.rollback()
+#            return refused("bad_code", "این کد تخفیف را قبلاً استفاده کرده‌اید"
+#                           if row["once"] else "ظرفیت این کد تخفیف تمام شده")
 #        balance = move_wallet(store.db, user["id"], -price, "purchase",
 #                              "پلن «%s»" % plan["name"], tid=tid)
 #        if balance is None:
@@ -8889,7 +9032,10 @@ exit 0
 #                           " — %s تومان کم دارید" % (format(have, ","), format(price, ","),
 #                                                     format(price - have, ",")))
 #        done = put_plan(store.db, user["id"], plan["id"])
-#        store.db.commit()
+#        if not done:
+#            store.db.rollback()
+#            return refused("plan_not_on_sale", "این پلن دیگر فروخته نمی‌شود، یکی دیگر را "
+#                                               "انتخاب کنید")
 #    log(INFO, "user #%d bought plan #%d from the wallet: %d, %d left"
 #        % (user["id"], plan["id"], price, balance))
 #    emit_admin(store, "wallet.bought", {
@@ -8940,12 +9086,12 @@ exit 0
 #    device = body.get("kind") == "device"
 #    try:
 #        amount = max(0, int(body.get("amount") or 0))
-#    except (TypeError, ValueError):
+#    except (TypeError, ValueError, OverflowError):
 #        amount = 0
 #    plan = None
 #    try:
 #        wanted = int(body.get("plan_id") or 0)
-#    except (TypeError, ValueError):
+#    except (TypeError, ValueError, OverflowError):
 #        wanted = 0
 #    if device:
 #        offer = device_offer(store, user)
@@ -9574,7 +9720,7 @@ exit 0
 #            continue
 #        try:
 #            hs = int(seen.get("hs") or 0)
-#        except (TypeError, ValueError):
+#        except (TypeError, ValueError, OverflowError):
 #            hs = 0
 #        ep = str(seen.get("ep") or "")
 #        ep = ep if valid_ip(ep) else ""
@@ -10459,7 +10605,7 @@ exit 0
 #                    up, down = (int(n[0]), int(n[1])) if isinstance(n, list) else (0, int(n))
 #                except (TypeError, ValueError, IndexError):
 #                    continue
-#                if up >= 0 and down >= 0 and up + down > 0 and valid_ip(str(to)):
+#                if 0 <= up < 2 ** 61 and 0 <= down < 2 ** 61 and up + down > 0 and valid_ip(str(to)):
 #                    record_server(store.db, owner["user_id"], "exit", str(to), up, down)
 #            store.db.commit()
 #
@@ -10510,11 +10656,8 @@ exit 0
 #            continue
 #        per = {}
 #        for name, n in names.items():
-#            try:
-#                n = int(n)
-#            except (TypeError, ValueError):
-#                continue
-#            if n > 0:
+#            n = report_int(n)
+#            if n:
 #                key = service_of(str(name), index)
 #                per[key] = per.get(key, 0) + n
 #        for key, n in per.items():
@@ -10532,7 +10675,7 @@ exit 0
 #    for ip, n in list(seen.items())[:5000]:
 #        try:
 #            n = int(n)
-#        except (TypeError, ValueError):
+#        except (TypeError, ValueError, OverflowError):
 #            continue
 #        row = store.one("SELECT last_dns FROM ip_counters WHERE ip = ? AND relay = ?",
 #                        (ip, relay))
@@ -10556,7 +10699,7 @@ exit 0
 #    for uid, n in list((stats.get("doh") or {}).items())[:5000]:
 #        try:
 #            uid, n = int(uid), int(n)
-#        except (TypeError, ValueError):
+#        except (TypeError, ValueError, OverflowError):
 #            continue
 #        totals["doh"] += max(0, n)
 #        if uid > 0:
@@ -10565,7 +10708,7 @@ exit 0
 #                        + [("doq",) + x for x in list((stats.get("doq") or {}).items())[:5000]]):
 #        try:
 #            n = int(n)
-#        except (TypeError, ValueError):
+#        except (TypeError, ValueError, OverflowError):
 #            continue
 #        totals[kind] += max(0, n)
 #        owner = store.one("SELECT user_id FROM ips WHERE ip = ?", (str(ip),))
@@ -11285,15 +11428,12 @@ exit 0
 #
 #
 #def ticket_rate_ok(user):
-#    ok, _ = THROTTLE.check("ticket:%d" % user["id"], *TICKET_RATE)
-#    if ok:
-#        THROTTLE.hit("ticket:%d" % user["id"])
-#    return ok
+#    return THROTTLE.take("ticket:%d" % user["id"], *TICKET_RATE)[0]
 #
 #
 #def ticket_open(store, user, body):
 #    """A new ticket with its first message."""
-#    subject = ticket_text(body, "subject", TICKET_SUBJECT_MAX)
+#    subject = one_line(ticket_text(body, "subject", TICKET_SUBJECT_MAX))
 #    text = ticket_text(body, "body", TICKET_BODY_MAX)
 #    if not subject:
 #        return refused("subject_required", "موضوع تیکت را بنویسید")
@@ -11333,7 +11473,7 @@ exit 0
 #def ticket_row(store, user, tid):
 #    try:
 #        tid = int(tid)
-#    except (TypeError, ValueError):
+#    except (TypeError, ValueError, OverflowError):
 #        return None
 #    # Always by owner as well as by number: a customer guessing numbers
 #    # must not read somebody else's conversation.
@@ -11410,7 +11550,7 @@ exit 0
 #    """A message's picture, for its own customer only."""
 #    try:
 #        mid = int(mid)
-#    except (TypeError, ValueError):
+#    except (TypeError, ValueError, OverflowError):
 #        mid = 0
 #    row = store.one("SELECT m.image_blob, m.image_type FROM ticket_messages m"
 #                    " JOIN tickets t ON t.id = m.ticket_id"
@@ -11472,16 +11612,16 @@ exit 0
 #    whenever they liked. None when it matches, else the refusal."""
 #    if not user["password_hash"]:
 #        return refused("no_password", "این حساب رمز ندارد؛ با پشتیبانی تماس بگیرید")
-#    # The limit is asked first. Asked only after a wrong guess, it never
-#    # stopped the right one - whoever held a borrowed session could guess on
-#    # for as long as they liked and be let in the moment they got it.
-#    ok, wait = THROTTLE.check("pw:%d" % user["id"], limit=8, window=900)
+#    # The limit is asked first, and the try counted there. Asked only after a
+#    # wrong guess, it never stopped the right one - whoever held a borrowed
+#    # session could guess on for as long as they liked and be let in the
+#    # moment they got it.
+#    ok, wait = THROTTLE.take("pw:%d" % user["id"], limit=8, window=900)
 #    if not ok:
 #        return refused("slow_down", "تلاش زیاد بوده. %d دقیقه دیگر." % max(1, wait // 60))
 #    if check_password(user, password or ""):
 #        THROTTLE.clear("pw:%d" % user["id"])
 #        return None
-#    THROTTLE.hit("pw:%d" % user["id"])
 #    return refused("wrong_password", "رمز فعلی درست نیست")
 #
 #
@@ -11494,10 +11634,9 @@ exit 0
 #    wrong = password_again(user, password)
 #    if wrong:
 #        return wrong
-#    ok, _ = THROTTLE.check("link:%d" % user["id"], 10, 3600)
+#    ok, _ = THROTTLE.take("link:%d" % user["id"], 10, 3600)
 #    if not ok:
 #        return refused("slow_down", "کد زیاد گرفته‌اید؛ کمی بعد دوباره")
-#    THROTTLE.hit("link:%d" % user["id"])
 #    code = "".join(secrets.choice(LINK_ALPHABET) for _ in range(8))
 #    new_code(store, user["id"], "link", code, LINK_MINUTES)
 #    return {"ok": True, "code": code, "minutes": LINK_MINUTES,
@@ -11561,7 +11700,7 @@ exit 0
 #                                       "یا زیرخط باشد")
 #    if store.user_by_username(wanted):
 #        return refused("username_taken", "این نام کاربری گرفته شده؛ یکی دیگر بنویسید")
-#    name = unicodedata.normalize("NFC", str(name or "")).strip()[:60] or user["first_name"]
+#    name = one_line(unicodedata.normalize("NFC", str(name or "")))[:60] or user["first_name"]
 #    password = new_password()
 #    salt = secrets.token_hex(16)
 #    try:
@@ -11663,20 +11802,18 @@ exit 0
 #    same = {"ok": True, "message": "اگر این حساب به تلگرام وصل باشد، کد شش‌رقمی "
 #                                   "به تلگرامتان فرستاده شد؛ %d دقیقه اعتبار دارد."
 #                                   % RESET_MINUTES}
-#    ok, wait = THROTTLE.check("resetip:%s" % ip, 10, 3600)
+#    ok, wait = THROTTLE.take("resetip:%s" % ip, 10, 3600)
 #    if not ok:
 #        return refused("slow_down", "درخواست زیاد بوده؛ %d دقیقه دیگر."
 #                       % max(1, wait // 60))
-#    THROTTLE.hit("resetip:%s" % ip)
 #    username = normal_username(username)
 #    user = store.user_by_username(username) if username else None
 #    if not user or not user["telegram_id"] or not telegram_ready(store):
 #        log(INFO, "reset asked for %r from %s: no linked account" % (username, ip))
 #        return same
-#    ok, _ = THROTTLE.check("reset:%d" % user["id"], 3, 3600)
+#    ok, _ = THROTTLE.take("reset:%d" % user["id"], 3, 3600)
 #    if not ok:
 #        return same
-#    THROTTLE.hit("reset:%d" % user["id"])
 #    code = "%06d" % secrets.randbelow(10 ** 6)
 #    new_code(store, user["id"], "reset", code, RESET_MINUTES)
 #    emit(store, user, "password.reset_code", {
@@ -11691,7 +11828,7 @@ exit 0
 #def reset_confirm(store, username, code, password, ip):
 #    """Six digits and a new password; a signed-in session when they match."""
 #    wrong = refused("bad_code", "کد درست نیست یا منقضی شده")
-#    ok, wait = THROTTLE.check("resetip:%s" % ip, 10, 3600)
+#    ok, wait = THROTTLE.take("resetip:%s" % ip, 10, 3600)
 #    if not ok:
 #        return refused("slow_down", "تلاش زیاد بوده؛ %d دقیقه دیگر." % max(1, wait // 60))
 #    if len(password or "") < 8:
@@ -11701,19 +11838,24 @@ exit 0
 #    row = store.one("SELECT * FROM user_codes WHERE user_id = ? AND kind = 'reset'",
 #                    (user["id"],)) if user else None
 #    if not row:
-#        THROTTLE.hit("resetip:%s" % ip)
 #        return wrong
 #    ends = parse_ts(row["expires_at"])
 #    if not ends or datetime.now(timezone.utc) >= ends or row["attempts"] >= RESET_TRIES:
 #        store.run("DELETE FROM user_codes WHERE user_id = ? AND kind = 'reset'", (user["id"],))
 #        return wrong
+#    # The try is counted before the code is looked at, on this very code, so
+#    # a handful sent at once are still RESET_TRIES guesses at most.
+#    if not store.run("UPDATE user_codes SET attempts = attempts + 1 WHERE user_id = ?"
+#                     " AND kind = 'reset' AND code_hash = ? AND attempts < ?",
+#                     (user["id"], row["code_hash"], RESET_TRIES)).rowcount:
+#        return wrong
 #    if not hmac.compare_digest(row["code_hash"],
 #                               code_hash(user["id"], "reset", str(code or ""))):
-#        store.run("UPDATE user_codes SET attempts = attempts + 1 WHERE user_id = ?"
-#                  " AND kind = 'reset'", (user["id"],))
-#        THROTTLE.hit("resetip:%s" % ip)
 #        return wrong
-#    store.run("DELETE FROM user_codes WHERE user_id = ? AND kind = 'reset'", (user["id"],))
+#    # Good for one use: of two with the right code, the first.
+#    if not store.run("DELETE FROM user_codes WHERE user_id = ? AND kind = 'reset'"
+#                     " AND code_hash = ?", (user["id"], row["code_hash"])).rowcount:
+#        return wrong
 #    store.set_password(user["id"], password)
 #    # Whoever else was signed in - perhaps the reason for the reset - is out.
 #    store.run("DELETE FROM panel_sessions WHERE user_id = ?", (user["id"],))
@@ -11784,6 +11926,17 @@ exit 0
 #    return min(3600, 30 * 2 ** max(0, attempts - 1))
 #
 #
+#class NoRedirect(urllib.request.HTTPRedirectHandler):
+#    """A webhook goes to the address it was given and nowhere else: followed,
+#    a redirect could send it to a service on this machine."""
+#
+#    def redirect_request(self, *a, **k):
+#        return None
+#
+#
+#WEBHOOK_OPENER = urllib.request.build_opener(NoRedirect)
+#
+#
 #def deliver_one(store, row, key, opener=None):
 #    """Send one queued message. True when the bot took it (any 2xx)."""
 #    event = json.loads(row["payload"])
@@ -11797,7 +11950,7 @@ exit 0
 #    req.add_header("X-DoctorDNS-Signature",
 #                   webhook_signature(key["webhook_secret"] or "", int(time.time()), body))
 #    try:
-#        res = (opener or urllib.request.urlopen)(req, timeout=WEBHOOK_TIMEOUT)
+#        res = (opener or WEBHOOK_OPENER.open)(req, timeout=WEBHOOK_TIMEOUT)
 #        code = res.status
 #        res.close()
 #        error = None if 200 <= code < 300 else "HTTP %d" % code
@@ -11876,10 +12029,8 @@ exit 0
 #    """The admin panel's Store.apply_plan, word for word in effect: any plan
 #    while one runs is reserved for when it ends, otherwise it starts fresh,
 #    and a suspended account stays suspended."""
-#    with store.lock:
-#        done = put_plan(store.db, uid, plan_id, stamp)
-#        store.db.commit()
-#    return done
+#    with store.tx() as db:
+#        return put_plan(db, uid, plan_id, stamp)
 #
 #
 #def plan_event(store, uid):
@@ -11946,9 +12097,17 @@ exit 0
 #                    % (format(credit, ","), format(balance or 0, ","))})
 #        return {"ok": True, "message": "رسید تأیید شد؛ %s تومان به کیف پول اضافه شد"
 #                % format(credit, ",")}
-#    cur = store.run("UPDATE transactions SET status = ?, decided_at = ?,"
-#                    " receipt_blob = NULL WHERE id = ? AND status = 'pending'",
-#                    (to, now(), tid))
+#    # The decision, the plan and the code together: approved with no plan
+#    # given would leave a customer who paid with nothing, and no way to press
+#    # the button again.
+#    done = None
+#    with store.tx() as db:
+#        cur = db.execute("UPDATE transactions SET status = ?, decided_at = ?,"
+#                         " receipt_blob = NULL WHERE id = ? AND status = 'pending'",
+#                         (to, now(), tid))
+#        if cur.rowcount and to == "approved":
+#            done = put_plan(db, row["user_id"], row["plan_id"]) if row["plan_id"] else None
+#            use_discount(db, row["code_id"], row["user_id"], tid)
 #    if not cur.rowcount:
 #        return refused("already_decided", "این رسید قبلاً بررسی شده")
 #    if to == "rejected":
@@ -11957,11 +12116,6 @@ exit 0
 #            "text": "رسید پرداخت شما تأیید نشد. اگر فکر می‌کنید اشتباهی شده، "
 #                    "با پشتیبانی در تماس باشید."})
 #        return {"ok": True, "message": "رسید رد شد"}
-#    done = apply_plan(store, row["user_id"], row["plan_id"]) if row["plan_id"] else None
-#    if row["code_id"]:
-#        with store.lock:
-#            use_discount(store.db, row["code_id"], row["user_id"], tid)
-#            store.db.commit()
 #    if done:
 #        log(INFO, "receipt #%d approved by bot: user #%d, plan #%d"
 #            % (tid, row["user_id"], row["plan_id"]))
@@ -12066,11 +12220,13 @@ exit 0
 #    if waiting:
 #        lines.append("🔖 پلن رزرو در صف: %d" % waiting)
 #    lines.append("🕒 زمان: %s" % show_date(t["created_at"], cal, True))
-#    return "\n".join(lines)
+#    # The name and the note are the customer's words: a line break in one
+#    # would be a line of this message.
+#    return "\n".join(one_line(line) for line in lines)
 #
 #
 #def who_label(user):
-#    return (user["first_name"] or user["username"] or user["phone"]
+#    return (one_line(user["first_name"]) or one_line(user["username"]) or user["phone"]
 #            or ("تلگرام %s" % user["telegram_id"] if user["telegram_id"]
 #                else "#%d" % user["id"]))
 #
@@ -12942,7 +13098,7 @@ exit 0
 #        return str(v)[:32] if v and parse_ts(str(v)) else None
 #    try:
 #        ms = int(health.get("ms")) if health.get("ms") is not None else None
-#    except (TypeError, ValueError):
+#    except (TypeError, ValueError, OverflowError):
 #        ms = None
 #    new = {"down": bool(health.get("down")), "ms": ms,
 #           "checked_at": stamp(health.get("checked_at")),
@@ -13034,6 +13190,11 @@ exit 0
 #    users.warned and the customer is told on their own panel page, which
 #    reaches everybody - most accounts have no Telegram behind them and never
 #    did, so a message was only ever going to some of them.
+#
+#    The accounts are read once, and the admin panel is another process: days
+#    or gigabytes given while this runs are not in what was read. So each
+#    write says again, itself, what it was decided on, and one that no longer
+#    holds changes nothing - the next sync looks afresh.
 #    """
 #    stamp = datetime.now(timezone.utc)
 #    for u in store.q("SELECT * FROM users"):
@@ -13045,7 +13206,8 @@ exit 0
 #        if nxt:
 #            store.run("UPDATE users SET used_bytes = 0, warned = warned & ?,"
 #                      " status = CASE WHEN status = 'over_quota' THEN 'active' ELSE status END,"
-#                      " reset_next = ? WHERE id = ?", (WARNED_EXPIRING, nxt, u["id"]))
+#                      " reset_next = ? WHERE id = ? AND reset_next IS ?",
+#                      (WARNED_EXPIRING, nxt, u["id"], u["reset_next"]))
 #            log(INFO, "usage of user #%d reset, as every %d days" % (u["id"], u["reset_days"]))
 #            continue
 #
@@ -13059,8 +13221,10 @@ exit 0
 #            if u["status"] in ("active", "over_quota") and start_reserved(store, u, stamp):
 #                continue
 #            if u["status"] == "active":
-#                store.run("UPDATE users SET status = 'expired' WHERE id = ?",
-#                          (u["id"],))
+#                if not store.run("UPDATE users SET status = 'expired' WHERE id = ?"
+#                                 " AND status = 'active' AND expires_at IS ?",
+#                                 (u["id"], u["expires_at"])).rowcount:
+#                    continue
 #                print("expired: user %d after %s" % (u["id"], human(used)),
 #                      flush=True)
 #                emit(store, u, "plan.expired", {
@@ -13075,8 +13239,10 @@ exit 0
 #                and due - stamp <= timedelta(days=EXPIRING_DAYS)
 #                and not store.one("SELECT 1 FROM reserved_plans WHERE user_id = ?",
 #                                  (u["id"],))):
-#            store.run("UPDATE users SET warned = warned | ? WHERE id = ?",
-#                      (WARNED_EXPIRING, u["id"]))
+#            if not store.run("UPDATE users SET warned = warned | ? WHERE id = ?"
+#                             " AND expires_at IS ?",
+#                             (WARNED_EXPIRING, u["id"], u["expires_at"])).rowcount:
+#                continue
 #            left = max(1, int((due - stamp).total_seconds() // 86400) + 1)
 #            emit(store, u, "plan.expiring", {
 #                "expires_at": u["expires_at"], "days_left": left,
@@ -13093,8 +13259,9 @@ exit 0
 #                store.run(
 #                    "UPDATE users SET used_bytes = 0, warned = 0,"
 #                    " status = CASE WHEN status = 'over_quota' THEN 'active' ELSE status END,"
-#                    " quota_reset_at = ? WHERE id = ?",
-#                    ((stamp + timedelta(days=days)).isoformat(timespec="seconds"), u["id"]),
+#                    " quota_reset_at = ? WHERE id = ? AND quota_reset_at IS ?",
+#                    ((stamp + timedelta(days=days)).isoformat(timespec="seconds"), u["id"],
+#                     u["quota_reset_at"]),
 #                )
 #                continue
 #
@@ -13105,7 +13272,10 @@ exit 0
 #            # Its allowance is over: a plan reserved for this starts instead.
 #            if start_reserved(store, u, stamp):
 #                continue
-#            store.run("UPDATE users SET status = 'over_quota' WHERE id = ?", (u["id"],))
+#            if not store.run("UPDATE users SET status = 'over_quota' WHERE id = ?"
+#                             " AND status = 'active' AND quota_bytes > 0"
+#                             " AND used_bytes >= quota_bytes", (u["id"],)).rowcount:
+#                continue
 #            print("over quota: user %d at %s of %s"
 #                  % (u["id"], human(used), human(quota)), flush=True)
 #            emit(store, u, "quota.exhausted", {
@@ -13120,8 +13290,11 @@ exit 0
 #        crossed = [(fraction, bit) for fraction, bit in THRESHOLDS
 #                   if used >= quota * fraction and not (u["warned"] & bit)]
 #        for fraction, bit in crossed:
-#            store.run("UPDATE users SET warned = warned | ? WHERE id = ?",
-#                      (bit, u["id"]))
+#            if not store.run("UPDATE users SET warned = warned | ? WHERE id = ?"
+#                             " AND quota_bytes = ? AND used_bytes >= ?",
+#                             (bit, u["id"], quota, used)).rowcount:
+#                crossed = []
+#                break
 #        # One message for the highest line crossed: an account that jumps
 #        # past both in one sync gets "95%", not two messages at once.
 #        if crossed:
@@ -13162,7 +13335,7 @@ exit 0
 #    and who asked. Server errors at error level; everything else is info."""
 #    try:
 #        code = int(code)
-#    except (TypeError, ValueError):
+#    except (TypeError, ValueError, OverflowError):
 #        code = 0
 #    ms = (time.monotonic() - getattr(h, "_t0", time.monotonic())) * 1000
 #    # 501 is a scanner's GET to a POST-only port: the visitor's mistake.
@@ -13255,7 +13428,7 @@ exit 0
 #        took = time.monotonic() - getattr(self, "_t0", time.monotonic())
 #        try:
 #            fine = int(code) == 200
-#        except (TypeError, ValueError):
+#        except (TypeError, ValueError, OverflowError):
 #            fine = False
 #        if path == "/sync" and fine and took < 2:
 #            return
@@ -13301,6 +13474,8 @@ exit 0
 #            return self.reply(401, {"error": "unauthorised"})
 #        try:
 #            length = int(self.headers.get("Content-Length", 0))
+#            if length < 0:
+#                return self.reply(400, {"error": "bad length"})
 #            # Base64 inflates by a third, and the largest thing a relay sends
 #            # is a receipt. Anything past that is refused unread rather than
 #            # buffered.
@@ -13308,6 +13483,8 @@ exit 0
 #                return self.reply(413, {"error": "too large"})
 #            body = json.loads(self.rfile.read(length) or b"{}")
 #        except Exception:
+#            return self.reply(400, {"error": "bad json"})
+#        if not isinstance(body, dict):
 #            return self.reply(400, {"error": "bad json"})
 #
 #        if self.path == "/node":
@@ -13363,10 +13540,9 @@ exit 0
 #            return None
 #
 #        if self.path == "/sync":
-#            counters = body.get("counters") or {}
-#            clean = {
-#                ip: int(v) for ip, v in counters.items() if valid_ip(ip) and int(v) >= 0
-#            }
+#            counters = body.get("counters") if isinstance(body.get("counters"), dict) else {}
+#            clean = {ip: report_int(v) for ip, v in counters.items()
+#                     if valid_ip(ip) and report_int(v) is not None}
 #            who = self.relay_name(body)
 #            split = body.get("split") if isinstance(body.get("split"), dict) else None
 #            self.store.fold_counters(who, clean, split)
@@ -13397,10 +13573,10 @@ exit 0
 #            # What the service check found from here, the customer's way.
 #            probed = body.get("probe_result")
 #            if isinstance(probed, dict) and isinstance(probed.get("results"), dict):
-#                clean = {str(h)[:253]: [str(v[0])[:8], str(v[1])[:40], int(v[2])]
+#                clean = {str(h)[:253]: [str(v[0])[:8], str(v[1])[:40], report_int(v[2])]
 #                         for h, v in list(probed["results"].items())[:2000]
 #                         if isinstance(v, list) and len(v) == 3
-#                         and isinstance(v[2], (int, float))}
+#                         and report_int(v[2]) is not None}
 #                self.store.run("INSERT OR REPLACE INTO probe_results (source, job_id, at, data)"
 #                               " VALUES (?, ?, ?, ?)", (who, str(probed.get("id"))[:40], now(),
 #                                                        json.dumps(clean)))
@@ -13456,7 +13632,7 @@ exit 0
 #                        self.store.set_setting(key, text)
 #            # The address its customers are given as DNS now (#16).
 #            dns_ip = str(body.get("dns_ip") or "")
-#            if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", dns_ip) \
+#            if valid_ip(dns_ip) \
 #                    and self.store.setting("relay_dns:" + who) != dns_ip:
 #                self.store.set_setting("relay_dns:" + who, dns_ip)
 #            # The operator's own tunnel, set by the installer: whether it
@@ -13501,8 +13677,9 @@ exit 0
 #                    self.store.set_setting("doh_name_state:" + who, text)
 #            checked = body.get("forward_check")
 #            if isinstance(checked, dict) and isinstance(checked.get("ms"), dict):
-#                text = json.dumps({"at": int(checked.get("at") or 0), "ms": {
-#                    str(d)[:253]: {str(s)[:21]: (int(v) if isinstance(v, (int, float)) else None)
+#                text = json.dumps({"at": report_int(
+#                        checked.get("at"), most=time.time() + 86400) or 0, "ms": {
+#                    str(d)[:253]: {str(s)[:21]: report_int(v, most=600000)
 #                                   for s, v in list(servers.items())[:4]}
 #                    for d, servers in list(checked["ms"].items())[:200]
 #                    if isinstance(servers, dict)}}, sort_keys=True)
@@ -13720,7 +13897,7 @@ exit 0
 #                return self.reply(200, {"ok": False, "message": "نشست معتبر نیست"})
 #            try:
 #                dev = int(body.get("id") or 0)
-#            except (TypeError, ValueError):
+#            except (TypeError, ValueError, OverflowError):
 #                dev = 0
 #            if self.path == "/user-wg-new":
 #                res = wg_customer_new(self.store, user, self.relays, body.get("relay"))
@@ -13738,7 +13915,7 @@ exit 0
 #                return self.reply(200, {"ok": False, "message": "نشست معتبر نیست"})
 #            try:
 #                dev = int(body.get("id") or 0)
-#            except (TypeError, ValueError):
+#            except (TypeError, ValueError, OverflowError):
 #                dev = 0
 #            res = (ovpn_handout_all(self.store, user, self.relays)
 #                   if self.path == "/user-ovpn-all"
@@ -13889,7 +14066,7 @@ exit 0
 #    def _session_user(self, token):
 #        row = self.store.one(
 #            "SELECT u.* FROM panel_sessions s JOIN users u ON u.id = s.user_id"
-#            " WHERE s.token = ? AND s.expires_at > ?", (token or "", now()))
+#            " WHERE s.token = ? AND s.expires_at > ?", (token_key(token), now()))
 #        if row:
 #            # Named on the request line: which customer, never the session.
 #            self._who = "user #%d" % row["id"]
@@ -13918,7 +14095,7 @@ exit 0
 #        password = body.get("password") or ""
 #        if len(password) < 8:
 #            return {"ok": False, "message": "رمز باید دست‌کم ۸ نویسه باشد"}
-#        name = (body.get("name") or "").strip()[:60]
+#        name = one_line(body.get("name"))[:60]
 #
 #        if self.store.user_by_username(username):
 #            return {"ok": False,
@@ -13954,24 +14131,23 @@ exit 0
 #
 #    def do_user_password_login(self, body):
 #        ip = body.get("ip", "")
-#        ok, wait = THROTTLE.check("login:%s" % ip, limit=8, window=900)
+#        username = normal_username(body.get("username"))
+#        ok, wait = THROTTLE.take("login:%s" % ip, limit=8, window=900, tag=username or "")
 #        if not ok:
 #            log(WARN, "api login throttled for %s: too many failed attempts" % ip)
 #            return {"ok": False, "message":
 #                    "تلاش زیاد بوده. %d دقیقه دیگر امتحان کنید."
 #                    % max(1, wait // 60)}
 #
-#        username = normal_username(body.get("username"))
 #        user = self.store.user_by_username(username) if username else None
 #        # One message for an unknown name and a wrong password. Two different
 #        # messages tell anybody who asks which names have accounts.
-#        if not user or not check_password(user, body.get("password") or ""):
-#            THROTTLE.hit("login:%s" % ip)
+#        if not check_password(user, body.get("password") or ""):
 #            # The name tried and where from - enough to answer "I can't get
 #            # in". Never the password.
 #            log(INFO, "api login failed for %r from %s" % (username, ip))
 #            return {"ok": False, "message": "نام کاربری یا رمز درست نیست"}
-#        THROTTLE.clear("login:%s" % ip)
+#        THROTTLE.clear("login:%s" % ip, tag=username)
 #        self._who = "user #%d" % user["id"]
 #        log(INFO, "api login: user #%d (%s) from %s" % (user["id"], username, ip))
 #        return {"ok": True, "session": self.store.open_session(user["id"]),
@@ -14005,7 +14181,7 @@ exit 0
 #        self.store.set_password(user["id"], new)
 #        self.store.run(
 #            "DELETE FROM panel_sessions WHERE user_id = ? AND token != ?",
-#            (user["id"], body.get("session")))
+#            (user["id"], token_key(body.get("session"))))
 #        log(INFO, "user #%d chose their own password" % user["id"])
 #        return {"ok": True, "message": "رمز شما ذخیره شد"}
 #
@@ -14026,12 +14202,11 @@ exit 0
 #        # Same throttle as signing in: this is a password guess like any
 #        # other, and a stolen session should not buy unlimited attempts. Asked
 #        # before the password, so that the right guess is held up too.
-#        ok, wait = THROTTLE.check("pw:%d" % user["id"], limit=8, window=900)
+#        ok, wait = THROTTLE.take("pw:%d" % user["id"], limit=8, window=900)
 #        if not ok:
 #            return {"ok": False, "message":
 #                    "تلاش زیاد بوده. %d دقیقه دیگر." % max(1, wait // 60)}
 #        if not check_password(user, body.get("current") or ""):
-#            THROTTLE.hit("pw:%d" % user["id"])
 #            return {"ok": False, "message": "رمز فعلی درست نیست"}
 #
 #        new = body.get("new") or ""
@@ -14048,7 +14223,7 @@ exit 0
 #        kept = body.get("session")
 #        self.store.run(
 #            "DELETE FROM panel_sessions WHERE user_id = ? AND token != ?",
-#            (user["id"], kept))
+#            (user["id"], token_key(kept)))
 #        print("password changed for user %d" % user["id"], flush=True)
 #        return {"ok": True,
 #                "message": "رمز عوض شد. اگر جای دیگری وارد بودید، خارج شدید"}
@@ -14650,7 +14825,7 @@ exit 0
 #            return err
 #        try:
 #            pid = int(body.get("plan_id") or 0)
-#        except (TypeError, ValueError):
+#        except (TypeError, ValueError, OverflowError):
 #            pid = 0
 #        if not self.store.one("SELECT 1 FROM plans WHERE id = ? AND COALESCE(owner_admin, 0)"
 #                              " = ?", (pid, getattr(self, "_seller", None) or 0)):
@@ -14702,7 +14877,7 @@ exit 0
 #            return err
 #        try:
 #            days = int(body.get("days"))
-#        except (TypeError, ValueError):
+#        except (TypeError, ValueError, OverflowError):
 #            days = 0
 #        if not 1 <= days <= 90:
 #            return 400, refused("bad_days", "days باید عددی از ۱ تا ۹۰ باشد")
@@ -14722,17 +14897,19 @@ exit 0
 #        new_end_s = new_end.isoformat(timespec="seconds")
 #        reset = parse_ts(user["quota_reset_at"]) if user["quota_mode"] == "monthly" else None
 #        with self.store.lock:
-#            self.store.db.execute(
+#            cur = self.store.db.execute(
 #                "UPDATE users SET expires_at = ?, warned = warned & ?,"
 #                " quota_reset_at = COALESCE(?, quota_reset_at),"
 #                # A suspended account stays suspended; an expired one revived
 #                # is active again.
 #                " status = CASE WHEN ? AND status = 'expired' THEN 'active' ELSE status END"
-#                " WHERE id = ?",
+#                " WHERE id = ? AND expires_at IS ? AND status = ?",
 #                (new_end_s, ~WARNED_EXPIRING,
 #                 (reset + timedelta(days=days)).isoformat(timespec="seconds") if reset else None,
-#                 1 if revived else 0, user["id"]))
+#                 1 if revived else 0, user["id"], user["expires_at"], user["status"]))
 #            self.store.db.commit()
+#        if not cur.rowcount:            # changed since it was read: look again
+#            return self.api_admin_extend(body, uid)
 #        self.admin_log("user #%d +%d days%s" % (user["id"], days, " (revived)" if revived else ""))
 #        message = "%d روز به سرویس شما اضافه شد%s. پایان تازه: %s" % (
 #            days, " (%s)" % note if note else "", show_date(new_end_s, calendar_of(self.store)))
@@ -14752,7 +14929,7 @@ exit 0
 #            return err
 #        try:
 #            gb = int(body.get("gb"))
-#        except (TypeError, ValueError):
+#        except (TypeError, ValueError, OverflowError):
 #            gb = 0
 #        if not 1 <= gb <= 1000:
 #            return 400, refused("bad_gb", "gb باید عددی از ۱ تا ۱۰۰۰ باشد")
@@ -14762,16 +14939,16 @@ exit 0
 #        end = parse_ts(user["expires_at"])
 #        if user["status"] == "expired" or (end and end <= datetime.now(timezone.utc)):
 #            return 409, refused("expired", "دورهٔ این حساب تمام شده")
-#        quota = user["quota_bytes"] + gb * GB
-#        reactivated = user["status"] == "over_quota" and user["used_bytes"] < quota
-#        with self.store.lock:
-#            self.store.db.execute(
+#        with self.store.tx() as db:
+#            was = db.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+#            quota = was["quota_bytes"] + gb * GB
+#            reactivated = was["status"] == "over_quota" and was["used_bytes"] < quota
+#            db.execute(
 #                # The warnings about the allowance are due again; a suspended
 #                # account stays suspended.
 #                "UPDATE users SET quota_bytes = ?, warned = warned & ?,"
 #                " status = CASE WHEN ? THEN 'active' ELSE status END WHERE id = ?",
 #                (quota, WARNED_EXPIRING, 1 if reactivated else 0, user["id"]))
-#            self.store.db.commit()
 #        self.admin_log("user #%d +%d GB%s" % (user["id"], gb, " (active again)" if reactivated else ""))
 #        message = "%d گیگابایت به حجم شما اضافه شد%s." % (gb, " (%s)" % note if note else "")
 #        emit(self.store, user, "plan.quota_added", {"gb": gb, "quota_bytes": quota,
@@ -15146,18 +15323,34 @@ exit 0
 #                    return self.reply(422, refused(
 #                        "idempotency_key_reused",
 #                        "این Idempotency-Key قبلاً برای درخواست دیگری به کار رفته"))
+#                if not seen["status"]:
+#                    return self.reply(409, refused(
+#                        "idempotency_unknown",
+#                        "پنل وسط این درخواست قطع شده و معلوم نیست انجام شده یا نه؛ اول وضعیت "
+#                        "مشتری را ببینید و اگر انجام نشده با کلید تازه بفرستید"))
 #                return self.reply(seen["status"], json.loads(seen["response"]),
 #                                  {"Idempotent-Replayed": "true"})
-#            code, obj = run()
-#            if code < 500:
-#                cutoff = (datetime.now(timezone.utc) - timedelta(days=IDEMPOTENCY_DAYS)
-#                          ).isoformat(timespec="seconds")
-#                self.store.run("DELETE FROM api_idempotency WHERE created_at < ?",
-#                               (cutoff,))
-#                self.store.run("INSERT INTO api_idempotency (token_id, key, request,"
-#                               " status, response, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-#                               (key["id"], idem, fingerprint, code,
-#                                json.dumps(obj, ensure_ascii=False), now()))
+#            cutoff = (datetime.now(timezone.utc) - timedelta(days=IDEMPOTENCY_DAYS)
+#                      ).isoformat(timespec="seconds")
+#            self.store.run("DELETE FROM api_idempotency WHERE created_at < ?", (cutoff,))
+#            # Written down before the work, with no answer yet: should the
+#            # panel die in the middle, the same request sent again is told so
+#            # rather than done twice.
+#            mine = (key["id"], idem)
+#            self.store.run("INSERT INTO api_idempotency (token_id, key, request,"
+#                           " status, response, created_at) VALUES (?, ?, ?, 0, '', ?)",
+#                           mine + (fingerprint, now()))
+#            code = 500
+#            try:
+#                code, obj = run()
+#                if code < 500:
+#                    self.store.run("UPDATE api_idempotency SET status = ?, response = ?"
+#                                   " WHERE token_id = ? AND key = ?",
+#                                   (code, json.dumps(obj, ensure_ascii=False)) + mine)
+#            finally:
+#                if code >= 500:
+#                    self.store.run("DELETE FROM api_idempotency WHERE token_id = ? AND key = ?",
+#                                   mine)
 #        return self.reply(code, obj)
 #
 #    # -- what it does ----------------------------------------------------
@@ -15190,7 +15383,7 @@ exit 0
 #    def api_create_user(self, body):
 #        try:
 #            tg = int(body.get("telegram_id"))
-#        except (TypeError, ValueError):
+#        except (TypeError, ValueError, OverflowError):
 #            tg = 0
 #        if not 0 < tg < 10 ** 20:
 #            return 400, refused("bad_telegram_id", "telegram_id باید عدد مثبت باشد")
@@ -15231,7 +15424,7 @@ exit 0
 #    def api_link(self, body):
 #        try:
 #            tg = int(body.get("telegram_id"))
-#        except (TypeError, ValueError):
+#        except (TypeError, ValueError, OverflowError):
 #            tg = 0
 #        if not 0 < tg < 10 ** 20:
 #            return 400, refused("bad_telegram_id", "telegram_id باید عدد مثبت باشد")
@@ -15953,6 +16146,8 @@ exit 0
 #ProtectSystem=strict
 #ProtectHome=yes
 #PrivateTmp=yes
+## What it writes - the database, its copies - is for root alone.
+#UMask=0077
 #ReadWritePaths=/var/lib/smart-dns
 #
 #[Install]
@@ -19723,8 +19918,11 @@ exit 0
 #
 #
 #def is_ipv4(ip):
-#    return isinstance(ip, str) and re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", ip) is not None \
-#        and all(int(p) <= 255 for p in ip.split("."))
+#    # Written the one way: no leading zeros, no digits but 0-9.
+#    try:
+#        return isinstance(ip, str) and str(ipaddress.IPv4Address(ip)) == ip
+#    except ValueError:
+#        return False
 #
 #
 #def relays_conf_text(ips):
@@ -20118,6 +20316,10 @@ exit 0
 #            "smartdns_tunnel_" + ip.replace(".", "_"))
 #
 #
+## The tunnels whose port has no rule in front of it: loading it failed.
+#UNGUARDED = set()
+#
+#
 #def run_instance(peer, text, listen):
 #    """smartdns-tunnel@<peer> from this config, with this machine's port
 #    answering the peer only when it is the one listening. Whether it runs."""
@@ -20135,11 +20337,20 @@ exit 0
 #                 "        meta nfproto ipv6 udp dport %d drop\n    }\n}\n"
 #                 % (peer, table, table, table, listen, peer, listen, peer, listen, listen))
 #        os.makedirs(os.path.dirname(path), exist_ok=True)
-#        if write_if_changed(path, rules) or changed:
-#            nft("-f", path)
+#        # Loaded again whenever it is not there, not only when it changed: a
+#        # load that failed once would otherwise leave the port open for good.
+#        if write_if_changed(path, rules) or changed \
+#                or nft("list", "table", "inet", table).returncode != 0:
+#            if nft("-f", path).returncode != 0:
+#                log(WARN, "the rule for the tunnel to %s did not load - port %d answers everybody"
+#                    % (peer, listen))
+#                UNGUARDED.add(peer)
+#            else:
+#                UNGUARDED.discard(peer)
 #    elif os.path.exists(path):
 #        os.unlink(path)
 #        nft("delete", "table", "inet", table)
+#        UNGUARDED.discard(peer)
 #    unit = "smartdns-tunnel@%s" % peer
 #    if changed:
 #        sh("systemctl", "enable", unit)
@@ -20194,7 +20405,8 @@ exit 0
 #        text = tunnel_toml_text(spec, node, CFG["SYNC_SECRET"], carried)
 #        up = run_instance(node, text, spec["port"] if spec["direction"] == "reverse" else None)
 #        states[node] = {"running": up, "error": (
-#            "تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به این سرور می‌رود"
+#            "قاعدهٔ فایروال تونل بار نشد؛ درگاه %d به روی همه باز است" % spec["port"]
+#            if node in UNGUARDED else "تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به این سرور می‌رود"
 #            if up and NODE_TUNNEL_HEALTH.get(node, {}).get("down") else "")}
 #    NODE_TUNNELS.clear()
 #    NODE_TUNNELS.update({n: base for n, (_, base) in want.items()})
@@ -23789,7 +24001,7 @@ exit 0
 #    diagnose. So with one address, it is to be typed twice.
 #    """
 #    ips = [ip for ip in (info or {}).get("dns") or []
-#           if isinstance(ip, str) and re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", ip)]
+#           if is_ipv4(ip)]
 #    notes = {str(s.get("ip")): str(s.get("note") or "")[:120]
 #             for s in (info or {}).get("servers") or [] if isinstance(s, dict)}
 #    if not ips and (CFG or {}).get("SELF_IP"):
@@ -24401,7 +24613,7 @@ exit 0
 #        if not isinstance(s, dict):
 #            continue
 #        ip, host, url = str(s.get("ip") or ""), str(s.get("dot") or ""), str(s.get("doh") or "")
-#        if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", ip) and \
+#        if is_ipv4(ip) and \
 #                re.fullmatch(r"[a-z0-9.-]{3,253}", host) and url.startswith("https://%s/" % host):
 #            doq = str(s.get("doq") or "")
 #            out.append({"ip": ip, "dot": host, "doh": url, "n": int(s.get("n") or 0),
@@ -25120,7 +25332,36 @@ exit 0
 #
 #    def parse_request(self):
 #        self._t0 = time.monotonic()
-#        return super().parse_request()
+#        self._unread = 0
+#        ok = super().parse_request()
+#        if ok:
+#            try:
+#                self._unread = int(self.headers.get("Content-Length") or 0)
+#            except ValueError:
+#                self._unread = -1
+#            if self.headers.get("Transfer-Encoding"):
+#                self._unread = -1
+#        return ok
+#
+#    def read_body(self, size):
+#        """This much of the body, and count it as read."""
+#        blob = self.rfile.read(size)
+#        self._unread = getattr(self, "_unread", 0) - size
+#        return blob
+#
+#    def end_headers(self):
+#        # What is left of a body would be taken for the next request on this
+#        # connection. A little - a photo that was too large - is read and
+#        # dropped, so the browser still gets its answer; after more than
+#        # that the connection ends.
+#        left = getattr(self, "_unread", 0)
+#        if 0 < left <= 16 * 1024 * 1024:
+#            while self._unread > 0 and self.read_body(min(self._unread, 65536)):
+#                pass
+#        if getattr(self, "_unread", 0):
+#            self.close_connection = True
+#            self.send_header("Connection", "close")
+#        super().end_headers()
 #
 #    def log_request(self, code="-", size="-"):
 #        # The path only. The query carries nothing but the message shown after
@@ -25198,11 +25439,11 @@ exit 0
 #            if length > MAX_RECEIPT + 64 * 1024:      # the file plus its wrapper
 #                self.raw_body = b""
 #                return {"too_big": "1"}
-#            self.raw_body = self.rfile.read(length)
+#            self.raw_body = self.read_body(length)
 #            return {}
 #        if length > 8192:
 #            return {}
-#        raw = self.rfile.read(length).decode("utf-8", "replace")
+#        raw = self.read_body(length).decode("utf-8", "replace")
 #        return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
 #
 #    def field(self, name):
@@ -25252,22 +25493,7 @@ exit 0
 #        to = PANEL_TO["url"]
 #        if not to or path == "/vazirmatn.woff2" or path.startswith("/doh-setup/"):
 #            return False
-#        # A form's body is read off the wire first: a connection closed with
-#        # it still unread is reset, and the browser loses this answer too.
-#        try:
-#            left = int(self.headers.get("Content-Length") or 0)
-#        except ValueError:
-#            left = -1
 #        headers = {"Location": to.rstrip("/") + self.path, "Cache-Control": "no-store"}
-#        if 0 <= left <= 16 * 1024 * 1024:
-#            while left > 0:
-#                chunk = self.rfile.read(min(left, 65536))
-#                if not chunk:
-#                    break
-#                left -= len(chunk)
-#        else:
-#            self.close_connection = True
-#            headers["Connection"] = "close"
 #        self.send("", 303 if self.command == "POST" else 302, headers)
 #        return True
 #
@@ -26872,6 +27098,10 @@ exit 0
 #    def fail(self, code, text=""):
 #        body = text.encode()
 #        self.send_response(code)
+#        if self.command == "POST":
+#            # Its body may be unread, and would be taken for the next request.
+#            self.close_connection = True
+#            self.send_header("Connection", "close")
 #        self.send_header("Content-Type", "text/plain; charset=utf-8")
 #        self.send_header("Content-Length", str(len(body)))
 #        self.end_headers()
@@ -27496,6 +27726,7 @@ exit 0
 #import http.cookies
 #import http.server
 #import io
+#import contextlib
 #import ipaddress
 #import json
 #import math
@@ -27544,6 +27775,9 @@ exit 0
 ## The database is small - a few hundred kilobytes - so this is a ceiling on
 ## nonsense rather than a real limit on backups.
 #MAX_UPLOAD = 64 * 1024 * 1024
+## A form with no file in it; and the only one a stranger has, to sign in.
+#MAX_FORM = 16 * 1024 * 1024
+#MAX_LOGIN_FORM = 64 * 1024
 #
 #
 #def systemctl(*args):
@@ -27733,10 +27967,52 @@ exit 0
 #        "sha256", password.encode(), bytes.fromhex(salt), 200_000).hex()
 #
 #
+#def token_key(token):
+#    """What the database keeps of a sign-in: enough to know it again, not
+#    enough to sign in with - it is in every backup too."""
+#    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+#
+#
 ## ------------------------------------------------------------------ storage
+#class StoreLock:
+#    """The store's one lock. An error inside rolls back whatever was written:
+#    left alone, half a job would be saved by the next one's commit. The same
+#    thread may take it again, to read a setting in the middle of a job."""
+#
+#    def __init__(self, store):
+#        self._lock, self._store = threading.RLock(), store
+#
+#    def __enter__(self):
+#        self._lock.acquire()
+#        return self
+#
+#    def __exit__(self, kind, value, tb):
+#        try:
+#            if kind is not None and self._store.db.in_transaction:
+#                self._store.db.rollback()
+#        finally:
+#            self._lock.release()
+#
+#
+#def keep_private(path):
+#    """The database, its journal and its folder: root's alone. It holds the
+#    customers, and the installer made it readable to every local user."""
+#    for name in (path, path + "-wal", path + "-shm"):
+#        try:
+#            os.chmod(name, 0o600)
+#        except OSError:
+#            pass
+#    folder = os.path.dirname(os.path.abspath(path))
+#    if os.path.basename(folder) == "smart-dns":
+#        try:
+#            os.chmod(folder, 0o700)
+#        except OSError:
+#            pass
+#
+#
 #class Store:
 #    def __init__(self, path):
-#        self.lock = threading.Lock()
+#        self.lock = StoreLock(self)
 #        self.db = sqlite3.connect(path, check_same_thread=False, timeout=15)
 #        self.db.row_factory = sqlite3.Row
 #        self.db.execute("PRAGMA foreign_keys = ON")
@@ -27780,6 +28056,9 @@ exit 0
 #        # When the session last did something - for signing out one left idle.
 #        if "seen_at" not in have:
 #            self.db.execute("ALTER TABLE admin_sessions ADD COLUMN seen_at TEXT")
+#        # Sign-ins an older version kept as they are, in a file anybody on the
+#        # server could read: ended, not converted. One more sign-in.
+#        self.db.execute("DELETE FROM admin_sessions WHERE length(token) != 64")
 #        for table in ("users", "plans", "templates"):
 #            have = {r[1] for r in self.db.execute("PRAGMA table_info(%s)" % table)}
 #            if have and "owner_admin" not in have:
@@ -27920,6 +28199,16 @@ exit 0
 #            " at TEXT NOT NULL, amount INTEGER NOT NULL, balance INTEGER NOT NULL,"
 #            " kind TEXT NOT NULL, note TEXT, transaction_id INTEGER, other_user INTEGER)")
 #        self.db.commit()
+#        keep_private(path)
+#
+#    @contextlib.contextmanager
+#    def tx(self):
+#        """Several writes that are one: all of them, or on any error none.
+#        The panel's process waits too, from the first read on."""
+#        with self.lock:
+#            self.db.execute("BEGIN IMMEDIATE")
+#            yield self.db
+#            self.db.commit()
 #
 #    def q(self, sql, args=()):
 #        with self.lock:
@@ -27943,6 +28232,11 @@ exit 0
 #            return cur
 #
 #    def apply_plan(self, uid, plan_id, stamp=None):
+#        """put_plan, on its own."""
+#        with self.tx():
+#            return self.put_plan(uid, plan_id, stamp)
+#
+#    def put_plan(self, uid, plan_id, stamp=None):
 #        """Give an account a plan; a sentence saying what happened, or None
 #        when there is no such account or plan.
 #
@@ -27951,49 +28245,48 @@ exit 0
 #        running one ends, its days or its allowance, and tells the customer.
 #        Otherwise it starts fresh now. A suspended account stays suspended: a
 #        receipt is not the operator changing their mind about a block.
+#
+#        Inside the caller's tx(), so it is one with whatever paid for it.
 #        """
 #        stamp = stamp or datetime.now(timezone.utc)
-#        with self.lock:
-#            user = self.db.execute("SELECT * FROM users WHERE id = ?",
-#                                   (uid,)).fetchone()
-#            plan = self.db.execute("SELECT * FROM plans WHERE id = ?",
-#                                   (plan_id,)).fetchone()
-#            if not user or not plan:
-#                return None
-#            ends = parse_ts(user["expires_at"])
-#            if user["status"] == "active" and ends and ends > stamp:
-#                self.db.execute("INSERT INTO reserved_plans (user_id, plan_id, created_at)"
-#                                " VALUES (?, ?, ?)", (uid, plan["id"],
-#                                                      stamp.isoformat(timespec="seconds")))
-#                ahead = self.db.execute("SELECT count(*) FROM reserved_plans"
-#                                        " WHERE user_id = ?", (uid,)).fetchone()[0]
-#                self.db.commit()
-#                return ("پلن «%s» رزرو شد؛ بعد از تمام شدن پلن فعلی خودکار فعال می‌شود%s"
-#                        % (plan["name"], "" if ahead < 2 else " (نوبت %d)" % ahead))
-#            until = stamp + timedelta(days=plan["days"])
-#            quota = plan["quota_bytes"]
-#            used = 0
-#            self.db.execute(
-#                "UPDATE users SET plan_id = ?, template_id = ?, quota_bytes = ?,"
-#                " used_bytes = ?, speed_kbps = ?, expires_at = ?,"
-#                " quota_mode = 'oneoff', quota_reset_at = NULL, warned = 0,"
-#                " status = CASE WHEN status = 'suspended' THEN 'suspended'"
-#                " ELSE 'active' END WHERE id = ?",
-#                (plan["id"], plan["template_id"], quota, used, plan["speed_kbps"],
-#                 until.isoformat(timespec="seconds"), uid))
-#            # The plan's devices, and those bought on top, which the same
-#            # plan again keeps, as it follows on, and another plan ends.
-#            extra = (user["extra_devices"] or 0) if user["plan_id"] == plan["id"] and \
-#                "extra_devices" in user.keys() else 0
-#            set_devices(self.db, uid, plan_devices(plan) + extra, extra)
-#            # A plan that names servers abroad puts the customer on them - one
-#            # for every relay, or relay by relay; one on automatic leaves
-#            # theirs alone.
-#            exits = plan_user_exits(plan)
-#            if exits:
-#                self.db.execute("UPDATE users SET exit = ?, relay_exits = ? WHERE id = ?",
-#                                exits + (uid,))
-#            self.db.commit()
+#        user = self.db.execute("SELECT * FROM users WHERE id = ?",
+#                               (uid,)).fetchone()
+#        plan = self.db.execute("SELECT * FROM plans WHERE id = ?",
+#                               (plan_id,)).fetchone()
+#        if not user or not plan:
+#            return None
+#        ends = parse_ts(user["expires_at"])
+#        if user["status"] == "active" and ends and ends > stamp:
+#            self.db.execute("INSERT INTO reserved_plans (user_id, plan_id, created_at)"
+#                            " VALUES (?, ?, ?)", (uid, plan["id"],
+#                                                  stamp.isoformat(timespec="seconds")))
+#            ahead = self.db.execute("SELECT count(*) FROM reserved_plans"
+#                                    " WHERE user_id = ?", (uid,)).fetchone()[0]
+#            return ("پلن «%s» رزرو شد؛ بعد از تمام شدن پلن فعلی خودکار فعال می‌شود%s"
+#                    % (plan["name"], "" if ahead < 2 else " (نوبت %d)" % ahead))
+#        until = stamp + timedelta(days=plan["days"])
+#        quota = plan["quota_bytes"]
+#        used = 0
+#        self.db.execute(
+#            "UPDATE users SET plan_id = ?, template_id = ?, quota_bytes = ?,"
+#            " used_bytes = ?, speed_kbps = ?, expires_at = ?,"
+#            " quota_mode = 'oneoff', quota_reset_at = NULL, warned = 0,"
+#            " status = CASE WHEN status = 'suspended' THEN 'suspended'"
+#            " ELSE 'active' END WHERE id = ?",
+#            (plan["id"], plan["template_id"], quota, used, plan["speed_kbps"],
+#             until.isoformat(timespec="seconds"), uid))
+#        # The plan's devices, and those bought on top, which the same
+#        # plan again keeps, as it follows on, and another plan ends.
+#        extra = (user["extra_devices"] or 0) if user["plan_id"] == plan["id"] and \
+#            "extra_devices" in user.keys() else 0
+#        set_devices(self.db, uid, plan_devices(plan) + extra, extra)
+#        # A plan that names servers abroad puts the customer on them - one
+#        # for every relay, or relay by relay; one on automatic leaves
+#        # theirs alone.
+#        exits = plan_user_exits(plan)
+#        if exits:
+#            self.db.execute("UPDATE users SET exit = ?, relay_exits = ? WHERE id = ?",
+#                            exits + (uid,))
 #        return "پلن «%s» فعال شد تا %s" % (plan["name"], show_date(until))
 #
 #    def delete_user(self, uid):
@@ -28074,11 +28367,15 @@ exit 0
 #        the value - what matters in a restore is who the customers are, what
 #        they bought and what they have used.
 #        """
+#        # Made first, empty and private: sqlite would make it readable.
+#        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
 #        with self.lock:
 #            self.db.execute("VACUUM INTO ?", (path,))
 #        copy = sqlite3.connect(path)
 #        try:
 #            copy.execute("DELETE FROM metrics")
+#            # Who is signed in now is no part of what a restore needs.
+#            copy.execute("DELETE FROM admin_sessions")
 #            copy.commit()
 #            copy.execute("VACUUM")
 #        finally:
@@ -29457,7 +29754,7 @@ exit 0
 #    ips = []
 #    for ip in (read_env(PANEL_ENV).get("RELAY_IP") or "").split(","):
 #        ip = ip.strip()
-#        if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", ip) and ip not in ips:
+#        if valid_ipv4(ip) and ip not in ips:
 #            ips.append(ip)
 #    return ips
 #
@@ -30750,6 +31047,7 @@ exit 0
 #        path = os.path.join(where, "tunnel.toml")
 #        text = exit_tunnel_toml(ip, spec, secret)
 #        changed = write_private(path, text) or changed
+#    unguarded = ""
 #    if spec["direction"] != "reverse" and spec["port"]:
 #        # This end listens: its port answers that relay and nobody else.
 #        port = spec["port"]
@@ -30764,7 +31062,8 @@ exit 0
 #        os.makedirs(os.path.dirname(nft_path), exist_ok=True)
 #        with open(nft_path, "w", encoding="utf-8") as fh:
 #            fh.write(rules)
-#        subprocess.run(["nft", "-f", nft_path], capture_output=True, timeout=30)
+#        if subprocess.run(["nft", "-f", nft_path], capture_output=True, timeout=30).returncode:
+#            unguarded = "قاعدهٔ فایروال تونل بار نشد؛ درگاه %d به روی همه باز است" % port
 #    elif os.path.exists(nft_path):
 #        os.unlink(nft_path)
 #        subprocess.run(["nft", "delete", "table", "inet", table], capture_output=True, timeout=30)
@@ -30774,7 +31073,7 @@ exit 0
 #        subprocess.run(["systemctl", "restart", unit], capture_output=True, timeout=60)
 #        log(INFO, "tunnel to relay %s: %s, %s, port %d"
 #            % (ip, spec["transport"], spec["direction"], spec["port"]))
-#    return ""
+#    return unguarded
 #
 #
 #def apply_exit_tunnels():
@@ -33056,19 +33355,17 @@ exit 0
 #    ips = []
 #    for ip in (read_env(PANEL_ENV).get("NODE_IP") or "").split(","):
 #        ip = ip.strip()
-#        if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", ip) and ip not in ips:
+#        if valid_ipv4(ip) and ip not in ips:
 #            ips.append(ip)
 #    return ips
 #
 #
 #def set_env_list(key, ips):
-#    """Rewrite one list in panel.env, the rest as it was."""
-#    lines = []
-#    try:
-#        with open(PANEL_ENV, encoding="utf-8") as fh:
-#            lines = [l.rstrip("\n") for l in fh if not l.startswith(key + "=")]
-#    except OSError:
-#        pass
+#    """Rewrite one list in panel.env, the rest as it was. A file that cannot
+#    be read is an error, not an empty one: written over, it would lose the
+#    relays' secret and everything else in it."""
+#    with open(PANEL_ENV, encoding="utf-8") as fh:
+#        lines = [l.rstrip("\n") for l in fh if not l.startswith(key + "=")]
 #    lines = [l for l in lines if l.strip()] + ["%s=%s" % (key, ",".join(ips))]
 #    tmp = PANEL_ENV + ".tmp"
 #    with open(tmp, "w", encoding="utf-8") as fh:
@@ -33804,7 +34101,9 @@ exit 0
 #        except ValueError:
 #            continue
 #        ip = r["key"].split(":", 1)[1]
-#        cols.append(("%s %s" % (server_word(ip), ip), got.get("ms") or {}, got.get("at") or 0))
+#        at = got.get("at")
+#        cols.append(("%s %s" % (server_word(ip), ip), got.get("ms") or {},
+#                     at if isinstance(at, int) and 0 <= at <= time.time() + 86400 else 0))
 #    if EXIT_BENCH["ms"] and not (one_server() and cols):
 #        cols.append(("این سرور", EXIT_BENCH["ms"], int(EXIT_BENCH["at"])))
 #    if not cols:
@@ -37689,13 +37988,15 @@ exit 0
 #        new_end = end + timedelta(days=days)
 #    new_end_s = new_end.isoformat(timespec="seconds")
 #    reset = parse_ts(user["quota_reset_at"]) if user["quota_mode"] == "monthly" else None
-#    STORE.run("UPDATE users SET expires_at = ?, warned = warned & ?,"
+#    cur = STORE.run("UPDATE users SET expires_at = ?, warned = warned & ?,"
 #              " quota_reset_at = COALESCE(?, quota_reset_at),"
 #              " status = CASE WHEN ? AND status = 'expired' THEN 'active' ELSE status END"
-#              " WHERE id = ?",
+#              " WHERE id = ? AND expires_at IS ? AND status = ?",
 #              (new_end_s, ~WARNED_EXPIRING,
 #               (reset + timedelta(days=days)).isoformat(timespec="seconds") if reset else None,
-#               1 if revived else 0, uid))
+#               1 if revived else 0, uid, user["expires_at"], user["status"]))
+#    if not cur.rowcount:                # changed since it was read: look again
+#        return extend_user(uid, days, note, revive)
 #    message = "%d روز به سرویس شما اضافه شد%s. پایان تازه: %s" % (
 #        days, " (%s)" % note if note else "", show_date(new_end_s))
 #    emit("plan.extended", uid, {"days": days, "revived": revived, "expires_at": new_end_s,
@@ -37718,11 +38019,15 @@ exit 0
 #    end = parse_ts(user["expires_at"])
 #    if user["status"] == "expired" or (end and end <= datetime.now(timezone.utc)):
 #        return False, "دورهٔ این حساب تمام شده"
-#    quota = user["quota_bytes"] + gb * GB
-#    reactivated = user["status"] == "over_quota" and (user["used_bytes"] or 0) < quota
-#    STORE.run("UPDATE users SET quota_bytes = ?, warned = warned & ?,"
-#              " status = CASE WHEN ? THEN 'active' ELSE status END WHERE id = ?",
-#              (quota, WARNED_EXPIRING, 1 if reactivated else 0, uid))
+#    with STORE.tx() as db:
+#        # Read again here: the panel may have cut it off, or a bot given it
+#        # some, a moment ago.
+#        was = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone() or user
+#        quota = was["quota_bytes"] + gb * GB
+#        reactivated = was["status"] == "over_quota" and (was["used_bytes"] or 0) < quota
+#        db.execute("UPDATE users SET quota_bytes = ?, warned = warned & ?,"
+#                   " status = CASE WHEN ? THEN 'active' ELSE status END WHERE id = ?",
+#                   (quota, WARNED_EXPIRING, 1 if reactivated else 0, uid))
 #    message = "%d گیگابایت به حجم شما اضافه شد%s." % (gb, " (%s)" % note if note else "")
 #    emit("plan.quota_added", uid, {"gb": gb, "quota_bytes": quota,
 #                                   "reactivated": reactivated, "text": "📦 " + message})
@@ -39173,7 +39478,7 @@ exit 0
 #ANYONE = "anyone"
 #ADMIN_SECTIONS = (("users", "کاربران"), ("receipts", "رسیدها و کیف پول"),
 #                  ("tickets", "تیکت‌ها"), ("plans", "پلن‌ها و پرداخت"),
-#                  ("templates", "قالب‌ها و دامنه‌ها"), ("bot", "ربات و API"),
+#                  ("templates", "قالب‌ها و دامنه‌ها"), ("bot", "ربات"),
 #                  ("nodes", "نود و سرورها"), ("settings", "تنظیمات"),
 #                  ("logs", "لاگ و عیب‌یابی"), ("stats", "آمار و گزارش"))
 #PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
@@ -39181,7 +39486,7 @@ exit 0
 #                "ovpn": "users", "openvpn": "settings", "l2tp": "settings",
 #                "wallet": "users", "usage": "users", "receipts": "receipts",
 #                "plans": "plans", "pay": "plans", "tickets": "tickets",
-#                "templates": "templates", "domains": "templates", "bot": "bot", "api": "bot",
+#                "templates": "templates", "domains": "templates", "bot": "bot", "api": OWNER,
 #                "nodes": "nodes", "quick": "nodes", "server": "nodes", "settings": "settings", "logs": "logs",
 #                "diagnose": "logs", "stats": "stats", "admins": OWNER, "restore": OWNER,
 #                "audit": OWNER, "assistant": OWNER}
@@ -39207,9 +39512,9 @@ exit 0
 #    "domain-add": "templates", "domain-del": "templates", "blocked-add": "templates",
 #    "group-add": "templates", "group-save": "templates", "group-del": "templates",
 #    "blocked-del": "templates", "forward-add": "templates", "forward-del": "templates",
-#    "bot-setup": "bot", "bot-power": "bot", "bot-test": "bot", "bot-link-save": "bot",
-#    "broadcast-send": "bot", "api-key-new": "bot", "api-key-revoke": "bot",
-#    "api-webhook-save": "bot", "api-webhook-test": "bot",
+#    "bot-setup": "bot", "bot-power": "bot", "bot-test": "bot", "bot-link-save": OWNER,
+#    "broadcast-send": "bot", "api-key-new": OWNER, "api-key-revoke": OWNER,
+#    "api-webhook-save": OWNER, "api-webhook-test": OWNER,
 #    "node-add": "nodes", "node-del": "nodes", "relay-add": "nodes", "relay-del": "nodes",
 #    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "relay-spare": "nodes", "cap-save": "nodes",
 #    "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
@@ -40372,7 +40677,36 @@ exit 0
 ##
 ## Failed attempts stay in memory. Losing that count on restart only makes
 ## guessing slightly easier for someone who cannot cause restarts anyway.
-#ATTEMPTS = {}          # address -> [count, first_failure_time]
+#ATTEMPTS = {}          # address -> [(when, whose password was guessed at)]
+#TRIES_LOCK = threading.Lock()
+#
+#
+#def take_try(key, whose):
+#    """Count one guess at a password, before it is looked at: False when
+#    there have been too many. Counted after, any number sent at once would
+#    all have been let through."""
+#    with TRIES_LOCK:
+#        kept = [t for t in ATTEMPTS.get(key, []) if time.time() - t[0] <= LOCKOUT_SECONDS]
+#        ok = len(kept) < MAX_TRIES
+#        ATTEMPTS[key] = kept + [(time.time(), whose)] if ok else kept
+#        return ok
+#
+#
+#def forget_tries(key, whose, last=False):
+#    """The right password: that account's guesses from there are forgotten,
+#    and nobody else's - an admin signing in as themselves must not buy more
+#    guesses at the owner. `last`: only this one."""
+#    with TRIES_LOCK:
+#        kept = ATTEMPTS.get(key, [])
+#        if last:
+#            n = max((i for i, t in enumerate(kept) if t[1] == whose), default=None)
+#            kept = [t for i, t in enumerate(kept) if i != n]
+#        else:
+#            kept = [t for t in kept if t[1] != whose]
+#        if kept:
+#            ATTEMPTS[key] = kept
+#        else:
+#            ATTEMPTS.pop(key, None)
 ## ------------------------------------------------------------------ logging
 ## journald reads a leading <N> on a line as its syslog level. Warnings and
 ## errors carry one, so `journalctl -p warning` - which is what
@@ -40805,7 +41139,20 @@ exit 0
 #
 #    def parse_request(self):
 #        self._t0 = time.monotonic()
-#        return super().parse_request()
+#        self._unread = False
+#        ok = super().parse_request()
+#        if ok:
+#            self._unread = (self.headers.get("Content-Length") or "0").strip() != "0" \
+#                or bool(self.headers.get("Transfer-Encoding"))
+#        return ok
+#
+#    def end_headers(self):
+#        # A body nobody read would be taken for the next request on this
+#        # connection, so the connection ends with the answer.
+#        if getattr(self, "_unread", False):
+#            self.close_connection = True
+#            self.send_header("Connection", "close")
+#        super().end_headers()
 #
 #    def log_request(self, code="-", size="-"):
 #        log_access(self, "admin", code, self.shown_path())
@@ -40902,14 +41249,25 @@ exit 0
 #        h.update(headers or {})
 #        self.send("", 303, h)
 #
-#    def body_params(self):
-#        length = int(self.headers.get("Content-Length", 0) or 0)
+#    def body_params(self, signed=True):
+#        """The form, or None for one larger than there is any use for. From
+#        somebody not signed in that is a sign-in form, and never a file."""
+#        try:
+#            length = int(self.headers.get("Content-Length", 0) or 0)
+#        except ValueError:
+#            length = -1
 #        # A file upload is read as bytes elsewhere; decoding a database as
 #        # utf-8 and running it through parse_qs would be nonsense.
-#        if "multipart/form-data" in (self.headers.get("Content-Type") or ""):
+#        if signed and length >= 0 \
+#                and "multipart/form-data" in (self.headers.get("Content-Type") or ""):
 #            self.raw_body = self.rfile.read(min(length, MAX_UPLOAD))
+#            self._unread = length > MAX_UPLOAD
 #            return {}
+#        if not 0 <= length <= (MAX_FORM if signed else MAX_LOGIN_FORM):
+#            return None
 #        raw = self.rfile.read(length).decode("utf-8", "replace") if length else ""
+#        if not self.headers.get("Transfer-Encoding"):
+#            self._unread = False
 #        return urllib.parse.parse_qs(raw, keep_blank_values=True)
 #
 #    # -- backup and restore ----------------------------------------------
@@ -41286,9 +41644,9 @@ exit 0
 #        is: REQ.admin, None for the owner; REQ.viewing while the owner looks
 #        at the panel as an admin sees it."""
 #        REQ.admin, REQ.viewing = None, None
-#        token = self.session_token()
-#        if not token:
+#        if not self.session_token():
 #            return False
+#        token = token_key(self.session_token())
 #        row = STORE.one("SELECT * FROM admin_sessions WHERE token = ?", (token,))
 #        if not row:
 #            return False
@@ -41321,21 +41679,6 @@ exit 0
 #            if admin:
 #                REQ.admin, REQ.viewing = admin, admin
 #        return True
-#
-#    def locked_out(self):
-#        rec = ATTEMPTS.get(self.client_address[0])
-#        if not rec:
-#            return False
-#        count, first = rec
-#        if time.time() - first > LOCKOUT_SECONDS:
-#            ATTEMPTS.pop(self.client_address[0], None)
-#            return False
-#        return count >= MAX_TRIES
-#
-#    def note_failure(self):
-#        addr = self.client_address[0]
-#        count, first = ATTEMPTS.get(addr, (0, time.time()))
-#        ATTEMPTS[addr] = (count + 1, first)
 #
 #    # -- routing ----------------------------------------------------------
 #    def route(self):
@@ -41405,7 +41748,7 @@ exit 0
 #            cookie = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
 #            if "sdns" in cookie:
 #                STORE.run("DELETE FROM admin_sessions WHERE token = ?",
-#                          (cookie["sdns"].value,))
+#                          (token_key(cookie["sdns"].value),))
 #            return self.redirect("", {"Set-Cookie": "sdns=; Max-Age=0; Path=/"})
 #        if not self.session_ok():
 #            return self.send(login_page(CFG))
@@ -41479,40 +41822,52 @@ exit 0
 #        rest = self.route()
 #        if rest is None:
 #            return self.lost()
-#        params = self.body_params()
-#        if not self.session_ok():
-#            if self.locked_out():
+#        # Who is asking comes before what they sent: a stranger's request is
+#        # read only as far as a sign-in form goes.
+#        signed = self.session_ok()
+#        params = self.body_params(signed)
+#        if params is None:
+#            return self.send("<h1>413</h1>", 413)
+#        if not signed:
+#            given = self.one(params, "password")
+#            name = self.one(params, "username").lower()
+#            owner = owner_name()
+#            # With no owner's name set, any guess is one at the owner's.
+#            whose = name if owner else ""
+#            where = self.client_address[0]
+#            if given and not take_try(where, whose):
 #                log(WARN, "admin login refused from %s: too many failed attempts"
 #                    % self.client_address[0])
 #                return self.send(login_page(
 #                    CFG, "تلاش‌های ناموفق زیاد. چند دقیقه صبر کنید."))
-#            given = self.one(params, "password")
-#            name = self.one(params, "username").lower()
 #            want = CFG["ADMIN_HASH"]
 #            who = False                 # False: nobody; None: the owner; else an admin's id
-#            owner = owner_name()
-#            if given and (not owner or name == owner) and hmac.compare_digest(
-#                    hash_password(given, CFG["ADMIN_SALT"]), want):
-#                who = None
-#            elif given and name:
+#            if given:
+#                # Both looked at whatever the name: the time it takes must
+#                # not say which names there are.
 #                row = STORE.one("SELECT * FROM admins WHERE username = ? AND disabled = 0",
 #                                (name,))
-#                if row and hmac.compare_digest(hash_password(given, row["password_salt"]),
-#                                               row["password_hash"]):
+#                is_owners = hmac.compare_digest(hash_password(given, CFG["ADMIN_SALT"]), want)
+#                is_admins = hmac.compare_digest(
+#                    hash_password(given, row["password_salt"] if row else "00" * 16),
+#                    row["password_hash"] if row else "-")
+#                if is_owners and (not owner or name == owner):
+#                    who = None
+#                elif row and is_admins:
 #                    who = row["id"]
 #            if who is not False:
 #                token = secrets.token_urlsafe(32)
 #                STORE.run(
 #                    "INSERT OR REPLACE INTO admin_sessions (token, expires_at, admin_id, seen_at)"
 #                    " VALUES (?, ?, ?, ?)",
-#                    (token, (datetime.now(timezone.utc)
+#                    (token_key(token), (datetime.now(timezone.utc)
 #                             + timedelta(hours=SESSION_HOURS)).isoformat(
 #                                 timespec="seconds"), who, now()))
 #                # Tidy up whatever has run out, so the table cannot grow
 #                # forever on a panel that is logged into daily.
 #                STORE.run("DELETE FROM admin_sessions WHERE expires_at <= ?",
 #                          (now(),))
-#                ATTEMPTS.pop(self.client_address[0], None)
+#                forget_tries(where, whose, last=not owner and who is not None)
 #                log(INFO, "admin login from %s: %s" % (self.client_address[0],
 #                                                       "owner" if who is None else name))
 #                audit((owner or "owner") if who is None else name, self.client_address[0],
@@ -41520,11 +41875,9 @@ exit 0
 #                return self.redirect("", {
 #                    "Set-Cookie": "sdns=%s; Path=/; HttpOnly; Secure; SameSite=Strict"
 #                                  % token})
-#            self.note_failure()
 #            if given:
-#                log(WARN, "admin login failed from %s (%d in a row)"
-#                    % (self.client_address[0],
-#                       ATTEMPTS.get(self.client_address[0], (0, 0))[0]))
+#                log(WARN, "admin login failed from %s (%d lately)"
+#                    % (where, len(ATTEMPTS.get(where, []))))
 #                audit(name[:64] or "?", self.client_address[0], "login", "", "fail",
 #                      "نام کاربری یا رمز اشتباه")
 #            return self.send(login_page(CFG, "نام کاربری یا رمز اشتباه است."))
@@ -41542,6 +41895,11 @@ exit 0
 #            section = ANYONE if getattr(REQ, "viewing", None) is not None else OWNER
 #        elif getattr(REQ, "viewing", None) is not None and section == ANYONE:
 #            section = OWNER         # the admin's own password is theirs to change
+#        # A key is every customer's account, more than any section gives, and
+#        # setting the bot up makes one. A reseller's own bot has a key that
+#        # reaches only their own customers.
+#        if rest == "bot-setup" and seller() is None:
+#            section = OWNER
 #        if not may(section):
 #            audit_result(self._audit, "denied", "دسترسی ندارد")
 #            return self.send(page("دسترسی ندارید", denied_page(), CFG), 403)
@@ -42249,6 +42607,11 @@ exit 0
 #                       "ثبت آی‌پی، تیکت، و برای شما رسید تازه با دکمهٔ تأیید. همه‌چیز روی "
 #                       "همین سرور است.</p>")
 #        out.append("</div>")
+#        if s is None and not may(OWNER):
+#            # Setting it up makes a key to every customer: the owner's to do.
+#            if configured:
+#                out.append(broadcast_card(p))
+#            return "".join(out)
 #        token = env.get("BOT_TOKEN", "")
 #        out.append(
 #            "<div class='card'><h2>%s</h2>"
@@ -43196,9 +43559,22 @@ exit 0
 #            # The image goes with the decision. It was evidence for a judgement
 #            # that has now been made, and keeping every customer's bank slip
 #            # for ever is a liability rather than a record.
-#            cur = STORE.run("UPDATE transactions SET status = ?, decided_at = ?,"
-#                            " receipt_blob = NULL WHERE id = ? AND status = 'pending'",
-#                            (to, now(), tid))
+#            # The decision, the plan and the code together: approved with no
+#            # plan given would leave a customer who paid with nothing, and no
+#            # way to press the button again.
+#            done = None
+#            with STORE.tx() as db:
+#                cur = db.execute("UPDATE transactions SET status = ?, decided_at = ?,"
+#                                 " receipt_blob = NULL WHERE id = ? AND status = 'pending'",
+#                                 (to, now(), tid))
+#                if cur.rowcount and to == "approved" and row["plan_id"]:
+#                    done = STORE.put_plan(row["user_id"], row["plan_id"])
+#                    if row["code_id"]:
+#                        db.execute("INSERT INTO discount_uses (code_id, user_id, transaction_id,"
+#                                   " at) VALUES (?, ?, ?, ?)",
+#                                   (row["code_id"], row["user_id"], tid, now()))
+#                        db.execute("UPDATE discount_codes SET uses = uses + 1 WHERE id = ?",
+#                                   (row["code_id"],))
 #            if not cur.rowcount:
 #                return self.redirect("receipts?m=!این رسید قبلاً بررسی شده")
 #            if to == "rejected":
@@ -43208,12 +43584,6 @@ exit 0
 #                            "با پشتیبانی در تماس باشید."})
 #                return self.redirect("receipts?m=رسید رد شد")
 #            if row["plan_id"]:
-#                done = STORE.apply_plan(row["user_id"], row["plan_id"])
-#                if row["code_id"]:
-#                    STORE.run("INSERT INTO discount_uses (code_id, user_id, transaction_id, at)"
-#                              " VALUES (?, ?, ?, ?)", (row["code_id"], row["user_id"], tid, now()))
-#                    STORE.run("UPDATE discount_codes SET uses = uses + 1 WHERE id = ?",
-#                              (row["code_id"],))
 #                if done:
 #                    log(INFO, "receipt #%d approved: user #%d, plan #%d"
 #                        % (tid, row["user_id"], row["plan_id"]))
@@ -43734,28 +44104,33 @@ exit 0
 #            if not STORE.one("SELECT 1 FROM admins WHERE id = ?", (aid,)):
 #                return self.redirect("admins?m=!این ادمین پیدا نشد")
 #            STORE.run("UPDATE admin_sessions SET view_as = ? WHERE token = ?",
-#                      (aid, self.session_token()))
+#                      (aid, token_key(self.session_token())))
 #            return self.redirect("")
 #
 #        if rest == "view-as-stop":
 #            STORE.run("UPDATE admin_sessions SET view_as = NULL WHERE token = ?",
-#                      (self.session_token(),))
+#                      (token_key(self.session_token()),))
 #            return self.redirect("admins")
 #
 #        if rest == "me-password":
 #            row = me()
 #            if row is None:
 #                return self.redirect("settings")
+#            # The same limit as signing in: a session left open somewhere is
+#            # not to be a way to guess the password.
+#            if not take_try("me:%d" % row["id"], ""):
+#                return self.redirect("me?m=!تلاش‌های ناموفق زیاد. چند دقیقه صبر کنید.")
 #            if not hmac.compare_digest(hash_password(one("current"), row["password_salt"]),
 #                                       row["password_hash"]):
 #                return self.redirect("me?m=!رمز فعلی درست نیست")
+#            forget_tries("me:%d" % row["id"], "")
 #            if len(one("new")) < 8:
 #                return self.redirect("me?m=!رمز تازه دست‌کم ۸ نویسه باشد")
 #            salt = secrets.token_hex(16)
 #            STORE.run("UPDATE admins SET password_hash = ?, password_salt = ? WHERE id = ?",
 #                      (hash_password(one("new"), salt), salt, row["id"]))
 #            STORE.run("DELETE FROM admin_sessions WHERE admin_id = ? AND token != ?",
-#                      (row["id"], self.session_token()))
+#                      (row["id"], token_key(self.session_token())))
 #            return self.redirect("me?m=رمز عوض شد؛ از بقیهٔ دستگاه‌ها بیرون آمدید")
 #
 #        if rest == "broadcast-send":
@@ -45497,7 +45872,7 @@ exit 0
 #            # Everyone else holding a session was authenticated with the old
 #            # password; a password change should end those.
 #            STORE.run("DELETE FROM admin_sessions WHERE token != ?",
-#                      (self.session_token(),))
+#                      (token_key(self.session_token()),))
 #            return self.redirect("settings?m=رمز عوض شد")
 #
 #        return self.lost()
@@ -63307,7 +63682,6 @@ exit 0
 #"ربات راه‌اندازی نشده (صفحهٔ «ربات»).": "The bot is not set up (the “Bot” page).",
 #"ربات روشن شد": "Bot turned on",
 #"ربات فروش (مال خودتان یا کس دیگری) از این در به پنل وصل می‌شود: ثبت‌نام مشتری با آیدی تلگرام، دیدن حساب، ثبت آی‌پی، دیدن پلن‌ها و فرستادن رسید. رسیدها مثل همیشه در صفحهٔ رسیدها منتظر تأیید شما می‌مانند.": "A sales bot (your own or someone else’s) connects to the panel through this door: signing customers up by Telegram ID, seeing their account, registering an IP, seeing the plans and sending receipts. Receipts wait for your approval on the receipts page as always.",
-#"ربات و API": "Bot and API",
 #"ربات کلید را در سرآیند": "The bot sends the key in the header",
 #"ربات یا ادمین آن تعیین نشده (صفحهٔ «ربات»)": "The bot or its admin is not set (the “Bot” page)",
 #"رباتی به پنل وصل نیست": "No bot is connected to the panel",
@@ -64486,6 +64860,7 @@ exit 0
 #"پنل مشتری: هر سروری که دامنه دارد، پنل مشتری را هم روی همان دامنه نشان می‌دهد. تیکش را بردارید تا هر کس آن را باز کند به پنل یکی از سرورهای دیگر فرستاده شود؛ DoH و DoT همان سرور مثل قبل کار می‌کنند. دست‌کم یک سرور باید پنل داشته باشد. سروری که دامنه ندارد پنلی هم ندارد.": "Customer panel: every server with a domain also shows the customer panel on it. Untick it and whoever opens it is sent to another server's panel; that server's DoH and DoT keep working as before. At least one server must keep its panel. A server with no domain has no panel.",
 #"پنل هر": "Every",
 #"پنل و API — سرور خارج": "Panel and API — exit server",
+#"پنل وسط این درخواست قطع شده و معلوم نیست انجام شده یا نه؛ اول وضعیت مشتری را ببینید و اگر انجام نشده با کلید تازه بفرستید": "The panel stopped in the middle of this request and it is not known whether it was done; look at the customer first, and if it was not, send it again with a new key",
 #"پنل‌ها": "Panels",
 #"پنهان": "Hidden",
 #"پورت": "Port",

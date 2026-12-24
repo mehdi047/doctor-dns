@@ -124,7 +124,7 @@ def session(seen_ago_min):
     store.run("DELETE FROM admin_sessions")
     now_t = datetime.now(timezone.utc)
     store.run("INSERT INTO admin_sessions (token, expires_at, seen_at) VALUES (?, ?, ?)",
-              (TOKEN, (now_t + timedelta(hours=10)).isoformat(timespec="seconds"),
+              (admin.token_key(TOKEN), (now_t + timedelta(hours=10)).isoformat(timespec="seconds"),
                (now_t - timedelta(minutes=seen_ago_min)).isoformat(timespec="seconds")))
 
 
@@ -141,7 +141,7 @@ check("  and that visit counts as activity", (datetime.now(timezone.utc) - admin
     store.one("SELECT seen_at FROM admin_sessions")["seen_at"])).total_seconds() < 30)
 session(31)
 check("past 30 minutes: signed out", not visit()
-      and not store.one("SELECT 1 FROM admin_sessions WHERE token = ?", (TOKEN,)))
+      and not store.one("SELECT 1 FROM admin_sessions WHERE token = ?", (admin.token_key(TOKEN),)))
 session(10)
 visit(live=True)
 check("the home page refreshing itself is not activity", (datetime.now(timezone.utc) - admin.parse_ts(

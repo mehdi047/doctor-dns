@@ -222,7 +222,7 @@ link = re.findall(r"https://user\.example\.com:8443/go/([A-Za-z0-9_-]+)",
 check("a one-time sign-in link", bool(link))
 res = panel.use_login_link(store, link[0]) if link else {}
 check("which gives a session for this customer", res.get("ok") and store.one(
-    "SELECT user_id FROM panel_sessions WHERE token = ?", (res["session"],))["user_id"] == u["id"])
+    "SELECT user_id FROM panel_sessions WHERE token = ?", (panel.token_key(res["session"]),))["user_id"] == u["id"])
 check("once", not panel.use_login_link(store, link[0])["ok"] if link else False)
 tap(CUSTOMER, "newpw")
 fresh = re.findall(r"رمز تازهٔ پنل: ([a-z2-9-]{14})", tg.last(CUSTOMER)["text"])

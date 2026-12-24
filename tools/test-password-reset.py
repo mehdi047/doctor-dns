@@ -189,7 +189,7 @@ check("the temporary one is worth nothing now", not panel.check_password(mine, t
 check("the account is free again", mine["must_change_password"] == 0)
 check("this session stays, any other goes",
       [r["token"] for r in store.q("SELECT token FROM panel_sessions WHERE user_id = ?",
-                                   (ali["id"],))] == [session])
+                                   (ali["id"],))] == [panel.token_key(session)])
 check("and the door is shut behind them",
       not api.do_user_password_first({"session": session, "new": "sneaky-second"}).get("ok"))
 check("the address can be registered now",

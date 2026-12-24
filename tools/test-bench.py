@@ -112,7 +112,7 @@ check("each relay's figures are kept, and the list goes out with every sync",
 panel.note_bench(store, "198.51.100.9", {"at": 5, "ms": {"1.1.1.1": 7, "x": "junk"}})
 check("  a node's the same way, junk dropped",
       json.loads(store.setting("resolver_bench:198.51.100.9"))
-      == {"at": 5, "ms": {"1.1.1.1": 7, "x": None}})
+      == {"at": 5, "ms": {"1.1.1.1": 7}})
 panel.note_bench(store, "198.51.100.9", {"ms": "nonsense"})
 check("  and nonsense leaves what was there",
       json.loads(store.setting("resolver_bench:198.51.100.9"))["at"] == 5)
