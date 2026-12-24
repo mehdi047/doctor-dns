@@ -36368,7 +36368,7 @@ exit 0
 #
 ## The project's Telegram address. Empty until there is one: the icon is then
 ## only an icon, and becomes a link by itself once this is filled in.
-#TELEGRAM_URL = ""
+#TELEGRAM_URL = "https://t.me/doctor_dns"
 #
 #
 #def foot_links():
