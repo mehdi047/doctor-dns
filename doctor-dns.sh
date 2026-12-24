@@ -21752,33 +21752,33 @@ exit 0
 ## be left dark in one of them. Until the customer picks, their browser's own
 ## setting decides; the button in the corner overrides it for that browser.
 #DARK = """color-scheme:dark;
-# --bg:#040706;--card:#0a0f0d;--line:#16211c;--line2:#223129;--row:#101814;
-# --track:#0c1310;--fg:#ecfbf3;--head:#ffffff;--muted:#7b9488;--dim:#a6bcb1;
-# --faint:#53665d;--accent:#2ff5a8;--accent2:#8b5cf6;--btn:#14cf8c;
-# --btn-hover:#2ee8a4;--on-btn:#03140c;--on-bad:#ffffff;--knob:#ffffff;--danger:#6e2c2c;--warn:#fbbf24;
-# --bad:#ff5a5f;--good-bg:#07241a;--err-bg:#2a1013;--warn-bg:#271f08;
+# --bg:#0c0f0e;--card:#131816;--line:#1f2823;--line2:#2b3630;--row:#18201c;
+# --track:#1c2420;--fg:#e8f0ec;--head:#fbfffd;--muted:#859389;--dim:#b2beb7;
+# --faint:#5c6963;--accent:#3ee0a0;--accent2:#8b8bf5;--btn:#22c387;
+# --btn-hover:#34d398;--on-btn:#04150e;--on-bad:#ffffff;--knob:#ffffff;--danger:#6e2c2c;--warn:#e9b949;
+# --bad:#f0616d;--good-bg:#0f2a1f;--err-bg:#2c1517;--warn-bg:#2a2210;
 # --warn-line:#6e5a2c;--sun:inline;--moon:none;
-# --btn-grad:linear-gradient(180deg,#2bef9f,#0fb87d);
-# --btn-grad-h:linear-gradient(180deg,#5dfbbb,#14cf8c);
-# --glow:rgba(47,245,168,.42);--glow-bg:rgba(20,207,140,.16);
-# --violet-bg:rgba(139,92,246,.13);--grid:rgba(255,255,255,.028);
-# --sheen:rgba(255,255,255,.035);
-# --shadow:inset 0 1px 0 rgba(255,255,255,.04),0 24px 48px -28px rgba(0,0,0,.9);
-# --pop:0 24px 60px -12px rgba(0,0,0,.75)"""
+# --btn-grad:linear-gradient(180deg,#36dca0,#1fb67f);
+# --btn-grad-h:linear-gradient(180deg,#4fe9b0,#25c58b);
+# --glow:rgba(62,224,160,.28);--glow-bg:rgba(30,190,130,.07);
+# --violet-bg:rgba(139,139,245,.1);--grid:transparent;
+# --sheen:rgba(255,255,255,.022);
+# --shadow:inset 0 1px 0 rgba(255,255,255,.03),0 10px 30px -18px rgba(0,0,0,.85);
+# --pop:0 16px 40px -10px rgba(0,0,0,.7)"""
 #LIGHT = """color-scheme:light;
-# --bg:#f3faf6;--card:#ffffff;--line:#d6eadf;--line2:#b6d8c5;--row:#e8f5ee;
-# --track:#e0efe7;--fg:#0d2219;--head:#06170f;--muted:#537062;--dim:#47604f;
-# --faint:#7c9487;--accent:#059669;--accent2:#7c3aed;--btn:#10b981;
-# --btn-hover:#059669;--on-btn:#ffffff;--on-bad:#ffffff;--knob:#ffffff;--danger:#cf222e;--warn:#b45309;
-# --bad:#dc2626;--good-bg:#d1fae5;--err-bg:#fee2e2;--warn-bg:#fef3c7;
+# --bg:#f5f5f7;--card:#ffffff;--line:#e4e4e8;--line2:#d4d4da;--row:#f0f0f3;
+# --track:#e8e8ec;--fg:#18181b;--head:#09090b;--muted:#6b6b74;--dim:#4a4a52;
+# --faint:#9a9aa3;--accent:#0e7350;--accent2:#5b5bd6;--btn:#11744f;
+# --btn-hover:#0d6545;--on-btn:#ffffff;--on-bad:#ffffff;--knob:#ffffff;--danger:#cf222e;--warn:#a35d07;
+# --bad:#d42a2a;--good-bg:#e3f4ec;--err-bg:#fde8e8;--warn-bg:#fdf3dc;
 # --warn-line:#d4a72c;--sun:none;--moon:inline;
-# --btn-grad:linear-gradient(180deg,#14c98b,#059669);
-# --btn-grad-h:linear-gradient(180deg,#27dc9c,#068a60);
-# --glow:rgba(16,185,129,.30);--glow-bg:rgba(16,185,129,.12);
-# --violet-bg:rgba(124,58,237,.07);--grid:rgba(6,95,70,.05);
+# --btn-grad:linear-gradient(180deg,#14875e,#0e7350);
+# --btn-grad-h:linear-gradient(180deg,#169468,#0d6545);
+# --glow:rgba(14,115,80,.22);--glow-bg:rgba(16,185,129,.06);
+# --violet-bg:rgba(91,91,214,.07);--grid:transparent;
 # --sheen:rgba(255,255,255,0);
-# --shadow:0 1px 2px rgba(10,60,40,.05),0 10px 28px -14px rgba(10,60,40,.18);
-# --pop:0 20px 50px -12px rgba(10,60,40,.25)"""
+# --shadow:0 1px 2px rgba(10,40,30,.05),0 8px 24px -16px rgba(10,40,30,.18);
+# --pop:0 12px 32px -10px rgba(0,0,0,.18)"""
 #THEME_CSS = (":root{%s}\n"
 #             "@media (prefers-color-scheme: light){:root:not([data-theme=dark]){%s}}\n"
 #             ":root[data-theme=light]{%s}\n" % (DARK, LIGHT, LIGHT))
@@ -22544,7 +22544,7 @@ exit 0
 #    "🎁": "gift", "🖼": "image", "🎬": "film", "📣": "megaphone", "📢": "megaphone",
 #    "👁": "eye", "💳": "card", "🔗": "link", "🔑": "key", "✉": "mail", "📍": "pin",
 #    "🔎": "search", "🔒": "lock", "📥": "download", "❔": "help", "📊": "chart",
-#    "⏳": "hourglass",
+#    "⏳": "hourglass", "🔐": "key", "📈": "chart",
 #}
 #
 #
@@ -22753,7 +22753,64 @@ exit 0
 #.theme .sun{display:var(--sun)}.theme .moon{display:var(--moon)}
 #.theme.lang{left:auto;right:14px;font-size:12px;font-weight:700;letter-spacing:.5px}
 #html[lang=en] .fa-only,html:not([lang=en]) .en-only{display:none}
-#""" + FX_CSS
+#""" + FX_CSS + """
+#/* One measure for every part, the same as the admin panel's (its CSS ends
+#   with these names too): a card, a box inside it, a control and a small
+#   thing each have one corner; and the same quiet look - flat cards, no
+#   grid behind them, no blur. */
+#:root{--r-card:16px;--r-box:12px;--r-ctl:10px;--r-in:8px;--pad:20px;--gap:14px;--ctl:42px;
+# --box:color-mix(in srgb,var(--bg) 72%,var(--card))}
+#body{background:radial-gradient(900px 460px at 100% -160px,var(--glow-bg),transparent 70%),
+# radial-gradient(700px 380px at 0% 110%,var(--glow-bg),transparent 70%),var(--bg);
+# background-attachment:fixed}
+#html .shell::before,html .shell>.card:has(>form input[type=password])::before,
+#html .shell>.card:has(>form input[type=password])::after{display:none}
+#html .shell>.card,html .shell>.card:has(>form input[type=password]),html .uside{border-radius:var(--r-card);border:1px solid var(--line);
+# -webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:var(--shadow);
+# background:linear-gradient(180deg,var(--sheen),transparent 140px),var(--card)}
+#html .shell>.card{padding:22px}
+#/* Boxes inside the card. */
+#html .shell>.card .dns,html .shell>.card .tile,html .shell>.card details.pw,html .shell>.card .ipbox,
+#html .shell>.card .ping,html .hero,html .shell>.card .big,html a.tk,html label.plan,html .pay,
+#html .thread>div,html .msg{border-radius:var(--r-box)}
+#html .shell>.card .dns,html .shell>.card .tile,html .shell>.card details.pw,html .shell>.card .ipbox,
+#html .shell>.card .ping,html .hero{background:var(--box)}
+#html .ht,html .pg-hosts,html .pg-logo,html .thread img{border-radius:var(--r-in)}
+#html .ht{background:var(--card)}
+#html .uhead .av{border-radius:var(--r-box)}
+#.tiles,.svcs,.tickets{gap:10px}
+#.tile .v,.ht b{color:var(--head)}
+#h1,h2.usec-h{font-weight:700}
+#h2{font-size:14.5px;font-weight:700;color:var(--head)}
+#h2.usec-h{font-size:16px}
+#/* The menu, lit as the admin's is. */
+#html .uside a{border-radius:var(--r-ctl);border:1px solid transparent}
+#html .uside a.on{color:var(--head);border-color:color-mix(in srgb,var(--accent) 34%,transparent);
+# background:color-mix(in srgb,var(--accent) 14%,transparent);box-shadow:none}
+#html .uside a.on .ic{color:var(--accent);filter:none}
+#/* Buttons and fields. */
+#button,a.btn{border-radius:var(--r-ctl);min-height:var(--ctl);font-size:14px;padding-block:9px}
+#button.ghost,a.btn.ghost{font-weight:600}
+#input:not([type=checkbox]):not([type=radio]),textarea{border-radius:var(--r-ctl);font-size:14px}
+#input:not([type=checkbox]):not([type=radio]){min-height:var(--ctl);padding-block:8px}
+#html .shell>.card input,html .shell>.card textarea{background:var(--bg)}
+#.copy button,button.small,form.codebox button,html .ipbox-h button{border-radius:var(--r-in);min-height:34px;
+# font-size:12.5px;padding-block:5px}
+#.copy input:not([type=checkbox]):not([type=radio]),form.codebox input:not([type=checkbox]):not([type=radio]){
+# min-height:34px;border-radius:var(--r-in);font-size:12.5px}
+#.copy,form.codebox{align-items:center}
+#html button.theme{width:38px;height:38px;min-height:0;padding:0;border-radius:var(--r-ctl);font-size:13px}
+#.seg{border-radius:var(--r-ctl)}
+#html .seg label,html .pg-filter button{border-radius:var(--r-in);min-height:0}
+#input[type=file]{color:var(--muted)}
+#input[type=file]::file-selector-button{font:inherit;font-weight:600;color:var(--fg);cursor:pointer;
+# padding:3px 14px;margin:0;margin-inline-end:10px;border:1px solid var(--line2);
+# border-radius:var(--r-in);background:var(--row)}
+#@media (max-width:860px){
+# html .shell>.card{padding:16px}
+# html .uside{box-shadow:var(--pop)}
+#}
+#"""
 #
 ## Where the installer writes the version it installed. Read per page rather
 ## than once, so it can never disagree with what is on disk.
@@ -28349,7 +28406,7 @@ exit 0
 #    return ("<div class='card'><h2>خروج خودکار</h2>"
 #            "<form method='post' action='/%s/admin-idle' class='row'>"
 #            "<label>بعد از <input name='minutes' value='%d' size='4' dir='ltr'> دقیقه بی‌کاری</label>"
-#            "<button class='ghost'>ذخیره</button></form>"
+#            "<button>ذخیره</button></form>"
 #            "<p class='muted'>ادمینی که این مدت کاری نکند از پنل بیرون می‌رود و باید دوباره وارد "
 #            "شود. ۰ یعنی هرگز؛ در هر حال بعد از %d ساعت دوباره ورود لازم است. به‌روز شدن خودکار "
 #            "صفحهٔ خانه کار حساب نمی‌شود.</p></div>" % (p, idle_minutes(), SESSION_HOURS))
@@ -28363,7 +28420,7 @@ exit 0
 #            "<form method='post' action='/%s/local-names'>"
 #            "<textarea name='names' dir='ltr' rows='5' style='width:100%%' "
 #            "placeholder='ps5.np.playstation.net&#10;rex-ps5-loginservice.prod.demonware.net'>%s</textarea>"
-#            "<button class='ghost'>ذخیره</button></form>"
+#            "<button>ذخیره</button></form>"
 #            "<p class='muted'>نام‌هایی که نه مستقیم و نه از سرور خارج، بلکه از خود رلهٔ ایران "
 #            "(آی‌پی دیتاسنتر داخلی) باز شوند: رله با آی‌پی خودش جوابشان را می‌دهد و روی ۴۴۳ "
 #            "خودش به آدرس واقعی‌شان وصل می‌شود. برای وقتی بعضی اینترنت‌ها بخشی از آی‌پی‌های یک "
@@ -28392,7 +28449,7 @@ exit 0
 #                   "<form method='post' action='/%s/backup-auto'>"
 #                   "<label style='display:block'>رمز بکاپ: <input name='password' "
 #                   "type='password' autocomplete='new-password' dir='ltr' placeholder='%s'>"
-#                   "</label><button class='ghost'>ذخیرهٔ رمز</button></form>"
+#                   "</label><button>ذخیرهٔ رمز</button></form>"
 #                   "<p class='muted'>همین رمز برای «سرور پشتیبان» هم لازم است؛ فایل‌های بکاپ "
 #                   "با آن رمزگذاری می‌شوند. جایی جدا نگهش دارید.</p></div>"
 #                   % (p, "رمز گذاشته شده؛ خالی بگذارید تا بماند" if backup_password()
@@ -28411,7 +28468,7 @@ exit 0
 #        "ادمین‌های ربات بفرست</label>"
 #        "<label style='display:block'>رمز بکاپ: <input name='password' type='password' "
 #        "autocomplete='new-password' dir='ltr' placeholder='%s'></label>"
-#        "<button class='ghost'>ذخیره</button></form>"
+#        "<button>ذخیره</button></form>"
 #        "<form method='post' action='/%s/backup-now' style='margin-top:8px'>"
 #        "<button class='ghost'>همین حالا بفرست</button></form>"
 #        "<p class='muted'>یک فایل، رمزگذاری‌شده با همین رمز: دیتابیس، کلید عکس‌ها، و آنچه "
@@ -29568,7 +29625,7 @@ exit 0
 #            "<input type='hidden' name='id' value='%d'>"
 #            "<label><input type='checkbox'%s onchange=\"for (const b of "
 #            "this.form.querySelectorAll('input[name=ip]')) b.checked = this.checked\"> همه</label>"
-#            "%s<button class='ghost'>ذخیره</button></form></details>"
+#            "%s<button>ذخیره</button></form></details>"
 #            % ("، ".join(shown), summary, p, user["id"], " checked" if every else "", boxes))
 #
 #
@@ -30950,7 +31007,7 @@ exit 0
 #        "رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش "
 #        "کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.</p>%s</div>"
 #        "%s"
-#        "<button class='ghost'>ذخیرهٔ تونل</button></form>%s</details>"
+#        "<button>ذخیرهٔ تونل</button></form>%s</details>"
 #        % (" open" if custom else "", label, summary, "",
 #           p, ip, html.escape(to), choices,
 #           ctunnel_fields(dict(spec, relay=ip)) if main else "",
@@ -31211,7 +31268,7 @@ exit 0
 #        "<label style='display:block'>شمرده می‌شود: <select name='count'>"
 #        "<option value='both'%s>دانلود و آپلود</option>"
 #        "<option value='out'%s>فقط خروجی</option></select></label>%s"
-#        "<button class='ghost'>ذخیره</button></form></details>"
+#        "<button>ذخیره</button></form></details>"
 #        % (shown, p, html.escape(host), cap.get("gb") or "", cap.get("day") or 1,
 #           "" if cap.get("count") == "out" else " selected",
 #           " selected" if cap.get("count") == "out" else "", action))
@@ -31300,7 +31357,7 @@ exit 0
 #    out.append("<form method='post' action='/%s/alert-silent' class='row'><label>هشدار "
 #               "«گزارش نداده» بعد از</label><input name='minutes' type='number' min='%d' "
 #               "max='%d' value='%d' dir='ltr' style='width:80px'><span class='muted'>دقیقه</span>"
-#               "<button class='ghost'>ذخیره</button></form>"
+#               "<button>ذخیره</button></form>"
 #               "<p class='muted'>پیش از هشدار، پنل خودش هم به آن سرور وصل می‌شود؛ اگر جواب "
 #               "بدهد، هشدار می‌گوید سرور روشن است و فقط راه گزارشش قطع شده.</p></div>"
 #               % ((CFG or {}).get("ADMIN_PATH", ""), SILENT_RANGE[0], SILENT_RANGE[1],
@@ -31766,7 +31823,7 @@ exit 0
 #    options += "".join("<option value='%s'%s>%s</option>" % (n, " selected" if n == standby
 #                                                              else "", n) for n in nodes)
 #    out.append("<form method='post' action='/%s/standby-save' class='row'>سرور پشتیبان: "
-#               "<select name='ip' dir='ltr'>%s</select><button class='ghost'>ذخیره</button>"
+#               "<select name='ip' dir='ltr'>%s</select><button>ذخیره</button>"
 #               "</form>" % (p, options))
 #    if standby:
 #        if not backup_password():
@@ -33454,7 +33511,7 @@ exit 0
 #            "<form method='post' action='/%s/user-exit'>"
 #            "<input type='hidden' name='id' value='%d'>"
 #            "<label>همهٔ رله‌ها %s</label>%s"
-#            "<button class='ghost'>ذخیره</button></form></details>"
+#            "<button>ذخیره</button></form></details>"
 #            % (html.escape(title, quote=True), summary, p, user["id"], every, rows))
 #
 #
@@ -33544,7 +33601,7 @@ exit 0
 #    return ("<details><summary>%s</summary><form method='post' action='/%s/relay-spare' "
 #            "style='margin-top:8px'><input type='hidden' name='ip' value='%s'>"
 #            "<input name='spare' value='%s' dir='ltr' style='width:130px' placeholder='آی‌پی دیگر همین سرور'>"
-#            "<button class='ghost'>ذخیره</button></form><p class='muted'>یک آی‌پی دیگرِ همان "
+#            "<button>ذخیره</button></form><p class='muted'>یک آی‌پی دیگرِ همان "
 #            "سرور رله، برای وقتی آی‌پی اصلی فیلتر شده: DNS روی آن هم جواب می‌دهد، دامنه‌ها با "
 #            "آن جواب داده می‌شوند و در پنل و ربات به مشتری‌ها به‌عنوان آدرس DNS نشان داده "
 #            "می‌شود. خالی بگذارید تا به آی‌پی خود رله برگردد.</p></details>"
@@ -33817,7 +33874,7 @@ exit 0
 #           "<form method='post' action='/%s/dns-upstream'>" % p,
 #           "<div class='f'><label>اصلی</label>%s</div>" % select("primary", picks[0]),
 #           "<div class='f'><label>پشتیبان</label>%s</div>" % select("backup", picks[1]),
-#           "<button class='ghost'>آزمایش و ذخیره</button></form>",
+#           "<button>آزمایش و ذخیره</button></form>",
 #           tuning_form(p, own)]
 #    notes = ["<li><b>%s</b> (%s، %s): %s</li>" % (html.escape(n), a, b, html.escape(w))
 #             for n, a, b, w in RESOLVERS if w]
@@ -33953,7 +34010,7 @@ exit 0
 #        " max='65535' dir='ltr' style='width:110px'>"
 #        "<label>به‌جای ۸۰</label><input name='http' value='%d' type='number' min='80'"
 #        " max='65535' dir='ltr' style='width:110px'>"
-#        "<button class='ghost'>ذخیره</button></form>%s"
+#        "<button>ذخیره</button></form>%s"
 #        "<h3>رله‌ها: ۴۴۳ و ۸۰ شریکی</h3>"
 #        "<p class='muted'>۴۴۳ و ۸۰ رله مال مشتری‌هاست و آزاد نمی‌شود، ولی اسم‌هایی که "
 #        "این‌جا بنویسید به پورت سرویس خودتان روی همان رله می‌روند. هر خط یک اسم و یک "
@@ -33971,7 +34028,7 @@ exit 0
 #        "<textarea name='http' rows='2' dir='ltr' placeholder='ws.example.com 8080'>%s"
 #        "</textarea><p class='muted'>فقط برای کسانی که مشتری DNS نیستند؛ ۸۰ مشتری‌ها "
 #        "همچنان کامل به سرور خارج می‌رود. قفل رله باید روشن باشد.</p></div>"
-#        "<button class='ghost'>ذخیره</button></form></div>"
+#        "<button>ذخیره</button></form></div>"
 #        % (p, https, http,
 #           "<p class='ok'>الان: سرویس روی %d و %d؛ ۴۴۳ و ۸۰ آزاد است.</p>" % (https, http)
 #           if moved else "",
@@ -33997,7 +34054,7 @@ exit 0
 #                    % (TUNING_WORDS[key], unit, key, t[key], low, high, note))
 #    return ("<details%s><summary>تنظیمات unbound (TTL و بافر)</summary>"
 #            "<form method='post' action='/%s/dns-tuning'>%s"
-#            "<button class='ghost'>ذخیره</button></form></details>"
+#            "<button>ذخیره</button></form></details>"
 #            % (" open" if own else "", p, "".join(rows)))
 #
 #
@@ -35098,7 +35155,8 @@ exit 0
 #    "🎁": "gift", "🖼": "image", "🎬": "film", "📣": "megaphone", "📢": "megaphone",
 #    "👁": "eye", "💳": "card", "🔗": "link", "🔑": "key", "✉": "mail", "📍": "pin",
 #    "🔎": "search", "🔒": "lock", "📥": "download", "❔": "help", "📊": "chart",
-#    "⏳": "hourglass",
+#    "⏳": "hourglass", "🔐": "key", "📈": "chart",
+#    "➕": "plus", "➖": "minus",
 #}
 #
 #
@@ -35154,7 +35212,7 @@ exit 0
 #             "plans": "layers", "pay": "card", "templates": "file", "domains": "globe",
 #             "bot": "bot", "api": "code", "nodes": "server", "quick": "sparkles",
 #             "site": "image",
-#             "wireguard": "shield", "openvpn": "lock",
+#             "wireguard": "shield", "openvpn": "lock", "l2tp": "key",
 #             "settings": "settings", "logs": "list", "diagnose": "activity", "stats": "chart",
 #             "admins": "user-cog", "audit": "activity", "me": "user"}
 #
@@ -35168,6 +35226,7 @@ exit 0
 #    "refresh": "<path d='M21 12a9 9 0 1 1-2.6-6.4L21 8'/><path d='M21 3v5h-5'/>",
 #    "terminal": "<path d='m4 17 6-6-6-6M12 19h8'/>",
 #    "plus": "<path d='M12 5v14M5 12h14'/>",
+#    "minus": "<path d='M5 12h14'/>",
 #    "cpu": "<rect x='5' y='5' width='14' height='14' rx='2'/><rect x='9' y='9' width='6' "
 #           "height='6' rx='1'/><path d='M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3'/>",
 #    "memory": "<rect x='2' y='7' width='20' height='10' rx='2'/><path d='M6 11v2M10 11v2M14 "
@@ -35828,6 +35887,106 @@ exit 0
 # .fleet-head{margin-top:0}
 # .srv-act span{flex-wrap:wrap}
 #}
+#/* One measure for every part of the panel, so they match: a card, a box
+#   inside a card, a control, and a small thing each have one corner; cards
+#   have one inner space and one gap between them; buttons and fields one
+#   height. The same names are in the customers' panel. */
+#:root{--r-card:16px;--r-box:12px;--r-ctl:10px;--r-in:8px;--pad:20px;--gap:14px;--ctl:38px;
+# --box:color-mix(in srgb,var(--bg) 72%,var(--card))}
+#html .card,html .srv,html .qp,html .qk-hero,html .dcard,html .dgroup{border-radius:var(--r-card)}
+#html .card,html .card.wide,html .qk-hero,html .dgroup,html .dcard{padding:var(--pad)}
+#html .srv,html .qp{padding:16px}
+#html .card,html .qk-hero,html .dgroup,html .dash{margin-bottom:var(--gap)}
+#html .dash,html .fleet,html .qp-list,html .ucols{gap:var(--gap)}
+#html .fleet-sec{margin-bottom:var(--gap)}
+#html .qk-hero{background:linear-gradient(180deg,var(--sheen),transparent 140px),var(--card)}
+#.srv::before{display:none}
+#/* Boxes inside a card. */
+#html .stat,html .tile,html .receipt,html .set-group,html .ubox,html .preset,html .onb-s,html .qk-ir,
+#html .qk-form,html .qk-tun,html .tun-custom,html .stiles>div,html .dusers .dcard,html .srow,html .qlink,
+#html .joinbox,html .qp-ready,html details.svc,html .thread>div,html .site-logo-box,html .card pre,
+#html textarea.conf,html fieldset.bp21,html .msg{border-radius:var(--r-box)}
+#html .stat,html .tile,html .receipt,html .set-group,html .ubox,html .preset,html .qk-ir,html .qk-form,
+#html .stiles>div,html .dusers .dcard,html .qlink,html details.svc,html .card pre{background:var(--box)}
+#html .stat,html .tile,html .receipt,html .ubox,html .preset,html .qk-ir,html .qk-form,html .stiles>div,
+#html .dusers .dcard{padding:14px 16px}
+#html .grid,html .stiles,html .dusers,html .presets,html .onb-list{gap:10px}
+#html .srv-kpi .k,html .srv-spark,html .srv-ic,html .di,html code.jb-code{border-radius:var(--r-in)}
+#/* A figure and its name: the name above, small; the figure under it. */
+#.stat{display:flex;flex-direction:column;gap:4px}
+#.stat .l{order:-1;margin:0}
+#html .stat .n,html .tile .v,html .stiles b,html .dv b,html .dusers .dcard .dv b{font-size:22px;font-weight:700;
+# line-height:1.5;letter-spacing:-.2px;color:var(--head);font-variant-numeric:tabular-nums}
+#html .stiles b.ok{color:var(--accent)}
+#html .stiles{grid-template-columns:repeat(auto-fit,minmax(168px,1fr))}
+#html .stiles b{white-space:nowrap}
+#/* Headings: one size for a card's own, one for a part of it. */
+#html .card h2,html .fleet-head h2,html .qk-t h2{font-size:15px;font-weight:700;letter-spacing:0;
+# color:var(--head)}
+#html .card h3{font-size:13.5px;font-weight:700;color:var(--head)}
+#html .set-group h3{font-size:12px;color:var(--muted)}
+#html .card>*+h2{margin-top:22px}
+#.card>p.muted{max-width:118ch}
+#/* The page's own icon beside its title, the tile the menu shows it in. */
+#.topbar .t-ic{display:grid;place-items:center;flex:none;width:44px;height:44px;border-radius:var(--r-box);
+# color:var(--accent);border:1px solid color-mix(in srgb,var(--accent) 24%,var(--line));
+# background:color-mix(in srgb,var(--accent) 10%,transparent)}
+#html .topbar .t-ic .ic{width:21px;height:21px;margin:0}
+#html .topbar{align-items:center;gap:14px;flex-wrap:nowrap}
+#.topbar>div:not(.top-tools){flex:1;min-width:0}
+#.top-tools{flex:none}
+#html .topbar .sub{margin-top:0}
+#/* Buttons and fields, one height and one corner. */
+#button,a.btn,a.dl{border-radius:var(--r-ctl);min-height:var(--ctl);padding-inline:18px;font-size:13px}
+#a.btn:not(.ghost){background:var(--btn-grad);color:var(--on-btn)}
+#button.ghost,a.btn.ghost,button.danger,button.del{font-weight:600}
+#input:not([type=checkbox]):not([type=radio]),select,html button.csel-btn{border-radius:var(--r-ctl);
+# min-height:var(--ctl);font-size:13px}
+#textarea{border-radius:var(--r-ctl);font-size:13px}
+#.step{height:var(--ctl);border-radius:var(--r-ctl)}
+#.step input:not([type=checkbox]):not([type=radio]){min-height:0;border-radius:0}
+#.seg,label.tick{border-radius:var(--r-ctl)}
+#.seg label{border-radius:var(--r-in)}
+#label.tick{background:var(--box)}
+#html button.st,html button.theme,html button.copy-sub{min-height:0}
+#html button.st{border-radius:0;padding:0}
+#html button.copy-sub{padding:0 9px;font-size:11px;border-radius:99px}
+#html .top-tools button.theme{width:var(--ctl);height:var(--ctl);padding:0;border-radius:var(--r-ctl)}
+#html .qk-form input:not([type=checkbox]),html .qk-ir input:not([type=checkbox]),html .qk-two label.tick{
+# height:var(--ctl)}
+#html .qk-form button:not(.csel-btn){height:42px}
+#td input:not([type=checkbox]):not([type=radio]),td select,html td button.csel-btn,td button,
+#td .step,table.users .step,table.users details>summary,.pick button,.gtools button,.copy button,
+#button.small,form.codebox button{min-height:32px;border-radius:var(--r-in)}
+#td .step,table.users .step{height:32px}
+#td button,.pick button,.gtools button,.copy button,button.small,form.codebox button{
+# padding-inline:12px;font-size:12.5px}
+#table.users td.acts button{padding-inline:10px}
+#form.row,div.row{gap:10px}
+#/* The browser's own "choose a file" button, as one of ours. */
+#input[type=file]{padding:4px;color:var(--muted);font-size:12.5px}
+#input[type=file]::file-selector-button{font:inherit;font-weight:600;color:var(--fg);cursor:pointer;
+# min-height:28px;padding:3px 14px;margin:0;margin-inline-end:10px;border:1px solid var(--line2);
+# border-radius:var(--r-in);background:var(--row);transition:color .2s,border-color .2s}
+#input[type=file]:hover::file-selector-button{color:var(--accent);border-color:var(--accent)}
+#/* Tables: a soft band for the names, the same corners either way round. */
+#html th{background:var(--row);border-bottom:0;padding:10px 8px;font-weight:600;border-radius:0}
+#html th:first-child{border-start-start-radius:var(--r-in);border-end-start-radius:var(--r-in)}
+#html th:last-child{border-start-end-radius:var(--r-in);border-end-end-radius:var(--r-in)}
+#td{padding:10px 8px}
+#html table.users th,html table.users td{padding-inline:6px}
+#html table.site-tags th{background:none}
+#/* Small labels, all of them pills. */
+#.pill,.fh-pill,.srv-st,.df,.spct,.rb,.onb-s em,html .ql-tag{border-radius:99px}
+#.pill{padding:2px 10px;font-size:11.5px;font-weight:600}
+#.df,.spct{padding:3px 10px}
+#@media (max-width:640px){
+# :root{--pad:16px;--gap:12px}
+# html .topbar{gap:10px}
+# table.users details>form{min-width:0}
+# table.users details>form label{flex-wrap:wrap;white-space:normal}
+# html .topbar .t-ic{width:38px;height:38px}
+#}
 #"""
 #
 ## Where the installer writes the version it installed. Read per page rather
@@ -36060,7 +36219,7 @@ exit 0
 #        "<input name='price' value='%s' size='10' dir='ltr' placeholder='خالی = فروخته نمی‌شود'>"
 #        "</div><div class='f'><label>حداکثر آی‌پی تازه در ۲۴ ساعت</label>"
 #        "<input name='limit' value='%s' size='6' dir='ltr' placeholder='خالی = بی‌نهایت'></div>"
-#        "<button class='ghost'>ذخیره</button></div></form>"
+#        "<button>ذخیره</button></div></form>"
 #        "<p class='muted'>هر پلن تعداد دستگاه خودش را دارد (ستون «دستگاه»)، یعنی چند آی‌پی "
 #        "هم‌زمان می‌توانند وصل باشند. اگر آی‌پی تازه‌ای بیاید و جا نباشد، قدیمی‌ترین آی‌پی "
 #        "حذف می‌شود. مشتری روی پلن فعالش می‌تواند از پنل یا ربات دستگاه اضافه بخرد، با رسید "
@@ -36459,7 +36618,7 @@ exit 0
 #            "<form method='post' action='/%s/user-devices'>"
 #            "<input type='hidden' name='id' value='%d'>%s"
 #            "<label>تعداد دستگاه <input name='devices' value='%d' size='2' dir='ltr'></label>"
-#            "<button class='ghost'>ذخیره</button></form></details>"
+#            "<button>ذخیره</button></form></details>"
 #            % (len(ips), total,
 #               "" if ips else "<label class='muted'>آی‌پی ثبت نشده</label>",
 #               ips_manage(p, r["id"], ips), p, r["id"], wg, total))
@@ -37650,7 +37809,7 @@ exit 0
 #        "<div class='card'><h2>💰 کیف پول</h2>"
 #        "<form method='post' action='/%s/wallet-settings'>"
 #        "<label style='display:inline'><input type='checkbox' name='on' value='1'%s>"
-#        " مشتری بتواند کیف پولش را شارژ کند</label> <button class='ghost'>ذخیره</button>"
+#        " مشتری بتواند کیف پولش را شارژ کند</label> <button>ذخیره</button>"
 #        "</form>"
 #        "<p class='muted'>مشتری مبلغی را که می‌خواهد می‌نویسد و عکس رسید واریز را می‌فرستد. "
 #        "این رسید در صفحهٔ رسیدها با برچسب «شارژ کیف پول» می‌آید و با تأیید شما، همان مبلغ به "
@@ -37667,7 +37826,7 @@ exit 0
 #        "<div class='f'><label>برای کدام خریدها</label><select name='mode'>"
 #        "<option value='every'%s>همهٔ خریدها و تمدیدها</option>"
 #        "<option value='first'%s>فقط اولین خرید</option></select></div>"
-#        "<button class='ghost'>ذخیره</button></div></form>"
+#        "<button>ذخیره</button></div></form>"
 #        "<p class='muted'>وقتی کسی با لینک دعوت یک مشتری (لینک ربات یا لینک ثبت‌نام) حساب "
 #        "بسازد و پلن بخرد، این درصد از قیمت پلن به کیف پول همان مشتری اضافه می‌شود؛ فرقی "
 #        "نمی‌کند با رسید خریده باشد یا از کیف پول. شارژ کیف پول پورسانت ندارد، تا یک پول دو "
@@ -39800,7 +39959,7 @@ exit 0
 #            "<input type='hidden' name='id' value='%d'>"
 #            "<label>ریست خودکار مصرف هر</label>"
 #            "<input name='days' size='3' dir='ltr' inputmode='numeric' value='%s' "
-#            "placeholder='—'> روز <button class='ghost'>ذخیره</button>%s</form>"
+#            "placeholder='—'> روز <button>ذخیره</button>%s</form>"
 #            % (p, user["id"], days or "",
 #               "<small class='muted'>بعدی: %s</small>" % nxt if nxt else ""))
 #
@@ -40051,11 +40210,12 @@ exit 0
 #<link rel="icon" href="data:,">
 #<title>%s</title>%s<style>%s</style></head><body class="has-side"><div class="app">
 #<aside class="side">%s<input type='checkbox' id='navt' class='navt' aria-hidden='true'><label for='navt' class='navbtn' title='منو' aria-label='منو'>%s</label><nav>%s<a class='out' href='/%s/logout'>%s<span>خروج</span></a></nav></aside>
-#<main class="wrap"><div class="topbar"><div><h1>%s</h1>%s</div><div class="top-tools">%s</div></div>
+#<main class="wrap"><div class="topbar"><span class="t-ic">%s</span><div><h1>%s</h1>%s</div><div class="top-tools">%s</div></div>
 #%s%s%s</main></div>%s</body></html>""" % (html.escape(title), THEME_HEAD,
 #                                        font_face("/" + cfg["ADMIN_PATH"]) + CSS,
 #                                        brand_html(), svg_icon("list"), nav, cfg["ADMIN_PATH"],
-#                                        svg_icon("logout"), html.escape(title),
+#                                        svg_icon("logout"),
+#                                        svg_icon(NAV_ICONS.get(active, "dot")), html.escape(title),
 #                                        "<span class='sub'>%s</span>" % sub if sub else "",
 #                                        THEME_BUTTON, banner, body, footer_html(),
 #                                        CARD_LABELS_JS))
@@ -40814,7 +40974,7 @@ exit 0
 #                       "<th>تصمیم</th><th>تاریخ</th></tr>")
 #            for r in decided[:40]:
 #                out.append("<tr><td>%s</td><td>%s</td><td>%s</td>"
-#                           "<td class='%s'>%s</td><td>%s</td></tr>"
+#                           "<td><span class='pill %s'>%s</span></td><td>%s</td></tr>"
 #                           % (html.escape((r["first_name"] or "") + " · " +
 #                                          (r["username"] or r["phone"] or "")),
 #                              html.escape(show_date(r["created_at"], True)),
@@ -41908,7 +42068,7 @@ exit 0
 #                   "<th>وضعیت</th><th>آخرین تغییر</th></tr>")
 #        for r in rows:
 #            out.append("<tr%s><td>%d</td><td>%s</td><td><a href='/%s/tickets?t=%d'>%s</a>"
-#                       "</td><td>%d</td><td class='%s'>%s</td><td class='muted'>%s</td></tr>"
+#                       "</td><td>%d</td><td><span class='pill %s'>%s</span></td><td class='muted'>%s</td></tr>"
 #                       % (" class='off'" if r["status"] == "closed" else "", r["id"],
 #                          html.escape(ticket_who(r)), p, r["id"], html.escape(r["subject"]),
 #                          r["n"], TICKET_STATES[r["status"]][1],
@@ -42235,7 +42395,7 @@ exit 0
 #                       " class='row' style='margin-top:12px'>"
 #                       "<label style='margin:0'>آدرس ربات برای مشتری‌ها</label>"
 #                       "<input name='link' value='%s' dir='ltr' size='30'"
-#                       " placeholder='https://t.me/MyBot'><button class='ghost'>ذخیره"
+#                       " placeholder='https://t.me/MyBot'><button>ذخیره"
 #                       "</button></form><p class='muted'>با این آدرس، دکمهٔ «اتصال به "
 #                       "تلگرام» در پنل مشتری ربات را مستقیم باز می‌کند و کد اتصال را "
 #                       "خودش می‌فرستد (<code>/start link_...</code>).</p>"
@@ -42648,7 +42808,7 @@ exit 0
 #                   "<label style='display:inline'><input type='radio' name='cal' value='gregorian'%s>"
 #                   " میلادی (2026-09-29)</label> "
 #                   "<label style='display:inline'><input type='radio' name='cal' value='jalali'%s>"
-#                   " شمسی (1405/07/07)</label> <button class='ghost'>ذخیره</button></form>"
+#                   " شمسی (1405/07/07)</label> <button>ذخیره</button></form>"
 #                   "<p class='muted'>همهٔ تاریخ‌ها این‌طور نشان داده می‌شوند، به وقت تهران: پنل "
 #                   "ادمین، پنل مشتری و پیام‌های ربات.</p></div>"
 #                   % (p, " checked" if cal != "jalali" else "",
@@ -42660,7 +42820,7 @@ exit 0
 #                   "<form method='post' action='/%s/portal-open'>"
 #                   "<label style='display:inline'><input type='checkbox' name='on' value='1'%s>"
 #                   " باز کردن خودکار پنل مشتری برای کسی که سرویس ندارد</label> "
-#                   "<button class='ghost'>ذخیره</button></form>"
+#                   "<button>ذخیره</button></form>"
 #                   "<p class='muted'>روشن: کسی که پلنش تمام شده، آی‌پی‌اش ثبت نیست یا عوض "
 #                   "شده، هر سایتی باز کند پنل مشتری برایش باز می‌شود. خاموش: اینترنتش از راه "
 #                   "رله فقط کار نمی‌کند و صفحه‌ای خودش باز نمی‌شود؛ اگر خودش آدرس پنل مشتری "
@@ -42675,7 +42835,7 @@ exit 0
 #                   "<form method='post' action='/%s/telegram-required'>"
 #                   "<label style='display:inline'><input type='checkbox' name='on' value='1'%s>"
 #                   " مشتری‌های پنل وب برای خرید و تمدید باید تلگرامشان را به ربات وصل کنند"
-#                   "</label> <button class='ghost'>ذخیره</button></form>"
+#                   "</label> <button>ذخیره</button></form>"
 #                   "<p class='muted'>هر تلگرام فقط به یک حساب وصل می‌شود، پس هر کس به سختی "
 #                   "بیش از یک حساب می‌سازد. سرویس کسی قطع نمی‌شود؛ فقط خرید تازه و تمدید "
 #                   "منتظر وصل شدن می‌ماند. تیکت آزاد است.</p>%s</div>"
@@ -45272,7 +45432,7 @@ exit 0
 #                "<input type='hidden' name='id' value='%d'>"
 #                "<input name='name' value='%s' maxlength='40' required size='14'>"
 #                "<input type='file' name='icon' accept='.svg,.png,image/svg+xml,image/png'>"
-#                "%s<button class='ghost'>ذخیره</button></form></td>"
+#                "%s<button>ذخیره</button></form></td>"
 #                "<td><form method='post' action='/%s/group-del' "
 #                "onsubmit=\"return confirm('این گروه و همهٔ %d دامنهٔ داخلش پاک شوند؟')\">"
 #                "<input type='hidden' name='id' value='%d'>"

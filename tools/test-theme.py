@@ -66,10 +66,11 @@ admin, admin_src = load("smartdns-admin", "admin")
 sync, sync_src = load("smartdns-sync", "sync")
 
 print("the two panels are one product")
-# The admin panel has a quieter palette of its own; the customer's page and
-# its subscription link keep theirs. Same names, same switch.
-check("the same names on both", set(palette(admin.DARK)) == set(palette(sync.DARK))
-      and set(palette(admin.LIGHT)) == set(palette(sync.LIGHT)))
+check("the same colours on both", admin.DARK == sync.DARK and admin.LIGHT == sync.LIGHT)
+# One corner per kind of part and one inner space, so the panels match.
+sizes = [dict(re.findall(r"--(r-\w+|pad|gap):([^;}]+)", css.split(":root{--r-card", 1)[1].join(
+    ["--r-card", ""]).split("}")[0])) for css in (admin.CSS, sync.USER_CSS)]
+check("and the same corners and spacing", len(sizes[0]) == 6 and sizes[0] == sizes[1], str(sizes))
 check("and the same switch", admin.THEME_BUTTON == sync.THEME_BUTTON and
       admin.THEME_HEAD == sync.THEME_HEAD)
 

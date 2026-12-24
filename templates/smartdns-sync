@@ -5809,33 +5809,33 @@ def sync_loop():
 # be left dark in one of them. Until the customer picks, their browser's own
 # setting decides; the button in the corner overrides it for that browser.
 DARK = """color-scheme:dark;
- --bg:#040706;--card:#0a0f0d;--line:#16211c;--line2:#223129;--row:#101814;
- --track:#0c1310;--fg:#ecfbf3;--head:#ffffff;--muted:#7b9488;--dim:#a6bcb1;
- --faint:#53665d;--accent:#2ff5a8;--accent2:#8b5cf6;--btn:#14cf8c;
- --btn-hover:#2ee8a4;--on-btn:#03140c;--on-bad:#ffffff;--knob:#ffffff;--danger:#6e2c2c;--warn:#fbbf24;
- --bad:#ff5a5f;--good-bg:#07241a;--err-bg:#2a1013;--warn-bg:#271f08;
+ --bg:#0c0f0e;--card:#131816;--line:#1f2823;--line2:#2b3630;--row:#18201c;
+ --track:#1c2420;--fg:#e8f0ec;--head:#fbfffd;--muted:#859389;--dim:#b2beb7;
+ --faint:#5c6963;--accent:#3ee0a0;--accent2:#8b8bf5;--btn:#22c387;
+ --btn-hover:#34d398;--on-btn:#04150e;--on-bad:#ffffff;--knob:#ffffff;--danger:#6e2c2c;--warn:#e9b949;
+ --bad:#f0616d;--good-bg:#0f2a1f;--err-bg:#2c1517;--warn-bg:#2a2210;
  --warn-line:#6e5a2c;--sun:inline;--moon:none;
- --btn-grad:linear-gradient(180deg,#2bef9f,#0fb87d);
- --btn-grad-h:linear-gradient(180deg,#5dfbbb,#14cf8c);
- --glow:rgba(47,245,168,.42);--glow-bg:rgba(20,207,140,.16);
- --violet-bg:rgba(139,92,246,.13);--grid:rgba(255,255,255,.028);
- --sheen:rgba(255,255,255,.035);
- --shadow:inset 0 1px 0 rgba(255,255,255,.04),0 24px 48px -28px rgba(0,0,0,.9);
- --pop:0 24px 60px -12px rgba(0,0,0,.75)"""
+ --btn-grad:linear-gradient(180deg,#36dca0,#1fb67f);
+ --btn-grad-h:linear-gradient(180deg,#4fe9b0,#25c58b);
+ --glow:rgba(62,224,160,.28);--glow-bg:rgba(30,190,130,.07);
+ --violet-bg:rgba(139,139,245,.1);--grid:transparent;
+ --sheen:rgba(255,255,255,.022);
+ --shadow:inset 0 1px 0 rgba(255,255,255,.03),0 10px 30px -18px rgba(0,0,0,.85);
+ --pop:0 16px 40px -10px rgba(0,0,0,.7)"""
 LIGHT = """color-scheme:light;
- --bg:#f3faf6;--card:#ffffff;--line:#d6eadf;--line2:#b6d8c5;--row:#e8f5ee;
- --track:#e0efe7;--fg:#0d2219;--head:#06170f;--muted:#537062;--dim:#47604f;
- --faint:#7c9487;--accent:#059669;--accent2:#7c3aed;--btn:#10b981;
- --btn-hover:#059669;--on-btn:#ffffff;--on-bad:#ffffff;--knob:#ffffff;--danger:#cf222e;--warn:#b45309;
- --bad:#dc2626;--good-bg:#d1fae5;--err-bg:#fee2e2;--warn-bg:#fef3c7;
+ --bg:#f5f5f7;--card:#ffffff;--line:#e4e4e8;--line2:#d4d4da;--row:#f0f0f3;
+ --track:#e8e8ec;--fg:#18181b;--head:#09090b;--muted:#6b6b74;--dim:#4a4a52;
+ --faint:#9a9aa3;--accent:#0e7350;--accent2:#5b5bd6;--btn:#11744f;
+ --btn-hover:#0d6545;--on-btn:#ffffff;--on-bad:#ffffff;--knob:#ffffff;--danger:#cf222e;--warn:#a35d07;
+ --bad:#d42a2a;--good-bg:#e3f4ec;--err-bg:#fde8e8;--warn-bg:#fdf3dc;
  --warn-line:#d4a72c;--sun:none;--moon:inline;
- --btn-grad:linear-gradient(180deg,#14c98b,#059669);
- --btn-grad-h:linear-gradient(180deg,#27dc9c,#068a60);
- --glow:rgba(16,185,129,.30);--glow-bg:rgba(16,185,129,.12);
- --violet-bg:rgba(124,58,237,.07);--grid:rgba(6,95,70,.05);
+ --btn-grad:linear-gradient(180deg,#14875e,#0e7350);
+ --btn-grad-h:linear-gradient(180deg,#169468,#0d6545);
+ --glow:rgba(14,115,80,.22);--glow-bg:rgba(16,185,129,.06);
+ --violet-bg:rgba(91,91,214,.07);--grid:transparent;
  --sheen:rgba(255,255,255,0);
- --shadow:0 1px 2px rgba(10,60,40,.05),0 10px 28px -14px rgba(10,60,40,.18);
- --pop:0 20px 50px -12px rgba(10,60,40,.25)"""
+ --shadow:0 1px 2px rgba(10,40,30,.05),0 8px 24px -16px rgba(10,40,30,.18);
+ --pop:0 12px 32px -10px rgba(0,0,0,.18)"""
 THEME_CSS = (":root{%s}\n"
              "@media (prefers-color-scheme: light){:root:not([data-theme=dark]){%s}}\n"
              ":root[data-theme=light]{%s}\n" % (DARK, LIGHT, LIGHT))
@@ -6601,7 +6601,7 @@ EMOJI_ICONS = {
     "🎁": "gift", "🖼": "image", "🎬": "film", "📣": "megaphone", "📢": "megaphone",
     "👁": "eye", "💳": "card", "🔗": "link", "🔑": "key", "✉": "mail", "📍": "pin",
     "🔎": "search", "🔒": "lock", "📥": "download", "❔": "help", "📊": "chart",
-    "⏳": "hourglass",
+    "⏳": "hourglass", "🔐": "key", "📈": "chart",
 }
 
 
@@ -6810,7 +6810,64 @@ button.theme:hover{background:var(--row)}
 .theme .sun{display:var(--sun)}.theme .moon{display:var(--moon)}
 .theme.lang{left:auto;right:14px;font-size:12px;font-weight:700;letter-spacing:.5px}
 html[lang=en] .fa-only,html:not([lang=en]) .en-only{display:none}
-""" + FX_CSS
+""" + FX_CSS + """
+/* One measure for every part, the same as the admin panel's (its CSS ends
+   with these names too): a card, a box inside it, a control and a small
+   thing each have one corner; and the same quiet look - flat cards, no
+   grid behind them, no blur. */
+:root{--r-card:16px;--r-box:12px;--r-ctl:10px;--r-in:8px;--pad:20px;--gap:14px;--ctl:42px;
+ --box:color-mix(in srgb,var(--bg) 72%,var(--card))}
+body{background:radial-gradient(900px 460px at 100% -160px,var(--glow-bg),transparent 70%),
+ radial-gradient(700px 380px at 0% 110%,var(--glow-bg),transparent 70%),var(--bg);
+ background-attachment:fixed}
+html .shell::before,html .shell>.card:has(>form input[type=password])::before,
+html .shell>.card:has(>form input[type=password])::after{display:none}
+html .shell>.card,html .shell>.card:has(>form input[type=password]),html .uside{border-radius:var(--r-card);border:1px solid var(--line);
+ -webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:var(--shadow);
+ background:linear-gradient(180deg,var(--sheen),transparent 140px),var(--card)}
+html .shell>.card{padding:22px}
+/* Boxes inside the card. */
+html .shell>.card .dns,html .shell>.card .tile,html .shell>.card details.pw,html .shell>.card .ipbox,
+html .shell>.card .ping,html .hero,html .shell>.card .big,html a.tk,html label.plan,html .pay,
+html .thread>div,html .msg{border-radius:var(--r-box)}
+html .shell>.card .dns,html .shell>.card .tile,html .shell>.card details.pw,html .shell>.card .ipbox,
+html .shell>.card .ping,html .hero{background:var(--box)}
+html .ht,html .pg-hosts,html .pg-logo,html .thread img{border-radius:var(--r-in)}
+html .ht{background:var(--card)}
+html .uhead .av{border-radius:var(--r-box)}
+.tiles,.svcs,.tickets{gap:10px}
+.tile .v,.ht b{color:var(--head)}
+h1,h2.usec-h{font-weight:700}
+h2{font-size:14.5px;font-weight:700;color:var(--head)}
+h2.usec-h{font-size:16px}
+/* The menu, lit as the admin's is. */
+html .uside a{border-radius:var(--r-ctl);border:1px solid transparent}
+html .uside a.on{color:var(--head);border-color:color-mix(in srgb,var(--accent) 34%,transparent);
+ background:color-mix(in srgb,var(--accent) 14%,transparent);box-shadow:none}
+html .uside a.on .ic{color:var(--accent);filter:none}
+/* Buttons and fields. */
+button,a.btn{border-radius:var(--r-ctl);min-height:var(--ctl);font-size:14px;padding-block:9px}
+button.ghost,a.btn.ghost{font-weight:600}
+input:not([type=checkbox]):not([type=radio]),textarea{border-radius:var(--r-ctl);font-size:14px}
+input:not([type=checkbox]):not([type=radio]){min-height:var(--ctl);padding-block:8px}
+html .shell>.card input,html .shell>.card textarea{background:var(--bg)}
+.copy button,button.small,form.codebox button,html .ipbox-h button{border-radius:var(--r-in);min-height:34px;
+ font-size:12.5px;padding-block:5px}
+.copy input:not([type=checkbox]):not([type=radio]),form.codebox input:not([type=checkbox]):not([type=radio]){
+ min-height:34px;border-radius:var(--r-in);font-size:12.5px}
+.copy,form.codebox{align-items:center}
+html button.theme{width:38px;height:38px;min-height:0;padding:0;border-radius:var(--r-ctl);font-size:13px}
+.seg{border-radius:var(--r-ctl)}
+html .seg label,html .pg-filter button{border-radius:var(--r-in);min-height:0}
+input[type=file]{color:var(--muted)}
+input[type=file]::file-selector-button{font:inherit;font-weight:600;color:var(--fg);cursor:pointer;
+ padding:3px 14px;margin:0;margin-inline-end:10px;border:1px solid var(--line2);
+ border-radius:var(--r-in);background:var(--row)}
+@media (max-width:860px){
+ html .shell>.card{padding:16px}
+ html .uside{box-shadow:var(--pop)}
+}
+"""
 
 # Where the installer writes the version it installed. Read per page rather
 # than once, so it can never disagree with what is on disk.
