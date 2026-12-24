@@ -48610,7 +48610,7 @@ exit 0
 #browse() {
 #    local title="$1" home="${2:-}" query="" tick=0 fresh="" i k n row text word pad
 #    local rows cols room left right lsel rsel top=0 two sel colour frame gap
-#    local -a vis=() rl=() logo=()
+#    local -a vis=() rest=() rl=() logo=()
 #    CHOICE=""
 #    [ "${#SEC[@]}" -gt 1 ] || AT_SIDE=1
 #    [ -z "$home" ] || vitals
@@ -48618,17 +48618,21 @@ exit 0
 #    printf '\e[H\e[2J'
 #    while :; do
 #        if [ -z "$fresh" ]; then
-#            vis=()
+#            # Those named so come before those that only mention it.
+#            vis=(); rest=()
 #            for i in "${!IT_L[@]}"; do
 #                if [ -z "$query" ]; then [ "${IT_S[i]}" = "$AT_SEC" ] || continue
 #                else
 #                    text="${SEC[IT_S[i]]} ${IT_L[i]} ${IT_H[i]}"; text="${text,,}"
 #                    set -f
 #                    for word in ${query,,}; do case "$text" in *"$word"*) ;; *) set +f; continue 2 ;; esac; done
+#                    text="${IT_L[i],,}"
+#                    for word in ${query,,}; do case "$text" in *"$word"*) ;; *) set +f; rest+=("$i"); continue 2 ;; esac; done
 #                    set +f
 #                fi
 #                vis+=("$i")
 #            done
+#            vis+=(${rest[@]+"${rest[@]}"})
 #            fresh=1
 #        fi
 #        n=${#vis[@]}
