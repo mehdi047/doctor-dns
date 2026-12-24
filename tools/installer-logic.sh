@@ -3180,6 +3180,17 @@ note_file /usr/local/lib/smart-dns/smartdns-ctunnel
 payload SMARTDNS_MENU > /usr/local/bin/smartdns-menu
 chmod +x /usr/local/bin/smartdns-menu
 note_file /usr/local/bin/smartdns-menu
+# One command for all of them, its checks, and its completion.
+payload D_DNS > /usr/local/bin/d-dns
+chmod +x /usr/local/bin/d-dns
+note_file /usr/local/bin/d-dns
+payload SMARTDNS_DOCTOR > /usr/local/bin/smartdns-doctor
+chmod +x /usr/local/bin/smartdns-doctor
+note_file /usr/local/bin/smartdns-doctor
+if [ -d /usr/share/bash-completion/completions ]; then
+    note_file /usr/share/bash-completion/completions/d-dns
+    /usr/local/bin/d-dns completion > /usr/share/bash-completion/completions/d-dns || true
+fi
 install_payload CERT_SERVICE /etc/systemd/system/smartdns-cert.service || true
 install_payload CERT_TIMER   /etc/systemd/system/smartdns-cert.timer   || true
 systemctl daemon-reload
@@ -3402,6 +3413,9 @@ EOF
         payload SMARTDNS_ACCESS > /usr/local/bin/smartdns-access
         chmod +x /usr/local/bin/smartdns-access
         note_file /usr/local/bin/smartdns-access
+        payload SMARTDNS_ASSISTANT > /usr/local/bin/smartdns-assistant
+        chmod +x /usr/local/bin/smartdns-assistant
+        note_file /usr/local/bin/smartdns-assistant
 
         # Generated once and kept. Regenerating on every run would move the URL
         # and change the password under the operator each time they upgraded.
@@ -4024,6 +4038,6 @@ if [ "$ROLE" = node ]; then
 ' "$B" "$N" "$PANEL_IP"
 fi
 
-printf '    Every command there is, in one menu:  %ssudo smartdns-menu%s\n\n' "$B" "$N"
+printf '    Every command there is, in one menu:  %ssudo d-dns%s\n\n' "$B" "$N"
 
 exit 0

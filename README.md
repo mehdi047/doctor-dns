@@ -742,13 +742,35 @@ asks the tunnel's questions again on a machine that is already set up: on the
 exit with what it has now as the answers enter gives, on the relay for the new
 pairing token the exit printed.
 
-**`smartdns-menu`** — every command on this page in one menu, for when you do
-not remember the one you want. Each choice shows the command before running it,
-so the next time you can type it yourself.
+**`d-dns`** — everything on this page behind one command. On its own it opens a
+menu, with how the server is doing on top; move with the arrows and Enter, or
+type a number. Each choice shows the command before running it, so the next time
+you can type it yourself. (`smartdns-menu` still opens it.)
 
 ```sh
-sudo smartdns-menu
+sudo d-dns                       # the menu
+sudo d-dns help                  # every command
+sudo d-dns doctor                # check everything, and offer to fix it
+sudo d-dns backup                # on the exit: save the database
+sudo d-dns restore <file>        # put one back; shows what is in it first
 ```
+
+**The assistant** — connect Claude, on your own computer, to the exit over SSH
+and ask it why something does not work. No new port, no API key on the server:
+
+```sh
+sudo d-dns assistant             # the line to run on your computer
+sudo d-dns proposals             # what it proposed; apply, reject or undo
+```
+
+It only reads. A change it wants is a proposal, from a short list of actions -
+a domain's route, a separate DNS, a block, restarting a service - and nothing
+happens until you press Apply, in the admin panel's Assistant page or here.
+What it reads goes to the AI service: passwords and keys never, and customers as
+numbers with their addresses cut short, unless you connect it with
+`--show-names`. An assistant that may also run commands on your computer could
+use your SSH key like you do; `d-dns assistant` shows how to give it a key that
+opens this and nothing else.
 
 ```sh
 smartdns-cert panel.example.com  # get or renew a certificate for that name

@@ -285,6 +285,7 @@ class Store:
             "CREATE TABLE IF NOT EXISTS admin_sessions ("
             " token TEXT PRIMARY KEY, expires_at TEXT NOT NULL)")
         self.db.executescript(AUDIT_TABLE)
+        self.db.executescript(PROPOSAL_TABLE)
         self.db.execute("""CREATE TABLE IF NOT EXISTS admins (
     id             INTEGER PRIMARY KEY,
     username       TEXT NOT NULL UNIQUE,
@@ -7769,7 +7770,7 @@ NAV_ICONS = {"": "home", "users": "users", "receipts": "receipt", "tickets": "ti
              "site": "image",
              "wireguard": "shield", "openvpn": "lock", "l2tp": "key",
              "settings": "settings", "logs": "list", "diagnose": "activity", "stats": "chart",
-             "admins": "user-cog", "audit": "activity", "me": "user"}
+             "admins": "user-cog", "audit": "activity", "me": "user", "assistant": "sparkles"}
 
 
 ICON_PATHS["copy"] = ("<rect x='9' y='9' width='13' height='13' rx='2'/>"
@@ -8542,6 +8543,13 @@ html table.site-tags th{background:none}
  color:var(--muted);transition:color .2s,background .2s}
 .foot-links a:hover{color:var(--accent);background:var(--row)}
 html .foot-links .ic{width:17px;height:17px;margin:0}
+/* The assistant's page. */
+.prop .why{white-space:pre-line;margin:8px 0}
+.prop ul{margin:0 0 10px;padding-inline-start:20px}
+.prop .row{margin-top:6px}
+.connect{display:flex;align-items:flex-start;gap:8px;margin:6px 0 14px}
+.connect pre{flex:1;min-width:0;margin:0;padding:12px 14px;overflow-x:auto;background:var(--row);
+ border-radius:var(--r-in);font-size:12.5px;text-align:left}
 /* Small labels, all of them pills. */
 .pill,.fh-pill,.srv-st,.df,.spct,.rb,.onb-s em,html .ql-tag{border-radius:99px}
 .pill{padding:2px 10px;font-size:11.5px;font-weight:600}
@@ -11695,7 +11703,7 @@ PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
                 "templates": "templates", "domains": "templates", "bot": "bot", "api": "bot",
                 "nodes": "nodes", "quick": "nodes", "server": "nodes", "settings": "settings", "logs": "logs",
                 "diagnose": "logs", "stats": "stats", "admins": OWNER, "restore": OWNER,
-                "audit": OWNER}
+                "audit": OWNER, "assistant": OWNER}
 ACTION_SECTION = {
     "user-save": "users", "user-status": "users", "user-template": "users",
     "user-plan": "users", "user-reset": "users", "user-delete": "users",
@@ -11729,7 +11737,9 @@ ACTION_SECTION = {
     "exit-ports": "settings", "port-shares": "settings", "alert-silent": "nodes",
     "doh-name": "settings",
     "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
-    "local-names": "settings", "admin-idle": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
+    "local-names": "settings", "admin-idle": OWNER,
+    "proposal-apply": OWNER, "proposal-reject": OWNER, "proposal-undo": OWNER,
+    "check-run": OWNER, "check-fix": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
 # Everything else - the owner's password, the panel's address, backups and
 # restoring them, the standby, upgrading from GitHub, the admins - is the
 # owner's alone.
@@ -12748,6 +12758,7 @@ def me_card(p):
 def page(title, body, cfg, active="", msg=None, msg_kind="good"):
     nav = ""
     waiting = tickets_waiting()
+    proposed = proposals_open() if is_owner() else 0
     # The sections in groups, each under a small heading; a group this admin
     # may see none of is left out, heading and all.
     groups = (
@@ -12756,7 +12767,8 @@ def page(title, body, cfg, active="", msg=None, msg_kind="good"):
         ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
                   ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
         ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
-                    ("openvpn", "OpenVPN"), ("l2tp", "L2TP"), ("diagnose", "عیب‌یابی"))),
+                    ("openvpn", "OpenVPN"), ("l2tp", "L2TP"), ("diagnose", "عیب‌یابی"),
+                    ("assistant", "دستیار (%d)" % proposed if proposed else "دستیار"))),
         ("سیستم", (("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
                    ("admins", "ادمین‌ها"), ("audit", "کارهای ادمین‌ها"), ("me", "حساب من"))))
     for heading, items in groups:
@@ -12822,6 +12834,7 @@ PAGE_SUBTITLES = {
     "openvpn": "پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن",
     "l2tp": "ورود با L2TP: تا مشتری وصل است، آی‌پی‌اش خودکار ثبت است",
     "diagnose": "کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند",
+    "assistant": "مشکل‌ها را پیدا می‌کند و راه‌حل پیشنهاد می‌دهد؛ اعمالش با شماست",
     "stats": "آنلاین‌ها، بازی‌ها، فروش و پرمصرف‌ها",
     "bot": "ربات تلگرام، پیام همگانی و تنظیمات آن",
     "api": "کلیدهای API و وب‌هوک‌ها",
@@ -14088,6 +14101,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
                  "logs": ("لاگ", self.logs),
                  "audit": ("کارهای ادمین‌ها", lambda: audit_page(self.path)),
                  "diagnose": ("عیب‌یابی", diagnose_page),
+                 "assistant": ("دستیار", lambda: assistant_page(
+                     wants_english(self.headers))),
                  "stats": ("آمار و گزارش", lambda: stats_page(self.path)),
                  "nodes": ("نود", nodes_page),
                  "quick": ("ساخت سریع", quick_page),
@@ -15942,6 +15957,24 @@ class Admin(http.server.BaseHTTPRequestHandler):
             DIAG["running"] = True
             threading.Thread(target=run_domain_test, args=(name, host), daemon=True).start()
             return self.redirect("diagnose?m=تست %s شروع شد" % name)
+
+        if rest in ("proposal-apply", "proposal-reject", "proposal-undo"):
+            pid = int(one("id")) if one("id").isdigit() else 0
+            do = {"proposal-apply": proposal_apply, "proposal-reject": proposal_reject,
+                  "proposal-undo": proposal_undo}[rest]
+            ok, said = do(pid, audit_who(), self.client_address[0])
+            return self.redirect("assistant?m=%s%s" % ("" if ok else "!", said))
+
+        if rest == "check-run":
+            CHECKED.update(run_doctor())
+            return self.redirect("assistant?m=%s" % (
+                "بررسی تمام شد" if CHECKED.get("findings") else "!بررسی اجرا نشد"))
+
+        if rest == "check-fix":
+            ok, said = doctor_fix(one("action"), one("arg"))
+            if ok:
+                CHECKED.update(run_doctor())
+            return self.redirect("assistant?m=%s%s" % ("" if ok else "!", said))
 
         if rest == "diagnose-start":
             if DIAG["running"]:
@@ -18420,6 +18453,531 @@ def set_config_key(key, value):
     os.replace(tmp, CONFIG)
 
 
+# --------------------------------------------------------------- the assistant
+# An AI assistant the operator connects (smartdns-assistant) only reads. What
+# it wants changed it writes here as a proposal, and nothing happens until the
+# owner presses the button. A proposal is made only of the actions below, each
+# with arguments checked again here - never a command.
+PROPOSAL_TABLE = """CREATE TABLE IF NOT EXISTS assistant_proposals (
+    id         INTEGER PRIMARY KEY,
+    at         TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    why        TEXT NOT NULL,
+    changes    TEXT NOT NULL,
+    before     TEXT NOT NULL,
+    after      TEXT,
+    status     TEXT NOT NULL DEFAULT 'open',
+    done_by    TEXT,
+    done_at    TEXT,
+    result     TEXT
+);
+"""
+PROPOSAL_MINUTES = 60
+PROPOSAL_DAYS = 30
+PROPOSAL_LOCK = threading.Lock()
+# action: (what the domains page calls it, the row it needs there or not)
+DOMAIN_CHANGES = {
+    "route_domain": ("domain-add", "custom_domains", False),
+    "unroute_domain": ("domain-del", "custom_domains", True),
+    "separate_dns": ("forward-add", "dns_forwards", False),
+    "remove_separate_dns": ("forward-del", "dns_forwards", True),
+    "block_domain": ("blocked-add", "blocked_domains", False),
+    "unblock_domain": ("blocked-del", "blocked_domains", True),
+}
+MACHINE_CHANGES = ("restart_service", "renew_certificate", "tunnel_on")
+DOCTOR = "/usr/local/bin/smartdns-doctor"
+DOCTOR_MOD = [None]
+# The last check, for the page: what smartdns-doctor found, and when.
+CHECKED = {}
+# Set while a command from the shell runs this code, not the panel.
+FROM_SHELL = []
+
+
+def doctor_mod():
+    if DOCTOR_MOD[0] is None:
+        import importlib.machinery
+        import importlib.util
+        spec = importlib.util.spec_from_loader("smartdns_doctor_code", importlib.machinery
+                                               .SourceFileLoader("smartdns_doctor_code", DOCTOR))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        DOCTOR_MOD[0] = mod
+    return DOCTOR_MOD[0]
+
+
+def run_doctor():
+    """What is wrong here, as smartdns-doctor says it."""
+    try:
+        d = doctor_mod()
+        return {"findings": d.examine(d.role()), "at": now()}
+    except Exception as e:
+        log(WARN, "the check did not run: %r" % e)
+        return {"findings": [], "at": now()}
+
+
+def doctor_fix(action, arg):
+    """One of the doctor's own fixes, held to its list. Restarting this very
+    panel would cut the answer off, so that is left to a moment later."""
+    try:
+        d = doctor_mod()
+        kind = d.role()
+        if d.fix_command(action, arg, kind) is None:
+            return False, "این کار در فهرست نیست"
+        if action == "restart" and arg == "smartdns-admin" and not FROM_SHELL:
+            threading.Timer(1.5, os._exit, (0,)).start()
+            return True, "پنل دوباره راه‌اندازی می‌شود"
+        ok, said = d.fix(action, arg, kind)
+    except Exception as e:
+        log_exception("the fix failed")
+        return False, "انجام نشد: %s" % e
+    return ok, "انجام شد" if ok else "انجام نشد: %s" % said[:200]
+
+
+def check_change(change):
+    """A proposed change as it will be kept, or ValueError with the reason."""
+    if not isinstance(change, dict):
+        raise ValueError("تغییر شکل درستی ندارد")
+    action = str(change.get("action") or "")
+    if action in DOMAIN_CHANGES:
+        out = {"action": action, "domain": clean_domain(str(change.get("domain") or ""))}
+        if action == "separate_dns":
+            servers = change.get("servers") or ""
+            if isinstance(servers, (list, tuple)):
+                servers = " ".join(str(s) for s in servers)
+            out["servers"] = " ".join(clean_servers(str(servers)))
+        _, table, there = DOMAIN_CHANGES[action]
+        row = STORE.one("SELECT 1 FROM %s WHERE domain = ?" % table, (out["domain"],))
+        if there and not row:
+            raise ValueError("%s در این فهرست نیست" % out["domain"])
+        if row and not there:
+            raise ValueError("%s از قبل در این فهرست هست" % out["domain"])
+        if action == "block_domain" and any(h == out["domain"] or h.endswith("." + out["domain"])
+                                            for h in own_hosts()):
+            raise ValueError("مشتری‌ها برای رسیدن به سرویس این دامنه را لازم دارند")
+        return out
+    if action in MACHINE_CHANGES:
+        d = doctor_mod()
+        kind = d.role()
+        arg = str(change.get("service") or "") if action == "restart_service" else \
+            d.cert_file()[1] if action == "renew_certificate" else ""
+        verb = {"restart_service": "restart", "renew_certificate": "renew",
+                "tunnel_on": "tunnel-on"}[action]
+        if d.fix_command(verb, arg, kind) is None:
+            raise ValueError("این سرویس در فهرست نیست")
+        return {"action": action, "service": arg} if arg else {"action": action}
+    raise ValueError("این کار در فهرست نیست")
+
+
+def change_words(change):
+    """A change in a line, for the operator."""
+    domain = "<code dir='ltr'>%s</code>" % html.escape(change.get("domain") or "")
+    service = "<code dir='ltr'>%s</code>" % html.escape(change.get("service") or "")
+    return {
+        "route_domain": "رفتن از سرور خارج: %s" % domain,
+        "unroute_domain": "برداشتن از دامنه‌های شما (دیگر از سرور خارج نمی‌رود): %s" % domain,
+        "separate_dns": "DNS جداگانه: %s (<code dir='ltr'>%s</code>)"
+                        % (domain, html.escape(change.get("servers") or "")),
+        "remove_separate_dns": "برداشتن DNS جداگانه: %s" % domain,
+        "block_domain": "مسدود کردن: %s" % domain,
+        "unblock_domain": "آزاد کردن: %s" % domain,
+        "restart_service": "راه‌اندازی دوبارهٔ سرویس: %s" % service,
+        "renew_certificate": "تمدید گواهی: %s" % service,
+        "tunnel_on": "روشن کردن تونل",
+    }.get(change.get("action"), "?")
+
+
+CHANGE_TABLES = ("custom_domains", "dns_forwards", "blocked_domains", "forward_templates",
+                 "blocked_templates", "template_domains_off")
+
+
+def change_state(changes):
+    """Every row about the domains in these changes, to compare and to put
+    back: {table: [row, ...]}."""
+    domains = sorted({c["domain"] for c in changes if c.get("domain")})
+    out = {}
+    for table in CHANGE_TABLES if domains else ():
+        rows = STORE.q("SELECT * FROM %s WHERE domain IN (%s)" % (
+            table, ",".join("?" * len(domains))), tuple(domains))
+        out[table] = sorted((dict(r) for r in rows),
+                            key=lambda r: json.dumps(r, sort_keys=True, ensure_ascii=False))
+    return out
+
+
+def put_state(changes, state):
+    """Those rows, exactly as they were - all of them or none."""
+    domains = sorted({c["domain"] for c in changes if c.get("domain")})
+    marks = ",".join("?" * len(domains))
+    with STORE.lock:
+        try:
+            for table in reversed(CHANGE_TABLES):
+                STORE.db.execute("DELETE FROM %s WHERE domain IN (%s)" % (table, marks), domains)
+            for table in CHANGE_TABLES:
+                have = {r[1] for r in STORE.db.execute("PRAGMA table_info(%s)" % table)}
+                for row in state.get(table) or []:
+                    keys = [k for k in row if k in have]
+                    STORE.db.execute("INSERT INTO %s (%s) VALUES (%s)" % (
+                        table, ",".join(keys), ",".join("?" * len(keys))),
+                        [row[k] for k in keys])
+            STORE.db.commit()
+        except BaseException:
+            STORE.db.rollback()
+            raise
+
+
+def add_proposal(title, why, changes):
+    """Keep a proposal for the owner to decide on; its number."""
+    title, why = " ".join(str(title or "").split())[:120], str(why or "").strip()[:1500]
+    if not title or not why:
+        raise ValueError("عنوان و دلیل لازم است")
+    if not isinstance(changes, list) or not 1 <= len(changes) <= 10:
+        raise ValueError("بین ۱ تا ۱۰ تغییر")
+    changes = [check_change(c) for c in changes]
+    if len({json.dumps(c, sort_keys=True) for c in changes}) != len(changes):
+        raise ValueError("یک تغییر دو بار آمده")
+    if STORE.one("SELECT count(*) c FROM assistant_proposals WHERE status = 'open'"
+                 " AND expires_at > ?", (now(),))["c"] >= 10:
+        raise ValueError("۱۰ پیشنهاد منتظر تصمیم است؛ اول به آن‌ها رسیدگی شود")
+    stamp = datetime.now(timezone.utc)
+    STORE.run("DELETE FROM assistant_proposals WHERE at < ?",
+              ((stamp - timedelta(days=PROPOSAL_DAYS)).isoformat(timespec="seconds"),))
+    pid = STORE.run(
+        "INSERT INTO assistant_proposals (at, expires_at, title, why, changes, before)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (stamp.isoformat(timespec="seconds"),
+         (stamp + timedelta(minutes=PROPOSAL_MINUTES)).isoformat(timespec="seconds"), title, why,
+         json.dumps(changes, ensure_ascii=False),
+         json.dumps(change_state(changes), ensure_ascii=False))).lastrowid
+    audit("assistant", "", "propose", "#%d %s" % (pid, title), "ok")
+    return pid
+
+
+def proposals_open():
+    try:
+        return STORE.one("SELECT count(*) c FROM assistant_proposals WHERE status = 'open'"
+                         " AND expires_at > ?", (now(),))["c"]
+    except Exception:
+        return 0
+
+
+class _Doer(Admin):
+    """The panel's own actions without a browser: the domains page's checks
+    and wording, its redirect's message kept instead of sent."""
+    def __init__(self):
+        self.said, self.headers, self._audit = "", {}, None
+
+    def redirect(self, path, headers=None):
+        self.said = path.partition("?m=")[2]
+
+
+def do_change(change):
+    """(whether it went through, what was said) for one checked change."""
+    action = change["action"]
+    if action in DOMAIN_CHANGES:
+        doer = _Doer()
+        form = {"domain": [change["domain"]], "note": ["assistant"]}
+        if "servers" in change:
+            form["servers"] = [change["servers"]]
+        doer.action(DOMAIN_CHANGES[action][0], form)
+        return not doer.said.startswith("!"), doer.said.lstrip("!")
+    return doctor_fix({"restart_service": "restart", "renew_certificate": "renew",
+                       "tunnel_on": "tunnel-on"}[action], change.get("service") or "")
+
+
+def _proposal(pid, status):
+    row = STORE.one("SELECT * FROM assistant_proposals WHERE id = ?", (pid,))
+    return row if row is not None and row["status"] == status else None
+
+
+def _close_proposal(pid, status, who, result="", after=None):
+    STORE.run("UPDATE assistant_proposals SET status = ?, done_by = ?, done_at = ?, result = ?,"
+              " after = COALESCE(?, after) WHERE id = ?",
+              (status, who, now(), result[:500],
+               None if after is None else json.dumps(after, ensure_ascii=False), pid))
+
+
+def proposal_apply(pid, who, ip=""):
+    """Carry a proposal out: each change checked again, all or - of the
+    domains - none, and only while things are as they were when proposed."""
+    with PROPOSAL_LOCK:
+        row = _proposal(pid, "open")
+        if row is None:
+            return False, "این پیشنهاد پیدا نشد یا قبلاً درباره‌اش تصمیم گرفته شده"
+        if row["expires_at"] <= now():
+            return False, "وقت این پیشنهاد گذشته؛ از دستیار بخواهید دوباره بررسی کند"
+        try:
+            changes = json.loads(row["changes"])
+            before = json.loads(row["before"])
+            if change_state(changes) != before:
+                return False, ("از وقتی این پیشنهاد نوشته شد، این دامنه‌ها عوض شده‌اند؛ از "
+                               "دستیار بخواهید دوباره بررسی کند")
+            changes = [check_change(c) for c in changes]
+        except ValueError as e:
+            return False, str(e)
+        # This panel restarting itself goes last, or the rest is never done.
+        changes.sort(key=lambda c: c.get("service") == "smartdns-admin")
+        said = []
+        for c in changes:
+            try:
+                ok, text = do_change(c)
+            except Exception as e:
+                log_exception("proposal #%d failed" % pid)
+                ok, text = False, str(e)
+            audit(who, ip, "assistant:" + c["action"],
+                  "#%d %s" % (pid, " ".join(str(v) for k, v in c.items() if k != "action")),
+                  "ok" if ok else "fail", text)
+            said.append(text)
+            if not ok:
+                if before:
+                    put_state(changes, before)
+                _close_proposal(pid, "failed", who, text)
+                return False, "انجام نشد و دامنه‌ها به حالت قبل برگشت: %s" % text
+        _close_proposal(pid, "applied", who, " | ".join(said), change_state(changes))
+        return True, "پیشنهاد اعمال شد؛ تا یک دقیقه دیگر روی رله‌هاست"
+
+
+def proposal_reject(pid, who, ip=""):
+    with PROPOSAL_LOCK:
+        if _proposal(pid, "open") is None:
+            return False, "این پیشنهاد پیدا نشد یا قبلاً درباره‌اش تصمیم گرفته شده"
+        _close_proposal(pid, "rejected", who)
+        return True, "پیشنهاد رد شد"
+
+
+def can_undo(row):
+    """Only what is kept in rows can be put back; a restart cannot."""
+    return row["status"] == "applied" and any(
+        c.get("domain") for c in json.loads(row["changes"]))
+
+
+def proposal_undo(pid, who, ip=""):
+    with PROPOSAL_LOCK:
+        row = _proposal(pid, "applied")
+        if row is None or not can_undo(row):
+            return False, "این پیشنهاد را نمی‌شود برگرداند"
+        changes = json.loads(row["changes"])
+        if change_state(changes) != json.loads(row["after"] or "{}"):
+            return False, ("بعد از اعمال این پیشنهاد، این دامنه‌ها دوباره عوض شده‌اند؛ از صفحهٔ "
+                           "دامنه‌ها خودتان درستش کنید")
+        put_state(changes, json.loads(row["before"]))
+        _close_proposal(pid, "undone", who)
+        audit(who, ip, "assistant:undo", "#%d" % pid, "ok")
+        return True, "به حالت قبل برگشت؛ تا یک دقیقه دیگر روی رله‌هاست"
+
+
+PROPOSAL_WORDS = {"open": ("warn", "وقتش گذشت"), "applied": ("ok", "اعمال شد"),
+                  "rejected": ("", "رد شد"), "undone": ("", "برگردانده شد"),
+                  "failed": ("bad", "انجام نشد")}
+
+
+def as_written(text):
+    """Somebody's own words for the page, kept out of its translation: the
+    English page would otherwise turn the Persian words it knows."""
+    return "".join("&#%d;" % ord(c) if "\u0600" <= c <= "\u06ff" else c
+                   for c in html.escape(text))
+
+
+def proposal_card(p, row):
+    changes = json.loads(row["changes"])
+    waiting = row["status"] == "open" and row["expires_at"] > now()
+    cls, word = PROPOSAL_WORDS.get(row["status"], ("", row["status"]))
+    left = parse_ts(row["expires_at"]) - datetime.now(timezone.utc)
+
+    def button(what, label, kind, ask=""):
+        return ("<form method='post' action='/%s/proposal-%s'%s><input type='hidden' name='id' "
+                "value='%d'><button%s>%s</button></form>"
+                % (p, what, " onsubmit='return confirm(%s)'" % html.escape(
+                    json.dumps(ask, ensure_ascii=False), quote=True) if ask else "",
+                   row["id"], kind, label))
+    buttons = ""
+    if waiting:
+        buttons = (button("apply", "اعمال کن", "", "این تغییرات اعمال شود؟")
+                   + button("reject", "رد کن", " class='ghost'"))
+    elif can_undo(row):
+        buttons = button("undo", "برگردون", " class='ghost'", "دامنه‌ها به حالت قبل برگردد؟")
+    notes = []
+    if any(c.get("domain") for c in changes):
+        notes.append("تغییر دامنه‌ها روی همهٔ مشتری‌ها اثر دارد و بعداً می‌شود برش گرداند.")
+    if any(not c.get("domain") for c in changes):
+        notes.append("راه‌اندازی دوباره و تمدید برگشت ندارد؛ ممکن است اتصال‌ها چند لحظه قطع شود.")
+    return ("<div class='receipt prop'><div class='who'><b dir='auto'>%s</b> %s"
+            "<span class='muted'> · #%d · %s</span></div>"
+            "<p dir='auto' class='why'>%s</p><ul>%s</ul>%s%s%s</div>"
+            % (as_written(row["title"]),
+               "<span class='pill warn'>مهلت: %d دقیقه</span>"
+               % max(1, int(left.total_seconds() // 60)) if waiting
+               else "<span class='pill %s'>%s</span>" % (cls, word),
+               row["id"], html.escape(ago(row["at"])), as_written(row["why"]),
+               "".join("<li>%s</li>" % change_words(c) for c in changes),
+               "<p class='muted'>%s</p>" % " ".join(notes) if waiting else "",
+               "<p class='bad' dir='auto'>%s</p>" % html.escape(row["result"] or "")
+               if row["status"] == "failed" else "",
+               "<div class='row'>%s</div>" % buttons if buttons else ""))
+
+
+def check_card(p, english=False):
+    """What smartdns-doctor found, each with its fix as a button."""
+    lang = 0 if english else 1
+    out = ["<div class='card'><h2>بررسی و رفع مشکل</h2><p class='muted'>سرویس‌ها، DNS، تونل، "
+           "گواهی، رله‌ها و جای خالی سرور را یکی‌یکی نگاه می‌کند. هوش مصنوعی لازم ندارد و "
+           "خودش چیزی را عوض نمی‌کند. در ترمینال: <code dir='ltr'>sudo d-dns doctor</code></p>"
+           "<form method='post' action='/%s/check-run'><button>بررسی کن</button></form>" % p]
+    found = CHECKED.get("findings")
+    if found:
+        bad = sum(f["state"] == "bad" for f in found)
+        warn = sum(f["state"] == "warn" for f in found)
+        out.append("<p style='margin-top:14px'>%s <span class='muted'>· %s</span></p>" % (
+            "<span class='pill ok'>همه‌چیز سالم است</span>" if not bad and not warn else
+            ("<span class='pill bad'>مشکل: %d</span> " % bad if bad else "")
+            + ("<span class='pill warn'>هشدار: %d</span>" % warn if warn else ""),
+            html.escape(ago(CHECKED["at"]))))
+        out.append("<div class='scroll'><table class='tbl'>")
+        for f in sorted(found, key=lambda f: {"bad": 0, "warn": 1}.get(f["state"], 2)):
+            side = ""
+            if f.get("fix"):
+                side = ("<form method='post' action='/%s/check-fix'><input type='hidden' "
+                        "name='action' value='%s'><input type='hidden' name='arg' value='%s'>"
+                        "<button class='ghost'>%s</button></form>"
+                        % (p, html.escape(f["fix"]["action"], True),
+                           html.escape(f["fix"]["arg"], True),
+                           html.escape(f["fix"]["text"][lang])))
+            elif f.get("tip"):
+                side = "<span class='muted' dir='auto'>%s</span>" % html.escape(f["tip"][lang])
+            out.append("<tr><td><span class='pill %s'>%s</span></td><td><b>%s</b></td>"
+                       "<td>%s</td><td>%s</td></tr>"
+                       % (f["state"], {"ok": "✓", "warn": "!", "bad": "✗"}[f["state"]],
+                          html.escape(f["name"][lang]), html.escape(f["said"][lang]), side))
+        out.append("</table></div>")
+    out.append("</div>")
+    return "".join(out)
+
+
+def connect_card():
+    """How to connect an assistant: a line for the operator's own computer."""
+    here = exit_address() or "SERVER_IP"
+    line = "claude mcp add doctor-dns -- ssh root@%s sudo d-dns mcp" % here
+    conf = json.dumps({"mcpServers": {"doctor-dns": {
+        "command": "ssh", "args": ["root@" + here, "sudo", "d-dns", "mcp"]}}}, indent=2)
+
+    def box(text):
+        return ("<div class='connect'><pre dir='ltr'>%s</pre>%s</div>"
+                % (html.escape(text), icon_button("copy", "کپی", " data-copy='%s'"
+                                                  % html.escape(text, quote=True))))
+    return ("<div class='card'><h2>وصل کردن دستیار</h2>"
+            "<p>با Claude روی کامپیوتر خودتان وصل می‌شود، از راه SSH. پورت تازه‌ای باز نمی‌شود "
+            "و کلید API هم لازم نیست؛ فقط باید از همان کامپیوتر با کلید SSH (بدون رمز) به این "
+            "سرور وصل شوید. اگر با کاربر دیگری وصل می‌شوید، به‌جای root اسم او را بگذارید.</p>"
+            "<h3 class='chart-h'>Claude Code</h3>%s"
+            "<h3 class='chart-h'>Claude Desktop (claude_desktop_config.json)</h3>%s"
+            "<p>بعد از آن بپرسید، مثلاً: «چرا فورتنایت برای ali بالا نمی‌آید؟»</p>"
+            "<p class='muted'>دستیار فقط می‌خواند و پیشنهاد می‌دهد؛ دکمهٔ «اعمال کن» فقط دست "
+            "شماست. هر چه می‌خواند به سرویس هوش مصنوعی فرستاده می‌شود: رمزها و کلیدها هیچ‌وقت، "
+            "و به‌جای نام و آی‌پی مشتری‌ها شمارهٔ آن‌ها (مثل u12) می‌رود. برای دیدن نام و آی‌پی "
+            "واقعی، <code dir='ltr'>--show-names</code> را به آخر دستور اضافه کنید.</p></div>"
+            % (box(line), box(conf)))
+
+
+def assistant_page(english=False):
+    p = CFG["ADMIN_PATH"]
+    rows = STORE.q("SELECT * FROM assistant_proposals ORDER BY id DESC LIMIT 30")
+    waiting = [r for r in rows if r["status"] == "open" and r["expires_at"] > now()]
+    done = [r for r in rows if r not in waiting]
+    out = ["<div class='card'><h2>پیشنهادها</h2>"]
+    out += [proposal_card(p, r) for r in waiting] or [
+        "<p class='muted'>پیشنهادی منتظر تصمیم شما نیست.</p>"]
+    if done:
+        out.append("<details><summary>پیشنهادهای قبلی (%d)</summary>%s</details>"
+                   % (len(done), "".join(proposal_card(p, r) for r in done)))
+    out.append("</div>")
+    return "".join(out) + check_card(p, english) + connect_card()
+
+
+# ------------------------------------------------------- from the command line
+def restore_file(path):
+    """`d-dns restore`: the panel's own way of putting a database back, with
+    the same checks, for when there is no browser."""
+    global STORE
+    with open(path, "rb") as fh:
+        blob = fh.read(MAX_UPLOAD + 1)
+    if len(blob) > MAX_UPLOAD or backup_kind(blob) != "sqlite":
+        raise ValueError("this is not a database backup (the bot's encrypted ones are "
+                         "restored in the admin panel's settings)")
+    staged = os.path.join(os.path.dirname(DB), ".restore-%s.db" % secrets.token_hex(6))
+    with os.fdopen(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fh:
+        fh.write(blob)
+    try:
+        counts = inspect_backup(staged)
+        disarm_backup(staged)
+    except BaseException:
+        os.unlink(staged)
+        raise
+    return staged, counts
+
+
+def command(argv):
+    """smartdns-admin --backup FILE | --inspect FILE | --restore FILE
+    | --proposal apply|reject|undo ID - what d-dns asks of it."""
+    global STORE, CATALOGUE
+    what, rest = argv[0], argv[1:]
+    FROM_SHELL.append(1)
+    try:
+        if what == "--backup" and len(rest) == 1:
+            STORE = Store(DB)
+            STORE.snapshot(os.path.abspath(rest[0]))
+            os.chmod(rest[0], 0o600)
+            return 0
+        if what == "--inspect" and len(rest) == 1:
+            staged, c = restore_file(rest[0])
+            os.unlink(staged)
+            STORE = Store(DB)
+            print("%-14s %10s %10s" % ("", "in the file", "here now"))
+            for word, table in (("customers", "users"), ("addresses", "ips"),
+                                ("templates", "templates"), ("transactions", "transactions")):
+                print("%-14s %10d %10d" % (word, c[table], STORE.one(
+                    "SELECT count(*) c FROM " + table)["c"]))
+            if c.get("admins"):
+                print("admins who could sign in with it: %s" % ", ".join(c["admins"]))
+            if c.get("admin_keys"):
+                print("API keys with admin rights in it: %d" % c["admin_keys"])
+            if c.get("sealed") and not c.get("sealed_opens", True):
+                print("%d pictures in it are sealed with another server's key" % c["sealed"])
+            return 0
+        if what == "--restore" and len(rest) == 1:
+            staged, _ = restore_file(rest[0])
+            keep = "%s.before-restore-%s" % (
+                DB, datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S"))
+            try:
+                STORE = Store(DB)
+                STORE.snapshot(keep)
+                os.chmod(keep, 0o600)
+                STORE.close()
+                # Both hold the old file open; swapped under them, it is lost.
+                if not systemctl("stop", "smartdns-admin", "smartdns-panel"):
+                    raise ValueError("the panel could not be stopped; nothing was replaced")
+                os.replace(staged, DB)
+                for suffix in ("-wal", "-shm"):
+                    if os.path.exists(DB + suffix):
+                        os.unlink(DB + suffix)
+            finally:
+                if os.path.exists(staged):
+                    os.unlink(staged)
+                systemctl("start", "smartdns-panel", "smartdns-admin")
+            print("restored. The database that was here is kept in %s" % keep)
+            return 0
+        if what == "--proposal" and len(rest) == 2 and rest[1].isdigit() and \
+                rest[0] in ("apply", "reject", "undo"):
+            STORE, CATALOGUE = Store(DB), load_catalogue()
+            ok, said = {"apply": proposal_apply, "reject": proposal_reject,
+                        "undo": proposal_undo}[rest[0]](int(rest[1]), "terminal")
+            print(to_english(said), file=sys.stdout if ok else sys.stderr)
+            return 0 if ok else 1
+    except (OSError, ValueError, sqlite3.Error) as e:
+        print("error: %s" % to_english(str(e)), file=sys.stderr)
+        return 1
+    print("unknown option", file=sys.stderr)
+    return 2
+
+
 def make_admin_server(ctx, port):
     return TLSServer(("0.0.0.0", port), Admin, ctx)
 
@@ -18427,6 +18985,8 @@ def make_admin_server(ctx, port):
 def main():
     global STORE, CFG, CATALOGUE
     CFG = load_config()
+    if len(sys.argv) > 1:
+        sys.exit(command(sys.argv[1:]))
     CATALOGUE = load_catalogue()
     ICONS.update(load_icons())
     GAMES[:] = load_games()

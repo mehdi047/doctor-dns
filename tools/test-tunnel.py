@@ -144,6 +144,8 @@ check("turning it off takes BackPack's metrics away too, not only the config",
 check("the installer puts smartdns-tunnel and smartdns-menu on both machines",
       "payload SMARTDNS_TUNNEL > /usr/local/bin/smartdns-tunnel" in LOGIC
       and "payload SMARTDNS_MENU > /usr/local/bin/smartdns-menu" in LOGIC
+      and "payload D_DNS > /usr/local/bin/d-dns" in LOGIC
+      and "payload SMARTDNS_DOCTOR > /usr/local/bin/smartdns-doctor" in LOGIC
       and LOGIC.index("payload SMARTDNS_MENU") < LOGIC.index('if [ -n "${PANEL_DOMAIN:-}" ]; then\n    step "HTTPS'))
 
 

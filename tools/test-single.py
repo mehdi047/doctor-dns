@@ -177,7 +177,7 @@ if BASH:
     rules = r.stdout.decode()
     check("the guard closes the sync API's port and leaves 8443 - the customer panel - open",
           "tcp dport 8449 drop" in rules and "8443" not in rules, rules)
-for tool in ("smartdns-menu", "smartdns-logs", "smartdns-restart"):
+for tool in ("d-dns", "smartdns-logs", "smartdns-restart"):
     src = open(os.path.join(ROOT, "templates", tool), encoding="utf-8").read()
     check("%s knows a single machine by its two files" % tool,
           re.search(r'sync\.env.*panel\.env.*single|role=single', src, re.S) is not None

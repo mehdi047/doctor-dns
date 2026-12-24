@@ -1,0 +1,677 @@
+#!/bin/bash
+# d-dns - doctor dns, in one command.
+#
+# usage: d-dns [command]          with no command: the menu
+#
+# Moving in the menu: the arrow keys (or j and k) and Enter, or an item's
+# number; q goes back. Where the terminal cannot do that - a pipe, a very
+# simple one - the same menu is a numbered list to answer.
+set -uo pipefail
+
+# Where this machine's config lives. Variables only so a test can point them
+# somewhere else; nothing else sets them.
+ETC="${SMARTDNS_ETC:-/etc/smart-dns}"
+VERSION_FILE="${SMARTDNS_VERSION_FILE:-/var/lib/smart-dns/version}"
+DB="${SMARTDNS_DB:-/var/lib/smart-dns/panel.db}"
+BACKUPS="${SMARTDNS_BACKUPS:-/var/lib/smart-dns/backups}"
+REPO="https://github.com/mehdi047/doctor-dns"
+
+VERSION="$(cat "$VERSION_FILE" 2>/dev/null || echo '?')"
+# Both files is a single machine, the relay and the exit in one.
+role=""
+if [ -f "$ETC/sync.env" ] && [ -f "$ETC/panel.env" ]; then role=single
+elif [ -f "$ETC/sync.env" ]; then role=relay
+elif [ -f "$ETC/panel.env" ]; then role=exit
+elif [ -f "$ETC/node.env" ]; then role=node; fi
+
+# ------------------------------------------------------------------ colours
+B=""; D=""; N=""; GREEN=""; RED=""; YEL=""; GREY=""; SEL=""; BAR="|"
+if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then
+    B=$'\e[1m'; D=$'\e[2m'; N=$'\e[0m'; RED=$'\e[31m'; YEL=$'\e[33m'
+    if [ "$(tput colors 2>/dev/null || echo 8)" -ge 256 ]; then
+        GREEN=$'\e[38;5;42m'; GREY=$'\e[38;5;245m'; SEL=$'\e[48;5;236m'
+    else
+        GREEN=$'\e[32m'; GREY=$'\e[2m'; SEL=$'\e[7m'
+    fi
+fi
+# The drawn signs, where the terminal's language can show them.
+DOT="*"; ON="#"; OFF="."; UPDOWN="up/down"; SEP="-"; GO=">"
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *[Uu][Tt][Ff]*) BAR="▌"; DOT="●"; ON="▰"; OFF="▱"; UPDOWN="↑↓"; SEP="·"; GO="›" ;;
+esac
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+relayish() { [ "$role" = relay ] || [ "$role" = single ]; }
+exitish()  { [ "$role" = exit ] || [ "$role" = single ]; }
+
+# ------------------------------------------------------------------- help
+line() { printf '    %s%-26s%s %s\n' "$YEL" "$1" "$N" "$2"; }
+head_() { printf '\n  %s%s%s\n' "$GREEN" "$1" "$N"; }
+usage() {
+    printf '\n %s%s%s %sd-dns%s  doctor dns %s%s\n' "$GREEN" "$BAR" "$N" "$B" "$N" "$VERSION" "${role:+ - $role}"
+    printf '\n  usage: sudo d-dns [command]      with no command: the menu\n'
+    head_ "Service"
+    line "status" "what runs here, and how it is doing"
+    line "doctor" "check everything, and offer to fix it"
+    line "logs [-e|-f|-n N]" "the logs; only errors, live, or more lines"
+    line "restart" "restart every part of doctor dns"
+    line "report" "one file to send for support, secrets masked"
+    head_ "On the relay"
+    line "customers [...]" "list, add, del, usage, reset, enforce"
+    line "domains [...]" "list, find, add, del, bypass, unbypass, test"
+    line "watch [customer]" "the names a customer asks for, live"
+    line "rules [...]" "every template: its port, customers and rules"
+    line "speed [list|off]" "the speed limits in force"
+    line "resolver" "which DNS the relay asks, and does it answer"
+    head_ "On the exit"
+    line "admin [...]" "the admin panel: address, port, path, password"
+    line "bot-logs" "the Telegram bot's logs"
+    line "backup [file]" "save the database"
+    line "restore <file>" "put a saved database back"
+    line "assistant" "connect an AI assistant to this server"
+    line "proposals [...]" "what the assistant proposed: apply, reject, undo"
+    head_ "Installation"
+    line "tunnel [on|off|change]" "the tunnel between the relay and the exit"
+    line "cert <domain>" "get or renew a certificate"
+    line "update" "install the latest version"
+    line "uninstall" "remove doctor dns from this machine"
+    line "completion" "print the bash completion"
+    line "version, help" ""
+    printf '\n  Each of these has its own help: d-dns <command> -h\n\n'
+}
+
+COMMANDS="status doctor logs restart report customers domains watch rules speed resolver admin bot-logs backup restore assistant proposals tunnel cert update uninstall menu completion version help"
+completion() {
+    cat <<EOF
+# bash completion for d-dns
+_d_dns() {
+    local cur="\${COMP_WORDS[COMP_CWORD]}" words=""
+    if [ "\$COMP_CWORD" = 1 ]; then words="$COMMANDS"
+    elif [ "\$COMP_CWORD" = 2 ]; then
+        case "\${COMP_WORDS[1]}" in
+            customers) words="list add del usage reset enforce save" ;;
+            domains) words="list find add del bypass unbypass test" ;;
+            rules) words="show check" ;;
+            speed) words="list off" ;;
+            admin) words="port path username password rotate" ;;
+            tunnel) words="status on off change" ;;
+            proposals) words="list show apply reject undo" ;;
+            logs) words="-e -f -n" ;;
+            doctor) words="--no-fix --json" ;;
+            restore) COMPREPLY=(\$(compgen -f -- "\$cur")); return ;;
+        esac
+    fi
+    COMPREPLY=(\$(compgen -W "\$words" -- "\$cur"))
+}
+complete -F _d_dns d-dns
+EOF
+}
+
+# ---------------------------------------------------------------- the engine
+# A menu is a list of rows: "#HEADING", or "label|hint|action" - with ! before
+# the label for something dangerous. The action is evaluated when chosen; what
+# somebody typed reaches a command as "$REPLY", quoted, never evaluated.
+FANCY=""
+if [ -t 0 ] && [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] && [ -z "${D_DNS_PLAIN:-}" ]; then FANCY=1; fi
+SAVED_TTY=""
+cursor_on() { [ -z "$FANCY" ] || { printf '\e[?25h'; [ -z "$SAVED_TTY" ] || stty "$SAVED_TTY" 2>/dev/null; }; }
+cursor_off() { printf '\e[?25l'; stty -echo 2>/dev/null; }
+if [ -n "$FANCY" ]; then SAVED_TTY="$(stty -g 2>/dev/null)"; trap cursor_on EXIT; fi
+
+# One key press into KEY: a letter, up, down, enter, esc - or "" when nothing
+# came in the time given.
+read_key() {
+    local rest
+    KEY=""
+    IFS= read -rsn1 ${1:+-t "$1"} KEY || { [ $? -gt 128 ] && { KEY=""; return 1; }; KEY=eof; return 0; }
+    case "$KEY" in
+        "") KEY=enter ;;
+        $'\e')
+            IFS= read -rsn2 -t 0.05 rest || rest=""
+            case "$rest" in
+                "[A"|OA) KEY=up ;; "[B"|OB) KEY=down ;;
+                "[H"|OH) KEY=home ;; "[F"|OF) KEY=end ;;
+                "[5") KEY=home; read -rsn1 -t 0.05 rest ;; "[6") KEY=end; read -rsn1 -t 0.05 rest ;;
+                "[C"|OC) KEY=enter ;; "[D"|OD|"") KEY=esc ;;
+                *) KEY=other ;;
+            esac ;;
+        k) KEY=up ;; j) KEY=down ;;
+    esac
+    return 0
+}
+
+# choose TITLE ROW...   CHOICE is the row's place among the items (1 up), 0 for
+# back. HEADER names a function whose lines go on top, drawn again now and then.
+HEADER=""; BACK=back; START=1
+choose() {
+    local title="$1"; shift
+    local -a label=() hint=() at=() heads=()
+    local row i n=0 pending=""
+    for row in "$@"; do
+        case "$row" in
+            "#"*) pending="${row#\#}" ;;
+            *) n=$((n + 1)); label[n]="${row%%|*}"; row="${row#*|}"; hint[n]="${row%%|*}"
+               heads[n]="$pending"; pending="" ;;
+        esac
+    done
+    CHOICE=0
+    local back="$BACK" header="$HEADER" sel="$START"
+    BACK=back; HEADER=""; START=1
+    [ "$sel" -ge 1 ] && [ "$sel" -le "$n" ] || sel=1
+
+    if [ -z "$FANCY" ]; then
+        printf '\n%s%s%s\n' "$B" "$title" "$N"
+        [ -z "$header" ] || "$header"
+        for ((i = 1; i <= n; i++)); do
+            [ -z "${heads[i]}" ] || printf '\n  %s\n' "${heads[i]}"
+            printf '  %2d) %s\n' "$i" "${label[i]#!}"
+        done
+        printf '\n   0) %s\n\nchoice: ' "$back"
+        read -r row || exit 0
+        case "$row" in 0|q) return 0 ;; ""|*[!0-9]*) CHOICE=none; return 0 ;; esac
+        [ "${#row}" -le 4 ] && [ "$((10#$row))" -ge 1 ] && [ "$((10#$row))" -le "$n" ] || { CHOICE=none; return 0; }
+        CHOICE=$((10#$row)); return 0
+    fi
+
+    local rows cols top=1 room frame typed="" text pad colour head_text="" wide
+    local -a body=()
+    [ -z "$header" ] || head_text="$("$header")"
+    cursor_off
+    printf '\e[H\e[2J'
+    while :; do
+        read -r rows cols < <(stty size 2>/dev/null || echo "24 80")
+        [ "${rows:-0}" -gt 0 ] || rows=24; [ "${cols:-0}" -gt 0 ] || cols=80
+        wide=$((cols - 2)); [ "$wide" -le 64 ] || wide=64
+        # Every line of the list, headings and gaps too, and where each item is.
+        body=()
+        for ((i = 1; i <= n; i++)); do
+            if [ -n "${heads[i]}" ]; then
+                [ "$i" = 1 ] || body+=("")
+                body+=("   ${GREY}${heads[i]}${N}")
+            fi
+            text="${label[i]#!}"; colour="$GREEN"
+            [ "$text" = "${label[i]}" ] || colour="$RED"
+            text="${text:0:$((wide - 9))}"
+            at[i]=${#body[@]}
+            if [ "$i" = "$sel" ]; then
+                printf -v pad '%*s' "$((wide - 7 - ${#text}))" ''
+                body+=(" ${GREEN}${BAR}${N}${SEL}${B} $(printf '%2d' "$i")  ${text}${pad}${N}")
+            else
+                body+=("   ${colour}$(printf '%2d' "$i")${N}  ${text}")
+            fi
+        done
+        frame=" ${GREEN}${BAR}${N} ${B}${title}${N}"$'\e[K\n\e[K\n'
+        room=$((rows - 6))
+        if [ -n "$head_text" ]; then
+            i=$(printf '%s\n' "$head_text" | wc -l)
+            # On a short screen the list matters more than the figures.
+            if [ "$((room - i - 1))" -ge 8 ]; then
+                room=$((room - i - 1))
+                while IFS= read -r row; do frame+="$row"$'\e[K\n'; done <<<"$head_text"
+                frame+=$'\e[K\n'
+            fi
+        fi
+        [ "$room" -ge 3 ] || room=3
+        if [ "${#body[@]}" -le "$room" ]; then top=0
+        else
+            [ "${at[sel]}" -ge "$top" ] || top=${at[sel]}
+            [ "${at[sel]}" -lt "$((top + room))" ] || top=$((${at[sel]} - room + 1))
+            [ "$sel" != 1 ] || top=0
+        fi
+        for ((i = top; i < top + room && i < ${#body[@]}; i++)); do frame+="${body[i]}"$'\e[K\n'; done
+        text="${hint[sel]}"
+        frame+=$'\e[K\n'" ${GREEN}${GO}${N} ${text:0:$((cols - 4))}"$'\e[K\n'
+        text="$UPDOWN move $SEP Enter open $SEP 1-$n jump $SEP q $back"
+        [ "${#body[@]}" -le "$room" ] || text="$text $SEP more below or above"
+        frame+="   ${GREY}${text:0:$((cols - 4))}${typed:+   $typed}${N}"$'\e[K'
+        printf '\e[H%s\e[J' "$frame"
+
+        if ! read_key 5; then
+            [ -z "$header" ] || head_text="$("$header")"
+            typed=""; continue
+        fi
+        case "$KEY" in
+            up) sel=$((sel > 1 ? sel - 1 : n)); typed="" ;;
+            down) sel=$((sel < n ? sel + 1 : 1)); typed="" ;;
+            home) sel=1; typed="" ;; end) sel=$n; typed="" ;;
+            enter) CHOICE=$sel; break ;;
+            q|Q|esc|eof) CHOICE=0; break ;;
+            [0-9])
+                # 1 and then 0 reaches the tenth.
+                typed="$typed$KEY"
+                [ "$((10#$typed))" -le "$n" ] || typed="$KEY"
+                [ "$((10#$typed))" -ge 1 ] && [ "$((10#$typed))" -le "$n" ] && sel=$((10#$typed)) || typed=""
+                ;;
+        esac
+    done
+    printf '\e[H\e[2J'
+    cursor_on
+}
+
+# menu TITLE ROW...  a menu that stays until somebody goes back.
+menu() {
+    local title="$1" back="$BACK" header="$HEADER" last=1 row i; shift
+    while :; do
+        BACK="$back" HEADER="$header" START="$last"
+        choose "$title" "$@"
+        case "$CHOICE" in 0) return 0 ;; none) continue ;; esac
+        last=$CHOICE; i=0
+        for row in "$@"; do
+            case "$row" in "#"*) continue ;; esac
+            i=$((i + 1)); [ "$i" = "$last" ] && break
+        done
+        row="${row#*|}"
+        eval "${row#*|}"
+    done
+}
+
+# ------------------------------------------------------------------ helpers
+pause() {
+    printf '\n %spress enter to go back%s ' "$GREY" "$N"
+    read -r _ || exit 0
+}
+title() { [ -z "$FANCY" ] || printf '\n %s%s%s %s%s%s\n' "$GREEN" "$BAR" "$N" "$B" "$1" "$N"; }
+
+# Run one of d-dns's own commands from the menu, showing it first - so the next
+# time it can be typed. Ctrl-C ends the command, not the menu.
+run() {
+    printf '\n %s$ d-dns %s%s\n\n' "$GREEN" "$*" "$N"
+    trap ':' INT
+    ( trap - INT; "do_${1//-/_}" "${@:2}" )
+    trap - INT
+    pause
+}
+
+# Ask for one value into REPLY. An empty answer means go back.
+ask() { printf '   %s: ' "$1"; read -r REPLY || exit 0; [ -n "$REPLY" ]; }
+sure() {
+    local a
+    printf '   %s%s%s [y/N]: ' "$YEL" "$1" "$N"; read -r a || exit 0
+    case "$a" in y|Y|yes) return 0 ;; esac
+    return 1
+}
+
+need() {
+    [ -n "$role" ] || die "doctor dns is not installed on this machine"
+    case "$1" in
+        relay) relayish || die "this belongs on the relay; this machine is the $role" ;;
+        exit) exitish || die "this belongs on the exit; this machine is a $role" ;;
+    esac
+}
+
+# --------------------------------------------------------------- the commands
+do_status() {
+    case "${1:-}" in -h|--help) echo "usage: d-dns status - what runs here, and how it is doing"; return 0 ;; esac
+    need any
+    printf ' %s%s%s %sdoctor dns %s%s  %s\n\n' "$GREEN" "$BAR" "$N" "$B" "$VERSION" "$N" "$role"
+    dashboard; echo
+    if relayish; then smartdns status; else smartdns-doctor --no-fix; fi
+}
+do_doctor() { smartdns-doctor "$@"; }
+do_logs() { smartdns-logs "$@"; }
+do_report() { smartdns-logs --report; }
+do_restart() { smartdns-restart "$@"; }
+do_customers() { need relay; if [ $# = 0 ]; then smartdns-acl list; else smartdns-acl "$@"; fi; }
+do_domains() { need relay; if [ $# = 0 ]; then smartdns list; else smartdns "$@"; fi; }
+do_watch() { need relay; smartdns-watch "$@"; }
+do_rules() { need relay; smartdns-rules "$@"; }
+do_speed() { need relay; if [ $# = 0 ]; then smartdns-shape list; else smartdns-shape "$@"; fi; }
+do_resolver() { need relay; smartdns resolver; }
+do_admin() { need exit; smartdns-access "$@"; }
+do_bot_logs() { need exit; smartdns-bot-logs "$@"; }
+do_cert() { smartdns-cert "$@"; }
+do_assistant() { need exit; smartdns-assistant connect "$@"; }
+do_mcp() { need exit; exec smartdns-assistant mcp "$@"; }
+do_proposals() { need exit; smartdns-assistant proposals "$@"; }
+do_tunnel() {
+    case "${1:-}" in change) shift; installer --tunnel ;; *) smartdns-tunnel "$@" ;; esac
+}
+
+do_backup() {
+    case "${1:-}" in -h|--help)
+        echo "usage: d-dns backup [file]"
+        echo "Saves the database: customers, plans, settings. With no name, into $BACKUPS."
+        return 0 ;;
+    esac
+    need exit
+    local out="${1:-}"
+    if [ -z "$out" ]; then
+        mkdir -p "$BACKUPS" && chmod 700 "$BACKUPS" || die "cannot write to $BACKUPS"
+        out="$BACKUPS/doctor-dns-$(date -u +%Y%m%d-%H%M%S).db"
+    fi
+    [ ! -e "$out" ] || die "$out is already there"
+    ( umask 077; smartdns-admin --backup "$out" ) || die "the backup was not made"
+    echo "saved: $out ($(du -h "$out" | cut -f1))"
+    echo "Keep it private: it holds your customers. Their receipts' pictures open"
+    echo "only with this server's key too: $ETC/db.key"
+}
+
+do_restore() {
+    case "${1:-}" in ""|-h|--help)
+        echo "usage: d-dns restore <file>"
+        echo "Puts a saved database in place of this one. The one here is kept beside it."
+        [ -n "${1:-}" ]; return ;;
+    esac
+    need exit
+    [ -f "$1" ] || die "no such file: $1"
+    smartdns-admin --inspect "$1" || return 1
+    echo
+    sure "replace this server's database with it?" || { echo "   nothing was changed"; return 0; }
+    smartdns-admin --restore "$1"
+}
+
+# The installer of the version this machine runs: a copy already here, or the
+# release of that version from GitHub. The same version, so changing a setting
+# never upgrades anything along the way. Never a copy from the folder this was
+# started in: anybody could have left one there.
+installer() {
+    local f
+    for f in /root/doctor-dns.sh "${SUDO_USER:+/home/$SUDO_USER/doctor-dns.sh}"; do
+        if [ -n "$f" ] && [ -f "$f" ] && [ "$(bash "$f" --version 2>/dev/null)" = "$VERSION" ]; then
+            bash "$f" "$@"; return
+        fi
+    done
+    echo "   there is no copy of the installer for $VERSION on this machine."
+    sure "download it from GitHub (v$VERSION) and run it?" || return 0
+    f="$(mktemp)"
+    if ! curl -fsSL -m 120 -o "$f" "$REPO/releases/download/v$VERSION/doctor-dns.sh"; then
+        rm -f "$f"
+        echo "   the download failed - fetch doctor-dns.sh v$VERSION yourself and run:  bash doctor-dns.sh $*"
+        return 1
+    fi
+    bash "$f" "$@"; local rc=$?
+    rm -f "$f"; return "$rc"
+}
+
+do_update() {
+    case "${1:-}" in -h|--help) echo "usage: d-dns update - install the latest version from GitHub"; return 0 ;; esac
+    need any
+    local f latest
+    f="$(mktemp)"
+    echo "   fetching the latest installer..."
+    if ! curl -fsSL -m 120 -o "$f" "https://raw.githubusercontent.com/mehdi047/doctor-dns/main/doctor-dns.sh"; then
+        rm -f "$f"; echo "   the download failed"; return 1
+    fi
+    latest="$(bash "$f" --version 2>/dev/null || echo '?')"
+    printf '   installed: %s    latest: %s\n' "$VERSION" "$latest"
+    if [ "$latest" = "$VERSION" ]; then
+        sure "the same version - run it anyway, to check and repair?" || { rm -f "$f"; return 0; }
+    elif [ "$(printf '%s\n%s\n' "$latest" "$VERSION" | sort -V | head -1)" = "$latest" ]; then
+        sure "that is OLDER than what runs here - install it anyway?" || { rm -f "$f"; return 0; }
+    else
+        sure "upgrade this $role to $latest?" || { rm -f "$f"; return 0; }
+    fi
+    cp "$f" /root/doctor-dns.sh 2>/dev/null || true
+    bash "$f"; local rc=$?
+    rm -f "$f"; return "$rc"
+}
+
+do_uninstall() {
+    case "${1:-}" in -h|--help) echo "usage: d-dns uninstall - remove doctor dns from this machine; asks first"; return 0 ;; esac
+    need any
+    local a
+    printf '   %sThis removes doctor dns from this machine.%s type uninstall to go ahead: ' "$RED" "$N"
+    read -r a || return 0
+    [ "$a" = uninstall ] || { echo "   nothing was changed"; return 0; }
+    installer --uninstall
+}
+
+# ------------------------------------------------------------- the dashboard
+meter() {   # LABEL PERCENT
+    local pct="$2" i s="" colour="$GREEN"
+    [ "$pct" -lt 80 ] || colour="$YEL"; [ "$pct" -lt 92 ] || colour="$RED"
+    for i in 1 2 3 4 5 6 7 8; do
+        if [ "$((i * 100))" -le "$((pct * 8 + 50))" ]; then s+="$ON"; else s+="$OFF"; fi
+    done
+    printf '%s %s%s%s %d%%' "$1" "$colour" "$s" "$N" "$pct"
+}
+CPU_LAST=""
+cpu_now() {
+    local _ a b c d e f g h
+    read -r _ a b c d e f g h _ < /proc/stat || return 1
+    echo "$((a + b + c + f + g + h)) $((a + b + c + d + e + f + g + h))"
+}
+
+dashboard() {
+    local units="" u s names="" state i=0 down=""
+    case "$role" in
+        exit) units="smartdns-panel:panel smartdns-admin:admin nginx:nginx" ;;
+        node) units="smartdns-node:node nginx:nginx" ;;
+        *) units="dnsmasq:DNS"
+           [ -f "${SMARTDNS_PROFILES:-/etc/smartdns-profiles}/default.conf" ] && units="smartdns-dns@default:DNS"
+           units="$units nginx:nginx smartdns-sync:sync"
+           [ "$role" = single ] && units="$units smartdns-panel:panel smartdns-admin:admin" ;;
+    esac
+    [ -f "$ETC/tunnel/tunnel.toml" ] || [ -f "$ETC/tunnel/tunnel.env" ] && units="$units smartdns-tunnel:tunnel"
+    s=""
+    for u in $units; do s="$s ${u%%:*}"; done
+    # shellcheck disable=SC2086
+    state="$(systemctl is-active $s 2>/dev/null)"
+    names="  "
+    while read -r s; do
+        set -- $units; shift "$i" 2>/dev/null || break; u="${1:-}"; i=$((i + 1))
+        [ -n "$u" ] || break
+        if [ "$s" = active ]; then names+=" ${GREEN}${DOT}${N} ${u#*:}  "
+        elif [ "${u#*:}" = tunnel ] && [ "$s" = inactive ]; then names+=" ${GREY}${DOT} tunnel off${N}  "
+        else names+=" ${RED}${DOT}${N} ${u#*:}  "; down="$down ${u#*:}"; fi
+    done <<<"$state"
+    printf '%s\n' "$names"
+
+    local one two cpu=0 mem disk
+    one="$(cpu_now 2>/dev/null)"; sleep 0.15; two="$(cpu_now 2>/dev/null)"
+    if [ -n "$one" ] && [ -n "$two" ] && [ "${two#* }" -gt "${one#* }" ]; then
+        cpu=$((100 * (${two% *} - ${one% *}) / (${two#* } - ${one#* })))
+    fi
+    mem="$(awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{if (t) printf "%d", 100*(t-a)/t}' /proc/meminfo 2>/dev/null)"
+    disk="$(df -P / 2>/dev/null | awk 'NR==2{sub("%","",$5); print $5}')"
+    printf '   %s   %s   %s\n' "$(meter CPU "$cpu")" "$(meter RAM "${mem:-0}")" "$(meter Disk "${disk:-0}")"
+
+    s=""
+    if exitish && [ -f "$DB" ]; then s="$(smartdns-assistant figures 2>/dev/null)"
+    elif relayish; then s="$(smartdns-acl list 2>/dev/null | awk '$1 ~ /^[0-9.]+$/ && $1 ~ /\./ {n++} END{printf "%d addresses registered", n}')"; fi
+    u="$(awk '{d=int($1/86400); h=int($1%86400/3600); if (d) printf "up %dd %dh", d, h; else printf "up %dh %dm", h, int($1%3600/60)}' /proc/uptime 2>/dev/null)"
+    printf '   %s%s%s%s\n' "$GREY" "${s:+$s $SEP }" "$u" "$N"
+    [ -z "$down" ] || printf '   %s!%s is not running %s open Check & fix%s\n' "$RED" "$down" "$SEP" "$N"
+}
+
+# ---------------------------------------------------------------- the menus
+# One customer's address, picked from the list rather than typed.
+pick_customer() {
+    local -a ips=() rows=()
+    local ip name rest
+    while read -r ip name rest; do
+        case "$ip" in *.*.*.*) ips+=("$ip"); rows+=("$(printf '%-16s %s' "$ip" "$name")|$rest|") ;; esac
+    done < <(smartdns-acl list 2>/dev/null | tr '|' ' ')
+    [ "${#ips[@]}" -gt 0 ] || { echo "   no address is registered yet"; pause; return 1; }
+    while :; do
+        choose "$1" "${rows[@]}"
+        case "$CHOICE" in none) continue ;; 0) return 1 ;; esac
+        REPLY="${ips[CHOICE - 1]}"; return 0
+    done
+}
+add_address() {
+    local ip
+    title "Register an address"
+    ask "address" || return 0; ip="$REPLY"
+    printf '   a name for it (optional): '; read -r REPLY || exit 0
+    if [ -n "$REPLY" ]; then run customers add "$ip" "$REPLY"; else run customers add "$ip"; fi
+}
+watch_customer() {
+    title "Watch a customer"
+    printf '   username, label (u12) or address - enter for everybody: '
+    read -r REPLY || exit 0
+    if [ -n "$REPLY" ]; then run watch "$REPLY"; else run watch; fi
+}
+asked() {   # QUESTION COMMAND...   ask for one value, then run with it
+    title "$1"
+    ask "$1" && run "${@:2}" "$REPLY"
+}
+confirmed() {   # QUESTION COMMAND...
+    title "$1"
+    sure "$1 - go ahead?" && run "${@:2}"
+}
+
+menu_customers() {
+    menu "Customers" \
+        '#ADDRESSES' \
+        'Everyone, with usage|d-dns customers list|run customers list' \
+        'One address|d-dns customers usage|pick_customer "Whose usage?" && run customers usage "$REPLY"' \
+        'Register an address|d-dns customers add <address> [name]|add_address' \
+        '!Remove an address|d-dns customers del <address>|pick_customer "Remove which?" && confirmed "remove $REPLY" customers del "$REPLY"' \
+        '#USAGE AND SPEED' \
+        '!Zero the counter of one address|d-dns customers reset <address>|pick_customer "Zero whose usage?" && confirmed "zero the usage of $REPLY" customers reset "$REPLY"' \
+        '!Zero every counter|d-dns customers reset --all|confirmed "zero the usage of everyone" customers reset --all' \
+        'Speed limits in force|d-dns speed list|run speed list' \
+        '!Remove every speed limit|unlimited until the next sync - d-dns speed off|confirmed "every customer goes unlimited until the next sync" speed off' \
+        '#ACCESS' \
+        'Closed to strangers, or open?|d-dns customers enforce status|run customers enforce status' \
+        '!Close it: registered addresses only|d-dns customers enforce on|confirmed "only registered addresses will get through" customers enforce on' \
+        '!Open it to everyone|d-dns customers enforce off|confirmed "anyone who finds this relay could use it" customers enforce off' \
+        'Save the list to disk now|d-dns customers save|run customers save'
+}
+
+menu_domains() {
+    menu "Domains" \
+        '#LOOK' \
+        'What happens to a domain|what this relay answers for it - d-dns domains test|asked "domain" domains test' \
+        'What every template does with it|d-dns rules check <domain>|asked "domain" rules check' \
+        'Find routed domains|by a word - d-dns domains find|asked "word" domains find' \
+        'Every routed domain|a long list - d-dns domains list|run domains list' \
+        '#CHANGE' \
+        'Route a domain through the exit|d-dns domains add <domain>|asked "domain" domains add' \
+        '!Stop routing a domain|d-dns domains del <domain>|asked "domain" domains del' \
+        'Never route a domain|even under a routed one - d-dns domains bypass|asked "domain" domains bypass' \
+        'Undo that|d-dns domains unbypass <domain>|asked "domain" domains unbypass' \
+        '#TEMPLATES' \
+        'Every template|its port, customers and rules - d-dns rules|run rules' \
+        'One template in full|d-dns rules show <name>|asked "template name" rules show'
+}
+
+menu_logs() {
+    local rows=(
+        '#LOGS'
+        'Recent logs|each part, running or not - d-dns logs|run logs'
+        'Only warnings and errors|d-dns logs -e|run logs -e'
+        'Live|Ctrl-C to stop - d-dns logs -f|run logs -f'
+        'More lines|d-dns logs -n <lines>|asked "lines per part" logs -n'
+        'One file to send|secrets masked - d-dns report|run report'
+    )
+    exitish && rows+=('Telegram bot|d-dns bot-logs|run bot-logs')
+    relayish && rows+=(
+        '#WATCH'
+        'What a customer asks for, live|d-dns watch [customer]|watch_customer'
+        'Which DNS this relay asks|and does it answer - d-dns resolver|run resolver'
+    )
+    menu "Logs" "${rows[@]}"
+}
+
+menu_admin() {
+    menu "Admin panel" \
+        '#ADDRESS' \
+        'Show its address|forgot it? start here - d-dns admin|run admin' \
+        'Another port|d-dns admin port <port>|asked "new port" admin port' \
+        '!A new secret path|the old address stops working - d-dns admin path|confirmed "the old address stops working" admin path' \
+        '#SIGNING IN' \
+        'Username|d-dns admin username <name>|asked "new username" admin username' \
+        'Password|d-dns admin password|run admin password' \
+        '!New path and password at once|d-dns admin rotate|confirmed "the old address and password stop working" admin rotate'
+}
+
+menu_tunnel() {
+    menu "Tunnel" \
+        'Is it carrying traffic?|d-dns tunnel|run tunnel' \
+        'Turn it on|d-dns tunnel on|run tunnel on' \
+        '!Turn it off|traffic goes straight to the exit - d-dns tunnel off|confirmed "traffic goes straight to the exit from now on" tunnel off' \
+        'Change it|transport, port, which end dials - d-dns tunnel change|run tunnel change'
+}
+
+pick_backup() {
+    local -a files=() rows=()
+    local f
+    for f in "$BACKUPS"/*.db; do
+        [ -f "$f" ] || continue
+        files=("$f" ${files[@]+"${files[@]}"})
+        rows=("$(basename "$f")|$(du -h "$f" | cut -f1)|" ${rows[@]+"${rows[@]}"})
+    done
+    [ "${#files[@]}" -gt 0 ] || { title "Restore"; ask "path of the backup file"; return; }
+    while :; do
+        choose "Restore which?" "${rows[@]}"
+        case "$CHOICE" in none) continue ;; 0) return 1 ;; esac
+        REPLY="${files[CHOICE - 1]}"; return 0
+    done
+}
+menu_backup() {
+    menu "Backup" \
+        'Save the database now|into '"$BACKUPS"' - d-dns backup|run backup' \
+        '!Restore a backup|shows what is in it first - d-dns restore <file>|pick_backup && run restore "$REPLY"'
+}
+
+menu_assistant() {
+    menu "Assistant" \
+        'What it proposed|and apply, reject or undo it - d-dns proposals|run proposals' \
+        'Connect it|the line to run on your own computer - d-dns assistant|run assistant'
+}
+
+restart_all() {
+    if relayish; then confirmed "customers' open connections drop for a moment" restart
+    else run restart; fi
+}
+
+# After an update or an uninstall this menu is not the one installed any more.
+again() {
+    [ -f "$VERSION_FILE" ] || exit 0
+    [ "$(cat "$VERSION_FILE")" = "$VERSION" ] || exec "$0"
+}
+
+main_menu() {
+    need any
+    local rows=('#MANAGE')
+    relayish && rows+=(
+        'Customers|registered addresses, usage and access|menu_customers'
+        'Domains|which sites go through the exit|menu_domains'
+    )
+    exitish && rows+=(
+        'Admin panel|its address, port, path and password|menu_admin'
+        'Assistant|connect an AI assistant, and see what it proposed|menu_assistant'
+    )
+    [ "$role" = relay ] || [ "$role" = exit ] && rows+=('Tunnel|between the relay and the exit|menu_tunnel')
+    [ "$role" = node ] && rows=()
+    rows+=(
+        '#SERVICE'
+        'Status|what runs here, and how it is doing|run status'
+        'Logs|recent, live, errors only, or one file to send|menu_logs'
+        'Restart|every part of doctor dns|restart_all'
+        'Check & fix|finds what is wrong and offers to fix it - d-dns doctor|run doctor'
+        '#SYSTEM'
+        'Certificate|get or renew one for a domain|asked "domain" cert'
+    )
+    exitish && rows+=('Backup|save the database, or put one back|menu_backup')
+    rows+=(
+        'Update|install the latest version|run update; again'
+        '!Uninstall|remove doctor dns from this machine|run uninstall; again'
+    )
+    HEADER=dashboard BACK=quit
+    menu "d-dns $VERSION   $role" "${rows[@]}"
+}
+
+# ------------------------------------------------------------------- start
+main() {
+    local cmd="${1:-menu}"
+    [ $# = 0 ] || shift
+    case "$cmd" in
+        -h|--help|help) usage; return 0 ;;
+        -V|--version|version) echo "$VERSION"; return 0 ;;
+        completion) completion; return 0 ;;
+    esac
+    case " $COMMANDS mcp " in *" $cmd "*) ;; *) echo "unknown command: $cmd  (try: d-dns help)" >&2; return 1 ;; esac
+    if [ "$(id -u)" != 0 ]; then
+        echo "run as root:  sudo d-dns ${cmd#menu}" >&2; return 1
+    fi
+    case "$cmd" in
+        menu) main_menu ;;
+        *) "do_${cmd//-/_}" "$@" ;;
+    esac
+}
+
+main "$@"
+exit $?

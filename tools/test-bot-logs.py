@@ -150,11 +150,11 @@ check("and its three lines are masked too", TOKEN not in front)
 print("the installer and the menu")
 logic = open(os.path.join(HERE, "installer-logic.sh"), encoding="utf-8").read()
 build = open(os.path.join(HERE, "build-installer.py"), encoding="utf-8").read()
-menu = open(os.path.join(HERE, "..", "templates", "smartdns-menu"), encoding="utf-8").read()
+menu = open(os.path.join(HERE, "..", "templates", "d-dns"), encoding="utf-8").read()
 check("the installer puts the command on the exit",
       '("SMARTDNS_BOT_LOGS", "templates/smartdns-bot-logs")' in build
       and "payload SMARTDNS_BOT_LOGS > /usr/local/bin/smartdns-bot-logs" in logic)
-check("and the menu offers it", "run smartdns-bot-logs" in menu)
+check("and the menu offers it", "run bot-logs" in menu and "smartdns-bot-logs \"$@\"" in menu)
 
 shutil.rmtree(tmp, ignore_errors=True)
 print()
