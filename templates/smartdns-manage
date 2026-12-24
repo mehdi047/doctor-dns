@@ -553,9 +553,9 @@ SOLD = {"wireguard": "wg_devices", "openvpn": "ovpn_devices", "l2tp": "l2tp_acco
 def vpn_list():
     rows = []
     for name, key in VPN.items():
-        port = {"wireguard": A.wg_setting("wg_port") + " udp",
-                "openvpn": "%s udp, %s tcp" % (A.ovpn_setting(A.STORE, "ovpn_udp"),
-                                               A.ovpn_setting(A.STORE, "ovpn_tcp")),
+        port = {"wireguard": "%s udp" % A.wg_port(),
+                "openvpn": ", ".join("%s %s" % (A.ovpn_port(A.STORE, x), x) for x in ("udp", "tcp")
+                                     if A.ovpn_port(A.STORE, x)),
                 "l2tp": "1701 udp" + (", IPsec" if A.setting("l2tp_ipsec") == "1" else "")}[name]
         rows.append([name, "on" if A.setting(key + "_on") == "1" else "off", port,
                      A.STORE.one("SELECT count(*) c FROM " + SOLD[name])["c"]])
@@ -568,8 +568,8 @@ def vpn_power(name, on):
         raise Stop("one of: %s" % ", ".join(VPN))
     if on and name == "l2tp" and A.setting("l2tp_ipsec") == "1" and not A.setting("l2tp_psk"):
         raise Stop("L2TP needs its shared key first: set it in the admin panel")
-    doors = {"wireguard": [(A.wg_setting("wg_port"), "udp")], "l2tp": [], "openvpn": [
-        (A.ovpn_setting(A.STORE, "ovpn_" + p), p) for p in ("udp", "tcp")]}[name]
+    doors = {"wireguard": [(A.wg_port(), "udp")], "l2tp": [], "openvpn": [
+        (A.ovpn_port(A.STORE, p), p) for p in ("udp", "tcp")]}[name]
     for port, proto in doors if on else []:
         taken = A.relay_port_taken(int(port), VPN[name], proto) if int(port or 0) else ""
         if taken:
@@ -656,8 +656,7 @@ def settings_show():
     rows += [(k, "%-4s %s" % ("on" if (A.setting(s[2]) or s[3]) == "1" else "off", s[4]))
              for k, s in SWITCH.items()]
     rows += [("calendar", A.setting("calendar") or "gregorian"),
-             ("alert-after", "%s minutes without a report" % (A.setting("alert_silent_minutes")
-                                                             or "the default")),
+             ("alert-after", "%d minutes without a report" % A.silent_minutes()),
              ("backup-auto", "every %s days to the bot's admins" % A.setting("backup_every_days")
               if A.setting("backup_every_days") else "off")]
     facts(rows)

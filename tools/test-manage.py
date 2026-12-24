@@ -271,7 +271,9 @@ out = good("a fresh install line", "servers install " + RELAY, lambda o: "/join/
 check("  which is this server's", json.loads(admin.setting("join:" + re.search(r"/join/(\S+)", out).group(1)))["ip"] == RELAY)
 refused("a server that is not there", "servers logs 9.9.9.9", "no such server")
 refused("the last relay is not taken off", "servers remove " + RELAY, yes=True)
-good("the vpns", "vpn", lambda o: "wireguard" in o and "l2tp" in o)
+good("the vpns, with their ports before anyone set them", "vpn", lambda o: "l2tp" in o and all(
+    "%s %s" % (admin.ovpn_port(S, x), x) in o for x in ("udp", "tcp")) and "%s udp" % admin.wg_port() in o)
+good("the wait for a silent server, before anyone set it", "settings", lambda o: "6 minutes" in o)
 S.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('wg_plans', '[\"1\"]')")
 good("one on", "vpn on wireguard")
 check("  its plans kept", admin.setting("wg_on") == "1" and admin.setting("wg_plans") == '["1"]')
