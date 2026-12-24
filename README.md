@@ -778,22 +778,32 @@ The bot's token and L2TP's shared key are only ever asked for, never taken from
 the command line, where the shell would remember them. Receipts' pictures stay
 in the panel.
 
-**The assistant** — connect Claude, on your own computer, to the exit over SSH
-and ask it why something does not work. No new port, no API key on the server:
+**The assistant** — ask, in your own words, why something does not work. Give it an
+API key of any AI service: Claude, ChatGPT, Gemini, Grok, DeepSeek, OpenRouter,
+Groq, Mistral, Qwen, Kimi, a model of your own with Ollama, or anything else with
+an OpenAI-style API. Then talk to it in the admin panel, under **System →
+Assistant**, or here:
 
 ```sh
-sudo d-dns assistant             # the line to run on your computer
+sudo d-dns ai set                # which service, and its key
+sudo d-dns ai model              # which of its models
+sudo d-dns ask                   # talk; or: sudo d-dns ask "is everything all right?"
 sudo d-dns proposals             # what it proposed; apply, reject or undo
+sudo d-dns assistant             # or connect a program on your own computer, with no key
 ```
 
 It only reads. A change it wants is a proposal, from a short list of actions -
 a domain's route, a separate DNS, a block, restarting a service - and nothing
-happens until you press Apply, in the admin panel's Assistant page or here.
-What it reads goes to the AI service: passwords and keys never, and customers as
-numbers with their addresses cut short, unless you connect it with
-`--show-names`. An assistant that may also run commands on your computer could
-use your SSH key like you do; `d-dns assistant` shows how to give it a key that
-opens this and nothing else.
+happens until you press Apply, in the panel or here. Your question, and what it
+reads to answer it, goes to the AI service: the server's passwords and keys
+never, and customers as numbers with their addresses cut short, unless you
+choose to send real names. The service charges your account there for each
+question. The API key is kept encrypted, and only the owner can use any of this.
+
+The last command is for a program on your own computer that speaks MCP (Claude,
+Codex, Gemini CLI, Cursor, VS Code...); it connects over SSH, with no new port. If
+it may also run commands on your computer it could use your SSH key like you do;
+`d-dns assistant` shows how to give it a key that opens this and nothing else.
 
 ```sh
 smartdns-cert panel.example.com  # get or renew a certificate for that name

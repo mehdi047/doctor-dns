@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """smartdns-assistant - let an AI assistant read this service, and propose.
 
-usage: d-dns assistant               how to connect one
+usage: d-dns ask [question]          ask the AI service set up with d-dns ai
+       d-dns assistant               how to connect one of your own instead
        d-dns proposals               what it proposed
        d-dns proposals show ID       one proposal in full
        d-dns proposals apply ID      carry it out  (or: reject ID, undo ID)
        d-dns mcp [--show-names]      the assistant's own end; it starts this
 
-The assistant runs on the operator's computer and starts `d-dns mcp` here over
-SSH, so there is no new port and no key to keep. It speaks the Model Context
-Protocol: one JSON message a line, on standard input and output.
+There are two ways in. With an API key of any AI service, this machine asks it:
+in the admin panel's Assistant page, or with d-dns ask. Or the assistant runs
+on the operator's computer and starts `d-dns mcp` here over SSH, with no key to
+keep; that speaks the Model Context Protocol, one JSON message a line.
 
 What it can do is the list of tools below, and all of them read. The database
 is opened read-only. The one thing it can write is a proposal, which does
@@ -17,9 +19,11 @@ nothing until the owner applies it - in the admin panel or with d-dns.
 
 What it reads goes to an AI company. So secrets never leave, whatever is
 asked; and customers are numbers (u12) with their addresses cut short, unless
-the operator connects it with --show-names.
+the operator says otherwise (--show-names, or the box in the panel).
 """
 import glob
+import hashlib
+import http.client
 import importlib.machinery
 import importlib.util
 import ipaddress
@@ -30,6 +34,10 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 sys.dont_write_bytecode = True
@@ -515,7 +523,7 @@ def tool_list():
             for n, about, props, need in TOOLS]
 
 
-def call_tool(desk, name, args):
+def call_tool(desk, name, args, most=MOST):
     """(what to answer, whether it is an error)"""
     spec = next((t for t in TOOLS if t[0] == name), None)
     if spec is None:
@@ -527,8 +535,8 @@ def call_tool(desk, name, args):
         got = getattr(desk, name)(**args)
         veil = Veil(desk.db, desk.names)
         out = json.dumps(veil.clean(got), ensure_ascii=False, indent=1, default=str)
-        if len(out) > MOST:
-            out = out[:MOST] + "\n... cut short; ask for fewer lines or a narrower part"
+        if len(out) > most:
+            out = out[:most] + "\n... cut short; ask for fewer lines or a narrower part"
         return out, False
     except Refused as e:
         return Veil(desk.db, desk.names).text(str(e)), True
@@ -583,6 +591,418 @@ def serve(names):
             out.write(json.dumps(reply, ensure_ascii=False) + "\n")
             out.flush()
     return 0
+
+
+# ------------------------------------------------------ with an API key
+# The other way in: no program on the operator's computer, only a key for one
+# of these services, given in the admin panel. The same tools, the same veil;
+# this machine asks the service and carries out what it wants to read.
+# name, how it is spoken to, address, where its key is made
+PROVIDERS = {
+    "claude": ("Claude (Anthropic)", "anthropic", "https://api.anthropic.com/v1",
+               "platform.claude.com"),
+    "openai": ("ChatGPT (OpenAI)", "responses", "https://api.openai.com/v1",
+               "platform.openai.com/api-keys"),
+    "gemini": ("Gemini (Google)", "chat",
+               "https://generativelanguage.googleapis.com/v1beta/openai",
+               "aistudio.google.com/apikey"),
+    "grok": ("Grok (xAI)", "chat", "https://api.x.ai/v1", "console.x.ai"),
+    "deepseek": ("DeepSeek", "chat", "https://api.deepseek.com", "platform.deepseek.com/api_keys"),
+    "openrouter": ("OpenRouter", "chat", "https://openrouter.ai/api/v1", "openrouter.ai/keys"),
+    "groq": ("Groq", "chat", "https://api.groq.com/openai/v1", "console.groq.com/keys"),
+    "mistral": ("Mistral", "chat", "https://api.mistral.ai/v1", "console.mistral.ai"),
+    "qwen": ("Qwen (Alibaba)", "chat", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+             "modelstudio.console.alibabacloud.com"),
+    "kimi": ("Kimi (Moonshot)", "chat", "https://api.moonshot.ai/v1", "platform.moonshot.ai"),
+    "ollama": ("Ollama", "chat", "http://127.0.0.1:11434/v1", ""),
+    "custom": ("Another, OpenAI-compatible", "chat", "", ""),
+}
+OWN_ADDRESS = ("ollama", "custom")      # the ones whose address the operator gives
+FIRST_MODEL = {"claude": "claude-opus-5-6"}
+ROUNDS, TURN_SECONDS, CHAT_MOST = 15, 600, 20000
+CHAT_RULES = (
+    "\nYou are talking with the operator, inside their own panel. Answer in the language they "
+    "write in, in plain words and briefly: what is wrong, what shows it, what to do. Look before "
+    "you answer; do not guess what a tool can tell you. When one of the changes on the list would "
+    "help, propose it with propose_change: it then appears on this page with an Apply button.")
+# The Claude models that take these two; others refuse a request that has them.
+FALLS_BACK = re.compile(r"claude-(fable-5|mythos-5-[12]|opus-5|sonnet-5-[56])")
+NOT_FOR_TALK = re.compile(r"embed|whisper|tts|image|imagen|veo|sora|dall-e|moderation|realtime|"
+                          r"transcribe|rerank|guard|audio|speech|lyria", re.I)
+
+
+class Trouble(Exception):
+    """Why there is no answer: one of TROUBLES, and the service's own words."""
+
+    def __init__(self, code, detail=""):
+        super().__init__(code)
+        self.code, self.detail = code, detail
+
+
+TROUBLES = {
+    "key": "the AI service did not accept the key",
+    "money": "the account at the AI service has no credit left, or its limit is reached",
+    "busy": "the AI service is busy; try again in a minute",
+    "model": "the AI service does not have that model",
+    "tools": "this model cannot use tools; choose another one",
+    "reach": "the AI service could not be reached from this server",
+    "refused": "the AI service declined to answer this",
+    "long": "the conversation is too long for this model; start a new one",
+    "cut": "the answer was cut off before it was finished; ask for less at once",
+    "limit": "it kept on reading without an answer; ask something narrower",
+    "bad": "the AI service gave an error",
+}
+
+
+def check_base(url):
+    """The address of a service, tidied. Encrypted - or on this machine or a
+    private network, where a model of the operator's own may run."""
+    url = str(url or "").strip().rstrip("/")
+    url = re.sub(r"/(chat/completions|responses|models)$", "", url)
+    try:
+        u = urllib.parse.urlsplit(url)
+        host, _ = u.hostname, u.port
+    except ValueError:
+        host = None
+    if not host or u.username or u.password or u.query or u.fragment or \
+            not re.fullmatch(r"[\x21-\x7e]{8,300}", url):
+        raise ValueError("address")
+    near = host == "localhost"
+    try:
+        ip = ipaddress.ip_address(host)
+        near = near or (ip.is_private and not ip.is_link_local and not ip.is_unspecified)
+    except ValueError:
+        pass
+    if u.scheme != "https" and not (u.scheme == "http" and near):
+        raise ValueError("address")
+    return url
+
+
+class _Stay(urllib.request.HTTPRedirectHandler):
+    """Never follows: the key would go along to wherever it was sent."""
+
+    def redirect_request(self, *a):
+        return None
+
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _Stay)
+
+
+def words_of(body):
+    """What an error's body says; each service has its own shape for it."""
+    try:
+        d = json.loads(body)
+    except ValueError:
+        return " ".join(re.sub(r"<[^>]*>", " ", body).split())[:300]
+    while isinstance(d, list) and d:
+        d = d[0]
+    for _ in range(3):
+        if not isinstance(d, dict):
+            break
+        d = d.get("error") or d.get("message") or d.get("detail") or ""
+    return " ".join((d if isinstance(d, str) else json.dumps(d)).split())[:300]
+
+
+def kind_of(status, said):
+    low = said.lower()
+    has = lambda *words: any(w in low for w in words)
+    if status == 402 or has("insufficient_quota", "exceeded your current quota", "credit balance",
+                            "insufficient balance", "insufficient credit"):
+        return "money"
+    if status == 401 or has("api key not valid", "invalid api key", "incorrect api key"):
+        return "key"
+    if has("support tool", "supports tool", "support function", "tool use"):
+        return "tools"
+    if has("context length", "context_length", "context window", "too long", "maximum context") \
+            or status == 413:
+        return "long"
+    if status in (408, 409, 429) or status >= 500:
+        return "busy"
+    return "key" if status == 403 else "model" if status == 404 else "bad"
+
+
+def call_service(ai, path, body=None, extra=None, wait=300, tries=3):
+    """One request to the service: its JSON, or Trouble."""
+    head = {"content-type": "application/json", "accept": "application/json",
+            "user-agent": "doctor-dns"}
+    if ai["wire"] == "anthropic":
+        head.update({"x-api-key": ai["key"], "anthropic-version": "2026-10-21"})
+    elif ai["key"]:
+        head["authorization"] = "Bearer " + ai["key"]
+    head.update(extra or {})
+    data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
+    tidy = lambda s: s.replace(ai["key"], "<key>") if ai["key"] else s
+    for n in range(tries):
+        after = None
+        try:
+            req = urllib.request.Request(ai["base"] + path, data=data, headers=head)
+            with OPENER.open(req, timeout=wait) as r:
+                got = json.loads(r.read(32 * 1024 * 1024))
+            # Some answer 200 and put the error inside.
+            if isinstance(got, dict) and got.get("error") and not (
+                    got.get("choices") or got.get("output") or got.get("content")):
+                code = got["error"].get("code") if isinstance(got["error"], dict) else 0
+                said = tidy(words_of(json.dumps(got)))
+                trouble = Trouble(kind_of(code if isinstance(code, int) else 400, said), said)
+            else:
+                return got
+        except urllib.error.HTTPError as e:
+            said = tidy(words_of(e.read(65536).decode("utf-8", "replace")))
+            trouble = Trouble(kind_of(e.code, said), "%d %s" % (e.code, said))
+            after = e.headers.get("retry-after")
+        except ValueError:
+            trouble = Trouble("bad", "not JSON")
+        except (OSError, http.client.HTTPException) as e:
+            trouble = Trouble("reach", tidy(str(getattr(e, "reason", e)))[:200])
+            if isinstance(getattr(e, "reason", e), TimeoutError):
+                raise trouble           # it had its time; not three times that
+        if trouble.code not in ("busy", "reach") or n == tries - 1:
+            raise trouble
+        time.sleep(min(20, float(after) if re.fullmatch(r"\d{1,4}(\.\d+)?", after or "")
+                       else 2 * 2 ** n))
+
+
+def models_of(ai):
+    """The models the key opens. It costs nothing, so it is also the test of a
+    key; None from a service that has no such list."""
+    try:
+        got = call_service(ai, "/models" + ("?limit=1000" if ai["wire"] == "anthropic" else ""),
+                           wait=30, tries=2)
+    except Trouble as e:
+        if e.code == "model":
+            return None
+        raise
+    rows = got.get("data") if isinstance(got, dict) else got
+    names = [re.sub(r"^models/", "", str(r.get("id") or "")) for r in rows or []
+             if isinstance(r, dict)]
+    return sorted({n for n in names if re.fullmatch(r"[\x21-\x7e]{1,120}", n)
+                   and not NOT_FOR_TALK.search(n)})
+
+
+# Each of these asks once and says: what to keep of it for the next request,
+# its words, the tools it wants as (id, name, arguments), the tokens, and
+# whether the words were cut off.
+def spoken(parts, kind="text"):
+    return "\n".join(p.get("text") or "" for p in parts
+                     if isinstance(p, dict) and p.get("type") == kind).strip()
+
+
+def arguments(text):
+    """The arguments a model wrote, or None when they are not an object."""
+    if isinstance(text, str):
+        try:
+            text = json.loads(text or "{}")
+        except ValueError:
+            return None
+    return text if isinstance(text, dict) else None
+
+
+def ask_anthropic(ai, system, items):
+    body = {"model": ai["model"], "max_tokens": 16000, "system": system, "messages": items,
+            "cache_control": {"type": "ephemeral"},
+            "tools": [{"name": n, "description": about, "input_schema": schema}
+                      for n, about, schema in tool_specs()]}
+    extra = None
+    if FALLS_BACK.match(ai["model"]):
+        body.update(fallbacks="default", output_config={"effort": "medium"})
+        extra = {"anthropic-beta": "server-side-fallback-2026-07-01"}
+    got = call_service(ai, "/messages", body, extra)
+    content, why, use = got.get("content") or [], got.get("stop_reason"), got.get("usage") or {}
+    if why == "refusal":
+        raise Trouble("refused", (got.get("stop_details") or {}).get("explanation") or "")
+    if why == "model_context_window_exceeded":
+        raise Trouble("long")
+    calls = [(b["id"], b["name"], arguments(b.get("input"))) for b in content
+             if b.get("type") == "tool_use"]
+    if calls and why != "tool_use":
+        raise Trouble("cut")
+    return ([{"role": "assistant", "content": content}], spoken(content), calls,
+            sum(use.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens",
+                                          "cache_creation_input_tokens", "output_tokens")),
+            why == "max_tokens")
+
+
+def ask_responses(ai, system, items):
+    got = call_service(ai, "/responses", {
+        "model": ai["model"], "instructions": system, "input": items, "store": False,
+        "max_output_tokens": 25000,
+        "tools": [{"type": "function", "name": n, "description": about, "parameters": schema,
+                   "strict": False} for n, about, schema in tool_specs()]})
+    out = got.get("output") or []
+    if got.get("status") == "failed":
+        raise Trouble("bad", words_of(json.dumps(got)))
+    why = (got.get("incomplete_details") or {}).get("reason") \
+        if got.get("status") == "incomplete" else None
+    said = [o for o in out if o.get("type") == "message"]
+    # What it says on the way is not the answer, where it tells them apart.
+    said = [o for o in said if o.get("phase") != "commentary"] or said
+    text = "\n".join(filter(None, (spoken(o.get("content") or [], "output_text") for o in said)))
+    if why == "content_filter" or (not text and any(
+            p.get("type") == "refusal" for o in said for p in o.get("content") or [])):
+        raise Trouble("refused")
+    calls = [(o["call_id"], o["name"], arguments(o.get("arguments"))) for o in out
+             if o.get("type") == "function_call"]
+    if calls and why:
+        raise Trouble("cut")
+    return out, text, calls, (got.get("usage") or {}).get("total_tokens") or 0, bool(why)
+
+
+def ask_chat(ai, system, items):
+    got = call_service(ai, "/chat/completions", {
+        "model": ai["model"], "messages": [{"role": "system", "content": system}] + items,
+        "tools": [{"type": "function", "function": {"name": n, "description": about,
+                                                    "parameters": schema}}
+                  for n, about, schema in tool_specs()]})
+    first = (got.get("choices") or [{}])[0]
+    # Kept as it came: some put their thinking beside the words and want it back.
+    msg = {k: v for k, v in (first.get("message") or {}).items() if v is not None}
+    msg.update(role="assistant", content=msg.get("content") or "")
+    why = first.get("finish_reason")
+    if why == "content_filter" or (msg.get("refusal") and not msg["content"]):
+        raise Trouble("refused", str(msg.get("refusal") or "")[:300])
+    calls = []
+    for n, c in enumerate(msg.get("tool_calls") or []):
+        c["id"] = c.get("id") or "call_%d_%d" % (len(items), n)
+        f = c.get("function") or {}
+        calls.append((c["id"], f.get("name"), arguments(f.get("arguments"))))
+    if calls and why == "length":
+        raise Trouble("cut")
+    text = msg["content"] if isinstance(msg["content"], str) else spoken(msg["content"])
+    text = re.sub(r"(?s)^\s*<think>.*?</think>", "", text).strip()
+    return ([msg], text, calls, (got.get("usage") or {}).get("total_tokens") or 0,
+            why == "length")
+
+
+ASK = {"anthropic": ask_anthropic, "responses": ask_responses, "chat": ask_chat}
+
+
+def tool_specs():
+    return [(t["name"], t["description"], t["inputSchema"]) for t in tool_list()]
+
+
+def results(wire, done):
+    """What the tools answered, [(id, text, whether it failed)], as the service
+    wants it."""
+    if wire == "anthropic":
+        return [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": i, "content": said, "is_error": bad}
+            for i, said, bad in done]}]
+    if wire == "responses":
+        return [{"type": "function_call_output", "call_id": i, "output": said}
+                for i, said, _ in done]
+    return [{"role": "tool", "tool_call_id": i, "content": said} for i, said, _ in done]
+
+
+def converse(desk, ai, turns, question, step=lambda name: None):
+    """One question, answered: {"text", "raw", "mark", "tokens", "cut"}.
+
+    raw is what this turn added to the conversation, word for word, for the
+    next question: a service checks its own earlier thinking against what came
+    before it. Turns had with something else - another model, other rules -
+    go as plain words, which mark tells apart."""
+    ask, system = ASK[ai["wire"]], INSTRUCTIONS + CHAT_RULES
+    mark = hashlib.sha256(json.dumps([ai["wire"], ai["base"], ai["model"], system, tool_specs()])
+                          .encode()).hexdigest()[:16]
+    veil = Veil(desk.db, desk.names)
+    items = []
+    for t in turns:
+        items += t["raw"] if t.get("mark") == mark and t.get("raw") else [
+            {"role": "user", "content": veil.text(t["question"])},
+            {"role": "assistant", "content": veil.text(t["text"])}]
+    before, tokens, until = len(items), 0, time.monotonic() + TURN_SECONDS
+    items.append({"role": "user", "content": veil.text(question)})
+    for _ in range(ROUNDS):
+        added, text, calls, used, cut = ask(ai, system, items)
+        items += added
+        tokens += used
+        if not calls:
+            if not text:
+                raise Trouble("cut" if cut else "bad", "" if cut else "an empty answer")
+            return {"text": text, "raw": items[before:], "mark": mark, "tokens": tokens,
+                    "cut": cut}
+        done = []
+        for i, name, args in calls:
+            step(str(name)[:40])
+            said, bad = ("the arguments were not a JSON object", True) if args is None else \
+                call_tool(desk, name, args, CHAT_MOST)
+            done.append((i, said, bad))
+        items += results(ai["wire"], done)
+        if time.monotonic() > until:
+            break
+    raise Trouble("limit")
+
+
+def reply():
+    """One question of the admin panel's chat. It comes on standard input, key
+    and all; each line out is a step taken, then the answer or the trouble."""
+    out, sys.stdout = sys.stdout, sys.stderr
+
+    def tell(**line):
+        out.write(json.dumps(line, ensure_ascii=False) + "\n")
+        out.flush()
+    job = json.loads(sys.stdin.read())
+    try:
+        tell(done=converse(Desk(job["ai"]["names"]), job["ai"], job["turns"], job["question"],
+                           lambda name: tell(step=name)))
+    except Trouble as e:
+        tell(trouble=e.code, detail=e.detail)
+    return 0
+
+
+def with_names(text, name_of):
+    """u12 with whose number it is, for the operator's eyes only."""
+    def one(m):
+        name = name_of(int(m.group(1)))
+        return "%s (%s)" % (m.group(0), name) if name else m.group(0)
+    return re.sub(r"(?<![\w.])u(\d{1,9})(?![\w(]| \()", one, text)
+
+
+def ask_here(argv):
+    """The chat, in the terminal; nothing of it is kept."""
+    if argv and argv[0] in ("-h", "--help"):
+        print("usage: d-dns ask [question]     with none: a conversation")
+        return 0
+    desk = Desk()
+    a = desk.admin()
+    try:
+        ai = a.ai_config()
+    except ValueError as e:
+        print(a.to_english(str(e)), file=sys.stderr)
+        return 1
+    if ai is None:
+        print("no AI service is set up yet:  sudo d-dns ai set", file=sys.stderr)
+        return 1
+    desk.names = ai["names"]
+    plain = lambda s: re.sub(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", "", s or "")
+
+    def whose(uid):
+        r = desk.one("SELECT username FROM users WHERE id = ?", uid)
+        return r and r["username"]
+    turns, once = [], " ".join(argv).strip()
+    if not once:
+        print("%s, %s. An empty line ends it.\n" % (PROVIDERS[ai["provider"]][0], ai["model"]))
+    while True:
+        if once:
+            question = once
+        else:
+            print("> ", end="", flush=True)
+            question = sys.stdin.readline().strip()
+            if not question:
+                return 0
+        try:
+            got = converse(desk, ai, turns, question,
+                           lambda name: print("  - %s" % plain(name).replace("_", " "),
+                                              file=sys.stderr))
+            turns.append({"question": question, "text": got["text"], "raw": got["raw"],
+                          "mark": got["mark"]})
+            print("\n%s\n" % plain(with_names(got["text"], whose)))
+        except Trouble as e:
+            print("%s%s" % (TROUBLES[e.code], " (%s)" % plain(e.detail) if e.detail else ""),
+                  file=sys.stderr)
+            if once:
+                return 1
+        if once:
+            return 0
 
 
 # --------------------------------------------------------- for the terminal
@@ -645,7 +1065,15 @@ def proposals(argv):
 
 def connect():
     here = exit_ip() or "SERVER_IP"
-    print("""To connect Claude to this server, run this on your own computer (Claude Code):
+    print("""With an API key of Claude, ChatGPT, Gemini or any other, nothing is needed on
+your computer:  sudo d-dns ai set   then   sudo d-dns ask
+
+Or connect a program on your own computer, with no API key. Any that speaks MCP
+will do (Claude, Codex, Gemini CLI, Cursor, VS Code...); its command is
+
+    ssh root@%s sudo d-dns mcp
+
+In Claude Code, for one:
 
     claude mcp add doctor-dns -- ssh root@%s sudo d-dns mcp
 
@@ -666,7 +1094,7 @@ here put this before it, on the same line:
     restrict,command="sudo d-dns mcp"
 
 With your everyday key, an assistant that may run commands on your computer
-could also reach this server as you.""" % here)
+could also reach this server as you.""" % (here, here))
     return 0
 
 
@@ -702,6 +1130,10 @@ def main(argv):
             print("unknown option; only --show-names", file=sys.stderr)
             return 2
         return serve("--show-names" in rest)
+    if what == "reply":
+        return reply()
+    if what == "ask":
+        return ask_here(rest)
     if what == "proposals":
         return proposals(rest)
     if what == "figures":

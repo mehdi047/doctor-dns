@@ -61,6 +61,7 @@ with open(os.path.join(tmp, "version"), "w") as fh:
 admin.CFG = {"ADMIN_PATH": SECRET, "ADMIN_SALT": SALT, "ADMIN_PORT": "0", "ADMIN_USER": "mehdi",
              "ADMIN_HASH": admin.hash_password("owner-pw-1", SALT)}
 admin.CONFIG = os.path.join(etc, "admin.env")
+admin.ASSISTANT = os.path.join(T, "smartdns-assistant")
 admin.STORE = S = admin.Store(db)
 admin.CATALOGUE = []
 now = lambda **k: (datetime.now(timezone.utc) + timedelta(**k)).isoformat(timespec="seconds")

@@ -10351,7 +10351,8 @@ exit 0
 ## Where the sealed keys are kept. Counted with the pictures, never resealed by
 ## seal_existing - each is sealed as it is written.
 #SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
-#               ("ovpn_pki", "value"), ("l2tp_accounts", "password"))
+#               ("ovpn_pki", "value"), ("l2tp_accounts", "password"),
+#               ("assistant_ai", "api_key"))
 #
 #
 #def seal_existing(store):
@@ -27751,6 +27752,7 @@ exit 0
 #            " token TEXT PRIMARY KEY, expires_at TEXT NOT NULL)")
 #        self.db.executescript(AUDIT_TABLE)
 #        self.db.executescript(PROPOSAL_TABLE)
+#        self.db.executescript(AI_TABLES)
 #        self.db.execute("""CREATE TABLE IF NOT EXISTS admins (
 #    id             INTEGER PRIMARY KEY,
 #    username       TEXT NOT NULL UNIQUE,
@@ -29329,7 +29331,7 @@ exit 0
 ## Where the sealed keys are kept - counted with the pictures.
 #SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
 #               ("l2tp_accounts", "password"),
-#               ("ovpn_pki", "value"))
+#               ("ovpn_pki", "value"), ("assistant_ai", "api_key"))
 #
 #
 ## ---------------------------------------------------------------- resolvers
@@ -36012,6 +36014,20 @@ exit 0
 #.prop .why{white-space:pre-line;margin:8px 0}
 #.prop ul{margin:0 0 10px;padding-inline-start:20px}
 #.prop .row{margin-top:6px}
+#.chat-h{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}
+#.chat-try{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 14px}
+#.say{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.9;
+#padding:10px 14px;border-radius:12px;background:var(--row);margin:0 0 6px;margin-inline-end:8%}
+#.say.me{background:none;border:1px solid var(--line);margin:14px 0 8px;margin-inline-start:20%;margin-inline-end:0}
+#.say pre{white-space:pre;overflow-x:auto;margin:6px 0;padding:10px 12px;border:1px solid var(--line);border-radius:8px}
+#.say-n{font-size:12px;color:var(--muted);margin:0 6px 10px}
+#.chat-f{display:flex;flex-direction:column;align-items:flex-start;gap:8px;margin:14px 0 8px}
+#.chat-f textarea{width:100%}
+#.ai-r{align-items:center;margin-bottom:8px}
+#.ai-f .f{max-width:460px;margin:0 0 14px}
+#.ai-f .f input{width:100%}
+#.ai-f small{display:block;margin-top:5px;line-height:1.8}
+#.ai-f>button{display:block;margin-top:14px}
 #.connect{display:flex;align-items:flex-start;gap:8px;margin:6px 0 14px}
 #.connect pre{flex:1;min-width:0;margin:0;padding:12px 14px;overflow-x:auto;background:var(--row);
 # border-radius:var(--r-in);font-size:12.5px;text-align:left}
@@ -39204,6 +39220,8 @@ exit 0
 #    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
 #    "local-names": "settings", "admin-idle": OWNER,
 #    "proposal-apply": OWNER, "proposal-reject": OWNER, "proposal-undo": OWNER,
+#    "ai-save": OWNER, "ai-use": OWNER, "ai-del": OWNER, "chat-ask": OWNER, "chat-stop": OWNER,
+#    "chat-new": OWNER,
 #    "check-run": OWNER, "check-fix": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
 ## Everything else - the owner's password, the panel's address, backups and
 ## restoring them, the standby, upgrading from GitHub, the admins - is the
@@ -40232,9 +40250,9 @@ exit 0
 #        ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
 #                  ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
 #        ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
-#                    ("openvpn", "OpenVPN"), ("l2tp", "L2TP"), ("diagnose", "عیب‌یابی"),
-#                    ("assistant", "دستیار (%d)" % proposed if proposed else "دستیار"))),
-#        ("سیستم", (("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
+#                    ("openvpn", "OpenVPN"), ("l2tp", "L2TP"), ("diagnose", "عیب‌یابی"))),
+#        ("سیستم", (("assistant", "دستیار (%d)" % proposed if proposed else "دستیار"),
+#                   ("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
 #                   ("admins", "ادمین‌ها"), ("audit", "کارهای ادمین‌ها"), ("me", "حساب من"))))
 #    for heading, items in groups:
 #        links = ""
@@ -43430,6 +43448,44 @@ exit 0
 #            ok, said = do(pid, audit_who(), self.client_address[0])
 #            return self.redirect("assistant?m=%s%s" % ("" if ok else "!", said))
 #
+#        if rest == "ai-save":
+#            try:
+#                said = ai_save(one("provider"), one("base"), one("ai_secret"), one("model"),
+#                               one("names") == "1")
+#            except ValueError as e:
+#                said = "!" + str(e)
+#            return self.redirect("assistant?m=" + said)
+#
+#        if rest == "ai-use":
+#            row = STORE.one("SELECT * FROM assistant_ai WHERE provider = ?", (one("provider"),))
+#            if row is None:
+#                return self.redirect("assistant?m=!این سرویس در فهرست نیست")
+#            STORE.run("UPDATE assistant_ai SET active = (provider = ?)", (row["provider"],))
+#            return self.redirect("assistant?m=از این به بعد %s جواب می‌دهد"
+#                                 % ai_name(row["provider"]))
+#
+#        if rest == "ai-del":
+#            gone = STORE.run("DELETE FROM assistant_ai WHERE provider = ?", (one("provider"),))
+#            return self.redirect("assistant?m=%s" % (
+#                "کلید پاک شد" if gone.rowcount else "!این سرویس در فهرست نیست"))
+#
+#        if rest == "chat-ask":
+#            try:
+#                chat_ask(one("question"))
+#            except ValueError as e:
+#                return self.redirect("assistant?m=!%s" % e)
+#            return self.redirect("assistant")
+#
+#        if rest == "chat-stop":
+#            chat_stop()
+#            return self.redirect("assistant")
+#
+#        if rest == "chat-new":
+#            if CHAT:
+#                return self.redirect("assistant?m=!هنوز دارد به سؤال قبلی جواب می‌دهد")
+#            STORE.run("DELETE FROM assistant_chat")
+#            return self.redirect("assistant")
+#
 #        if rest == "check-run":
 #            CHECKED.update(run_doctor())
 #            return self.redirect("assistant?m=%s" % (
@@ -46330,18 +46386,370 @@ exit 0
 #        return ("<div class='connect'><pre dir='ltr'>%s</pre>%s</div>"
 #                % (html.escape(text), icon_button("copy", "کپی", " data-copy='%s'"
 #                                                  % html.escape(text, quote=True))))
-#    return ("<div class='card'><h2>وصل کردن دستیار</h2>"
-#            "<p>با Claude روی کامپیوتر خودتان وصل می‌شود، از راه SSH. پورت تازه‌ای باز نمی‌شود "
-#            "و کلید API هم لازم نیست؛ فقط باید از همان کامپیوتر با کلید SSH (بدون رمز) به این "
-#            "سرور وصل شوید. اگر با کاربر دیگری وصل می‌شوید، به‌جای root اسم او را بگذارید.</p>"
+#    return ("<div class='card'><h2>وصل کردن برنامهٔ روی کامپیوتر خودتان</h2>"
+#            "<p>راه دیگر، بدون کلید API: هر برنامهٔ هوش مصنوعی که MCP را می‌شناسد (Claude، Codex، "
+#            "Gemini CLI، Cursor، VS Code و مانند آن) از راه SSH به همین ابزارها وصل می‌شود. پورت "
+#            "تازه‌ای باز نمی‌شود؛ فقط باید از همان کامپیوتر با کلید SSH (بدون رمز) به این سرور "
+#            "وصل شوید. اگر با کاربر دیگری وصل می‌شوید، به‌جای root اسم او را بگذارید.</p>"
 #            "<h3 class='chart-h'>Claude Code</h3>%s"
-#            "<h3 class='chart-h'>Claude Desktop (claude_desktop_config.json)</h3>%s"
-#            "<p>بعد از آن بپرسید، مثلاً: «چرا فورتنایت برای ali بالا نمی‌آید؟»</p>"
-#            "<p class='muted'>دستیار فقط می‌خواند و پیشنهاد می‌دهد؛ دکمهٔ «اعمال کن» فقط دست "
-#            "شماست. هر چه می‌خواند به سرویس هوش مصنوعی فرستاده می‌شود: رمزها و کلیدها هیچ‌وقت، "
-#            "و به‌جای نام و آی‌پی مشتری‌ها شمارهٔ آن‌ها (مثل u12) می‌رود. برای دیدن نام و آی‌پی "
-#            "واقعی، <code dir='ltr'>--show-names</code> را به آخر دستور اضافه کنید.</p></div>"
+#            "<h3 class='chart-h'>برنامه‌های دیگر (تنظیمات MCP)</h3>%s"
+#            "<p class='muted'>همان قاعده‌ها این‌جا هم هست: فقط می‌خواند و پیشنهاد می‌دهد. برای دیدن "
+#            "نام و آی‌پی واقعی مشتری‌ها، <code dir='ltr'>--show-names</code> را به آخر دستور اضافه "
+#            "کنید.</p></div>"
 #            % (box(line), box(conf)))
+#
+#
+## ---------------------------------------------- the assistant, with an API key
+## The operator's key for an AI service, and one conversation with it. Asking is
+## smartdns-assistant's work, in a process of its own: it can be stopped, and
+## what it holds in memory goes with it.
+#AI_TABLES = """CREATE TABLE IF NOT EXISTS assistant_ai (
+#    provider TEXT PRIMARY KEY,
+#    base     TEXT NOT NULL,
+#    model    TEXT NOT NULL DEFAULT '',
+#    api_key  BLOB NOT NULL,
+#    names    INTEGER NOT NULL DEFAULT 0,
+#    active   INTEGER NOT NULL DEFAULT 0,
+#    models   TEXT NOT NULL DEFAULT '[]'
+#);
+#CREATE TABLE IF NOT EXISTS assistant_chat (
+#    id       INTEGER PRIMARY KEY,
+#    at       TEXT NOT NULL,
+#    status   TEXT NOT NULL,
+#    question TEXT NOT NULL,
+#    text     TEXT NOT NULL DEFAULT '',
+#    raw      TEXT,
+#    mark     TEXT,
+#    model    TEXT NOT NULL DEFAULT '',
+#    tokens   INTEGER NOT NULL DEFAULT 0,
+#    steps    TEXT NOT NULL DEFAULT '[]'
+#);
+#"""
+#ASSISTANT = "/usr/local/bin/smartdns-assistant"
+#ASSISTANT_MOD = [None]
+#CHAT_LOCK = threading.Lock()
+#CHAT = {}               # the question being answered: its row, its process
+#CHAT_TURNS, CHAT_BYTES, CHAT_SECONDS = 30, 1500000, 900
+#AI_TROUBLES = {
+#    "key": "سرویس هوش مصنوعی کلید را قبول نکرد",
+#    "money": "اعتبار حساب شما در سرویس هوش مصنوعی تمام شده یا به سقفش رسیده",
+#    "busy": "سرویس هوش مصنوعی شلوغ است؛ یک دقیقه دیگر دوباره بپرسید",
+#    "model": "سرویس هوش مصنوعی این مدل را ندارد",
+#    "tools": "این مدل نمی‌تواند از ابزارها استفاده کند؛ مدل دیگری انتخاب کنید",
+#    "reach": "سرویس هوش مصنوعی از این سرور در دسترس نیست",
+#    "refused": "سرویس هوش مصنوعی به این سؤال جواب نداد",
+#    "long": "گفتگو برای این مدل خیلی طولانی شده؛ گفتگوی تازه‌ای شروع کنید",
+#    "cut": "جواب نیمه‌کاره قطع شد؛ سؤال کوچک‌تری بپرسید",
+#    "limit": "هر چه خواند به جواب نرسید؛ سؤال را مشخص‌تر بپرسید",
+#    "bad": "سرویس هوش مصنوعی خطا داد",
+#}
+#AI_STEPS = {
+#    "overview": "حال سرورها", "run_check": "بررسی سلامت", "server_logs": "لاگ‌ها",
+#    "find_customer": "حساب مشتری", "customer_dns": "گزارش DNS مشتری",
+#    "customer_usage": "مصرف مشتری", "domain_info": "وضعیت دامنه",
+#    "list_rules": "قانون‌های دامنه‌ها", "test_domain": "تست دامنه",
+#    "propose_change": "نوشتن پیشنهاد", "list_proposals": "پیشنهادهای قبلی",
+#}
+#
+#
+#def assistant_mod():
+#    if ASSISTANT_MOD[0] is None:
+#        import importlib.machinery
+#        import importlib.util
+#        spec = importlib.util.spec_from_loader(
+#            "smartdns_assistant_code", importlib.machinery.SourceFileLoader(
+#                "smartdns_assistant_code", ASSISTANT))
+#        mod = importlib.util.module_from_spec(spec)
+#        spec.loader.exec_module(mod)
+#        ASSISTANT_MOD[0] = mod
+#    return ASSISTANT_MOD[0]
+#
+#
+#def ai_name(provider):
+#    return "سرویس دیگر" if provider == "custom" else assistant_mod().PROVIDERS[provider][0]
+#
+#
+#def ai_config(row=None):
+#    """What smartdns-assistant needs to ask the service in use; None with none
+#    set up. ValueError when its key does not open."""
+#    row = row or STORE.one("SELECT * FROM assistant_ai WHERE active = 1")
+#    known = assistant_mod().PROVIDERS
+#    if row is None or row["provider"] not in known:
+#        return None
+#    kept = unseal(row["api_key"])
+#    if kept is None:
+#        raise ValueError("کلید این سرویس باز نمی‌شود؛ دوباره واردش کنید")
+#    # The address is sealed with the key, and that one counts: a changed row
+#    # cannot send the key somewhere else.
+#    kept = json.loads(bytes(kept).decode())
+#    return {"provider": row["provider"], "wire": known[row["provider"]][1], "base": kept["base"],
+#            "key": kept["key"], "model": row["model"], "names": bool(row["names"])}
+#
+#
+#def ai_save(provider, base, key, model, names):
+#    """Keep a service, once it has answered to the key; what to say."""
+#    a = assistant_mod()
+#    if provider not in a.PROVIDERS:
+#        raise ValueError("این سرویس در فهرست نیست")
+#    try:
+#        base = a.check_base(base if provider in a.OWN_ADDRESS and base.strip()
+#                            else a.PROVIDERS[provider][2])
+#    except ValueError:
+#        raise ValueError("آدرس سرویس درست نیست؛ باید با https شروع شود (برای سرویسی که روی همین "
+#                         "سرور یا شبکهٔ داخلی است، http هم می‌شود)")
+#    row = STORE.one("SELECT * FROM assistant_ai WHERE provider = ?", (provider,))
+#    key, model = key.strip(), model.strip()
+#    if not key and row is not None:
+#        try:
+#            old = ai_config(row)
+#        except ValueError:
+#            old = None
+#        # A key goes only to the address it was given for.
+#        if old and old["base"] == base:
+#            key = old["key"]
+#    if not key and provider not in a.OWN_ADDRESS:
+#        raise ValueError("کلید API را وارد کنید")
+#    if not re.fullmatch(r"[\x21-\x7e]{0,500}", key):
+#        raise ValueError("کلید درست نیست؛ کامل و بدون فاصله کپی کنید")
+#    if not re.fullmatch(r"[\x21-\x7e]{0,120}", model):
+#        raise ValueError("نام مدل درست نیست")
+#    ai = {"provider": provider, "wire": a.PROVIDERS[provider][1], "base": base, "key": key}
+#    try:
+#        models = a.models_of(ai)
+#    except a.Trouble as e:
+#        raise ValueError(ai_trouble(e.code, e.detail))
+#    if not model:
+#        model = a.FIRST_MODEL.get(provider) or (models[0] if models and len(models) == 1 else "")
+#    if db_key() is None:
+#        raise ValueError("کلید رمزگذاری این سرور در دسترس نیست، برای همین کلید API ذخیره نشد")
+#    kept = seal(json.dumps({"base": base, "key": key}).encode())
+#    with STORE.lock:
+#        STORE.db.execute("UPDATE assistant_ai SET active = 0")
+#        STORE.db.execute(
+#            "INSERT INTO assistant_ai (provider, base, model, api_key, names, active, models)"
+#            " VALUES (?, ?, ?, ?, ?, 1, ?) ON CONFLICT(provider) DO UPDATE SET"
+#            " base = excluded.base, model = excluded.model, api_key = excluded.api_key,"
+#            " names = excluded.names, active = 1, models = excluded.models",
+#            (provider, base, model, kept, 1 if names else 0, json.dumps((models or [])[:1000])))
+#        STORE.db.commit()
+#    return "ذخیره شد؛ حالا بپرسید" if model else "کلید ذخیره شد؛ حالا مدل را انتخاب کنید"
+#
+#
+#def ai_trouble(code, detail=""):
+#    said = AI_TROUBLES.get(code, AI_TROUBLES["bad"])
+#    # & would end the message in the address it travels in.
+#    return "%s (%s)" % (said, detail.replace("&", " ")) if detail else said
+#
+#
+#def chat_rows():
+#    return STORE.q("SELECT * FROM assistant_chat ORDER BY id")
+#
+#
+#def chat_ask(question):
+#    """Start on a question; the answer comes to the page."""
+#    question = question.strip()
+#    if not question:
+#        raise ValueError("سؤالتان را بنویسید")
+#    if len(question) > 4000:
+#        raise ValueError("سؤال خیلی بلند است؛ حداکثر ۴۰۰۰ نویسه")
+#    ai = ai_config()
+#    if ai is None or not ai["model"]:
+#        raise ValueError("اول سرویس هوش مصنوعی و مدلش را انتخاب کنید")
+#    with CHAT_LOCK:
+#        if CHAT:
+#            raise ValueError("هنوز دارد به سؤال قبلی جواب می‌دهد")
+#        rows = chat_rows()
+#        if len(rows) >= CHAT_TURNS or sum(len(r["raw"] or "") for r in rows) > CHAT_BYTES:
+#            raise ValueError("این گفتگو طولانی شده؛ گفتگوی تازه‌ای شروع کنید")
+#        cid = STORE.run("INSERT INTO assistant_chat (at, status, question, model)"
+#                        " VALUES (?, 'running', ?, ?)", (now(), question, ai["model"])).lastrowid
+#        CHAT.update(id=cid, proc=None, stop=False)
+#    job = {"ai": ai, "question": question, "turns": [
+#        {"question": r["question"], "text": r["text"], "mark": r["mark"],
+#         "raw": json.loads(r["raw"] or "null")} for r in rows if r["status"] == "ok"]}
+#    threading.Thread(target=chat_run, args=(cid, job), daemon=True).start()
+#
+#
+#def chat_run(cid, job):
+#    status, text, got, steps, timer = "failed", ai_trouble("bad"), {}, [], None
+#    try:
+#        proc = subprocess.Popen(
+#            [sys.executable, ASSISTANT, "reply"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+#            stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+#            env=dict(os.environ, SMARTDNS_DB=DB))
+#        with CHAT_LOCK:
+#            CHAT["proc"] = proc
+#            if CHAT.get("stop"):
+#                proc.kill()
+#        timer = threading.Timer(CHAT_SECONDS, proc.kill)
+#        timer.daemon = True
+#        timer.start()
+#        try:
+#            # The key goes this way, not on a command line others can read.
+#            proc.stdin.write(json.dumps(job))
+#            proc.stdin.close()
+#        except OSError:
+#            pass
+#        for line in proc.stdout:
+#            said = json.loads(line)
+#            if "step" in said:
+#                steps.append(said["step"])
+#                STORE.run("UPDATE assistant_chat SET steps = ? WHERE id = ?",
+#                          (json.dumps(steps[-60:]), cid))
+#            elif "done" in said:
+#                got = said["done"]
+#                status, text = "ok", got["text"]
+#            else:
+#                text = ai_trouble(said.get("trouble"), said.get("detail"))
+#        proc.wait(20)
+#    except Exception as e:
+#        log(WARN, "the assistant's answer did not come: %r" % e)
+#    finally:
+#        if timer:
+#            timer.cancel()
+#        with CHAT_LOCK:
+#            if status != "ok" and CHAT.get("stop"):
+#                status, text = "stopped", ""
+#            CHAT.clear()
+#        STORE.run("UPDATE assistant_chat SET status = ?, text = ?, raw = ?, mark = ?, tokens = ?"
+#                  " WHERE id = ?", (status, text, json.dumps(got["raw"], ensure_ascii=False)
+#                                    if got else None, got.get("mark"), got.get("tokens") or 0, cid))
+#
+#
+#def chat_stop():
+#    with CHAT_LOCK:
+#        if not CHAT:
+#            return False
+#        CHAT["stop"] = True
+#        if CHAT["proc"]:
+#            CHAT["proc"].kill()
+#        return True
+#
+#
+#def ai_words(text):
+#    """An answer for the page: its bold, its code and its lists, and nothing
+#    else of it - no link and no picture, which could carry something out."""
+#    out = []
+#    for n, part in enumerate(re.split(r"```[^\n`]*\n?", as_written(text))):
+#        if n % 2:
+#            out.append("<pre dir='ltr'>%s</pre>" % part.rstrip())
+#            continue
+#        part = re.sub(r"`([^`\n]+)`", r"<code dir='ltr'>\1</code>", part)
+#        part = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", part)
+#        part = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", part)
+#        out.append(re.sub(r"(?m)^(\s*)[-*]\s+", r"\1• ", part).strip("\n"))
+#    return "".join(out)
+#
+#
+#def chat_card(p, row):
+#    """The conversation, and the box to ask in."""
+#    a = assistant_mod()
+#    names = {r["id"]: r["username"] for r in STORE.q("SELECT id, username FROM users")}
+#    running = False
+#    out = ["<div class='card' id='chat'><div class='chat-h'><h2>گفتگو با دستیار</h2><span "
+#           "class='muted'>%s · <span dir='ltr'>%s</span></span></div>"
+#           % (html.escape(ai_name(row["provider"])), html.escape(row["model"]))]
+#    rows = chat_rows()
+#    if not rows:
+#        out.append("<p class='muted'>هر مشکلی را به زبان خودتان بپرسید؛ لاگ‌ها، سرورها و دامنه‌ها "
+#                   "را خودش نگاه می‌کند.</p><div class='chat-try'>%s</div>" % "".join(
+#                       "<button type='button' class='ghost' onclick=\"var t=document."
+#                       "getElementById('ask');t.value=this.textContent;t.focus()\">%s</button>" % q
+#                       for q in ("همه‌چیز سالم است؟", "کدام سرور بیشترین فشار را دارد؟",
+#                                 "در لاگ‌های امروز چیز نگران‌کننده‌ای هست؟")))
+#    for r in rows:
+#        status = r["status"]
+#        if status == "running" and CHAT.get("id") != r["id"]:
+#            status = "stopped"          # the panel was restarted meanwhile
+#        steps = list(dict.fromkeys(json.loads(r["steps"] or "[]")))
+#        seen = "، ".join(AI_STEPS.get(s, html.escape(s)) for s in steps)
+#        out.append("<div class='say me'><div dir='auto'>%s</div></div>" % as_written(r["question"]))
+#        if status == "running":
+#            running = True
+#            said = "<span class='muted'>دارد نگاه می‌کند%s…</span>" % (": " + seen if seen else "")
+#        elif status == "ok":
+#            said = ai_words(a.with_names(r["text"], names.get))
+#        elif status == "stopped":
+#            said = "<span class='muted'>نیمه‌کاره ماند</span>"
+#        else:
+#            said = "<span class='bad'>%s</span>" % html.escape(r["text"])
+#        note = ""
+#        if status == "ok":
+#            note = "<div class='say-n'>%s%d توکن · <span dir='ltr'>%s</span></div>" % (
+#                "نگاه کرد به: %s · " % seen if seen else "", r["tokens"], html.escape(r["model"]))
+#        out.append("<div class='say'><div dir='auto'>%s</div></div>%s" % (said, note))
+#    if running:
+#        out.append("<form method='post' action='/%s/chat-stop'><button class='ghost'>بس است"
+#                   "</button></form><script>setTimeout(function(){location.reload()},2500)"
+#                   "</script>" % p)
+#    else:
+#        out.append(
+#            "<form method='post' action='/%s/chat-ask' class='chat-f'><textarea id='ask' "
+#            "name='question' rows='3' maxlength='4000' required placeholder='مثلاً: چرا "
+#            "فورتنایت برای ali بالا نمی‌آید؟'></textarea><div class='row'><button>بپرس</button>%s</div></form>"
+#            % (p, "<button class='ghost' form='chat-new'>گفتگوی تازه</button>" if rows else ""))
+#        if rows:
+#            out.append("<form method='post' action='/%s/chat-new' id='chat-new' onsubmit=\""
+#                       "return confirm('این گفتگو پاک شود؟')\"></form>" % p)
+#    return "".join(out) + "</div>"
+#
+#
+#def ai_card(p, rows, row):
+#    """Which AI service, its key and its model."""
+#    a = assistant_mod()
+#    current = row["provider"] if row else "claude"
+#    kept = {r["provider"]: r for r in rows}
+#    facts = {k: {"at": v[3], "own": k in a.OWN_ADDRESS, "base": kept[k]["base"] if k in kept
+#                 else v[2], "key": k in kept, "model": kept[k]["model"] if k in kept
+#                 else a.FIRST_MODEL.get(k, ""), "names": bool(k in kept and kept[k]["names"]),
+#                 "models": json.loads(kept[k]["models"]) if k in kept else []}
+#             for k, v in a.PROVIDERS.items()}
+#    chips = "".join(
+#        "<div class='row ai-r'><b>%s</b> <span class='muted' dir='ltr'>%s</span> %s"
+#        "<form method='post' action='/%s/ai-del' onsubmit=\"return confirm('کلید این سرویس پاک "
+#        "شود؟')\"><input type='hidden' name='provider' value='%s'><button class='ghost'>حذف"
+#        "</button></form></div>"
+#        % (html.escape(ai_name(r["provider"])), html.escape(r["model"] or "—"),
+#           "<span class='pill ok'>در حال استفاده</span>" if r["active"] else
+#           "<form method='post' action='/%s/ai-use'><input type='hidden' name='provider' "
+#           "value='%s'><button class='ghost'>از این استفاده کن</button></form>"
+#           % (p, r["provider"]), p, r["provider"])
+#        for r in rows if r["provider"] in a.PROVIDERS)
+#    return (
+#        "<div class='card' id='ai'><h2>سرویس هوش مصنوعی</h2><p class='muted'>کلید API هر کدام را که "
+#        "دارید وارد کنید؛ دستیار با همه‌شان یک جور کار می‌کند. هزینهٔ هر سؤال را خود آن سرویس از "
+#        "حساب شما برمی‌دارد.</p>%s"
+#        "<form method='post' action='/%s/ai-save' autocomplete='off' class='ai-f'>"
+#        "<div class='f'><label>سرویس</label><select name='provider' id='ai-p'>%s</select></div>"
+#        "<div class='f' id='ai-b'><label>آدرس</label><input name='base' dir='ltr' "
+#        "placeholder='https://example.com/v1'><small class='muted'>هر سرویسی که با API نوع OpenAI "
+#        "(<code dir='ltr'>/chat/completions</code>) کار کند</small></div>"
+#        "<div class='f'><label>کلید API</label><input name='ai_secret' type='password' dir='ltr' "
+#        "autocomplete='new-password'><small class='muted' id='ai-k'></small></div>"
+#        "<div class='f'><label>مدل</label><input name='model' dir='ltr' list='ai-m' "
+#        "autocomplete='off'><datalist id='ai-m'></datalist><small class='muted'>اگر نمی‌دانید خالی "
+#        "بگذارید؛ بعد از ذخیرهٔ کلید، فهرست مدل‌ها همین‌جا می‌آید. مدل باید بتواند از ابزار "
+#        "استفاده کند.</small></div>"
+#        "<label class='tick'><input type='checkbox' name='names' value='1'> نام و آی‌پی واقعی "
+#        "مشتری‌ها هم فرستاده شود</label>"
+#        "<button>ذخیره و امتحان کلید</button></form>"
+#        "<p class='muted' style='margin-top:12px'>دستیار فقط می‌خواند و پیشنهاد می‌دهد؛ دکمهٔ «اعمال "
+#        "کن» فقط دست شماست. سؤال شما و هر چه برای جوابش می‌خواند به آن سرویس فرستاده می‌شود: "
+#        "رمزها و کلیدهای سرور هیچ‌وقت، و به‌جای نام و آی‌پی مشتری‌ها شمارهٔ آن‌ها (مثل u12). کلید "
+#        "API رمزگذاری‌شده نگه داشته می‌شود و دیگر نشان داده نمی‌شود.</p>"
+#        "<script>(function(){var F=%s,W=%s,s=document.getElementById('ai-p'),f=s.form,"
+#        "m=document.getElementById('ai-m'),k=document.getElementById('ai-k');function go(){"
+#        "var x=F[s.value];document.getElementById('ai-b').style.display=x.own?'':'none';"
+#        "f.base.value=x.own?x.base:'';f.model.value=x.model;f.names.checked=x.names;"
+#        "k.textContent=x.key?W[0]:x.at?W[1]+' '+x.at:W[2];m.textContent='';"
+#        "x.models.forEach(function(n){var o=document.createElement('option');o.value=n;"
+#        "m.appendChild(o)})}s.onchange=go;go()})()</script></div>"
+#        % (chips, p, "".join("<option value='%s'%s>%s</option>" % (
+#            k, " selected" if k == current else "", html.escape(ai_name(k)))
+#            for k in a.PROVIDERS),
+#           json.dumps(facts).replace("<", "\\u003c"),
+#           json.dumps(["ذخیره شده؛ خالی بگذارید تا همان بماند", "از اینجا بگیرید:",
+#                       "اگر سرویس کلید نمی‌خواهد خالی بگذارید"], ensure_ascii=False)))
 #
 #
 #def assistant_page(english=False):
@@ -46355,8 +46763,14 @@ exit 0
 #    if done:
 #        out.append("<details><summary>پیشنهادهای قبلی (%d)</summary>%s</details>"
 #                   % (len(done), "".join(proposal_card(p, r) for r in done)))
-#    out.append("</div>")
-#    return "".join(out) + check_card(p, english) + connect_card()
+#    proposed = "".join(out) + "</div>"
+#    services = STORE.q("SELECT * FROM assistant_ai ORDER BY active DESC, provider")
+#    row = next((r for r in services if r["active"]), None)
+#    ready = row is not None and row["model"] and row["provider"] in assistant_mod().PROVIDERS
+#    chat = chat_card(p, row) if ready else ""
+#    # What waits for a decision goes above the talk that led to it.
+#    return (proposed + chat if waiting else chat + proposed) + ai_card(p, services, row) + \
+#        check_card(p, english) + connect_card()
 #
 #
 ## ------------------------------------------------------- from the command line
@@ -48490,7 +48904,9 @@ exit 0
 #    line "bot-logs" "the Telegram bot's logs"
 #    line "backup [file]" "save the database"
 #    line "restore <file>" "put a saved database back"
-#    line "assistant" "connect an AI assistant to this server"
+#    line "ask [question]" "ask the AI assistant; with no question, a conversation"
+#    line "ai [...]" "its service and key: Claude, ChatGPT, Gemini, any"
+#    line "assistant" "connect a program on your computer instead (MCP)"
 #    line "proposals [...]" "what the assistant proposed: apply, reject, undo"
 #    head_ "Installation"
 #    line "tunnel [on|off|change]" "the tunnel between the relay and the exit"
@@ -48502,7 +48918,7 @@ exit 0
 #    printf '\n  Each of these has its own help: d-dns <command> -h\n\n'
 #}
 #
-#COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin bot-logs backup restore assistant proposals tunnel cert update uninstall menu completion version help"
+#COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin bot-logs backup restore ask ai assistant proposals tunnel cert update uninstall menu completion version help"
 #completion() {
 #    cat <<EOF
 ## bash completion for d-dns
@@ -48517,6 +48933,7 @@ exit 0
 #            speed) words="list off" ;;
 #            admin) words="port path username password rotate" ;;
 #            tunnel) words="status on off change" ;;
+#            ai) words="show set model models use names delete" ;;
 #            proposals) words="list show apply reject undo" ;;
 #            logs) words="-e -f -n" ;;
 #            doctor) words="--no-fix --json" ;;
@@ -48884,6 +49301,8 @@ exit 0
 #do_admin() { need exit; smartdns-access "$@"; }
 #do_bot_logs() { need exit; smartdns-bot-logs "$@"; }
 #do_cert() { smartdns-cert "$@"; }
+#do_ai() { need exit; smartdns-manage ai "$@"; }
+#do_ask() { need exit; smartdns-assistant ask "$@"; }
 #do_assistant() { need exit; smartdns-assistant connect "$@"; }
 #do_mcp() { need exit; exec smartdns-assistant mcp "$@"; }
 #do_proposals() { need exit; smartdns-assistant proposals "$@"; }
@@ -49378,10 +49797,26 @@ exit 0
 #        '!Restore a backup|shows what is in it first - d-dns restore <file>|pick_backup && run restore "$REPLY"'
 #}
 #
-#part_assistant() {
-#    part "Assistant" \
-#        'What it proposed|and apply, reject or undo it - d-dns proposals|run proposals' \
-#        'Connect it|the line to run on your own computer - d-dns assistant|run assistant'
+## The assistant is the exit's; the rest of this part is every machine's.
+#part_system() {
+#    local rows=()
+#    exitish && rows+=(
+#        'Ask the assistant|what is wrong, in your own words - d-dns ask|run ask'
+#        'What the assistant proposed|and apply, reject or undo it - d-dns proposals|run proposals'
+#        'Its AI service and key|Claude, ChatGPT, Gemini, any - d-dns ai set|on_one ai_services "Which service?" ai set'
+#        'Its AI model|d-dns ai model|on_one ai_models "Which model?" ai model'
+#        'AI services set up|and which one answers - d-dns ai|run ai show'
+#        'Answer with another service|of those set up - d-dns ai use|on_one ai "Which service?" ai use'
+#        'Customers by name or by number|what the AI service is sent - d-dns ai names|switch "Send real names and addresses?" ai names'
+#        '!Delete an AI key|d-dns ai delete|on_one ai "Which service?" ai delete'
+#        'Connect a program on your computer|over SSH, no API key - d-dns assistant|run assistant'
+#    )
+#    rows+=(
+#        'Certificate|get or renew one for a domain - d-dns cert|asked "domain" cert'
+#        'Update|install the latest version - d-dns update|run update; again'
+#        '!Uninstall|remove doctor dns from this machine|run uninstall; again'
+#    )
+#    part "System" "${rows[@]}"
 #}
 #
 #restart_all() {
@@ -49404,17 +49839,14 @@ exit 0
 #    )
 #    if exitish; then
 #        part_users; part_sales; part_talk; part_routes; part_servers; part_vpn; part_stats
-#        part_settings; part_admin; part_assistant
+#        part_settings; part_admin
 #    fi
 #    if relayish; then part_customers; part_domains; fi
 #    [ "$role" = relay ] || [ "$role" = exit ] && part_tunnel
 #    part "Health" "${rows[@]}"
 #    part_logs
 #    if exitish; then part_backup; fi
-#    part "System" \
-#        'Certificate|get or renew one for a domain - d-dns cert|asked "domain" cert' \
-#        'Update|install the latest version - d-dns update|run update; again' \
-#        '!Uninstall|remove doctor dns from this machine|run uninstall; again'
+#    part_system
 #    menu "$role $SEP $VERSION"
 #}
 #
@@ -50043,15 +50475,17 @@ exit 0
 ##!/usr/bin/env python3
 #"""smartdns-assistant - let an AI assistant read this service, and propose.
 #
-#usage: d-dns assistant               how to connect one
+#usage: d-dns ask [question]          ask the AI service set up with d-dns ai
+#       d-dns assistant               how to connect one of your own instead
 #       d-dns proposals               what it proposed
 #       d-dns proposals show ID       one proposal in full
 #       d-dns proposals apply ID      carry it out  (or: reject ID, undo ID)
 #       d-dns mcp [--show-names]      the assistant's own end; it starts this
 #
-#The assistant runs on the operator's computer and starts `d-dns mcp` here over
-#SSH, so there is no new port and no key to keep. It speaks the Model Context
-#Protocol: one JSON message a line, on standard input and output.
+#There are two ways in. With an API key of any AI service, this machine asks it:
+#in the admin panel's Assistant page, or with d-dns ask. Or the assistant runs
+#on the operator's computer and starts `d-dns mcp` here over SSH, with no key to
+#keep; that speaks the Model Context Protocol, one JSON message a line.
 #
 #What it can do is the list of tools below, and all of them read. The database
 #is opened read-only. The one thing it can write is a proposal, which does
@@ -50059,9 +50493,11 @@ exit 0
 #
 #What it reads goes to an AI company. So secrets never leave, whatever is
 #asked; and customers are numbers (u12) with their addresses cut short, unless
-#the operator connects it with --show-names.
+#the operator says otherwise (--show-names, or the box in the panel).
 #"""
 #import glob
+#import hashlib
+#import http.client
 #import importlib.machinery
 #import importlib.util
 #import ipaddress
@@ -50072,6 +50508,10 @@ exit 0
 #import subprocess
 #import sys
 #import threading
+#import time
+#import urllib.error
+#import urllib.parse
+#import urllib.request
 #from datetime import datetime, timedelta, timezone
 #
 #sys.dont_write_bytecode = True
@@ -50557,7 +50997,7 @@ exit 0
 #            for n, about, props, need in TOOLS]
 #
 #
-#def call_tool(desk, name, args):
+#def call_tool(desk, name, args, most=MOST):
 #    """(what to answer, whether it is an error)"""
 #    spec = next((t for t in TOOLS if t[0] == name), None)
 #    if spec is None:
@@ -50569,8 +51009,8 @@ exit 0
 #        got = getattr(desk, name)(**args)
 #        veil = Veil(desk.db, desk.names)
 #        out = json.dumps(veil.clean(got), ensure_ascii=False, indent=1, default=str)
-#        if len(out) > MOST:
-#            out = out[:MOST] + "\n... cut short; ask for fewer lines or a narrower part"
+#        if len(out) > most:
+#            out = out[:most] + "\n... cut short; ask for fewer lines or a narrower part"
 #        return out, False
 #    except Refused as e:
 #        return Veil(desk.db, desk.names).text(str(e)), True
@@ -50625,6 +51065,418 @@ exit 0
 #            out.write(json.dumps(reply, ensure_ascii=False) + "\n")
 #            out.flush()
 #    return 0
+#
+#
+## ------------------------------------------------------ with an API key
+## The other way in: no program on the operator's computer, only a key for one
+## of these services, given in the admin panel. The same tools, the same veil;
+## this machine asks the service and carries out what it wants to read.
+## name, how it is spoken to, address, where its key is made
+#PROVIDERS = {
+#    "claude": ("Claude (Anthropic)", "anthropic", "https://api.anthropic.com/v1",
+#               "platform.claude.com"),
+#    "openai": ("ChatGPT (OpenAI)", "responses", "https://api.openai.com/v1",
+#               "platform.openai.com/api-keys"),
+#    "gemini": ("Gemini (Google)", "chat",
+#               "https://generativelanguage.googleapis.com/v1beta/openai",
+#               "aistudio.google.com/apikey"),
+#    "grok": ("Grok (xAI)", "chat", "https://api.x.ai/v1", "console.x.ai"),
+#    "deepseek": ("DeepSeek", "chat", "https://api.deepseek.com", "platform.deepseek.com/api_keys"),
+#    "openrouter": ("OpenRouter", "chat", "https://openrouter.ai/api/v1", "openrouter.ai/keys"),
+#    "groq": ("Groq", "chat", "https://api.groq.com/openai/v1", "console.groq.com/keys"),
+#    "mistral": ("Mistral", "chat", "https://api.mistral.ai/v1", "console.mistral.ai"),
+#    "qwen": ("Qwen (Alibaba)", "chat", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+#             "modelstudio.console.alibabacloud.com"),
+#    "kimi": ("Kimi (Moonshot)", "chat", "https://api.moonshot.ai/v1", "platform.moonshot.ai"),
+#    "ollama": ("Ollama", "chat", "http://127.0.0.1:11434/v1", ""),
+#    "custom": ("Another, OpenAI-compatible", "chat", "", ""),
+#}
+#OWN_ADDRESS = ("ollama", "custom")      # the ones whose address the operator gives
+#FIRST_MODEL = {"claude": "claude-opus-5-6"}
+#ROUNDS, TURN_SECONDS, CHAT_MOST = 15, 600, 20000
+#CHAT_RULES = (
+#    "\nYou are talking with the operator, inside their own panel. Answer in the language they "
+#    "write in, in plain words and briefly: what is wrong, what shows it, what to do. Look before "
+#    "you answer; do not guess what a tool can tell you. When one of the changes on the list would "
+#    "help, propose it with propose_change: it then appears on this page with an Apply button.")
+## The Claude models that take these two; others refuse a request that has them.
+#FALLS_BACK = re.compile(r"claude-(fable-5|mythos-5-[12]|opus-5|sonnet-5-[56])")
+#NOT_FOR_TALK = re.compile(r"embed|whisper|tts|image|imagen|veo|sora|dall-e|moderation|realtime|"
+#                          r"transcribe|rerank|guard|audio|speech|lyria", re.I)
+#
+#
+#class Trouble(Exception):
+#    """Why there is no answer: one of TROUBLES, and the service's own words."""
+#
+#    def __init__(self, code, detail=""):
+#        super().__init__(code)
+#        self.code, self.detail = code, detail
+#
+#
+#TROUBLES = {
+#    "key": "the AI service did not accept the key",
+#    "money": "the account at the AI service has no credit left, or its limit is reached",
+#    "busy": "the AI service is busy; try again in a minute",
+#    "model": "the AI service does not have that model",
+#    "tools": "this model cannot use tools; choose another one",
+#    "reach": "the AI service could not be reached from this server",
+#    "refused": "the AI service declined to answer this",
+#    "long": "the conversation is too long for this model; start a new one",
+#    "cut": "the answer was cut off before it was finished; ask for less at once",
+#    "limit": "it kept on reading without an answer; ask something narrower",
+#    "bad": "the AI service gave an error",
+#}
+#
+#
+#def check_base(url):
+#    """The address of a service, tidied. Encrypted - or on this machine or a
+#    private network, where a model of the operator's own may run."""
+#    url = str(url or "").strip().rstrip("/")
+#    url = re.sub(r"/(chat/completions|responses|models)$", "", url)
+#    try:
+#        u = urllib.parse.urlsplit(url)
+#        host, _ = u.hostname, u.port
+#    except ValueError:
+#        host = None
+#    if not host or u.username or u.password or u.query or u.fragment or \
+#            not re.fullmatch(r"[\x21-\x7e]{8,300}", url):
+#        raise ValueError("address")
+#    near = host == "localhost"
+#    try:
+#        ip = ipaddress.ip_address(host)
+#        near = near or (ip.is_private and not ip.is_link_local and not ip.is_unspecified)
+#    except ValueError:
+#        pass
+#    if u.scheme != "https" and not (u.scheme == "http" and near):
+#        raise ValueError("address")
+#    return url
+#
+#
+#class _Stay(urllib.request.HTTPRedirectHandler):
+#    """Never follows: the key would go along to wherever it was sent."""
+#
+#    def redirect_request(self, *a):
+#        return None
+#
+#
+#OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _Stay)
+#
+#
+#def words_of(body):
+#    """What an error's body says; each service has its own shape for it."""
+#    try:
+#        d = json.loads(body)
+#    except ValueError:
+#        return " ".join(re.sub(r"<[^>]*>", " ", body).split())[:300]
+#    while isinstance(d, list) and d:
+#        d = d[0]
+#    for _ in range(3):
+#        if not isinstance(d, dict):
+#            break
+#        d = d.get("error") or d.get("message") or d.get("detail") or ""
+#    return " ".join((d if isinstance(d, str) else json.dumps(d)).split())[:300]
+#
+#
+#def kind_of(status, said):
+#    low = said.lower()
+#    has = lambda *words: any(w in low for w in words)
+#    if status == 402 or has("insufficient_quota", "exceeded your current quota", "credit balance",
+#                            "insufficient balance", "insufficient credit"):
+#        return "money"
+#    if status == 401 or has("api key not valid", "invalid api key", "incorrect api key"):
+#        return "key"
+#    if has("support tool", "supports tool", "support function", "tool use"):
+#        return "tools"
+#    if has("context length", "context_length", "context window", "too long", "maximum context") \
+#            or status == 413:
+#        return "long"
+#    if status in (408, 409, 429) or status >= 500:
+#        return "busy"
+#    return "key" if status == 403 else "model" if status == 404 else "bad"
+#
+#
+#def call_service(ai, path, body=None, extra=None, wait=300, tries=3):
+#    """One request to the service: its JSON, or Trouble."""
+#    head = {"content-type": "application/json", "accept": "application/json",
+#            "user-agent": "doctor-dns"}
+#    if ai["wire"] == "anthropic":
+#        head.update({"x-api-key": ai["key"], "anthropic-version": "2026-10-21"})
+#    elif ai["key"]:
+#        head["authorization"] = "Bearer " + ai["key"]
+#    head.update(extra or {})
+#    data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
+#    tidy = lambda s: s.replace(ai["key"], "<key>") if ai["key"] else s
+#    for n in range(tries):
+#        after = None
+#        try:
+#            req = urllib.request.Request(ai["base"] + path, data=data, headers=head)
+#            with OPENER.open(req, timeout=wait) as r:
+#                got = json.loads(r.read(32 * 1024 * 1024))
+#            # Some answer 200 and put the error inside.
+#            if isinstance(got, dict) and got.get("error") and not (
+#                    got.get("choices") or got.get("output") or got.get("content")):
+#                code = got["error"].get("code") if isinstance(got["error"], dict) else 0
+#                said = tidy(words_of(json.dumps(got)))
+#                trouble = Trouble(kind_of(code if isinstance(code, int) else 400, said), said)
+#            else:
+#                return got
+#        except urllib.error.HTTPError as e:
+#            said = tidy(words_of(e.read(65536).decode("utf-8", "replace")))
+#            trouble = Trouble(kind_of(e.code, said), "%d %s" % (e.code, said))
+#            after = e.headers.get("retry-after")
+#        except ValueError:
+#            trouble = Trouble("bad", "not JSON")
+#        except (OSError, http.client.HTTPException) as e:
+#            trouble = Trouble("reach", tidy(str(getattr(e, "reason", e)))[:200])
+#            if isinstance(getattr(e, "reason", e), TimeoutError):
+#                raise trouble           # it had its time; not three times that
+#        if trouble.code not in ("busy", "reach") or n == tries - 1:
+#            raise trouble
+#        time.sleep(min(20, float(after) if re.fullmatch(r"\d{1,4}(\.\d+)?", after or "")
+#                       else 2 * 2 ** n))
+#
+#
+#def models_of(ai):
+#    """The models the key opens. It costs nothing, so it is also the test of a
+#    key; None from a service that has no such list."""
+#    try:
+#        got = call_service(ai, "/models" + ("?limit=1000" if ai["wire"] == "anthropic" else ""),
+#                           wait=30, tries=2)
+#    except Trouble as e:
+#        if e.code == "model":
+#            return None
+#        raise
+#    rows = got.get("data") if isinstance(got, dict) else got
+#    names = [re.sub(r"^models/", "", str(r.get("id") or "")) for r in rows or []
+#             if isinstance(r, dict)]
+#    return sorted({n for n in names if re.fullmatch(r"[\x21-\x7e]{1,120}", n)
+#                   and not NOT_FOR_TALK.search(n)})
+#
+#
+## Each of these asks once and says: what to keep of it for the next request,
+## its words, the tools it wants as (id, name, arguments), the tokens, and
+## whether the words were cut off.
+#def spoken(parts, kind="text"):
+#    return "\n".join(p.get("text") or "" for p in parts
+#                     if isinstance(p, dict) and p.get("type") == kind).strip()
+#
+#
+#def arguments(text):
+#    """The arguments a model wrote, or None when they are not an object."""
+#    if isinstance(text, str):
+#        try:
+#            text = json.loads(text or "{}")
+#        except ValueError:
+#            return None
+#    return text if isinstance(text, dict) else None
+#
+#
+#def ask_anthropic(ai, system, items):
+#    body = {"model": ai["model"], "max_tokens": 16000, "system": system, "messages": items,
+#            "cache_control": {"type": "ephemeral"},
+#            "tools": [{"name": n, "description": about, "input_schema": schema}
+#                      for n, about, schema in tool_specs()]}
+#    extra = None
+#    if FALLS_BACK.match(ai["model"]):
+#        body.update(fallbacks="default", output_config={"effort": "medium"})
+#        extra = {"anthropic-beta": "server-side-fallback-2026-07-01"}
+#    got = call_service(ai, "/messages", body, extra)
+#    content, why, use = got.get("content") or [], got.get("stop_reason"), got.get("usage") or {}
+#    if why == "refusal":
+#        raise Trouble("refused", (got.get("stop_details") or {}).get("explanation") or "")
+#    if why == "model_context_window_exceeded":
+#        raise Trouble("long")
+#    calls = [(b["id"], b["name"], arguments(b.get("input"))) for b in content
+#             if b.get("type") == "tool_use"]
+#    if calls and why != "tool_use":
+#        raise Trouble("cut")
+#    return ([{"role": "assistant", "content": content}], spoken(content), calls,
+#            sum(use.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens",
+#                                          "cache_creation_input_tokens", "output_tokens")),
+#            why == "max_tokens")
+#
+#
+#def ask_responses(ai, system, items):
+#    got = call_service(ai, "/responses", {
+#        "model": ai["model"], "instructions": system, "input": items, "store": False,
+#        "max_output_tokens": 25000,
+#        "tools": [{"type": "function", "name": n, "description": about, "parameters": schema,
+#                   "strict": False} for n, about, schema in tool_specs()]})
+#    out = got.get("output") or []
+#    if got.get("status") == "failed":
+#        raise Trouble("bad", words_of(json.dumps(got)))
+#    why = (got.get("incomplete_details") or {}).get("reason") \
+#        if got.get("status") == "incomplete" else None
+#    said = [o for o in out if o.get("type") == "message"]
+#    # What it says on the way is not the answer, where it tells them apart.
+#    said = [o for o in said if o.get("phase") != "commentary"] or said
+#    text = "\n".join(filter(None, (spoken(o.get("content") or [], "output_text") for o in said)))
+#    if why == "content_filter" or (not text and any(
+#            p.get("type") == "refusal" for o in said for p in o.get("content") or [])):
+#        raise Trouble("refused")
+#    calls = [(o["call_id"], o["name"], arguments(o.get("arguments"))) for o in out
+#             if o.get("type") == "function_call"]
+#    if calls and why:
+#        raise Trouble("cut")
+#    return out, text, calls, (got.get("usage") or {}).get("total_tokens") or 0, bool(why)
+#
+#
+#def ask_chat(ai, system, items):
+#    got = call_service(ai, "/chat/completions", {
+#        "model": ai["model"], "messages": [{"role": "system", "content": system}] + items,
+#        "tools": [{"type": "function", "function": {"name": n, "description": about,
+#                                                    "parameters": schema}}
+#                  for n, about, schema in tool_specs()]})
+#    first = (got.get("choices") or [{}])[0]
+#    # Kept as it came: some put their thinking beside the words and want it back.
+#    msg = {k: v for k, v in (first.get("message") or {}).items() if v is not None}
+#    msg.update(role="assistant", content=msg.get("content") or "")
+#    why = first.get("finish_reason")
+#    if why == "content_filter" or (msg.get("refusal") and not msg["content"]):
+#        raise Trouble("refused", str(msg.get("refusal") or "")[:300])
+#    calls = []
+#    for n, c in enumerate(msg.get("tool_calls") or []):
+#        c["id"] = c.get("id") or "call_%d_%d" % (len(items), n)
+#        f = c.get("function") or {}
+#        calls.append((c["id"], f.get("name"), arguments(f.get("arguments"))))
+#    if calls and why == "length":
+#        raise Trouble("cut")
+#    text = msg["content"] if isinstance(msg["content"], str) else spoken(msg["content"])
+#    text = re.sub(r"(?s)^\s*<think>.*?</think>", "", text).strip()
+#    return ([msg], text, calls, (got.get("usage") or {}).get("total_tokens") or 0,
+#            why == "length")
+#
+#
+#ASK = {"anthropic": ask_anthropic, "responses": ask_responses, "chat": ask_chat}
+#
+#
+#def tool_specs():
+#    return [(t["name"], t["description"], t["inputSchema"]) for t in tool_list()]
+#
+#
+#def results(wire, done):
+#    """What the tools answered, [(id, text, whether it failed)], as the service
+#    wants it."""
+#    if wire == "anthropic":
+#        return [{"role": "user", "content": [
+#            {"type": "tool_result", "tool_use_id": i, "content": said, "is_error": bad}
+#            for i, said, bad in done]}]
+#    if wire == "responses":
+#        return [{"type": "function_call_output", "call_id": i, "output": said}
+#                for i, said, _ in done]
+#    return [{"role": "tool", "tool_call_id": i, "content": said} for i, said, _ in done]
+#
+#
+#def converse(desk, ai, turns, question, step=lambda name: None):
+#    """One question, answered: {"text", "raw", "mark", "tokens", "cut"}.
+#
+#    raw is what this turn added to the conversation, word for word, for the
+#    next question: a service checks its own earlier thinking against what came
+#    before it. Turns had with something else - another model, other rules -
+#    go as plain words, which mark tells apart."""
+#    ask, system = ASK[ai["wire"]], INSTRUCTIONS + CHAT_RULES
+#    mark = hashlib.sha256(json.dumps([ai["wire"], ai["base"], ai["model"], system, tool_specs()])
+#                          .encode()).hexdigest()[:16]
+#    veil = Veil(desk.db, desk.names)
+#    items = []
+#    for t in turns:
+#        items += t["raw"] if t.get("mark") == mark and t.get("raw") else [
+#            {"role": "user", "content": veil.text(t["question"])},
+#            {"role": "assistant", "content": veil.text(t["text"])}]
+#    before, tokens, until = len(items), 0, time.monotonic() + TURN_SECONDS
+#    items.append({"role": "user", "content": veil.text(question)})
+#    for _ in range(ROUNDS):
+#        added, text, calls, used, cut = ask(ai, system, items)
+#        items += added
+#        tokens += used
+#        if not calls:
+#            if not text:
+#                raise Trouble("cut" if cut else "bad", "" if cut else "an empty answer")
+#            return {"text": text, "raw": items[before:], "mark": mark, "tokens": tokens,
+#                    "cut": cut}
+#        done = []
+#        for i, name, args in calls:
+#            step(str(name)[:40])
+#            said, bad = ("the arguments were not a JSON object", True) if args is None else \
+#                call_tool(desk, name, args, CHAT_MOST)
+#            done.append((i, said, bad))
+#        items += results(ai["wire"], done)
+#        if time.monotonic() > until:
+#            break
+#    raise Trouble("limit")
+#
+#
+#def reply():
+#    """One question of the admin panel's chat. It comes on standard input, key
+#    and all; each line out is a step taken, then the answer or the trouble."""
+#    out, sys.stdout = sys.stdout, sys.stderr
+#
+#    def tell(**line):
+#        out.write(json.dumps(line, ensure_ascii=False) + "\n")
+#        out.flush()
+#    job = json.loads(sys.stdin.read())
+#    try:
+#        tell(done=converse(Desk(job["ai"]["names"]), job["ai"], job["turns"], job["question"],
+#                           lambda name: tell(step=name)))
+#    except Trouble as e:
+#        tell(trouble=e.code, detail=e.detail)
+#    return 0
+#
+#
+#def with_names(text, name_of):
+#    """u12 with whose number it is, for the operator's eyes only."""
+#    def one(m):
+#        name = name_of(int(m.group(1)))
+#        return "%s (%s)" % (m.group(0), name) if name else m.group(0)
+#    return re.sub(r"(?<![\w.])u(\d{1,9})(?![\w(]| \()", one, text)
+#
+#
+#def ask_here(argv):
+#    """The chat, in the terminal; nothing of it is kept."""
+#    if argv and argv[0] in ("-h", "--help"):
+#        print("usage: d-dns ask [question]     with none: a conversation")
+#        return 0
+#    desk = Desk()
+#    a = desk.admin()
+#    try:
+#        ai = a.ai_config()
+#    except ValueError as e:
+#        print(a.to_english(str(e)), file=sys.stderr)
+#        return 1
+#    if ai is None:
+#        print("no AI service is set up yet:  sudo d-dns ai set", file=sys.stderr)
+#        return 1
+#    desk.names = ai["names"]
+#    plain = lambda s: re.sub(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", "", s or "")
+#
+#    def whose(uid):
+#        r = desk.one("SELECT username FROM users WHERE id = ?", uid)
+#        return r and r["username"]
+#    turns, once = [], " ".join(argv).strip()
+#    if not once:
+#        print("%s, %s. An empty line ends it.\n" % (PROVIDERS[ai["provider"]][0], ai["model"]))
+#    while True:
+#        if once:
+#            question = once
+#        else:
+#            print("> ", end="", flush=True)
+#            question = sys.stdin.readline().strip()
+#            if not question:
+#                return 0
+#        try:
+#            got = converse(desk, ai, turns, question,
+#                           lambda name: print("  - %s" % plain(name).replace("_", " "),
+#                                              file=sys.stderr))
+#            turns.append({"question": question, "text": got["text"], "raw": got["raw"],
+#                          "mark": got["mark"]})
+#            print("\n%s\n" % plain(with_names(got["text"], whose)))
+#        except Trouble as e:
+#            print("%s%s" % (TROUBLES[e.code], " (%s)" % plain(e.detail) if e.detail else ""),
+#                  file=sys.stderr)
+#            if once:
+#                return 1
+#        if once:
+#            return 0
 #
 #
 ## --------------------------------------------------------- for the terminal
@@ -50687,7 +51539,15 @@ exit 0
 #
 #def connect():
 #    here = exit_ip() or "SERVER_IP"
-#    print("""To connect Claude to this server, run this on your own computer (Claude Code):
+#    print("""With an API key of Claude, ChatGPT, Gemini or any other, nothing is needed on
+#your computer:  sudo d-dns ai set   then   sudo d-dns ask
+#
+#Or connect a program on your own computer, with no API key. Any that speaks MCP
+#will do (Claude, Codex, Gemini CLI, Cursor, VS Code...); its command is
+#
+#    ssh root@%s sudo d-dns mcp
+#
+#In Claude Code, for one:
 #
 #    claude mcp add doctor-dns -- ssh root@%s sudo d-dns mcp
 #
@@ -50708,7 +51568,7 @@ exit 0
 #    restrict,command="sudo d-dns mcp"
 #
 #With your everyday key, an assistant that may run commands on your computer
-#could also reach this server as you.""" % here)
+#could also reach this server as you.""" % (here, here))
 #    return 0
 #
 #
@@ -50744,6 +51604,10 @@ exit 0
 #            print("unknown option; only --show-names", file=sys.stderr)
 #            return 2
 #        return serve("--show-names" in rest)
+#    if what == "reply":
+#        return reply()
+#    if what == "ask":
+#        return ask_here(rest)
 #    if what == "proposals":
 #        return proposals(rest)
 #    if what == "figures":
@@ -51775,6 +52639,89 @@ exit 0
 #    return first
 #
 #
+## --------------------------------------------------------------- the assistant
+#AI_SERVICES = "claude, openai, gemini, grok, deepseek, openrouter, groq, mistral, qwen, kimi, " \
+#    "ollama, custom"
+#
+#
+#def ai_row():
+#    row = A.STORE.one("SELECT * FROM assistant_ai WHERE active = 1")
+#    if row is None:
+#        raise Stop("no AI service is set up yet:  d-dns ai set")
+#    return row
+#
+#
+#def ai_show():
+#    table(["", "SERVICE", "MODEL", "CUSTOMERS", "ADDRESS"],
+#          [["*" if r["active"] else "", r["provider"], r["model"] or "(choose: d-dns ai model)",
+#            "real names" if r["names"] else "numbers only", r["base"]]
+#           for r in A.STORE.q("SELECT * FROM assistant_ai ORDER BY active DESC, provider")],
+#          "no AI service is set up yet:  d-dns ai set")
+#
+#
+#def ai_set(service):
+#    """Its key is only ever asked for, as the bot's token is."""
+#    a, service = A.assistant_mod(), service.strip().lower()
+#    if service not in a.PROVIDERS:
+#        raise Stop("one of: " + ", ".join(a.PROVIDERS))
+#    if not asking():
+#        raise Stop("this asks its questions in a terminal")
+#    _, _, base, where = a.PROVIDERS[service]
+#    row = A.STORE.one("SELECT * FROM assistant_ai WHERE provider = ?", (service,))
+#    if service in a.OWN_ADDRESS:
+#        base = row["base"] if row else base
+#        print(" its address%s: " % (" [%s]" % base if base else ", such as https://example.com/v1"),
+#              end="", flush=True)
+#        base = sys.stdin.readline().strip() or base
+#    if where:
+#        print(" the key is made at %s" % where)
+#    key = secret("its API key%s" % (" (empty: as it is)" if row else ""), twice=False,
+#                 empty=bool(row) or service in a.OWN_ADDRESS)
+#    act("ai-save", provider=service, base=base, ai_secret=key, model=row["model"] if row else "",
+#        names="1" if row and row["names"] else "")
+#    row = ai_row()
+#    if row["model"]:
+#        print(" it answers with %s;  another:  d-dns ai model" % plain(row["model"]))
+#        return
+#    ai_models()
+#    print("\n which model: ", end="", flush=True)
+#    model = sys.stdin.readline().strip()
+#    if model:
+#        ai_model(model)
+#
+#
+#def ai_again(**new):
+#    r = ai_row()
+#    act("ai-save", **dict({"provider": r["provider"], "base": r["base"], "ai_secret": "",
+#                           "model": r["model"], "names": "1" if r["names"] else ""}, **new))
+#
+#
+#def ai_model(model):
+#    known = json.loads(ai_row()["models"])
+#    if known and model not in known and not sure("%s is not on its list; use it anyway?"
+#                                                 % plain(model)):
+#        return
+#    ai_again(model=model)
+#
+#
+#def ai_models():
+#    row = ai_row()
+#    known = json.loads(row["models"])
+#    for m in known:
+#        print(" %s%s" % ("* " if m == row["model"] else "  ", plain(m)))
+#    if not known:
+#        print(" " + grey("this service gives no list; its own pages name its models"))
+#
+#
+#def ai_names(to):
+#    ai_again(names="1" if on_off(to) else "")
+#
+#
+#def ai_delete(service):
+#    if sure("delete the key of %s?" % plain(service)):
+#        act("ai-del", provider=service)
+#
+#
 #def one_of(fn, do, asked=None, **more):
 #    """A command about one row: found first, then asked about."""
 #    def go(ident, *rest):
@@ -51793,6 +52740,18 @@ exit 0
 ## a default of None is needed. The first command is what the group alone does.
 ## An argument that ends in ... takes the rest of the line.
 #COMMANDS = {
+#    "ai": {
+#        "show": (ai_show, [], "the AI services set up, and which one answers"),
+#        "set": (ai_set, [("service", "which: " + AI_SERVICES, None)],
+#                "add one, or change its key; asks for the key"),
+#        "model": (ai_model, [("model", "which model", None)], "another model of the one in use"),
+#        "models": (ai_models, [], "the models its key opens"),
+#        "use": (lambda s: act("ai-use", provider=s), [("service", "which service", None)],
+#                "answer with another one"),
+#        "names": (ai_names, [("on|off", "send customers' real names and addresses: on or off",
+#                              None)], "send real names, or only numbers"),
+#        "delete": (ai_delete, [("service", "which service", None)], "delete one's key"),
+#    },
 #    "users": {
 #        "list": (users_list, [("word", "", "")], "everyone, or whoever matches a word"),
 #        "show": (users_show, [WHO], "one customer in full"),
@@ -52063,6 +53022,18 @@ exit 0
 #                for c in q("SELECT * FROM discount_codes ORDER BY id DESC")]
 #    if kind == "templates":
 #        return [(t["id"], t["name"] + theirs(t), "") for t in q("SELECT * FROM templates ORDER BY id")]
+#    if kind == "ai":
+#        return [(r["provider"], r["provider"], (r["model"] or "no model yet")
+#                 + (", in use" if r["active"] else ""))
+#                for r in q("SELECT * FROM assistant_ai ORDER BY active DESC, provider")]
+#    if kind == "ai_services":
+#        have = {r["provider"] for r in q("SELECT provider FROM assistant_ai")}
+#        return [(k, v[0], "set up" if k in have else v[3])
+#                for k, v in A.assistant_mod().PROVIDERS.items()]
+#    if kind == "ai_models":
+#        row = A.STORE.one("SELECT * FROM assistant_ai WHERE active = 1")
+#        return [(m, m, "in use" if m == row["model"] else "")
+#                for m in (json.loads(row["models"]) if row else [])]
 #    if kind == "admins":
 #        return [(a["id"], a["username"], "off" if a["disabled"] else "on")
 #                for a in q("SELECT * FROM admins ORDER BY id")]
@@ -60786,6 +61757,7 @@ exit 0
 #") با رمز بکاپش باز می‌شود.": ") opens with its backup password.",
 #") ثبت شده است": ")",
 #") روی این سرور نیست، ولی": ") is not on this server, but",
+#") کار کند": ") will do",
 #"). با رمز بکاپ باز می‌شود؛ برای بازگردانی در صفحهٔ «تنظیمات» بفرستیدش.": "). It opens with the backup password; to restore, upload it on the “Settings” page.",
 #")، نه تونل ما؛ آن برنامه را روی رله خاموش کنید": "), not our tunnel; stop that program on the relay",
 #")؛ تا برگردد": "); until it returns",
@@ -61043,6 +62015,7 @@ exit 0
 #"آدرس سرور خارج معلوم نیست": "The exit server’s address is not known",
 #"آدرس سرور در پروفایل": "Server address in the profile",
 #"آدرس سرور در کانفیگ": "Server address in the config",
+#"آدرس سرویس درست نیست؛ باید با https شروع شود (برای سرویسی که روی همین سرور یا شبکهٔ داخلی است، http هم می‌شود)": "The service's address is not right; it has to start with https (http will do for one on this server or its private network)",
 #"آدرس فایل لوگو، برای src یا CSS": "The logo file's address, for src or CSS",
 #"آدرس فعلی از کار می‌افتد و باید آدرس تازه را روی دستگاه‌هایتان بگذارید. ادامه می‌دهید؟": "The current address stops working and you must put the new one on your devices. Continue?",
 #"آدرس پنل عوض شد": "Panel address changed",
@@ -61171,6 +62144,8 @@ exit 0
 #"از DNS تعیین‌شدهٔ ادمین پرسیده می‌شود": "asked of the DNS server the admin set",
 #"از DNS مخصوص این دامنه پرسیده می‌شود": "asked of the DNS set for this domain",
 #"از امروز چند روز دیگر": "How many days from today",
+#"از این استفاده کن": "Use this one",
+#"از این به بعد": "From now on",
 #"از این به بعد اینجاست — همین حالا ذخیره‌اش کنید:": "lives here from now on — save it right now:",
 #"از این به بعد خرید و تمدید در پنل وب تلگرام وصل‌شده می‌خواهد": "From now on, buying and renewing in the web panel needs a linked Telegram",
 #"از این رله جواب نداد؛ بدون آن اعمال شد": "did not answer from this relay; applied without it",
@@ -61178,6 +62153,7 @@ exit 0
 #"از این سرور جواب نداد": "did not answer from this server",
 #"از این سرور جواب نداد؛ چیزی عوض نشد": "did not answer from this server; nothing changed",
 #"از این فهرست برداشته شد؛": "Taken off this list;",
+#"از اینجا بگیرید:": "Get one at:",
 #"از دکمه‌های پایین استفاده کنید.": "Use the buttons below.",
 #"از رله": "through the relay",
 #"از رلهٔ": "from relay",
@@ -61248,6 +62224,7 @@ exit 0
 #"اطلاعات پرداخت": "Payment details",
 #"اطلاعات پرداخت ذخیره شد؛ در پنل مشتری و ربات دیده می‌شود": "Payment details saved; they show in the customer panel and the bot",
 #"اطلاعات پرداخت پاک شد": "Payment details cleared",
+#"اعتبار حساب شما در سرویس هوش مصنوعی تمام شده یا به سقفش رسیده": "Your account at the AI service has no credit left, or its limit is reached",
 #"اعمال": "Apply",
 #"اعمال شد": "Applied",
 #"اعمال کن": "Apply",
@@ -61294,6 +62271,7 @@ exit 0
 #"اول ربات را در صفحهٔ «ربات» راه بیندازید و آی‌دی تلگرام ادمین را تعیین کنید؛ بکاپ برای ادمین‌های ربات فرستاده می‌شود.": "First set up the bot on the “Bot” page and set the admin’s Telegram ID; the backup is sent to the bot’s admins.",
 #"اول ربات را راه‌اندازی کنید": "Set up the bot first",
 #"اول رمز خودتان را انتخاب کنید": "Choose your own password first",
+#"اول سرویس هوش مصنوعی و مدلش را انتخاب کنید": "Choose an AI service and its model first",
 #"اول پلن را انتخاب کنید": "Choose a plan first",
 #"اول پلنی را که خریده‌اید انتخاب کنید": "First choose the plan you bought",
 #"اولین خرید": "first purchase",
@@ -61312,6 +62290,8 @@ exit 0
 #"اگر جای دیگری وارد حسابتان باشید، با تغییر رمز از آنجا خارج می‌شوید.": "If you are signed in to your account anywhere else, changing the password signs you out there.",
 #"اگر حسابتان به تلگرام وصل باشد، یک کد شش‌رقمی به تلگرامتان می‌فرستیم.": "If your account is linked to Telegram, we send a six-digit code to your Telegram.",
 #"اگر روی سرورها VPN یا سرویس دیگری هم دارید که ۴۴۳ یا ۸۰ می‌خواهد.": "If you also run a VPN or another service on the servers that needs 443 or 80.",
+#"اگر سرویس کلید نمی‌خواهد خالی بگذارید": "Leave it empty if the service wants no key",
+#"اگر نمی‌دانید خالی بگذارید؛ بعد از ذخیرهٔ کلید، فهرست مدل‌ها همین‌جا می‌آید. مدل باید بتواند از ابزار استفاده کند.": "Not sure? Leave it empty; once the key is saved, the models are listed here. It has to be a model that can use tools.",
 #"اگر کانال بنویسید، هر مشتری اول باید عضو آن شود تا ربات برایش کار کند. ربات را در کانال": "With a channel here, every customer has to join it before the bot works for them. Make the bot an",
 #"ایج آو امپایرز": "Age of Empires",
 #"ایران": "Iran",
@@ -61405,6 +62385,7 @@ exit 0
 #"این لینک را با همان اینترنتی باز کنید که می‌خواهید سرویس رویش کار کند (مثلاً وای‌فای خانه، نه اینترنت گوشی)؛ خودکار وارد حسابتان می‌شوید و فقط «ثبت آی‌پی» را بزنید:": "Open this link on the internet connection you want the service to work on (for example your home Wi-Fi, not your phone’s data); you will be signed in automatically, then just press “Register IP”:",
 #"این لینک منقضی شده؛ از ربات یکی تازه بگیرید": "This link has expired; get a new one from the bot",
 #"این ماه": "this month",
+#"این مدل نمی‌تواند از ابزارها استفاده کند؛ مدل دیگری انتخاب کنید": "This model cannot use tools; choose another one",
 #"این مشتری از سرور خارج هر رله می‌رود": "This customer goes through each relay’s exit server",
 #"این مشتری تا یک دقیقه دیگر روی همهٔ رله‌ها از": "Within a minute, on every relay, this customer goes through",
 #"این مورد در فهرست نیست": "This is not on the list",
@@ -61450,6 +62431,8 @@ exit 0
 #"این گروه و همهٔ": "Delete this group and all",
 #"این گروه کسی با تلگرام ندارد": "Nobody in this group has Telegram",
 #"این گزینه‌ها BackPack 2.1.0 را روی هر دو سر می‌خواهند — الان سرور خارج": "These options need BackPack 2.1.0 at both ends - now the exit has",
+#"این گفتگو طولانی شده؛ گفتگوی تازه‌ای شروع کنید": "This conversation has grown long; start a new one",
+#"این گفتگو پاک شود؟": "Delete this conversation?",
 #"این گیت‌وی‌ها روی پورت‌های ۸۴۴۳ و ۷۸۵۳ هستند و رله فقط ۸۰ و ۴۴۳ را می‌برد؛ همیشه مستقیم می‌روند": "these gateways are on ports 8443 and 7853 and the relay only carries 80 and 443, so they always go direct",
 #"اینترنت آزاد، بدون فیلترشکن": "Open internet, no VPN",
 #"اینسرجنسی": "Insurgency",
@@ -61460,7 +62443,6 @@ exit 0
 #"ایکس‌باکس و گیم‌پس": "Xbox / Game Pass",
 #"ای‌فوتبال": "eFootball",
 #"با": "with",
-#"با Claude روی کامپیوتر خودتان وصل می‌شود، از راه SSH. پورت تازه‌ای باز نمی‌شود و کلید API هم لازم نیست؛ فقط باید از همان کامپیوتر با کلید SSH (بدون رمز) به این سرور وصل شوید. اگر با کاربر دیگری وصل می‌شوید، به‌جای root اسم او را بگذارید.": "It connects with Claude on your own computer, over SSH. No new port is opened and no API key is needed; that computer only has to reach this server with an SSH key (no password). If you sign in as another user, write that name instead of root.",
 #"با root اجرا کنید؛ چیزی نمی‌پرسد": "run it as root; it asks nothing",
 #"با «دامنهٔ رله»، اگر آی‌پی رله عوض شود کانفیگ مشتری‌ها کار می‌کند - فقط رکورد دامنه را عوض کنید؛ رله‌ای که دامنه ندارد با آی‌پی می‌ماند. پورت و آدرس در کانفیگ‌های ساخته‌شده هم هست: بعد از عوض کردنشان، مشتری‌ها باید کانفیگ را دوباره بگیرند. MTU خالی یعنی پیش‌فرض اپ (۱۴۲۰)؛ اگر روی بعضی اینترنت‌ها سایت‌ها نیمه باز می‌شوند ۱۲۸۰ را امتحان کنید. Keepalive صفر یعنی خاموش. اینترنت موبایل گاهی آی‌پی را عوض می‌کند، پس سقف آی‌پی روزانه را کم نگیرید. کانفیگی که حذف خودکار شود، مشتری می‌تواند دوباره بگیرد. با «فقط روی آی‌پی‌های ثبت‌شده»، کانفیگ مثل DNS فقط از اینترنتی کار می‌کند که مشتری آی‌پی‌اش را ثبت کرده؛ کسی که کانفیگ را از کس دیگری گرفته وصل نمی‌شود، و آی‌پی مشتری‌ای که با کانفیگ دیگری وصل شود ۱۰ دقیقه از وایرگارد بسته می‌شود. خاموشش کنید تا کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند. همین تنظیم پروفایل‌های OpenVPN را هم به آی‌پی‌های ثبت‌شده می‌بندد.": "With the relay's domain, customers' configs keep working if the relay's IP changes - change only the domain's record; a relay without a domain stays on its IP. The port and address are in configs already made too: after changing them, customers must fetch their config again. An empty MTU is the app's default (1420); if sites half-load on some connections, try 1280. A keepalive of zero is off. Mobile internet sometimes changes address, so do not set the daily address limit low. A customer can get a config deleted for disuse again. With “only from registered addresses”, a config works, like the DNS, only on connections whose address the customer registered; somebody given a config by another does not connect, and a customer's address that connects with somebody else's config is kept off WireGuard for 10 minutes. Untick it for configs that work on any connection without registering. The same setting binds OpenVPN profiles to the registered addresses too.",
 #"با اتصال به تلگرام، اگر رمز را فراموش کنید خودتان با یک کد بازیابی‌اش می‌کنید.": "With Telegram linked, if you forget your password you recover it yourself with a code.",
@@ -61574,11 +62556,13 @@ exit 0
 #"بررسی اجرا نشد": "The check did not run",
 #"بررسی تمام شد": "Check finished",
 #"بررسی دوباره": "Check again",
+#"بررسی سلامت": "the health check",
 #"بررسی فایل": "Check file",
 #"بررسی و رفع مشکل": "Check and fix",
 #"بررسی کن": "Check now",
 #"برش گردانید.": "brought it back.",
 #"برنامه‌نویسی و ابزار": "Development and tools",
+#"برنامه‌های دیگر (تنظیمات MCP)": "Other programs (MCP settings)",
 #"بروید،": "go to",
 #"برگرداندن": "Restore",
 #"برگرداندن اگر تمام شده": "bring back if ended",
@@ -61593,12 +62577,12 @@ exit 0
 #"برگشت به ورود": "Back to sign in",
 #"برگشت به کاربران": "Back to users",
 #"بزنید و توکن را بگیرید.": "press it and get the token.",
+#"بس است": "Stop",
 #"بساز": "Build",
 #"بستن تیکت": "Close ticket",
 #"بستن راهنما": "Close the guide",
 #"بسته": "Closed",
 #"بعد از": "After",
-#"بعد از آن بپرسید، مثلاً: «چرا فورتنایت برای ali بالا نمی‌آید؟»": "Then ask, for example: “Why does Fortnite not open for ali?”",
 #"بعد از اعمال این پیشنهاد، این دامنه‌ها دوباره عوض شده‌اند؛ از صفحهٔ دامنه‌ها خودتان درستش کنید": "These domains were changed again after this was applied; set them right yourself on the Domains page",
 #"بعد از افزودن، دستور یک‌خطی نصب در کارت همان سرور می‌آید: ۳۰ دقیقه اعتبار دارد، یک‌بار مصرف است و فقط از همان آی‌پی پذیرفته می‌شود.": "Once added, a one-line install command shows on that server's card: good for 30 minutes, once, and only from that IP.",
 #"بعد از جدا کردن، می‌توانید تلگرام تازه را وصل کنید.": "After unlinking, you can link a new Telegram.",
@@ -61635,6 +62619,7 @@ exit 0
 #"به‌روز": "updated",
 #"به‌روزرسانی": "Upgrade",
 #"بوم بیچ": "Boom Beach",
+#"بپرس": "Ask",
 #"بکاپ برای ادمین‌های ربات فرستاده شد (": "Backup sent to the bot’s admins (",
 #"بکاپ خودکار خاموش شد": "Automatic backup turned off",
 #"بکاپ خودکار در تلگرام": "Automatic backup to Telegram",
@@ -61697,6 +62682,7 @@ exit 0
 #"ترنسپورت": "Transport",
 #"ترنسپورت:": "Transport:",
 #"تست": "Test",
+#"تست دامنه": "a domain test",
 #"تست رایگان": "Free trial",
 #"تست رایگان امروز:": "Free trials today:",
 #"تست رایگان را قبلاً گرفته‌اید": "You have already had the free trial",
@@ -61826,6 +62812,7 @@ exit 0
 #"تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به سرور خارج می‌رود": "The tunnel is up but carries nothing; the relay goes straight to the exit for now",
 #"تونل — سرور خارج": "Tunnel — exit server",
 #"تونل‌ها": "Tunnels",
+#"توکن ·": "tokens ·",
 #"توکن جفت‌کردن را فقط به خودتان بدهید — با آن هر کسی می‌تواند سروری بسازد که به این پنل وصل شود.": "Keep the pairing token to yourself - with it anyone can build a server that joins this panel.",
 #"توکن درست نیست؛ از @BotFather کپی کنید": "The token is not valid; copy it from @BotFather",
 #"توکن ربات": "Bot token",
@@ -61899,9 +62886,11 @@ exit 0
 #"جواب فرستاده شد": "Reply sent",
 #"جواب می‌دهد": "",
 #"جواب نداد": "Did not answer",
+#"جواب نیمه‌کاره قطع شد؛ سؤال کوچک‌تری بپرسید": "The answer was cut off before it was finished; ask for less at once",
 #"جوابی از رله‌ها نیامد. رله‌ها باید روی نسخهٔ تازه باشند.": "No answer from the relays. The relays must be on the new version.",
 #"جوابی نیامد": "No answer",
 #"جواب‌ها دست‌کم این‌قدر نگه داشته می‌شوند، حتی اگر صاحب اسم کمتر گفته باشد. بالا بردنش سؤال‌های تکراری را کم می‌کند ولی اگر سرویسی آدرسش را عوض کند، تا این مدت آدرس کهنه داده می‌شود؛ ۰ یعنی همان که صاحب اسم گفته.": "Answers are kept at least this long, even if the name's owner said less. Raising it cuts repeated lookups, but if a service changes its address, the old one is given out for up to this long; 0 means what the owner said.",
+#"حال سرورها": "the servers",
 #"حال هر سرور، افزودن سرور تازه و تنظیم رله‌ها و تونل‌ها": "Each server's health, adding servers, relays and tunnels",
 #"حالا اگر رمز پنل را فراموش کنید، کد بازیابی همین‌جا می‌آید.": "Now if you forget your panel password, the recovery code will come here.",
 #"حالت مستقیم فقط xdi، pck و sni را دارد": "direct has only xdi, pck and sni",
@@ -62033,6 +63022,7 @@ exit 0
 #"د فاینالز": "THE FINALS",
 #"داخل پینگ — برای جایی که فقط پینگ رد می‌شود": "Inside ping — for a place where only ping gets through",
 #"دادن پلن بدون رسید": "Give a plan without a receipt",
+#"دارد نگاه می‌کند": "Looking",
 #"دارد؛ ربات با این رمز چکش می‌کند که از طرف پنل آمده باشد. راهنما: docs/bot-api.md": "; the bot checks with this secret that it came from the panel. Guide: docs/bot-api.md",
 #"دامنه": "Domain",
 #"دامنه (DoH و DoT)": "Domain (DoH and DoT)",
@@ -62108,6 +63098,7 @@ exit 0
 #"در قالب شما از رله نمی‌رود": "Does not go through the relay in your template",
 #"در قالبش از رله می‌رود": "Goes through the relay in their template",
 #"در قالبش از رله نمی‌رود": "Does not go through the relay in their template",
+#"در لاگ‌های امروز چیز نگران‌کننده‌ای هست؟": "Anything worrying in today's logs?",
 #"در پنل مشتری و ربات": "in the customer panel and the bot",
 #"در کارتش آماده است؛ ۳۰ دقیقه اعتبار دارد": "is on its card; good for 30 minutes",
 #"در کروم: تنظیمات ← حریم خصوصی و امنیت ← استفاده از DNS امن ← سفارشی، و آدرس DoH را بگذارید. یا برای کل گوشی: تنظیمات ← Private DNS ← نام میزبان، و نام DoT بالا را بگذارید.": "In Chrome: Settings ← Privacy and security ← Use secure DNS ← Custom, and enter the DoH address. Or for the whole phone: Settings ← Private DNS ← Hostname, and enter the DoT name above.",
@@ -62172,7 +63163,7 @@ exit 0
 #"دستگاه‌ها": "Devices",
 #"دستیار": "Assistant",
 #"دستیار (": "Assistant (",
-#"دستیار فقط می‌خواند و پیشنهاد می‌دهد؛ دکمهٔ «اعمال کن» فقط دست شماست. هر چه می‌خواند به سرویس هوش مصنوعی فرستاده می‌شود: رمزها و کلیدها هیچ‌وقت، و به‌جای نام و آی‌پی مشتری‌ها شمارهٔ آن‌ها (مثل u12) می‌رود. برای دیدن نام و آی‌پی واقعی،": "The assistant only reads and proposes; the “Apply” button is yours alone. What it reads is sent to the AI service: passwords and keys never, and customers go as numbers (like u12) instead of their names and addresses. To let it see the real ones, add",
+#"دستیار فقط می‌خواند و پیشنهاد می‌دهد؛ دکمهٔ «اعمال کن» فقط دست شماست. سؤال شما و هر چه برای جوابش می‌خواند به آن سرویس فرستاده می‌شود: رمزها و کلیدهای سرور هیچ‌وقت، و به‌جای نام و آی‌پی مشتری‌ها شمارهٔ آن‌ها (مثل u12). کلید API رمزگذاری‌شده نگه داشته می‌شود و دیگر نشان داده نمی‌شود.": "The assistant only reads and proposes; the Apply button is yours alone. Your question, and what it reads to answer it, goes to that service: the server's passwords and keys never do, and customers go as numbers (u12) in place of their names and addresses. The API key is kept encrypted and is not shown again.",
 #"دست‌کم یک DNS لازم است": "At least one DNS server is needed",
 #"دست‌کم یک سرور باید پنل مشتری داشته باشد؛ مشتری‌ها از آن ثبت‌نام می‌کنند و آی‌پی ثبت می‌کنند": "At least one server must keep the customer panel; customers sign up and register their address there",
 #"دست‌کم یکی از UDP و TCP باید پورت داشته باشد": "At least one of UDP and TCP needs a port",
@@ -62249,6 +63240,7 @@ exit 0
 #"ذخیره شد؛ بدون محدودیت زمانی": "Saved; no time limit",
 #"ذخیره شد؛ تا ۳۰ ثانیه دیگر روی رله‌ها اعمال می‌شود": "Saved; applied on the relays within 30 seconds",
 #"ذخیره شد؛ تونل‌های ما روی هر دو سر پاک شدند. پورت‌ها زیر همین رله‌اند — تونل خودتان را برقرار کنید؛ همین که داده رد شد، «تونل متصل است» می‌شود": "saved; our tunnels were removed on both ends. The ports are under this relay - set up your own tunnel; as soon as data goes through, it shows “Tunnel connected”",
+#"ذخیره شد؛ حالا بپرسید": "Saved; now ask",
 #"ذخیره شد؛ حساب فعال شد": "Saved; account activated",
 #"ذخیره شد؛ رله تا یک دقیقه دیگر با": "saved; within a minute the relay answers with",
 #"ذخیره شد؛ رله تا یک دقیقه دیگر سر خودش را برپا می‌کند": "saved; the relay sets up its end within a minute",
@@ -62257,6 +63249,8 @@ exit 0
 #"ذخیره شد؛ رله و نود تا یک دقیقه دیگر تونل را از سمت خودشان راه می‌اندازند؛ وضعیتش را همین‌جا ببینید": "Saved; the relay and the node start their ends of the tunnel within a minute; watch its state here",
 #"ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش می‌دهند": "Saved; the relays show it within a minute",
 #"ذخیره شد؛ چند دقیقه‌ای طول می‌کشد تا روی رله‌ها اعمال شود": "Saved; it takes a few minutes to be applied on the relays",
+#"ذخیره شده؛ خالی بگذارید تا همان بماند": "Saved; leave it empty to keep it",
+#"ذخیره و امتحان کلید": "Save and test the key",
 #"ذخیره و ری‌استارت ربات": "Save and restart the bot",
 #"ذخیره و ورود": "Save and sign in",
 #"ذخیرهٔ تونل": "Save tunnel",
@@ -62279,6 +63273,7 @@ exit 0
 #"را گرفت": "",
 #"راست": "Rust",
 #"راه": "Path",
+#"راه دیگر، بدون کلید API: هر برنامهٔ هوش مصنوعی که MCP را می‌شناسد (Claude، Codex، Gemini CLI، Cursor، VS Code و مانند آن) از راه SSH به همین ابزارها وصل می‌شود. پورت تازه‌ای باز نمی‌شود؛ فقط باید از همان کامپیوتر با کلید SSH (بدون رمز) به این سرور وصل شوید. اگر با کاربر دیگری وصل می‌شوید، به‌جای root اسم او را بگذارید.": "The other way, with no API key: any AI program that speaks MCP (Claude, Codex, Gemini CLI, Cursor, VS Code and the like) connects to the same tools over SSH. No new port is opened; that computer only has to reach this server with an SSH key, not a password. If you sign in as another user, write that name instead of root.",
 #"راه نیفتاد:": "did not come up:",
 #"راه گوگل روی IPv6": "Google’s path over IPv6",
 #"راهنما": "Guide",
@@ -62529,6 +63524,8 @@ exit 0
 #"زیرساخت و شبکه": "Infrastructure and network",
 #"زیرشبکهٔ ایرانی رله را به سرویس‌ها می‌گوید: PUBG Mobile و بقیهٔ بازی‌های Tencent برای مشتری‌ها باز نمی‌شوند. Cloudflare یا Quad9 را بگذارید.": "tells services the relay's Iranian subnet: PUBG Mobile and the other Tencent games do not open for customers. Pick Cloudflare or Quad9.",
 #"زیرشبکهٔ پرسنده (ECS) را به سرویس‌ها می‌گوید. سرویس‌هایی که ایران را در DNS رد می‌کنند — بازی‌های Tencent مثل PUBG Mobile — آی‌پی ایرانی رله را می‌بینند و جواب نمی‌دهند.": "passes the asker’s subnet (ECS) on to services. Services that refuse Iran in DNS — Tencent games like PUBG Mobile — see the relay’s Iranian IP and do not answer.",
+#"سؤال خیلی بلند است؛ حداکثر ۴۰۰۰ نویسه": "The question is too long; 4000 characters at most",
+#"سؤالتان را بنویسید": "Write your question",
 #"ساخت حساب": "Create account",
 #"ساخت دستور تازه": "New command",
 #"ساخت سریع": "Quick DNS",
@@ -62614,6 +63611,7 @@ exit 0
 #"سرویس تا شارژ مجدد قطع است.": "The service is cut off until topped up again.",
 #"سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "The tunnel service is not on this relay; run the installer on the relay once more",
 #"سرویس تونل روی این سرور نیست؛ نصب‌کنندهٔ نسخهٔ تازه را دوباره اجرا کنید": "the tunnel service is not on this server; run the new installer again",
+#"سرویس دیگر": "Another service",
 #"سرویس دیگری گوش می‌دهد": "another service is listening",
 #"سرویس دیگری گوش می‌دهد؛ اول آن را از": "another service is listening; take it off",
 #"سرویس را برای اینترنت دیگری می‌خواهید؟ مثلاً الان با موبایل آمده‌اید ولی سرویس را برای اینترنت خانه لازم دارید. آی‌پی آن اینترنت را اینجا بنویسید؛ از صفحهٔ مودم یا یک سایت «آی‌پی من چیست» روی همان اینترنت پیدایش می‌کنید.": "Want the service for another internet connection? For example you came in on mobile data but need the service for your home internet. Write that connection’s IP here; you find it on the router’s page or a “what is my IP” site on that same connection.",
@@ -62623,6 +63621,13 @@ exit 0
 #"سرویس روی همین آی‌پی باز می‌شود.": "The service opens on this IP.",
 #"سرویس فروشندهٔ شما موقتاً قطع است.": "Your seller’s service is paused for now.",
 #"سرویس من": "My service",
+#"سرویس هوش مصنوعی": "AI service",
+#"سرویس هوش مصنوعی از این سرور در دسترس نیست": "The AI service could not be reached from this server",
+#"سرویس هوش مصنوعی این مدل را ندارد": "The AI service does not have that model",
+#"سرویس هوش مصنوعی به این سؤال جواب نداد": "The AI service declined to answer this",
+#"سرویس هوش مصنوعی خطا داد": "The AI service gave an error",
+#"سرویس هوش مصنوعی شلوغ است؛ یک دقیقه دیگر دوباره بپرسید": "The AI service is busy; ask again in a minute",
+#"سرویس هوش مصنوعی کلید را قبول نکرد": "The AI service did not accept the key",
 #"سرویس‌ها": "Services",
 #"سرویس‌ها، DNS، تونل، گواهی، رله‌ها و جای خالی سرور را یکی‌یکی نگاه می‌کند. هوش مصنوعی لازم ندارد و خودش چیزی را عوض نمی‌کند. در ترمینال:": "Looks at the services, DNS, the tunnel, the certificate, the relays and the free space, one by one. It needs no AI and changes nothing by itself. In the terminal:",
 #"سرویس‌هایی که مشکل دارند بالاترند. «گواهی نامعتبر» یعنی جواب از جایی جز خود سرویس آمد — مثلاً صفحهٔ فیلتر. هر اسمی که خراب شد یک بار دیگر آرام‌تر آزموده می‌شود، و فقط اگر بار دوم هم خراب بود این‌جا می‌آید. گروه‌های «پیش‌فرض خاموش» فقط وقتی آزموده می‌شوند که در قالبی روشن باشند. یک دامنهٔ خراب در سرویسی بزرگ همیشه یعنی خرابی نیست؛ جزئیات هر سرویس را باز کنید.": "Services with problems are at the top. “Invalid certificate” means the answer came from somewhere other than the service itself — a filter page, for example. Every name that failed is tried once more, more slowly, and only shows here if it failed the second time too. “Off by default” groups are only tested when they are on in some template. One broken domain in a big service does not always mean an outage; open each service’s details.",
@@ -62854,6 +63859,7 @@ exit 0
 #"قالب‌ها ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش می‌دهند": "Templates saved; the relays show them within a minute",
 #"قالب‌ها و دامنه‌ها": "Templates and domains",
 #"قالب‌ها: کدام سایت‌ها از سرور خارج بروند": "Templates: which sites go through the server abroad",
+#"قانون‌های دامنه‌ها": "the domain rules",
 #"قبل": "Before",
 #"قدیمی — دیگر انتخاب نمی‌شود": "Legacy - no longer offered",
 #"قدیمی‌ترین ثبت‌نام": "Oldest sign-up",
@@ -62875,6 +63881,7 @@ exit 0
 #"لاگ سرویس‌ها و رله‌ها": "The services' and relays' logs",
 #"لاگ و عیب‌یابی": "Logs and diagnosis",
 #"لاگش در صفحهٔ «نود» است": "its log is on the Nodes page",
+#"لاگ‌ها": "the logs",
 #"لغو رزرو": "Cancel reservation",
 #"لغو شد.": "Cancelled.",
 #"لوگو (SVG تا ۱۶ کیلوبایت یا PNG تا ۶۴ کیلوبایت و ۵۱۲×۵۱۲)": "Logo (SVG up to 16 KB, or PNG up to 64 KB and 512x512)",
@@ -62930,9 +63937,11 @@ exit 0
 #"مثلاً api.example.com": "e.g. api.example.com",
 #"مثلاً مخصوص ایرانسل": "e.g. for Irancell",
 #"مثلاً گیمینگ ماهانه": "e.g. Gaming monthly",
+#"مثلاً: چرا فورتنایت برای ali بالا نمی‌آید؟": "For example: why does Fortnite not open for ali?",
 #"محدودیت‌ها": "Limits",
 #"مدت": "Duration",
 #"مدت باید عدد درستِ روز باشد، از ۱ تا ۳۶۵۰": "The length must be a whole number of days, from 1 to 3650",
+#"مدل": "Model",
 #"مدیریت آی‌پی‌ها": "Manage IPs",
 #"مرتب‌سازی:": "Sort:",
 #"مرحله انجام شده — قدم‌به‌قدم تا اولین فروش": "steps done - step by step to your first sale",
@@ -62996,6 +64005,7 @@ exit 0
 #"مصرف شده": "Used",
 #"مصرف شما": "Your usage",
 #"مصرف صفر شد": "Usage reset",
+#"مصرف مشتری": "the customer's traffic",
 #"مصرف مشتری‌ها": "Customers’ usage",
 #"مصرف مشتری‌های": "Usage of the customers of",
 #"مصرف مشتری‌های خودم": "My own customers’ usage",
@@ -63072,6 +64082,8 @@ exit 0
 #"نام سرویس": "Service name",
 #"نام قالب": "Template name",
 #"نام لازم است": "A name is required",
+#"نام مدل درست نیست": "The model's name is not right",
+#"نام و آی‌پی واقعی مشتری‌ها هم فرستاده شود": "Send customers' real names and addresses too",
 #"نام و لوگو": "Name and logo",
 #"نام و لوگو بالای همهٔ صفحه‌های مشتری می‌آید: پنل مشتری، صفحهٔ ساب، و قالب‌های شما با {{brand}} و {{logo}}.": "The name and logo head every customer page: the customer panel, the sub page, and your templates with {{brand}} and {{logo}}.",
 #"نام و لوگوی سرویس": "The service's name and logo",
@@ -63146,15 +64158,18 @@ exit 0
 #"نود": "Node",
 #"نود خارج": "node abroad",
 #"نود و سرورها": "Nodes and servers",
+#"نوشتن پیشنهاد": "writing a proposal",
 #"نویسه": "characters",
 #"نویسه است": "characters",
 #"نویسه باشد، جدا و بعد از آن فرستاده می‌شود. پیام می‌تواند فقط عکس یا فقط فیلم هم باشد.": "characters, it is sent on its own after it. A message can also be just a photo or just a video.",
 #"نویسه، چند خطی.": "characters, several lines.",
 #"نپذیرفت": "refused",
 #"نپذیرفت یا خطا": "refused or error",
+#"نگاه کرد به:": "Looked at:",
 #"نید فور اسپید": "Need for Speed",
 #"نیست": "is not",
 #"نیست؛ stealth و stealth+ روی tcp، tcpmux و خانوادهٔ ws هستند و scrap فقط روی tcp و tcpmux": "is not available; stealth and stealth+ are on tcp, tcpmux and the ws family, scrap only on tcp and tcpmux",
+#"نیمه‌کاره ماند": "Left unfinished",
 #"نینتندو": "Nintendo",
 #"نیو ورلد": "New World",
 #"هارث‌استون": "Hearthstone",
@@ -63176,14 +64191,17 @@ exit 0
 #"هر رله هر نیم دقیقه از راه هر سرور خارج یک سایت را امتحان می‌کند؛ اگر دو بار پشت هم جواب نگیرد، آن سرور را برای مشتری‌هایش آخر صف می‌گذارد تا وقتی دوباره جواب بدهد. این‌ها هم این‌جا می‌آیند: سروری که": "Every half minute each relay tries a site through each exit; if it gets no answer twice in a row, it puts that exit last for its customers until it answers again. These show here too: a server that has not reported for",
 #"هر رله یک در ورود مشتری‌هاست؛ همهٔ رله‌ها مشتری‌ها و حجم مشترک دارند. مشتری می‌تواند یکی را DNS اول و دیگری را DNS دوم بگذارد. رلهٔ تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، اگر تونل می‌خواهد، از ستون «تونل» روشنش کنید.": "Each relay is a way in for customers; all relays share customers and quota. A customer can set one as the first DNS and another as the second. Add a new relay from the Add server card at the top; once it is connected, turn its tunnel on from the Tunnel column if it needs one.",
 #"هر سرور نصب‌کننده را از همین پنل می‌گیرد، هشش را چک می‌کند و اجرایش می‌کند. سرور بعدی فقط وقتی شروع می‌شود که قبلی موفق شده باشد. اگر یکی خطا بدهد یا ۲۰ دقیقه جواب ندهد، کار متوقف می‌شود و هشدار می‌آید. نسخهٔ قدیمی‌تر هیچ‌وقت روی نسخهٔ جدیدتر نصب نمی‌شود.": "Each server takes the installer from this panel, checks its hash and runs it. The next server starts only after the previous one succeeded. If one fails or does not answer for 20 minutes, the job stops and you are alerted. An older version is never installed over a newer one.",
+#"هر سرویسی که با API نوع OpenAI (": "Any service with an OpenAI-style API (",
 #"هر ماه شروع می‌شود": "starts every month",
 #"هر مشتری": "Per customer",
 #"هر مشتری فقط یک بار": "Each customer only once",
 #"هر مشتری لینک دعوت خودش را بگیرد": "Every customer gets their own invitation link",
+#"هر مشکلی را به زبان خودتان بپرسید؛ لاگ‌ها، سرورها و دامنه‌ها را خودش نگاه می‌کند.": "Ask about any problem in your own words; it looks at the logs, the servers and the domains itself.",
 #"هر وقت خواستید دوباره یکی از دکمه‌ها را بزنید.": "Press one of the buttons again whenever you like.",
 #"هر پلن تعداد دستگاه خودش را دارد (ستون «دستگاه»)، یعنی چند آی‌پی هم‌زمان می‌توانند وصل باشند. اگر آی‌پی تازه‌ای بیاید و جا نباشد، قدیمی‌ترین آی‌پی حذف می‌شود. مشتری روی پلن فعالش می‌تواند از پنل یا ربات دستگاه اضافه بخرد، با رسید یا از کیف پول. دستگاه اضافه تا وقتی همان پلن را تمدید کند می‌ماند و با خرید پلن دیگر از بین می‌رود. حداکثر": "Each plan has its own number of devices (the “Devices” column): how many IPs can be connected at once. When a new IP comes and there is no room, the oldest one is removed. On an active plan, a customer can buy extra devices from the panel or the bot, by receipt or from the wallet. An extra device lasts while the same plan is renewed and ends when another plan is bought. At most",
 #"هر پلن یعنی یک قالب، برای چند روز، با یک حجم و یک قیمت. مشتری در پنل خودش پلن را انتخاب می‌کند و رسید می‌فرستد؛ با تأیید رسید همه‌چیز خودکار روی حسابش می‌نشیند. خرید دوبارهٔ همان پلن پیش از تمام شدنش تمدید است: روزها و حجم روی باقی‌مانده اضافه می‌شوند. خرید پلن دیگر از همان لحظه از نو شروع می‌شود و باقی‌ماندهٔ قبلی از بین می‌رود؛ این را پیش از خرید به مشتری می‌گوییم. «نامحدود» فقط با تیک خودش؛ خانهٔ خالیِ حجم پذیرفته نمی‌شود.": "Each plan is a template, for a number of days, with a quota and a price. The customer picks a plan in their own panel and sends a receipt; on approval everything is put on their account automatically. Buying the same plan again before it ends is a renewal: the days and quota are added to what is left. Buying another plan starts over from that moment and what was left is lost; the customer is told this before buying. “Unlimited” only by its own tick; an empty quota box is not accepted.",
 #"هر چند روز: عددی بین ۱ و ۶۰": "Every how many days: a number from 1 to 60",
+#"هر چه خواند به جواب نرسید؛ سؤال را مشخص‌تر بپرسید": "It kept on reading without an answer; ask something narrower",
 #"هر کاری که در پنل ادمین انجام شد، هر ورود (و ورود ناموفق)، و هر کاری که کلید API با دسترسی ادمین کرد: چه کسی، از کدام آی‌پی، چه کرد و نتیجه‌اش. رمزها و کلیدها هیچ‌وقت نوشته نمی‌شوند.": "Everything done in the admin panel, every sign-in (and failed one), and everything an API key with admin rights did: who, from which address, what, and how it went. Passwords and keys are never written.",
 #"هر کانفیگ از چند آی‌پی در روز": "Addresses a config may connect from in a day",
 #"هر کس با این لینک ثبت‌نام کند، مشتری شما می‌شود و پلن‌ها و اطلاعات پرداخت شما را می‌بیند.": "Whoever signs up with this link becomes your customer and sees your plans and payment details.",
@@ -63204,6 +64222,7 @@ exit 0
 #"هم بود و دیگر از رله نمی‌رود": "too and no longer goes through the relay",
 #"همان آدرس قبلی است؛ چیزی عوض نشد": "That is the same address as before; nothing changed",
 #"همان سرور را هم این‌جا بگذارید. بقیهٔ اطلاعات بی‌مشکل برمی‌گردد.": "Put that server’s file here too. The rest of the data comes back without trouble.",
+#"همان قاعده‌ها این‌جا هم هست: فقط می‌خواند و پیشنهاد می‌دهد. برای دیدن نام و آی‌پی واقعی مشتری‌ها،": "The same rules hold here: it only reads and proposes. To let it see customers' real names and addresses,",
 #"همان مسیر قبلی است": "That is the same path as before",
 #"همان پورت قبلی است": "That is the same port as before",
 #"همان، برای سؤال‌هایی که می‌فرستد.": "The same, for the queries it sends.",
@@ -63228,6 +64247,7 @@ exit 0
 #"همهٔ پلن‌ها": "Every plan",
 #"همهٔ کاربرها": "All users",
 #"همه‌چیز سالم است": "Everything is fine",
+#"همه‌چیز سالم است؟": "Is everything all right?",
 #"همگام‌سازی با پنل": "Sync with the panel",
 #"همگام‌سازی رله با پنل — لازم": "The relay's sync with the panel - needed",
 #"همگام‌سازی و پنل مشتری": "Sync and customer panel",
@@ -63251,6 +64271,7 @@ exit 0
 #"هنوز تمام نشده؛ این پلن رزرو می‌شود و بعد از تمام شدن آن خودکار فعال می‌شود.": "has not ended; this plan is reserved and starts by itself when it ends.",
 #"هنوز تیکتی ندارید.": "You have no tickets yet.",
 #"هنوز تیکتی نفرستاده‌اید.": "You have not sent any tickets yet.",
+#"هنوز دارد به سؤال قبلی جواب می‌دهد": "It is still answering the question before",
 #"هنوز دامنهٔ دلخواه، مسدود یا DNS جداگانه‌ای نساخته‌اید؛ از": "You have not made any custom domains, blocks or separate DNS yet; from the",
 #"هنوز رباتی به پنل وصل نیست (صفحهٔ API)؛ تا وقتی نباشد این قانون اعمال نمی‌شود تا کسی گیر نیفتد.": "No bot is connected to the panel yet (API page); until there is one this rule is not enforced, so nobody gets stuck.",
 #"هنوز رله‌ای نیست": "No relay yet",
@@ -63327,12 +64348,13 @@ exit 0
 #"وصل شد، بی جواب HTTP": "Connected, no HTTP answer",
 #"وصل شد؛ گواهی برای زیردامنه‌ها": "Connected; certificate for subdomains",
 #"وصل شوید و اجرا کنید:": "connect and run:",
+#"وصل کردن برنامهٔ روی کامپیوتر خودتان": "Connect a program on your own computer",
 #"وصل کردن تلگرام دیگر اجباری نیست": "Linking Telegram is no longer required",
-#"وصل کردن دستیار": "Connect the assistant",
 #"وصل —": "Connected —",
 #"وصل — تونل اختصاصی": "Connected - custom tunnel",
 #"وصل — مستقیم، بدون تونل": "Connected - direct, no tunnel",
 #"وضعیت": "Status",
+#"وضعیت دامنه": "the domain",
 #"وضعیت نامعتبر": "Invalid status",
 #"وضعیت:": "Status:",
 #"وقت این پیشنهاد گذشته؛ از دستیار بخواهید دوباره بررسی کند": "This proposal has lapsed; ask the assistant to look again",
@@ -63501,6 +64523,7 @@ exit 0
 #"پیشنهاد اعمال شد؛ تا یک دقیقه دیگر روی رله‌هاست": "Applied; on the relays within a minute",
 #"پیشنهاد رد شد": "Proposal rejected",
 #"پیشنهادها": "Proposals",
+#"پیشنهادهای قبلی": "earlier proposals",
 #"پیشنهادهای قبلی (": "Earlier proposals (",
 #"پیشنهادی منتظر تصمیم شما نیست.": "No proposal is waiting for you.",
 #"پیش‌فرض": "default",
@@ -63594,6 +64617,7 @@ exit 0
 #"کدام رله‌ها به هر مشتری به‌عنوان DNS اول و دوم نشان داده شوند، از ستون «DNS» صفحهٔ کاربران.": "Which relays each customer is shown as DNS 1 and DNS 2 is set in the “DNS” column of the users page.",
 #"کدام سر شروع کند:": "which end starts it:",
 #"کدام سر وصل شود:": "Which end connects:",
+#"کدام سرور بیشترین فشار را دارد؟": "Which server is under the most load?",
 #"کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند": "Which services open from the server abroad and through each relay",
 #"کدام کاربرها؟": "Which customers?",
 #"کدی با این نام هست": "A code with this name exists",
@@ -63607,18 +64631,26 @@ exit 0
 #"کلید API": "API key",
 #"کلید API «": "API key “",
 #"کلید API با دسترسی ادمین": "API keys with admin rights",
+#"کلید API را وارد کنید": "Enter the API key",
 #"کلید API معتبر نیست": "The API key is not valid",
+#"کلید API هر کدام را که دارید وارد کنید؛ دستیار با همه‌شان یک جور کار می‌کند. هزینهٔ هر سؤال را خود آن سرویس از حساب شما برمی‌دارد.": "Enter an API key of whichever you have; the assistant works the same with all of them. That service charges your account there for each question.",
 #"کلید «": "Key “",
+#"کلید این سرویس باز نمی‌شود؛ دوباره واردش کنید": "This service's key does not open; enter it again",
+#"کلید این سرویس پاک شود؟": "Delete the key of this service?",
 #"کلید باطل شد؛ رباتی که با آن کار می‌کرد قطع شد": "Key revoked; the bot that used it has been cut off",
 #"کلید تازه": "New key",
+#"کلید درست نیست؛ کامل و بدون فاصله کپی کنید": "The key is not right; copy all of it, with no spaces",
+#"کلید ذخیره شد؛ حالا مدل را انتخاب کنید": "The key is saved; now choose the model",
 #"کلید رله هنوز نرسیده؛ یک دقیقه بعد صفحه را تازه کنید.": "The relay's key has not arrived yet; refresh in a minute.",
 #"کلید رمزگذاری این بکاپ درست نیست": "The sealing key in this backup is not right",
+#"کلید رمزگذاری این سرور در دسترس نیست، برای همین کلید API ذخیره نشد": "This server's encryption key is not available, so the API key was not saved",
 #"کلید رمزگذاری عکس‌ها": "Picture encryption key",
 #"کلید رمزگذاری عکس‌ها (": "Picture encryption key (",
 #"کلید مشترک": "Pre-shared key",
 #"کلید مشترک (PSK)": "Pre-shared key (PSK)",
 #"کلید مشترک L2TP از پنل خوانا نبود": "The L2TP pre-shared key from the panel could not be read",
 #"کلید مشترک ۶ تا ۶۴ نویسه است: حرف انگلیسی، عدد و نشانه‌هایی مثل ! @ # * - . ؛ بدون فاصله و گیومه": "The pre-shared key is 6 to 64 characters: English letters, digits and signs like ! @ # * - . ; no spaces or quotes",
+#"کلید پاک شد": "The key is deleted",
 #"کلیدها": "Keys",
 #"کلیدهای API و وب‌هوک‌ها": "API keys and webhooks",
 #"کلیدی روی این سرور نیست": "There is no key on this server",
@@ -63663,11 +64695,15 @@ exit 0
 #"گزارش DNS": "DNS report",
 #"گزارش DNS خاموش و پاک شد": "DNS report turned off and cleared",
 #"گزارش DNS روشن شد؛ تا یک ساعت نگه داشته می‌شود": "DNS report turned on; kept for up to an hour",
+#"گزارش DNS مشتری": "the customer's DNS report",
 #"گزارش DNS —": "DNS report —",
 #"گزارش روزانه": "Daily report",
 #"گزارش می‌دهد ولی": "reports, but for",
 #"گزارش نمی‌دهد": "is not reporting",
 #"گزینه‌های تازهٔ BackPack فقط در حالت معکوس‌اند": "BackPack's new options are reverse only",
+#"گفتگو با دستیار": "Talk to the assistant",
+#"گفتگو برای این مدل خیلی طولانی شده؛ گفتگوی تازه‌ای شروع کنید": "The conversation is too long for this model; start a new one",
+#"گفتگوی تازه": "New conversation",
 #"گنشین ایمپکت": "Genshin Impact",
 #"گواهی": "Certificate",
 #"گواهی OpenVPN ساخته نشد:": "The OpenVPN certificate was not made:",

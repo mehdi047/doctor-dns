@@ -4297,7 +4297,8 @@ SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_b
 # Where the sealed keys are kept. Counted with the pictures, never resealed by
 # seal_existing - each is sealed as it is written.
 SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
-               ("ovpn_pki", "value"), ("l2tp_accounts", "password"))
+               ("ovpn_pki", "value"), ("l2tp_accounts", "password"),
+               ("assistant_ai", "api_key"))
 
 
 def seal_existing(store):

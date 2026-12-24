@@ -1016,6 +1016,89 @@ def secret(what, twice=True, empty=False):
     return first
 
 
+# --------------------------------------------------------------- the assistant
+AI_SERVICES = "claude, openai, gemini, grok, deepseek, openrouter, groq, mistral, qwen, kimi, " \
+    "ollama, custom"
+
+
+def ai_row():
+    row = A.STORE.one("SELECT * FROM assistant_ai WHERE active = 1")
+    if row is None:
+        raise Stop("no AI service is set up yet:  d-dns ai set")
+    return row
+
+
+def ai_show():
+    table(["", "SERVICE", "MODEL", "CUSTOMERS", "ADDRESS"],
+          [["*" if r["active"] else "", r["provider"], r["model"] or "(choose: d-dns ai model)",
+            "real names" if r["names"] else "numbers only", r["base"]]
+           for r in A.STORE.q("SELECT * FROM assistant_ai ORDER BY active DESC, provider")],
+          "no AI service is set up yet:  d-dns ai set")
+
+
+def ai_set(service):
+    """Its key is only ever asked for, as the bot's token is."""
+    a, service = A.assistant_mod(), service.strip().lower()
+    if service not in a.PROVIDERS:
+        raise Stop("one of: " + ", ".join(a.PROVIDERS))
+    if not asking():
+        raise Stop("this asks its questions in a terminal")
+    _, _, base, where = a.PROVIDERS[service]
+    row = A.STORE.one("SELECT * FROM assistant_ai WHERE provider = ?", (service,))
+    if service in a.OWN_ADDRESS:
+        base = row["base"] if row else base
+        print(" its address%s: " % (" [%s]" % base if base else ", such as https://example.com/v1"),
+              end="", flush=True)
+        base = sys.stdin.readline().strip() or base
+    if where:
+        print(" the key is made at %s" % where)
+    key = secret("its API key%s" % (" (empty: as it is)" if row else ""), twice=False,
+                 empty=bool(row) or service in a.OWN_ADDRESS)
+    act("ai-save", provider=service, base=base, ai_secret=key, model=row["model"] if row else "",
+        names="1" if row and row["names"] else "")
+    row = ai_row()
+    if row["model"]:
+        print(" it answers with %s;  another:  d-dns ai model" % plain(row["model"]))
+        return
+    ai_models()
+    print("\n which model: ", end="", flush=True)
+    model = sys.stdin.readline().strip()
+    if model:
+        ai_model(model)
+
+
+def ai_again(**new):
+    r = ai_row()
+    act("ai-save", **dict({"provider": r["provider"], "base": r["base"], "ai_secret": "",
+                           "model": r["model"], "names": "1" if r["names"] else ""}, **new))
+
+
+def ai_model(model):
+    known = json.loads(ai_row()["models"])
+    if known and model not in known and not sure("%s is not on its list; use it anyway?"
+                                                 % plain(model)):
+        return
+    ai_again(model=model)
+
+
+def ai_models():
+    row = ai_row()
+    known = json.loads(row["models"])
+    for m in known:
+        print(" %s%s" % ("* " if m == row["model"] else "  ", plain(m)))
+    if not known:
+        print(" " + grey("this service gives no list; its own pages name its models"))
+
+
+def ai_names(to):
+    ai_again(names="1" if on_off(to) else "")
+
+
+def ai_delete(service):
+    if sure("delete the key of %s?" % plain(service)):
+        act("ai-del", provider=service)
+
+
 def one_of(fn, do, asked=None, **more):
     """A command about one row: found first, then asked about."""
     def go(ident, *rest):
@@ -1034,6 +1117,18 @@ U = lambda do, asked=None: one_of(customer, do, asked)
 # a default of None is needed. The first command is what the group alone does.
 # An argument that ends in ... takes the rest of the line.
 COMMANDS = {
+    "ai": {
+        "show": (ai_show, [], "the AI services set up, and which one answers"),
+        "set": (ai_set, [("service", "which: " + AI_SERVICES, None)],
+                "add one, or change its key; asks for the key"),
+        "model": (ai_model, [("model", "which model", None)], "another model of the one in use"),
+        "models": (ai_models, [], "the models its key opens"),
+        "use": (lambda s: act("ai-use", provider=s), [("service", "which service", None)],
+                "answer with another one"),
+        "names": (ai_names, [("on|off", "send customers' real names and addresses: on or off",
+                              None)], "send real names, or only numbers"),
+        "delete": (ai_delete, [("service", "which service", None)], "delete one's key"),
+    },
     "users": {
         "list": (users_list, [("word", "", "")], "everyone, or whoever matches a word"),
         "show": (users_show, [WHO], "one customer in full"),
@@ -1304,6 +1399,18 @@ def picks(kind, of=""):
                 for c in q("SELECT * FROM discount_codes ORDER BY id DESC")]
     if kind == "templates":
         return [(t["id"], t["name"] + theirs(t), "") for t in q("SELECT * FROM templates ORDER BY id")]
+    if kind == "ai":
+        return [(r["provider"], r["provider"], (r["model"] or "no model yet")
+                 + (", in use" if r["active"] else ""))
+                for r in q("SELECT * FROM assistant_ai ORDER BY active DESC, provider")]
+    if kind == "ai_services":
+        have = {r["provider"] for r in q("SELECT provider FROM assistant_ai")}
+        return [(k, v[0], "set up" if k in have else v[3])
+                for k, v in A.assistant_mod().PROVIDERS.items()]
+    if kind == "ai_models":
+        row = A.STORE.one("SELECT * FROM assistant_ai WHERE active = 1")
+        return [(m, m, "in use" if m == row["model"] else "")
+                for m in (json.loads(row["models"]) if row else [])]
     if kind == "admins":
         return [(a["id"], a["username"], "off" if a["disabled"] else "on")
                 for a in q("SELECT * FROM admins ORDER BY id")]

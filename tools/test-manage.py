@@ -57,6 +57,7 @@ with open(path("state"), "w") as fh:
 WHERE = {"CONFIG": path("admin.env"), "PANEL_ENV": path("panel.env"), "INSTALL_STATE": path("state"),
          "PANEL_BIN": os.path.join(T, "smartdns-panel"), "BACKUP_PASS_FILE": path("backup.pass"),
          "RELAYS_CONF": path("relays.conf"), "BOT_ENV": path("bot.env"), "BOT_BIN": path("bot.py"),
+         "ASSISTANT": os.path.join(T, "smartdns-assistant"),
          "I18N_FILE": os.path.join(HERE, "..", "domains", "i18n-en.json")}
 for k, v in WHERE.items():
     assert hasattr(admin, k), k
@@ -492,7 +493,7 @@ used |= {("users", v) for v in re.search(r"local who do=\(([^)]*)\)", menu).grou
 used |= {("tickets", v) for v in re.search(r"local which do=\(([^)]*)\)", menu).group(1).split()}
 check("what the menu runs exists", all(v in M.COMMANDS[g] or (g, v) in (("receipts", "all"), ("tickets", "all"))
                                        for g, v in used), [x for x in used if x[1] not in M.COMMANDS[x[0]]])
-left = {(g, v) for g, vs in M.COMMANDS.items() for v in vs} - used - {("servers", "add"), ("stats", "show")}
+left = {(g, v) for g, vs in M.COMMANDS.items() for v in vs} - used - {("servers", "add"), ("stats", "show"), ("ai", "models")}
 used |= {("templates", "on"), ("templates", "off")} if "templates on off" in menu else set()
 used |= {("vpn", v) for v in ("allow", "deny", "relay-on", "relay-off") if re.search(r'" vpn .*\b%s\b' % v, menu)}
 used |= {(g, "set") for g in ("vpn", "bot") if '" %s set "$' % g in menu}

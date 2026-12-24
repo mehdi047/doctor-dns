@@ -286,6 +286,7 @@ class Store:
             " token TEXT PRIMARY KEY, expires_at TEXT NOT NULL)")
         self.db.executescript(AUDIT_TABLE)
         self.db.executescript(PROPOSAL_TABLE)
+        self.db.executescript(AI_TABLES)
         self.db.execute("""CREATE TABLE IF NOT EXISTS admins (
     id             INTEGER PRIMARY KEY,
     username       TEXT NOT NULL UNIQUE,
@@ -1864,7 +1865,7 @@ SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_b
 # Where the sealed keys are kept - counted with the pictures.
 SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
                ("l2tp_accounts", "password"),
-               ("ovpn_pki", "value"))
+               ("ovpn_pki", "value"), ("assistant_ai", "api_key"))
 
 
 # ---------------------------------------------------------------- resolvers
@@ -8547,6 +8548,20 @@ html .foot-links .ic{width:17px;height:17px;margin:0}
 .prop .why{white-space:pre-line;margin:8px 0}
 .prop ul{margin:0 0 10px;padding-inline-start:20px}
 .prop .row{margin-top:6px}
+.chat-h{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.chat-try{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 14px}
+.say{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.9;
+padding:10px 14px;border-radius:12px;background:var(--row);margin:0 0 6px;margin-inline-end:8%}
+.say.me{background:none;border:1px solid var(--line);margin:14px 0 8px;margin-inline-start:20%;margin-inline-end:0}
+.say pre{white-space:pre;overflow-x:auto;margin:6px 0;padding:10px 12px;border:1px solid var(--line);border-radius:8px}
+.say-n{font-size:12px;color:var(--muted);margin:0 6px 10px}
+.chat-f{display:flex;flex-direction:column;align-items:flex-start;gap:8px;margin:14px 0 8px}
+.chat-f textarea{width:100%}
+.ai-r{align-items:center;margin-bottom:8px}
+.ai-f .f{max-width:460px;margin:0 0 14px}
+.ai-f .f input{width:100%}
+.ai-f small{display:block;margin-top:5px;line-height:1.8}
+.ai-f>button{display:block;margin-top:14px}
 .connect{display:flex;align-items:flex-start;gap:8px;margin:6px 0 14px}
 .connect pre{flex:1;min-width:0;margin:0;padding:12px 14px;overflow-x:auto;background:var(--row);
  border-radius:var(--r-in);font-size:12.5px;text-align:left}
@@ -11739,6 +11754,8 @@ ACTION_SECTION = {
     "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
     "local-names": "settings", "admin-idle": OWNER,
     "proposal-apply": OWNER, "proposal-reject": OWNER, "proposal-undo": OWNER,
+    "ai-save": OWNER, "ai-use": OWNER, "ai-del": OWNER, "chat-ask": OWNER, "chat-stop": OWNER,
+    "chat-new": OWNER,
     "check-run": OWNER, "check-fix": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
 # Everything else - the owner's password, the panel's address, backups and
 # restoring them, the standby, upgrading from GitHub, the admins - is the
@@ -12767,9 +12784,9 @@ def page(title, body, cfg, active="", msg=None, msg_kind="good"):
         ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
                   ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
         ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
-                    ("openvpn", "OpenVPN"), ("l2tp", "L2TP"), ("diagnose", "عیب‌یابی"),
-                    ("assistant", "دستیار (%d)" % proposed if proposed else "دستیار"))),
-        ("سیستم", (("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
+                    ("openvpn", "OpenVPN"), ("l2tp", "L2TP"), ("diagnose", "عیب‌یابی"))),
+        ("سیستم", (("assistant", "دستیار (%d)" % proposed if proposed else "دستیار"),
+                   ("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
                    ("admins", "ادمین‌ها"), ("audit", "کارهای ادمین‌ها"), ("me", "حساب من"))))
     for heading, items in groups:
         links = ""
@@ -15965,6 +15982,44 @@ class Admin(http.server.BaseHTTPRequestHandler):
             ok, said = do(pid, audit_who(), self.client_address[0])
             return self.redirect("assistant?m=%s%s" % ("" if ok else "!", said))
 
+        if rest == "ai-save":
+            try:
+                said = ai_save(one("provider"), one("base"), one("ai_secret"), one("model"),
+                               one("names") == "1")
+            except ValueError as e:
+                said = "!" + str(e)
+            return self.redirect("assistant?m=" + said)
+
+        if rest == "ai-use":
+            row = STORE.one("SELECT * FROM assistant_ai WHERE provider = ?", (one("provider"),))
+            if row is None:
+                return self.redirect("assistant?m=!این سرویس در فهرست نیست")
+            STORE.run("UPDATE assistant_ai SET active = (provider = ?)", (row["provider"],))
+            return self.redirect("assistant?m=از این به بعد %s جواب می‌دهد"
+                                 % ai_name(row["provider"]))
+
+        if rest == "ai-del":
+            gone = STORE.run("DELETE FROM assistant_ai WHERE provider = ?", (one("provider"),))
+            return self.redirect("assistant?m=%s" % (
+                "کلید پاک شد" if gone.rowcount else "!این سرویس در فهرست نیست"))
+
+        if rest == "chat-ask":
+            try:
+                chat_ask(one("question"))
+            except ValueError as e:
+                return self.redirect("assistant?m=!%s" % e)
+            return self.redirect("assistant")
+
+        if rest == "chat-stop":
+            chat_stop()
+            return self.redirect("assistant")
+
+        if rest == "chat-new":
+            if CHAT:
+                return self.redirect("assistant?m=!هنوز دارد به سؤال قبلی جواب می‌دهد")
+            STORE.run("DELETE FROM assistant_chat")
+            return self.redirect("assistant")
+
         if rest == "check-run":
             CHECKED.update(run_doctor())
             return self.redirect("assistant?m=%s" % (
@@ -18865,18 +18920,370 @@ def connect_card():
         return ("<div class='connect'><pre dir='ltr'>%s</pre>%s</div>"
                 % (html.escape(text), icon_button("copy", "کپی", " data-copy='%s'"
                                                   % html.escape(text, quote=True))))
-    return ("<div class='card'><h2>وصل کردن دستیار</h2>"
-            "<p>با Claude روی کامپیوتر خودتان وصل می‌شود، از راه SSH. پورت تازه‌ای باز نمی‌شود "
-            "و کلید API هم لازم نیست؛ فقط باید از همان کامپیوتر با کلید SSH (بدون رمز) به این "
-            "سرور وصل شوید. اگر با کاربر دیگری وصل می‌شوید، به‌جای root اسم او را بگذارید.</p>"
+    return ("<div class='card'><h2>وصل کردن برنامهٔ روی کامپیوتر خودتان</h2>"
+            "<p>راه دیگر، بدون کلید API: هر برنامهٔ هوش مصنوعی که MCP را می‌شناسد (Claude، Codex، "
+            "Gemini CLI، Cursor، VS Code و مانند آن) از راه SSH به همین ابزارها وصل می‌شود. پورت "
+            "تازه‌ای باز نمی‌شود؛ فقط باید از همان کامپیوتر با کلید SSH (بدون رمز) به این سرور "
+            "وصل شوید. اگر با کاربر دیگری وصل می‌شوید، به‌جای root اسم او را بگذارید.</p>"
             "<h3 class='chart-h'>Claude Code</h3>%s"
-            "<h3 class='chart-h'>Claude Desktop (claude_desktop_config.json)</h3>%s"
-            "<p>بعد از آن بپرسید، مثلاً: «چرا فورتنایت برای ali بالا نمی‌آید؟»</p>"
-            "<p class='muted'>دستیار فقط می‌خواند و پیشنهاد می‌دهد؛ دکمهٔ «اعمال کن» فقط دست "
-            "شماست. هر چه می‌خواند به سرویس هوش مصنوعی فرستاده می‌شود: رمزها و کلیدها هیچ‌وقت، "
-            "و به‌جای نام و آی‌پی مشتری‌ها شمارهٔ آن‌ها (مثل u12) می‌رود. برای دیدن نام و آی‌پی "
-            "واقعی، <code dir='ltr'>--show-names</code> را به آخر دستور اضافه کنید.</p></div>"
+            "<h3 class='chart-h'>برنامه‌های دیگر (تنظیمات MCP)</h3>%s"
+            "<p class='muted'>همان قاعده‌ها این‌جا هم هست: فقط می‌خواند و پیشنهاد می‌دهد. برای دیدن "
+            "نام و آی‌پی واقعی مشتری‌ها، <code dir='ltr'>--show-names</code> را به آخر دستور اضافه "
+            "کنید.</p></div>"
             % (box(line), box(conf)))
+
+
+# ---------------------------------------------- the assistant, with an API key
+# The operator's key for an AI service, and one conversation with it. Asking is
+# smartdns-assistant's work, in a process of its own: it can be stopped, and
+# what it holds in memory goes with it.
+AI_TABLES = """CREATE TABLE IF NOT EXISTS assistant_ai (
+    provider TEXT PRIMARY KEY,
+    base     TEXT NOT NULL,
+    model    TEXT NOT NULL DEFAULT '',
+    api_key  BLOB NOT NULL,
+    names    INTEGER NOT NULL DEFAULT 0,
+    active   INTEGER NOT NULL DEFAULT 0,
+    models   TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS assistant_chat (
+    id       INTEGER PRIMARY KEY,
+    at       TEXT NOT NULL,
+    status   TEXT NOT NULL,
+    question TEXT NOT NULL,
+    text     TEXT NOT NULL DEFAULT '',
+    raw      TEXT,
+    mark     TEXT,
+    model    TEXT NOT NULL DEFAULT '',
+    tokens   INTEGER NOT NULL DEFAULT 0,
+    steps    TEXT NOT NULL DEFAULT '[]'
+);
+"""
+ASSISTANT = "/usr/local/bin/smartdns-assistant"
+ASSISTANT_MOD = [None]
+CHAT_LOCK = threading.Lock()
+CHAT = {}               # the question being answered: its row, its process
+CHAT_TURNS, CHAT_BYTES, CHAT_SECONDS = 30, 1500000, 900
+AI_TROUBLES = {
+    "key": "سرویس هوش مصنوعی کلید را قبول نکرد",
+    "money": "اعتبار حساب شما در سرویس هوش مصنوعی تمام شده یا به سقفش رسیده",
+    "busy": "سرویس هوش مصنوعی شلوغ است؛ یک دقیقه دیگر دوباره بپرسید",
+    "model": "سرویس هوش مصنوعی این مدل را ندارد",
+    "tools": "این مدل نمی‌تواند از ابزارها استفاده کند؛ مدل دیگری انتخاب کنید",
+    "reach": "سرویس هوش مصنوعی از این سرور در دسترس نیست",
+    "refused": "سرویس هوش مصنوعی به این سؤال جواب نداد",
+    "long": "گفتگو برای این مدل خیلی طولانی شده؛ گفتگوی تازه‌ای شروع کنید",
+    "cut": "جواب نیمه‌کاره قطع شد؛ سؤال کوچک‌تری بپرسید",
+    "limit": "هر چه خواند به جواب نرسید؛ سؤال را مشخص‌تر بپرسید",
+    "bad": "سرویس هوش مصنوعی خطا داد",
+}
+AI_STEPS = {
+    "overview": "حال سرورها", "run_check": "بررسی سلامت", "server_logs": "لاگ‌ها",
+    "find_customer": "حساب مشتری", "customer_dns": "گزارش DNS مشتری",
+    "customer_usage": "مصرف مشتری", "domain_info": "وضعیت دامنه",
+    "list_rules": "قانون‌های دامنه‌ها", "test_domain": "تست دامنه",
+    "propose_change": "نوشتن پیشنهاد", "list_proposals": "پیشنهادهای قبلی",
+}
+
+
+def assistant_mod():
+    if ASSISTANT_MOD[0] is None:
+        import importlib.machinery
+        import importlib.util
+        spec = importlib.util.spec_from_loader(
+            "smartdns_assistant_code", importlib.machinery.SourceFileLoader(
+                "smartdns_assistant_code", ASSISTANT))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ASSISTANT_MOD[0] = mod
+    return ASSISTANT_MOD[0]
+
+
+def ai_name(provider):
+    return "سرویس دیگر" if provider == "custom" else assistant_mod().PROVIDERS[provider][0]
+
+
+def ai_config(row=None):
+    """What smartdns-assistant needs to ask the service in use; None with none
+    set up. ValueError when its key does not open."""
+    row = row or STORE.one("SELECT * FROM assistant_ai WHERE active = 1")
+    known = assistant_mod().PROVIDERS
+    if row is None or row["provider"] not in known:
+        return None
+    kept = unseal(row["api_key"])
+    if kept is None:
+        raise ValueError("کلید این سرویس باز نمی‌شود؛ دوباره واردش کنید")
+    # The address is sealed with the key, and that one counts: a changed row
+    # cannot send the key somewhere else.
+    kept = json.loads(bytes(kept).decode())
+    return {"provider": row["provider"], "wire": known[row["provider"]][1], "base": kept["base"],
+            "key": kept["key"], "model": row["model"], "names": bool(row["names"])}
+
+
+def ai_save(provider, base, key, model, names):
+    """Keep a service, once it has answered to the key; what to say."""
+    a = assistant_mod()
+    if provider not in a.PROVIDERS:
+        raise ValueError("این سرویس در فهرست نیست")
+    try:
+        base = a.check_base(base if provider in a.OWN_ADDRESS and base.strip()
+                            else a.PROVIDERS[provider][2])
+    except ValueError:
+        raise ValueError("آدرس سرویس درست نیست؛ باید با https شروع شود (برای سرویسی که روی همین "
+                         "سرور یا شبکهٔ داخلی است، http هم می‌شود)")
+    row = STORE.one("SELECT * FROM assistant_ai WHERE provider = ?", (provider,))
+    key, model = key.strip(), model.strip()
+    if not key and row is not None:
+        try:
+            old = ai_config(row)
+        except ValueError:
+            old = None
+        # A key goes only to the address it was given for.
+        if old and old["base"] == base:
+            key = old["key"]
+    if not key and provider not in a.OWN_ADDRESS:
+        raise ValueError("کلید API را وارد کنید")
+    if not re.fullmatch(r"[\x21-\x7e]{0,500}", key):
+        raise ValueError("کلید درست نیست؛ کامل و بدون فاصله کپی کنید")
+    if not re.fullmatch(r"[\x21-\x7e]{0,120}", model):
+        raise ValueError("نام مدل درست نیست")
+    ai = {"provider": provider, "wire": a.PROVIDERS[provider][1], "base": base, "key": key}
+    try:
+        models = a.models_of(ai)
+    except a.Trouble as e:
+        raise ValueError(ai_trouble(e.code, e.detail))
+    if not model:
+        model = a.FIRST_MODEL.get(provider) or (models[0] if models and len(models) == 1 else "")
+    if db_key() is None:
+        raise ValueError("کلید رمزگذاری این سرور در دسترس نیست، برای همین کلید API ذخیره نشد")
+    kept = seal(json.dumps({"base": base, "key": key}).encode())
+    with STORE.lock:
+        STORE.db.execute("UPDATE assistant_ai SET active = 0")
+        STORE.db.execute(
+            "INSERT INTO assistant_ai (provider, base, model, api_key, names, active, models)"
+            " VALUES (?, ?, ?, ?, ?, 1, ?) ON CONFLICT(provider) DO UPDATE SET"
+            " base = excluded.base, model = excluded.model, api_key = excluded.api_key,"
+            " names = excluded.names, active = 1, models = excluded.models",
+            (provider, base, model, kept, 1 if names else 0, json.dumps((models or [])[:1000])))
+        STORE.db.commit()
+    return "ذخیره شد؛ حالا بپرسید" if model else "کلید ذخیره شد؛ حالا مدل را انتخاب کنید"
+
+
+def ai_trouble(code, detail=""):
+    said = AI_TROUBLES.get(code, AI_TROUBLES["bad"])
+    # & would end the message in the address it travels in.
+    return "%s (%s)" % (said, detail.replace("&", " ")) if detail else said
+
+
+def chat_rows():
+    return STORE.q("SELECT * FROM assistant_chat ORDER BY id")
+
+
+def chat_ask(question):
+    """Start on a question; the answer comes to the page."""
+    question = question.strip()
+    if not question:
+        raise ValueError("سؤالتان را بنویسید")
+    if len(question) > 4000:
+        raise ValueError("سؤال خیلی بلند است؛ حداکثر ۴۰۰۰ نویسه")
+    ai = ai_config()
+    if ai is None or not ai["model"]:
+        raise ValueError("اول سرویس هوش مصنوعی و مدلش را انتخاب کنید")
+    with CHAT_LOCK:
+        if CHAT:
+            raise ValueError("هنوز دارد به سؤال قبلی جواب می‌دهد")
+        rows = chat_rows()
+        if len(rows) >= CHAT_TURNS or sum(len(r["raw"] or "") for r in rows) > CHAT_BYTES:
+            raise ValueError("این گفتگو طولانی شده؛ گفتگوی تازه‌ای شروع کنید")
+        cid = STORE.run("INSERT INTO assistant_chat (at, status, question, model)"
+                        " VALUES (?, 'running', ?, ?)", (now(), question, ai["model"])).lastrowid
+        CHAT.update(id=cid, proc=None, stop=False)
+    job = {"ai": ai, "question": question, "turns": [
+        {"question": r["question"], "text": r["text"], "mark": r["mark"],
+         "raw": json.loads(r["raw"] or "null")} for r in rows if r["status"] == "ok"]}
+    threading.Thread(target=chat_run, args=(cid, job), daemon=True).start()
+
+
+def chat_run(cid, job):
+    status, text, got, steps, timer = "failed", ai_trouble("bad"), {}, [], None
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, ASSISTANT, "reply"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+            env=dict(os.environ, SMARTDNS_DB=DB))
+        with CHAT_LOCK:
+            CHAT["proc"] = proc
+            if CHAT.get("stop"):
+                proc.kill()
+        timer = threading.Timer(CHAT_SECONDS, proc.kill)
+        timer.daemon = True
+        timer.start()
+        try:
+            # The key goes this way, not on a command line others can read.
+            proc.stdin.write(json.dumps(job))
+            proc.stdin.close()
+        except OSError:
+            pass
+        for line in proc.stdout:
+            said = json.loads(line)
+            if "step" in said:
+                steps.append(said["step"])
+                STORE.run("UPDATE assistant_chat SET steps = ? WHERE id = ?",
+                          (json.dumps(steps[-60:]), cid))
+            elif "done" in said:
+                got = said["done"]
+                status, text = "ok", got["text"]
+            else:
+                text = ai_trouble(said.get("trouble"), said.get("detail"))
+        proc.wait(20)
+    except Exception as e:
+        log(WARN, "the assistant's answer did not come: %r" % e)
+    finally:
+        if timer:
+            timer.cancel()
+        with CHAT_LOCK:
+            if status != "ok" and CHAT.get("stop"):
+                status, text = "stopped", ""
+            CHAT.clear()
+        STORE.run("UPDATE assistant_chat SET status = ?, text = ?, raw = ?, mark = ?, tokens = ?"
+                  " WHERE id = ?", (status, text, json.dumps(got["raw"], ensure_ascii=False)
+                                    if got else None, got.get("mark"), got.get("tokens") or 0, cid))
+
+
+def chat_stop():
+    with CHAT_LOCK:
+        if not CHAT:
+            return False
+        CHAT["stop"] = True
+        if CHAT["proc"]:
+            CHAT["proc"].kill()
+        return True
+
+
+def ai_words(text):
+    """An answer for the page: its bold, its code and its lists, and nothing
+    else of it - no link and no picture, which could carry something out."""
+    out = []
+    for n, part in enumerate(re.split(r"```[^\n`]*\n?", as_written(text))):
+        if n % 2:
+            out.append("<pre dir='ltr'>%s</pre>" % part.rstrip())
+            continue
+        part = re.sub(r"`([^`\n]+)`", r"<code dir='ltr'>\1</code>", part)
+        part = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", part)
+        part = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", part)
+        out.append(re.sub(r"(?m)^(\s*)[-*]\s+", r"\1• ", part).strip("\n"))
+    return "".join(out)
+
+
+def chat_card(p, row):
+    """The conversation, and the box to ask in."""
+    a = assistant_mod()
+    names = {r["id"]: r["username"] for r in STORE.q("SELECT id, username FROM users")}
+    running = False
+    out = ["<div class='card' id='chat'><div class='chat-h'><h2>گفتگو با دستیار</h2><span "
+           "class='muted'>%s · <span dir='ltr'>%s</span></span></div>"
+           % (html.escape(ai_name(row["provider"])), html.escape(row["model"]))]
+    rows = chat_rows()
+    if not rows:
+        out.append("<p class='muted'>هر مشکلی را به زبان خودتان بپرسید؛ لاگ‌ها، سرورها و دامنه‌ها "
+                   "را خودش نگاه می‌کند.</p><div class='chat-try'>%s</div>" % "".join(
+                       "<button type='button' class='ghost' onclick=\"var t=document."
+                       "getElementById('ask');t.value=this.textContent;t.focus()\">%s</button>" % q
+                       for q in ("همه‌چیز سالم است؟", "کدام سرور بیشترین فشار را دارد؟",
+                                 "در لاگ‌های امروز چیز نگران‌کننده‌ای هست؟")))
+    for r in rows:
+        status = r["status"]
+        if status == "running" and CHAT.get("id") != r["id"]:
+            status = "stopped"          # the panel was restarted meanwhile
+        steps = list(dict.fromkeys(json.loads(r["steps"] or "[]")))
+        seen = "، ".join(AI_STEPS.get(s, html.escape(s)) for s in steps)
+        out.append("<div class='say me'><div dir='auto'>%s</div></div>" % as_written(r["question"]))
+        if status == "running":
+            running = True
+            said = "<span class='muted'>دارد نگاه می‌کند%s…</span>" % (": " + seen if seen else "")
+        elif status == "ok":
+            said = ai_words(a.with_names(r["text"], names.get))
+        elif status == "stopped":
+            said = "<span class='muted'>نیمه‌کاره ماند</span>"
+        else:
+            said = "<span class='bad'>%s</span>" % html.escape(r["text"])
+        note = ""
+        if status == "ok":
+            note = "<div class='say-n'>%s%d توکن · <span dir='ltr'>%s</span></div>" % (
+                "نگاه کرد به: %s · " % seen if seen else "", r["tokens"], html.escape(r["model"]))
+        out.append("<div class='say'><div dir='auto'>%s</div></div>%s" % (said, note))
+    if running:
+        out.append("<form method='post' action='/%s/chat-stop'><button class='ghost'>بس است"
+                   "</button></form><script>setTimeout(function(){location.reload()},2500)"
+                   "</script>" % p)
+    else:
+        out.append(
+            "<form method='post' action='/%s/chat-ask' class='chat-f'><textarea id='ask' "
+            "name='question' rows='3' maxlength='4000' required placeholder='مثلاً: چرا "
+            "فورتنایت برای ali بالا نمی‌آید؟'></textarea><div class='row'><button>بپرس</button>%s</div></form>"
+            % (p, "<button class='ghost' form='chat-new'>گفتگوی تازه</button>" if rows else ""))
+        if rows:
+            out.append("<form method='post' action='/%s/chat-new' id='chat-new' onsubmit=\""
+                       "return confirm('این گفتگو پاک شود؟')\"></form>" % p)
+    return "".join(out) + "</div>"
+
+
+def ai_card(p, rows, row):
+    """Which AI service, its key and its model."""
+    a = assistant_mod()
+    current = row["provider"] if row else "claude"
+    kept = {r["provider"]: r for r in rows}
+    facts = {k: {"at": v[3], "own": k in a.OWN_ADDRESS, "base": kept[k]["base"] if k in kept
+                 else v[2], "key": k in kept, "model": kept[k]["model"] if k in kept
+                 else a.FIRST_MODEL.get(k, ""), "names": bool(k in kept and kept[k]["names"]),
+                 "models": json.loads(kept[k]["models"]) if k in kept else []}
+             for k, v in a.PROVIDERS.items()}
+    chips = "".join(
+        "<div class='row ai-r'><b>%s</b> <span class='muted' dir='ltr'>%s</span> %s"
+        "<form method='post' action='/%s/ai-del' onsubmit=\"return confirm('کلید این سرویس پاک "
+        "شود؟')\"><input type='hidden' name='provider' value='%s'><button class='ghost'>حذف"
+        "</button></form></div>"
+        % (html.escape(ai_name(r["provider"])), html.escape(r["model"] or "—"),
+           "<span class='pill ok'>در حال استفاده</span>" if r["active"] else
+           "<form method='post' action='/%s/ai-use'><input type='hidden' name='provider' "
+           "value='%s'><button class='ghost'>از این استفاده کن</button></form>"
+           % (p, r["provider"]), p, r["provider"])
+        for r in rows if r["provider"] in a.PROVIDERS)
+    return (
+        "<div class='card' id='ai'><h2>سرویس هوش مصنوعی</h2><p class='muted'>کلید API هر کدام را که "
+        "دارید وارد کنید؛ دستیار با همه‌شان یک جور کار می‌کند. هزینهٔ هر سؤال را خود آن سرویس از "
+        "حساب شما برمی‌دارد.</p>%s"
+        "<form method='post' action='/%s/ai-save' autocomplete='off' class='ai-f'>"
+        "<div class='f'><label>سرویس</label><select name='provider' id='ai-p'>%s</select></div>"
+        "<div class='f' id='ai-b'><label>آدرس</label><input name='base' dir='ltr' "
+        "placeholder='https://example.com/v1'><small class='muted'>هر سرویسی که با API نوع OpenAI "
+        "(<code dir='ltr'>/chat/completions</code>) کار کند</small></div>"
+        "<div class='f'><label>کلید API</label><input name='ai_secret' type='password' dir='ltr' "
+        "autocomplete='new-password'><small class='muted' id='ai-k'></small></div>"
+        "<div class='f'><label>مدل</label><input name='model' dir='ltr' list='ai-m' "
+        "autocomplete='off'><datalist id='ai-m'></datalist><small class='muted'>اگر نمی‌دانید خالی "
+        "بگذارید؛ بعد از ذخیرهٔ کلید، فهرست مدل‌ها همین‌جا می‌آید. مدل باید بتواند از ابزار "
+        "استفاده کند.</small></div>"
+        "<label class='tick'><input type='checkbox' name='names' value='1'> نام و آی‌پی واقعی "
+        "مشتری‌ها هم فرستاده شود</label>"
+        "<button>ذخیره و امتحان کلید</button></form>"
+        "<p class='muted' style='margin-top:12px'>دستیار فقط می‌خواند و پیشنهاد می‌دهد؛ دکمهٔ «اعمال "
+        "کن» فقط دست شماست. سؤال شما و هر چه برای جوابش می‌خواند به آن سرویس فرستاده می‌شود: "
+        "رمزها و کلیدهای سرور هیچ‌وقت، و به‌جای نام و آی‌پی مشتری‌ها شمارهٔ آن‌ها (مثل u12). کلید "
+        "API رمزگذاری‌شده نگه داشته می‌شود و دیگر نشان داده نمی‌شود.</p>"
+        "<script>(function(){var F=%s,W=%s,s=document.getElementById('ai-p'),f=s.form,"
+        "m=document.getElementById('ai-m'),k=document.getElementById('ai-k');function go(){"
+        "var x=F[s.value];document.getElementById('ai-b').style.display=x.own?'':'none';"
+        "f.base.value=x.own?x.base:'';f.model.value=x.model;f.names.checked=x.names;"
+        "k.textContent=x.key?W[0]:x.at?W[1]+' '+x.at:W[2];m.textContent='';"
+        "x.models.forEach(function(n){var o=document.createElement('option');o.value=n;"
+        "m.appendChild(o)})}s.onchange=go;go()})()</script></div>"
+        % (chips, p, "".join("<option value='%s'%s>%s</option>" % (
+            k, " selected" if k == current else "", html.escape(ai_name(k)))
+            for k in a.PROVIDERS),
+           json.dumps(facts).replace("<", "\\u003c"),
+           json.dumps(["ذخیره شده؛ خالی بگذارید تا همان بماند", "از اینجا بگیرید:",
+                       "اگر سرویس کلید نمی‌خواهد خالی بگذارید"], ensure_ascii=False)))
 
 
 def assistant_page(english=False):
@@ -18890,8 +19297,14 @@ def assistant_page(english=False):
     if done:
         out.append("<details><summary>پیشنهادهای قبلی (%d)</summary>%s</details>"
                    % (len(done), "".join(proposal_card(p, r) for r in done)))
-    out.append("</div>")
-    return "".join(out) + check_card(p, english) + connect_card()
+    proposed = "".join(out) + "</div>"
+    services = STORE.q("SELECT * FROM assistant_ai ORDER BY active DESC, provider")
+    row = next((r for r in services if r["active"]), None)
+    ready = row is not None and row["model"] and row["provider"] in assistant_mod().PROVIDERS
+    chat = chat_card(p, row) if ready else ""
+    # What waits for a decision goes above the talk that led to it.
+    return (proposed + chat if waiting else chat + proposed) + ai_card(p, services, row) + \
+        check_card(p, english) + connect_card()
 
 
 # ------------------------------------------------------- from the command line

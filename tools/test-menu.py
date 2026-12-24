@@ -217,7 +217,7 @@ check("running out of input ends it cleanly", rc == 0)
 
 print("on an exit")
 rc, out, calls = drive(EXIT, ["0"])
-check("it opens on the exit's menu", "exit" in out and "Admin panel" in out and "Assistant" in out
+check("it opens on the exit's menu", "exit" in out and "Admin panel" in out and "System" in out
       and "Backup" in out, out[:400])
 for part in ("Customers", "Sales", "Tickets & bot", "Domains", "Servers", "VPN", "Statistics", "Settings"):
     check("it offers %s" % part, re.search(r"^ +\d+\) %s$" % re.escape(part), out, re.M) is not None, out)
@@ -259,7 +259,7 @@ check("a single server has both sides, no part twice", len(labels) == len(set(la
     "Customers", "Addresses", "Domains", "This server's rules"} <= set(labels), str(labels))
 rc, out, calls = chosen(EXIT, ("Admin panel", "Show its address"), "")
 check("the admin panel's address is one choice away", calls.strip() == "smartdns-access", calls)
-rc, out, calls = chosen(EXIT, ("Assistant", "What it proposed"), "")
+rc, out, calls = chosen(EXIT, ("System", "What the assistant proposed"), "")
 check("and the assistant's proposals", calls.strip() == "smartdns-assistant proposals", calls)
 rc, out, calls = drive(EXIT, pick(EXIT, "Logs") + ["0", "0"])
 check("its logs menu has no relay-only tools", "What a customer asks" not in out, out)

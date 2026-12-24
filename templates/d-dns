@@ -113,7 +113,9 @@ usage() {
     line "bot-logs" "the Telegram bot's logs"
     line "backup [file]" "save the database"
     line "restore <file>" "put a saved database back"
-    line "assistant" "connect an AI assistant to this server"
+    line "ask [question]" "ask the AI assistant; with no question, a conversation"
+    line "ai [...]" "its service and key: Claude, ChatGPT, Gemini, any"
+    line "assistant" "connect a program on your computer instead (MCP)"
     line "proposals [...]" "what the assistant proposed: apply, reject, undo"
     head_ "Installation"
     line "tunnel [on|off|change]" "the tunnel between the relay and the exit"
@@ -125,7 +127,7 @@ usage() {
     printf '\n  Each of these has its own help: d-dns <command> -h\n\n'
 }
 
-COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin bot-logs backup restore assistant proposals tunnel cert update uninstall menu completion version help"
+COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin bot-logs backup restore ask ai assistant proposals tunnel cert update uninstall menu completion version help"
 completion() {
     cat <<EOF
 # bash completion for d-dns
@@ -140,6 +142,7 @@ _d_dns() {
             speed) words="list off" ;;
             admin) words="port path username password rotate" ;;
             tunnel) words="status on off change" ;;
+            ai) words="show set model models use names delete" ;;
             proposals) words="list show apply reject undo" ;;
             logs) words="-e -f -n" ;;
             doctor) words="--no-fix --json" ;;
@@ -507,6 +510,8 @@ do_settings() { need exit; smartdns-manage settings "$@"; }
 do_admin() { need exit; smartdns-access "$@"; }
 do_bot_logs() { need exit; smartdns-bot-logs "$@"; }
 do_cert() { smartdns-cert "$@"; }
+do_ai() { need exit; smartdns-manage ai "$@"; }
+do_ask() { need exit; smartdns-assistant ask "$@"; }
 do_assistant() { need exit; smartdns-assistant connect "$@"; }
 do_mcp() { need exit; exec smartdns-assistant mcp "$@"; }
 do_proposals() { need exit; smartdns-assistant proposals "$@"; }
@@ -1001,10 +1006,26 @@ part_backup() {
         '!Restore a backup|shows what is in it first - d-dns restore <file>|pick_backup && run restore "$REPLY"'
 }
 
-part_assistant() {
-    part "Assistant" \
-        'What it proposed|and apply, reject or undo it - d-dns proposals|run proposals' \
-        'Connect it|the line to run on your own computer - d-dns assistant|run assistant'
+# The assistant is the exit's; the rest of this part is every machine's.
+part_system() {
+    local rows=()
+    exitish && rows+=(
+        'Ask the assistant|what is wrong, in your own words - d-dns ask|run ask'
+        'What the assistant proposed|and apply, reject or undo it - d-dns proposals|run proposals'
+        'Its AI service and key|Claude, ChatGPT, Gemini, any - d-dns ai set|on_one ai_services "Which service?" ai set'
+        'Its AI model|d-dns ai model|on_one ai_models "Which model?" ai model'
+        'AI services set up|and which one answers - d-dns ai|run ai show'
+        'Answer with another service|of those set up - d-dns ai use|on_one ai "Which service?" ai use'
+        'Customers by name or by number|what the AI service is sent - d-dns ai names|switch "Send real names and addresses?" ai names'
+        '!Delete an AI key|d-dns ai delete|on_one ai "Which service?" ai delete'
+        'Connect a program on your computer|over SSH, no API key - d-dns assistant|run assistant'
+    )
+    rows+=(
+        'Certificate|get or renew one for a domain - d-dns cert|asked "domain" cert'
+        'Update|install the latest version - d-dns update|run update; again'
+        '!Uninstall|remove doctor dns from this machine|run uninstall; again'
+    )
+    part "System" "${rows[@]}"
 }
 
 restart_all() {
@@ -1027,17 +1048,14 @@ main_menu() {
     )
     if exitish; then
         part_users; part_sales; part_talk; part_routes; part_servers; part_vpn; part_stats
-        part_settings; part_admin; part_assistant
+        part_settings; part_admin
     fi
     if relayish; then part_customers; part_domains; fi
     [ "$role" = relay ] || [ "$role" = exit ] && part_tunnel
     part "Health" "${rows[@]}"
     part_logs
     if exitish; then part_backup; fi
-    part "System" \
-        'Certificate|get or renew one for a domain - d-dns cert|asked "domain" cert' \
-        'Update|install the latest version - d-dns update|run update; again' \
-        '!Uninstall|remove doctor dns from this machine|run uninstall; again'
+    part_system
     menu "$role $SEP $VERSION"
 }
 
