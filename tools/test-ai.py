@@ -254,7 +254,8 @@ check("  but not for ever", trouble(busy, busy, busy, busy)[0] == "busy" and len
 for code, plan in (("key", (401, err("no"))), ("money", (429, err("You exceeded your current quota"))),
                    ("money", (402, err("Insufficient Balance"))), ("model", (404, {"error": "no such model"})),
                    ("long", (400, err("maximum context length is 8192"))), ("tools", (400, err("x does not support tools"))),
-                   ("bad", (400, {"detail": "odd"})), ("key", (400, [err("API key not valid. Please")]))):
+                   ("bad", (400, {"detail": "odd"})), ("key", (400, [err("API key not valid. Please")])),
+                   ("key", (400, [err("Please pass a valid API key")]))):
     said = trouble(plan)
     check("%s, once: %s" % (plan[0], code), said[0] == code and len(SEEN) == 1, said)
 check("an error inside a 200 is an error", trouble((200, dict(err("No credit balance"), id="x")))[0] in ("money",),)

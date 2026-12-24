@@ -51183,7 +51183,7 @@ exit 0
 #    if status == 402 or has("insufficient_quota", "exceeded your current quota", "credit balance",
 #                            "insufficient balance", "insufficient credit"):
 #        return "money"
-#    if status == 401 or has("api key not valid", "invalid api key", "incorrect api key"):
+#    if status == 401 or has("api key not valid", "valid api key", "invalid api key", "incorrect api key"):
 #        return "key"
 #    if has("support tool", "supports tool", "support function", "tool use"):
 #        return "tools"
