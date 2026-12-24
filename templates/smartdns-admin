@@ -13056,7 +13056,7 @@ def audit_who():
 
 
 SECRET_FIELDS = re.compile(
-    r"pass|token|secret|session|salt|hash|again|confirm|code|pin|^current$|^new$",
+    r"pass|token|secret|psk|session|salt|hash|again|confirm|code|pin|^current$|^new$",
     re.I)
 
 

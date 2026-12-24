@@ -65,7 +65,11 @@ units = []
 admin.systemctl = lambda *a: units.append(a) or True
 admin.set_exit_resolvers = lambda picks: ""        # nginx's own file
 admin.dns_probe = lambda *a, **k: 0.01
-admin.CFG, admin.CATALOGUE = admin.load_config(), []
+admin.CFG = admin.load_config()
+admin.SERVICES_FILE = os.path.join(HERE, "..", "domains", "services.json")
+admin.CATALOGUE = admin.load_catalogue()
+typed = []                 # what is typed where nothing is shown
+M.getpass.getpass = lambda prompt="": print(prompt) or typed.pop(0)
 admin.STORE = S = admin.Store(db)
 M.A, M.DB, M.load = admin, db, lambda: None
 now = lambda **k: (datetime.now(timezone.utc) + timedelta(**k)).isoformat(timespec="seconds")
@@ -259,6 +263,64 @@ for verb, name in (("del", "example.org"), ("undns", "example.net"), ("unblock",
     good("  and off again: %s" % verb, "routes %s %s" % (verb, name))
 check("nothing is left", not any(S.q("SELECT 1 FROM " + t) for t in ("custom_domains", "dns_forwards", "blocked_domains")))
 
+print("what a template opens")
+tid = one("SELECT id FROM templates WHERE name = 'Games only'")["id"]
+G = lambda: S.template_groups(tid)
+OFF = lambda: S.template_domains_off(tid)
+cat = {s["key"]: s for s in admin.CATALOGUE}
+good("the list, by a word", "templates services %d steam" % tid, lambda o: "steam.download" in o and "netflix" not in o)
+good("everything off", "templates off %d all" % tid)
+check("  is everything", not G(), G())
+good("two services on", "templates on %d steam netflix" % tid)
+check("  all their parts, and no other", G() == {(k, g["key"]) for k in ("steam", "netflix") for g in cat[k]["groups"]}
+      and not OFF(), G())
+good("a part of one off", "templates off %d steam.download" % tid)
+check("  and only that", ("steam", "download") not in G() and ("steam", "main") in G() and any(k == "netflix" for k, _ in G()))
+dom = cat["steam"]["groups"][0]["domains"][0]
+good("one domain off", "templates off %d %s" % (tid, dom))
+check("  the service stays without it", OFF() == {dom} and ("steam", "main") in G(), OFF())
+good("another service on", "templates on %d spotify" % tid)
+check("  leaves that domain off", OFF() == {dom}, OFF())
+good("the domain on again", "templates on %d %s" % (tid, dom))
+check("  leaves nothing off", not OFF(), OFF())
+only = [g for g in cat["netflix"]["groups"]]
+for g in only:
+    for d in g["domains"]:
+        do("templates off %d %s" % (tid, d))
+check("a service with its last domain off is off, not all on", not any(k == "netflix" for k, _ in G()), G())
+one_dom = cat["discord"]["groups"][0]["domains"][0]
+good("a single domain of a service that is off", "templates on %d %s" % (tid, one_dom))
+check("  brings only itself", ("discord", cat["discord"]["groups"][0]["key"]) in G()
+      and OFF() == set(cat["discord"]["groups"][0]["domains"]) - {one_dom}, OFF())
+good("a whole kind", "templates on %d games" % tid)
+opt = {(s["key"], g["key"]) for s in admin.CATALOGUE for g in s["groups"] if g.get("opt_in")}
+lock = {(s["key"], g["key"]) for s in admin.CATALOGUE for g in s["groups"] if g.get("locked")}
+check("  has the games, and none of the risky ones", {("xbox", "online"), ("ea", "main")} <= G() and not G() & opt, G() & opt)
+soft = sorted(opt - lock)[0]
+refused("a risky one by name wants a yes", "templates on %d %s.%s" % ((tid,) + soft), "--yes")
+good("no leaves it", "templates on %d %s.%s" % ((tid,) + soft), lambda o: "nothing was changed" in o, answers=["n"])
+check("  off", soft not in G())
+good("yes turns it on", "templates on %d %s.%s" % ((tid,) + soft), yes=True)
+check("  on", soft in G())
+hard = sorted(lock)[0]
+refused("a locked one is refused, with why", "templates on %d %s.%s" % ((tid,) + hard), "never")
+check("  and stays off", hard not in G())
+was = G()
+refused("a word that is nothing", "templates on %d steam nonsense" % tid, "nonsense")
+check("  changes nothing at all", G() == was)
+refused("the default template is not changed", "templates off 1 steam", "default")
+S.run("INSERT INTO custom_domains (domain, added_at) VALUES ('own.example', ?)", (now(),))
+S.run("INSERT INTO blocked_domains (domain, added_at, all_templates) VALUES ('stop.example', ?, 1)", (now(),))
+good("a domain of your own, off here", "templates off %d own.example" % tid)
+check("  is off, the rest and its blocks as they were", ("custom", "main") not in G() and G() == was - {("custom", "main")}
+      and admin.rule_templates("blocked_domains", "stop.example")[0], G() ^ was)
+good("and on", "templates on %d own.example" % tid)
+check("  is on", ("custom", "main") in G())
+S.run("DELETE FROM custom_domains")
+S.run("DELETE FROM blocked_domains")
+rc, out = do(["pick", "services", str(tid)])
+check("the menu's list marks what is on", "[x] Steam" in out and "[ ] Netflix" in out and not PERSIAN.search(out), out[:600])
+
 print("servers, vpn, bot, settings")
 good("every server", "servers", lambda o: RELAY in o and EXIT in o)
 good("a name with spaces", ["servers", "name", RELAY, "Tehran", "one"])
@@ -279,9 +341,87 @@ good("one on", "vpn on wireguard")
 check("  its plans kept", admin.setting("wg_on") == "1" and admin.setting("wg_plans") == '["1"]')
 good("and off", "vpn off wireguard", yes=True)
 check("  is off", admin.setting("wg_on") == "0")
-S.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('l2tp_ipsec', '1')")
 refused("IPsec without its key does not start", "vpn on l2tp", "key")
+psk = "Shared-key_99"
+typed[:] = [psk, psk]
+good("with a key", "vpn set l2tp key", answers=[""])
+check("  it is kept, not shown and not logged", admin.setting("l2tp_psk") == psk and psk not in out and psk not in "".join(
+    str(tuple(r)) for r in S.q("SELECT * FROM admin_audit")))
+refused("nor taken from the command line", "vpn set l2tp key abcdefgh", "history")
+good("now it starts", "vpn on l2tp")
+check("  is on, with IPsec", admin.setting("l2tp_on") == "1" and admin.setting("l2tp_ipsec") == "1")
+typed[:] = [""]
+good("an empty key makes one", "vpn set l2tp key", lambda o: admin.setting("l2tp_psk") in o, answers=[""])
+check("  a good one", admin.L2TP_PSK_RE.fullmatch(admin.setting("l2tp_psk")) and admin.setting("l2tp_psk") != psk)
+before = {r["key"]: r["value"] for r in S.q("SELECT * FROM settings WHERE key LIKE 'wg_%'")}
+good("another port, while it is off", "vpn set wireguard port 51999", lambda o: "itself is off" in o)
+after = {r["key"]: r["value"] for r in S.q("SELECT * FROM settings WHERE key LIKE 'wg_%'")}
+check("  and nothing else is another", after["wg_port"] == "51999" and after["wg_on"] == "0"
+      and after["wg_plans"] == before["wg_plans"] and admin.wg_list("wg_relays") is None and after["wg_self"] == "1"
+      and after["wg_bind_ip"] == "1" and after["wg_name"] == "doctor-dns", after)
+for f, v, k, want in (("mtu", "1380", "wg_mtu", "1380"), ("mtu", "off", "wg_mtu", ""), ("ips-per-day", "3", "wg_ips_per_day", "3"),
+                      ("unused-days", "30", "wg_unused_days", "30"), ("self", "off", "wg_self", "0"),
+                      ("endpoint", "domain", "wg_endpoint", "domain"), ("keepalive", "0", "wg_keepalive", "0")):
+    good("%s %s" % (f, v), ["vpn", "set", "wireguard", f, v])
+    check("  is kept", admin.setting(k) == want, admin.setting(k))
+check("  and the port still is", admin.wg_port() == 51999)
+refused("a port that is taken", "vpn set openvpn udp 51999")
+refused("a port that is a word", "vpn set openvpn udp high", "number")
+refused("both of OpenVPN's off", "vpn set openvpn udp off", "") if do("vpn set openvpn tcp off")[0] == 0 else check("tcp off", False)
+check("  one is left", admin.ovpn_port(S, "tcp") == 0 and admin.ovpn_port(S, "udp") == 1194)
+refused("a setting that is not one", "vpn set openvpn mtu 3", "udp")
+S.run("INSERT INTO plans (name, template_id, days, created_at) VALUES ('Silver', 1, 30, ?)", (now(),))
+ids = {r["name"]: str(r["id"]) for r in S.q("SELECT * FROM plans")}
+good("every plan", "vpn allow openvpn all")
+check("  is no list", admin.wg_list("ovpn_plans") is None)
+good("without one", "vpn deny openvpn Silver")
+check("  is the others", admin.wg_list("ovpn_plans") == [ids["Gold"]], admin.wg_list("ovpn_plans"))
+good("and with it", "vpn allow openvpn Silver")
+check("  is both", set(admin.wg_list("ovpn_plans")) == set(ids.values()))
+good("none", "vpn deny openvpn all")
+check("  is none, not all", admin.wg_list("ovpn_plans") == [])
+good("off a relay", "vpn relay-off openvpn " + RELAY)
+check("  is on none", admin.wg_list("ovpn_relays") == [])
+good("one in full", "vpn show openvpn", lambda o: "1194" in o and "none" in o)
+good("and on it again", "vpn relay-on openvpn all")
+check("  is everywhere", admin.wg_list("ovpn_relays") is None)
+check("OpenVPN was never turned on by any of it", admin.setting("ovpn_on") == "0")
+cols = {c[1]: ("10.9.9.9" if c[1] != "user_id" else u["id"]) for c in S.db.execute("PRAGMA table_info(l2tp_accounts)") if c[1] != "id"}
+S.run("INSERT INTO l2tp_accounts (%s) VALUES (%s)" % (",".join(cols), ",".join("?" * len(cols))), tuple(cols.values()))
+refused("what customers already use wants a yes", "vpn set l2tp ipsec off", "--yes")
+check("  and is as it was", admin.setting("l2tp_ipsec") == "1")
+S.run("DELETE FROM plans WHERE name = 'Silver'")
+
 refused("a bot that is not set up does not start", "bot on")
+refused("nor has settings", "bot set language en", "setup")
+refused("nor is set up in a script", "bot setup", "terminal")
+TOKEN = "123456789:" + "A" * 35
+open(path("bot.py"), "w").close()
+asked_for = []
+admin.bot_getme = lambda t: asked_for.append(t) or ("ddtest_bot", None)
+admin.bot_channel_check = lambda t, c: ("My channel", None)
+typed[:] = ["not a token"]
+rc, out = do("bot setup", answers=["9876543", "", "", "", ""])
+check("a wrong token is refused", rc != 0 and not os.path.exists(path("bot.env")), out)
+typed[:] = [TOKEN]
+out = good("it is set up, step by step", "bot setup", lambda o: "@ddtest_bot" in o, answers=["9876543", "Call us", "en", "off", "@mychan"])
+env_ = admin.read_env(path("bot.env"))
+check("  with all of it", (env_["BOT_TOKEN"], env_["ADMIN_IDS"], env_["SUPPORT_TEXT"], env_["BOT_LANG"], env_["PREMIUM_EMOJI"],
+                           env_["JOIN_CHANNEL"]) == (TOKEN, "9876543", "Call us", "en", "0", "@mychan"), sorted(env_))
+check("  and started", ("restart", "doctor-dns-bot") in units or any("restart" in x for x in units), units)
+check("  its token neither shown nor logged", TOKEN not in out and TOKEN not in "".join(
+    str(tuple(r)) for r in S.q("SELECT * FROM admin_audit")))
+good("one setting changed", "bot set language fa")
+now_ = admin.read_env(path("bot.env"))
+check("  and nothing else", {k for k in env_ if env_[k] != now_[k]} == {"BOT_LANG"}, {k for k in env_ if env_[k] != now_[k]})
+good("the channel off", "bot set channel none")
+check("  is off", admin.read_env(path("bot.env"))["JOIN_CHANNEL"] == "")
+good("a private channel, with its link", "bot set channel -1001234567 https://t.me/+AbCdEfGh12")
+good("its settings are shown", "bot", lambda o: "-1001234567 https://t.me/+AbCdEfGh12" in o and TOKEN not in o)
+typed[:] = [""]
+good("set up again with nothing typed", "bot setup", answers=[""] * 5)
+last = admin.read_env(path("bot.env"))
+check("  changes nothing", last["BOT_TOKEN"] == TOKEN and last["JOIN_CHANNEL"] == "-1001234567" and last["BOT_LANG"] == "fa")
 refused("nor sends a message to nobody known", "bot send everyone hi", "all")
 good("a message to nobody is not sent", "bot send all hi there", lambda o: "0 customers" in o, yes=True)
 good("the settings", "settings", lambda o: "telegram-required" in o)
@@ -319,6 +459,11 @@ for kind in ("users", "plans", "receipts", "tickets", "codes", "templates", "adm
     rc, out = do(["pick", kind])
     check("%s: three columns, no bar in them" % kind, rc == 0 and "|" not in out and all(
         l.count("\t") == 2 and l.split("\t")[1] for l in out.splitlines()), out)
+S.run("INSERT INTO plans (name, template_id, days, created_at) VALUES ('Last', 1, 30, ?)", (now(),))
+for kind in ("own_templates", "bot_fields", "vpn_plans wireguard", "vpn_relays l2tp", "vpn_fields l2tp", "vpn_fields openvpn"):
+    rc, out = do(["pick"] + kind.split())
+    check("%s: three columns" % kind, rc == 0 and out and "|" not in out and admin.setting("l2tp_psk") not in out and all(
+        l.count("\t") == 2 for l in out.splitlines()), out)
 refused("no other table", "pick settings")
 check("nothing was said in Persian", not said_persian, said_persian[:4])
 
@@ -348,9 +493,13 @@ used |= {("tickets", v) for v in re.search(r"local which do=\(([^)]*)\)", menu).
 check("what the menu runs exists", all(v in M.COMMANDS[g] or (g, v) in (("receipts", "all"), ("tickets", "all"))
                                        for g, v in used), [x for x in used if x[1] not in M.COMMANDS[x[0]]])
 left = {(g, v) for g, vs in M.COMMANDS.items() for v in vs} - used - {("servers", "add"), ("stats", "show")}
+used |= {("templates", "on"), ("templates", "off")} if "templates on off" in menu else set()
+used |= {("vpn", v) for v in ("allow", "deny", "relay-on", "relay-off") if re.search(r'" vpn .*\b%s\b' % v, menu)}
+used |= {(g, "set") for g in ("vpn", "bot") if '" %s set "$' % g in menu}
+left -= used
 check("and nothing it can do is missing from the menu", not left, left)
 kinds = set(re.findall(r'(?:from_list|on_one|on_two) ([a-z_]+) "', menu)) | set(re.findall(r'on_two \w+ "[^"]*" (\w+) "', menu))
-check("every list the menu opens is one", len(kinds) > 10 and all(do(["pick", k])[0] == 0 for k in kinds), kinds)
+check("every list the menu opens is one", len(kinds) > 10 and all(do(["pick", k])[0] == 0 for k in kinds - {"services", "vpn_plans", "vpn_relays", "vpn_fields"}), kinds)
 
 S.db.close()
 shutil.rmtree(tmp, ignore_errors=True)

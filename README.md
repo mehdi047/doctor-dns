@@ -768,11 +768,15 @@ sudo d-dns receipts approve 12   # also: plans, codes, tickets
 sudo d-dns servers               # every relay and node: health, version, traffic
 sudo d-dns routes info x.com     # what happens to a domain, and why
 sudo d-dns stats 30              # customers, traffic, services, money
-sudo d-dns settings              # also: vpn, bot, templates, admins
+sudo d-dns templates on Games steam netflix    # what a template opens; off to leave direct
+sudo d-dns vpn set wireguard port 51820        # also: vpn show, allow, deny, relay-on
+sudo d-dns bot setup             # the Telegram bot, step by step
+sudo d-dns settings              # also: admins
 ```
 
-A few things stay in the panel: receipts' pictures, which services a template
-opens, setting the bot up, and the ports and plans of each VPN.
+The bot's token and L2TP's shared key are only ever asked for, never taken from
+the command line, where the shell would remember them. Receipts' pictures stay
+in the panel.
 
 **The assistant** — connect Claude, on your own computer, to the exit over SSH
 and ask it why something does not work. No new port, no API key on the server:

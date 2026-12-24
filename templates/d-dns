@@ -102,10 +102,10 @@ usage() {
     line "plans | receipts | codes" "what is sold, what was paid, discounts"
     line "tickets [...]" "read, reply, close"
     line "routes [...]" "domains: through the exit, another DNS, blocked"
-    line "templates [...]" "the templates, and who is on them"
+    line "templates [...]" "the templates, and which services each opens"
     line "servers [...]" "how each is; add, install, upgrade, cap, logs"
-    line "vpn [on|off <name>]" "WireGuard, OpenVPN, L2TP"
-    line "bot [...]" "the Telegram bot: on, off, test, send"
+    line "vpn [...]" "WireGuard, OpenVPN, L2TP: on, off, ports, plans"
+    line "bot [...]" "the Telegram bot: setup, on, off, test, send"
     line "stats [days]" "customers, traffic, services, money"
     line "admins [...]" "the other admins, and what was done"
     line "settings [set ...]" "DNS, Telegram, calendar, automatic backup"
@@ -149,10 +149,10 @@ _d_dns() {
             codes) words="list new on off delete" ;;
             tickets) words="list show reply close open" ;;
             routes) words="list info test add del dns undns block unblock" ;;
-            templates) words="list new delete" ;;
+            templates) words="list services on off new delete" ;;
             servers) words="list logs add install name exit cap remove upgrade upgrade-stop alerts" ;;
-            vpn) words="list on off" ;;
-            bot) words="show on off test send" ;;
+            vpn) words="list on off show set allow deny relay-on relay-off" ;;
+            bot) words="show setup set on off test send" ;;
             stats) words="show" ;;
             admins) words="list off on delete log" ;;
             settings) words="show set backup-now" ;;
@@ -408,7 +408,7 @@ pick() {
         done
     fi
     local -a SEC=() IT_S=() IT_L=() IT_H=() IT_A=()
-    local AT_SEC=0 AT_POS=0 AT_SIDE=1
+    local AT_SEC=0 AT_POS=${PICK_AT:-0} AT_SIDE=1
     part "$title" "$@"
     browse "$title"
     [ -n "$CHOICE" ]
@@ -683,15 +683,58 @@ confirmed() {   # QUESTION COMMAND...
 }
 
 # One row of something the panel keeps, picked from a list, into REPLY.
-from_list() {   # KIND TITLE
+from_list() {   # "KIND [of what]" TITLE
     local -a ids=() rows=()
     local id label hint
     while IFS=$'\t' read -r id label hint; do
         ids+=("$id"); rows+=("$label|$hint|")
-    done < <(smartdns-manage pick "$1" | tr -d '\r')
+    # shellcheck disable=SC2086
+    done < <(smartdns-manage pick $1 | tr -d '\r')
     [ "${#ids[@]}" -gt 0 ] || { title "$2"; echo "   there is none yet"; pause; return 1; }
     pick "$2" "${rows[@]}" || return 1
-    REPLY="${ids[CHOICE]}"
+    REPLY="${ids[CHOICE]}"; PICKED="${rows[CHOICE]}"
+}
+# A list of [x] and [ ]: Enter turns one over, and the list comes back.
+turn_over() {   # "KIND [of what]" TITLE GROUP ON OFF WORD
+    local to
+    PICK_AT=0
+    while from_list "$1" "$2"; do
+        PICK_AT=$CHOICE
+        case "$PICKED" in "[x]"*) to="$5" ;; *) to="$4" ;; esac
+        trap ':' INT
+        ( trap - INT; "do_$3" "$to" "$6" "$REPLY" ) || pause
+        trap - INT
+    done
+    PICK_AT=0
+}
+template_services() {
+    from_list own_templates "Which template?" || return 0
+    turn_over "services $REPLY" "Through the exit - Enter turns one over" templates on off "$REPLY"
+}
+vpn_plans() {
+    from_list vpn "Plans of which one?" || return 0
+    turn_over "vpn_plans $REPLY" "Who has $REPLY - Enter turns one over" vpn allow deny "$REPLY"
+}
+vpn_relays() {
+    from_list vpn "Relays of which one?" || return 0
+    turn_over "vpn_relays $REPLY" "Where $REPLY runs - Enter turns one over" vpn relay-on relay-off "$REPLY"
+}
+vpn_setting() {
+    local which
+    from_list vpn "Which one?" || return 0; which="$REPLY"
+    while from_list "vpn_fields $which" "Settings of $which"; do
+        if [ "$REPLY" = key ]; then run vpn set "$which" key ""
+        else set_one "$PICKED" vpn set "$which" "$REPLY"; fi
+    done
+}
+bot_setting() {
+    while from_list bot_fields "Settings of the bot"; do set_one "$PICKED" bot set "$REPLY"; done
+}
+set_one() {   # ROW COMMAND...   ask for its new value, under what it takes
+    local about="${1#*|}"
+    title "${1%%|*}"
+    printf '   %s\n' "${about%|}"
+    ask "new value" && run "${@:2}" "$REPLY"
 }
 on_one() {   # KIND TITLE COMMAND...   pick one, then run with it
     from_list "$1" "$2" && run "${@:3}" "$REPLY"
@@ -801,6 +844,8 @@ part_talk() {
         'Open tickets|d-dns tickets|run tickets list' \
         'Every ticket|the last 50 - d-dns tickets all|run tickets all' \
         'Is the bot running?|d-dns bot|run bot show' \
+        'Set the bot up|step by step; also for a new token - d-dns bot setup|run bot setup' \
+        'Change a setting of the bot|admins, help text, language, channel - d-dns bot set|bot_setting' \
         'Message to customers|says how many it reaches first - d-dns bot send|run bot send' \
         'Test message|to the admins of the bot - d-dns bot test|run bot test' \
         'Start the bot|d-dns bot on|run bot on' \
@@ -819,6 +864,8 @@ part_routes() {
         'Block a domain|for everyone - d-dns routes block|asked "domain" routes block' \
         'Unblock a domain|d-dns routes unblock|on_one blocked_domains "Which domain?" routes unblock' \
         'Templates|d-dns templates|run templates list' \
+        'Services of a template|tick what goes through the exit - d-dns templates on|template_services' \
+        'List what a template opens|d-dns templates services|on_one templates "Which template?" templates services' \
         'New template|d-dns templates new|asked "name" templates new' \
         '!Delete a template|its customers go to the default|on_one templates "Which template?" templates delete'
 }
@@ -840,8 +887,12 @@ part_servers() {
 part_vpn() {
     part "VPN" \
         'WireGuard, OpenVPN and L2TP|on or off, port, configs - d-dns vpn|run vpn list' \
+        'One with all its settings|d-dns vpn show|on_one vpn "Which one?" vpn show' \
         'Turn one on|d-dns vpn on|on_one vpn "Which one?" vpn on' \
-        '!Turn one off|d-dns vpn off|on_one vpn "Which one?" vpn off'
+        '!Turn one off|d-dns vpn off|on_one vpn "Which one?" vpn off' \
+        'Port and other settings|port, key, MTU, daily addresses... - d-dns vpn set|vpn_setting' \
+        'Which plans have it|tick them - d-dns vpn allow, deny|vpn_plans' \
+        'Which relays run it|tick them - d-dns vpn relay-on, relay-off|vpn_relays'
 }
 part_stats() {
     part "Statistics" \

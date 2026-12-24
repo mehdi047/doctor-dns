@@ -69,6 +69,10 @@ tool("smartdns-acl", 'echo "smartdns-acl $*" >> "$CALLS"\n'
 tool("smartdns-assistant", '[ "$1" != figures ] || { echo "3 online, 1.5 GB today"; exit; }\n'
      'echo "smartdns-assistant $*" >> "$CALLS"')
 tool("smartdns-manage", '[ "$1" != pick ] || { case "$2" in users) printf "u1\\tali\\tactive\\nu2\\treza  (online)\\tactive\\n" ;;\n'
+     ' own_templates) printf "3\\tGames\\t\\n" ;; vpn) printf "wireguard\\twireguard\\ton\\n" ;;'
+     ' services) printf "steam.main\\t[x] Steam\\t15 of 15\\nnetflix.main\\t[ ] Netflix\\tdirect\\n" ;;'
+     ' vpn_plans) printf "7\\t[x] Gold\\t\\n" ;; vpn_fields) printf "port\\tport: 51820\\tUDP port\\nkey\\tkey: set\\tshared\\n" ;;'
+     ' bot_fields) printf "language\\tlanguage: fa\\tfa or en\\n" ;;'
      ' plans) printf "7\\tGold\\t30 days\\n" ;; tickets) printf "5\\tslow\\t\\n" ;; esac; exit; }\n'
      'echo "smartdns-manage $*" >> "$CALLS"')
 tool("df", 'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/x 100 16 84 16%% /\\n"')
@@ -230,6 +234,19 @@ rc, out, calls = chosen(EXIT, ("Sales", "Turn a code on"), "")
 check("an empty list says so", calls == "" and "there is none yet" in out, out[-300:])
 rc, out, calls = chosen(EXIT, ("Tickets & bot", "Open a ticket"), "1", "2", "", "0", "0", "0")
 check("a ticket is opened and answered", calls.strip() == "smartdns-manage tickets reply 5", calls)
+rc, out, calls = chosen(EXIT, ("Domains", "Services of a template"), "1", "1", "2", "0", "0", "0")
+check("a template's services are turned over, one after another", calls.splitlines() == [
+    "smartdns-manage templates off 3 steam.main", "smartdns-manage templates on 3 netflix.main"], calls)
+rc, out, calls = chosen(EXIT, ("VPN", "Which plans have it"), "1", "1", "0", "0", "0")
+check("so are the plans of a VPN", calls.strip() == "smartdns-manage vpn deny wireguard 7", calls)
+rc, out, calls = chosen(EXIT, ("VPN", "Port and other settings"), "1", "1", "51999", "", "0", "0", "0")
+check("its port is asked for and set", calls.strip() == "smartdns-manage vpn set wireguard port 51999", calls)
+rc, out, calls = chosen(EXIT, ("VPN", "Port and other settings"), "1", "2", "", "0", "0", "0")
+check("its key is left to the tool to ask", calls.strip() == "smartdns-manage vpn set wireguard key", calls)
+rc, out, calls = chosen(EXIT, ("Tickets & bot", "Set the bot up"), "")
+check("the bot is set up from here", calls.strip() == "smartdns-manage bot setup", calls)
+rc, out, calls = chosen(EXIT, ("Tickets & bot", "Change a setting of the bot"), "1", "en", "", "0", "0")
+check("and changed", calls.strip() == "smartdns-manage bot set language en", calls)
 rc, out, calls = chosen(EXIT, ("Servers", "Add a server"), "2", "5.6.7.8", "")
 check("a server is added by kind and address", calls.strip() == "smartdns-manage servers add node 5.6.7.8", calls)
 rc, out, calls = chosen(EXIT, ("Settings", "Public DNS"), "2", "")
@@ -342,6 +359,9 @@ if pty:
             check("%dx%d%s: the name fits it, and so does the rest" % (size[1], size[0], " inside a part" if press else ""),
                   sign.strip() in out and (not_ is None or not_ not in out) and len(pic) <= size[0]
                   and max(map(len, pic)) <= size[1], "\n".join(pic))
+    status, out, calls = keys(EXIT, *"services of", "\r", "\r", D, "\r", "\r", "q", "q")
+    check("Enter turns one over, and the next Enter is still on it", calls.splitlines() == [
+        "smartdns-manage templates on 3 netflix.main"] * 2 and status == 0, calls)
     status, out, calls = keys(EXIT, *"open a cust", "\r", *"reza", "\r", *"add traf", "\r", "\n", "q", "q", "q")
     check("on the exit a customer is found by name, then what to do", calls.strip() == "smartdns-manage users add-gb u2"
           and status == 0, calls)

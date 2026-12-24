@@ -40521,7 +40521,7 @@ exit 0
 #
 #
 #SECRET_FIELDS = re.compile(
-#    r"pass|token|secret|session|salt|hash|again|confirm|code|pin|^current$|^new$",
+#    r"pass|token|secret|psk|session|salt|hash|again|confirm|code|pin|^current$|^new$",
 #    re.I)
 #
 #
@@ -48479,10 +48479,10 @@ exit 0
 #    line "plans | receipts | codes" "what is sold, what was paid, discounts"
 #    line "tickets [...]" "read, reply, close"
 #    line "routes [...]" "domains: through the exit, another DNS, blocked"
-#    line "templates [...]" "the templates, and who is on them"
+#    line "templates [...]" "the templates, and which services each opens"
 #    line "servers [...]" "how each is; add, install, upgrade, cap, logs"
-#    line "vpn [on|off <name>]" "WireGuard, OpenVPN, L2TP"
-#    line "bot [...]" "the Telegram bot: on, off, test, send"
+#    line "vpn [...]" "WireGuard, OpenVPN, L2TP: on, off, ports, plans"
+#    line "bot [...]" "the Telegram bot: setup, on, off, test, send"
 #    line "stats [days]" "customers, traffic, services, money"
 #    line "admins [...]" "the other admins, and what was done"
 #    line "settings [set ...]" "DNS, Telegram, calendar, automatic backup"
@@ -48526,10 +48526,10 @@ exit 0
 #            codes) words="list new on off delete" ;;
 #            tickets) words="list show reply close open" ;;
 #            routes) words="list info test add del dns undns block unblock" ;;
-#            templates) words="list new delete" ;;
+#            templates) words="list services on off new delete" ;;
 #            servers) words="list logs add install name exit cap remove upgrade upgrade-stop alerts" ;;
-#            vpn) words="list on off" ;;
-#            bot) words="show on off test send" ;;
+#            vpn) words="list on off show set allow deny relay-on relay-off" ;;
+#            bot) words="show setup set on off test send" ;;
 #            stats) words="show" ;;
 #            admins) words="list off on delete log" ;;
 #            settings) words="show set backup-now" ;;
@@ -48785,7 +48785,7 @@ exit 0
 #        done
 #    fi
 #    local -a SEC=() IT_S=() IT_L=() IT_H=() IT_A=()
-#    local AT_SEC=0 AT_POS=0 AT_SIDE=1
+#    local AT_SEC=0 AT_POS=${PICK_AT:-0} AT_SIDE=1
 #    part "$title" "$@"
 #    browse "$title"
 #    [ -n "$CHOICE" ]
@@ -49060,15 +49060,58 @@ exit 0
 #}
 #
 ## One row of something the panel keeps, picked from a list, into REPLY.
-#from_list() {   # KIND TITLE
+#from_list() {   # "KIND [of what]" TITLE
 #    local -a ids=() rows=()
 #    local id label hint
 #    while IFS=$'\t' read -r id label hint; do
 #        ids+=("$id"); rows+=("$label|$hint|")
-#    done < <(smartdns-manage pick "$1" | tr -d '\r')
+#    # shellcheck disable=SC2086
+#    done < <(smartdns-manage pick $1 | tr -d '\r')
 #    [ "${#ids[@]}" -gt 0 ] || { title "$2"; echo "   there is none yet"; pause; return 1; }
 #    pick "$2" "${rows[@]}" || return 1
-#    REPLY="${ids[CHOICE]}"
+#    REPLY="${ids[CHOICE]}"; PICKED="${rows[CHOICE]}"
+#}
+## A list of [x] and [ ]: Enter turns one over, and the list comes back.
+#turn_over() {   # "KIND [of what]" TITLE GROUP ON OFF WORD
+#    local to
+#    PICK_AT=0
+#    while from_list "$1" "$2"; do
+#        PICK_AT=$CHOICE
+#        case "$PICKED" in "[x]"*) to="$5" ;; *) to="$4" ;; esac
+#        trap ':' INT
+#        ( trap - INT; "do_$3" "$to" "$6" "$REPLY" ) || pause
+#        trap - INT
+#    done
+#    PICK_AT=0
+#}
+#template_services() {
+#    from_list own_templates "Which template?" || return 0
+#    turn_over "services $REPLY" "Through the exit - Enter turns one over" templates on off "$REPLY"
+#}
+#vpn_plans() {
+#    from_list vpn "Plans of which one?" || return 0
+#    turn_over "vpn_plans $REPLY" "Who has $REPLY - Enter turns one over" vpn allow deny "$REPLY"
+#}
+#vpn_relays() {
+#    from_list vpn "Relays of which one?" || return 0
+#    turn_over "vpn_relays $REPLY" "Where $REPLY runs - Enter turns one over" vpn relay-on relay-off "$REPLY"
+#}
+#vpn_setting() {
+#    local which
+#    from_list vpn "Which one?" || return 0; which="$REPLY"
+#    while from_list "vpn_fields $which" "Settings of $which"; do
+#        if [ "$REPLY" = key ]; then run vpn set "$which" key ""
+#        else set_one "$PICKED" vpn set "$which" "$REPLY"; fi
+#    done
+#}
+#bot_setting() {
+#    while from_list bot_fields "Settings of the bot"; do set_one "$PICKED" bot set "$REPLY"; done
+#}
+#set_one() {   # ROW COMMAND...   ask for its new value, under what it takes
+#    local about="${1#*|}"
+#    title "${1%%|*}"
+#    printf '   %s\n' "${about%|}"
+#    ask "new value" && run "${@:2}" "$REPLY"
 #}
 #on_one() {   # KIND TITLE COMMAND...   pick one, then run with it
 #    from_list "$1" "$2" && run "${@:3}" "$REPLY"
@@ -49178,6 +49221,8 @@ exit 0
 #        'Open tickets|d-dns tickets|run tickets list' \
 #        'Every ticket|the last 50 - d-dns tickets all|run tickets all' \
 #        'Is the bot running?|d-dns bot|run bot show' \
+#        'Set the bot up|step by step; also for a new token - d-dns bot setup|run bot setup' \
+#        'Change a setting of the bot|admins, help text, language, channel - d-dns bot set|bot_setting' \
 #        'Message to customers|says how many it reaches first - d-dns bot send|run bot send' \
 #        'Test message|to the admins of the bot - d-dns bot test|run bot test' \
 #        'Start the bot|d-dns bot on|run bot on' \
@@ -49196,6 +49241,8 @@ exit 0
 #        'Block a domain|for everyone - d-dns routes block|asked "domain" routes block' \
 #        'Unblock a domain|d-dns routes unblock|on_one blocked_domains "Which domain?" routes unblock' \
 #        'Templates|d-dns templates|run templates list' \
+#        'Services of a template|tick what goes through the exit - d-dns templates on|template_services' \
+#        'List what a template opens|d-dns templates services|on_one templates "Which template?" templates services' \
 #        'New template|d-dns templates new|asked "name" templates new' \
 #        '!Delete a template|its customers go to the default|on_one templates "Which template?" templates delete'
 #}
@@ -49217,8 +49264,12 @@ exit 0
 #part_vpn() {
 #    part "VPN" \
 #        'WireGuard, OpenVPN and L2TP|on or off, port, configs - d-dns vpn|run vpn list' \
+#        'One with all its settings|d-dns vpn show|on_one vpn "Which one?" vpn show' \
 #        'Turn one on|d-dns vpn on|on_one vpn "Which one?" vpn on' \
-#        '!Turn one off|d-dns vpn off|on_one vpn "Which one?" vpn off'
+#        '!Turn one off|d-dns vpn off|on_one vpn "Which one?" vpn off' \
+#        'Port and other settings|port, key, MTU, daily addresses... - d-dns vpn set|vpn_setting' \
+#        'Which plans have it|tick them - d-dns vpn allow, deny|vpn_plans' \
+#        'Which relays run it|tick them - d-dns vpn relay-on, relay-off|vpn_relays'
 #}
 #part_stats() {
 #    part "Statistics" \
@@ -50808,8 +50859,8 @@ exit 0
 #    return "ended" if days <= 0 else "%d days left" % days if days >= 1 else "last day"
 #
 #
-#def act(name, /, **form):
-#    """One of the panel's actions, as its form would send it."""
+#def tell(name, /, **form):
+#    """One of the panel's actions, as its form would send it: what it said."""
 #    who = "terminal"
 #    params = {k: [str(x) for x in v] if isinstance(v, (list, tuple)) else [str(v)]
 #              for k, v in form.items() if v is not None}
@@ -50825,7 +50876,11 @@ exit 0
 #    said = english(said)
 #    if not ok:
 #        raise Stop(said)
-#    print(" " + (said or "done"))
+#    return said or "done"
+#
+#
+#def act(name, /, **form):
+#    print(" " + tell(name, **form))
 #
 #
 ## ------------------------------------------------------------------- finding
@@ -51175,7 +51230,83 @@ exit 0
 #                     " IS NULL)", (t["id"], t["is_default"]))["c"],
 #         A.STORE.one("SELECT count(*) c FROM plans WHERE template_id = ?", (t["id"],))["c"]]
 #        for t in A.STORE.q("SELECT * FROM templates ORDER BY id")])
-#    print("\n " + grey("which services each one opens is picked in the admin panel"))
+#    print("\n " + grey("what one opens:  d-dns templates services <template>"))
+#
+#
+#def groups_of(t):
+#    """What the panel's page of this template has: (service, group, whether it
+#    goes through the exit, its domains that do)."""
+#    have, off = A.STORE.template_groups(t["id"]), A.STORE.template_domains_off(t["id"])
+#    out = []
+#    for svc in A.catalogue_now():
+#        for g in svc["groups"]:
+#            on = (svc["key"], g["key"]) in have and not g.get("locked")
+#            out.append((svc, g, on, [d for d in g["domains"] if d not in off] if on else []))
+#    return out
+#
+#
+#def group_name(svc, g):
+#    label, part = english(svc["label"]), english(g["label"])
+#    return label if len(svc["groups"]) == 1 else "%s: %s" % (label, part)
+#
+#
+#def templates_services(ident, word=""):
+#    t = template(ident)
+#    rows = [["on" if on else "never" if g.get("locked") else "off", group_name(svc, g),
+#             "%s.%s" % (svc["key"], g["key"]) if len(svc["groups"]) > 1 else svc["key"],
+#             "%d of %d" % (len(live), len(g["domains"]))] for svc, g, on, live in groups_of(t)]
+#    rows = [r for r in rows if word.lower() in " ".join(r[1:3]).lower()]
+#    print(" %s\n" % bold(plain(t["name"])))
+#    table(["", "SERVICE", "CALLED", "DOMAINS"], rows, "no such service")
+#    print("\n " + grey("the default template is not changed; make another" if t["is_default"] else
+#                       "d-dns templates on|off <template> <called, a kind such as games, a domain, or all>"))
+#
+#
+#def templates_switch(ident, words, on):
+#    """Services, parts of one, whole kinds or single domains, through the
+#    panel's own form: what is left ticked is what is sent."""
+#    t = template(ident)
+#    if t["is_default"]:
+#        raise Stop("the default template is not changed; make another:  d-dns templates new")
+#    rows = groups_of(t)
+#    live = {(s["key"], g["key"]): set(d) if o else None for s, g, o, d in rows}
+#    for word in words.lower().split():
+#        named = [(s, g) for s, g, _, _ in rows if word == s["key"] or word == "%s.%s" % (s["key"], g["key"])]
+#        kind = [(s, g) for s, g, _, _ in rows if word == "all" or word == g.get("section", s.get("section"))]
+#        single = [(s, g) for s, g, _, _ in rows if word in g["domains"]]
+#        if not (named or kind or single):
+#            raise Stop("no such service, kind or domain: %s" % word[:60])
+#        for s, g in named or kind or single:
+#            at = (s["key"], g["key"])
+#            if on and g.get("locked"):
+#                # A whole kind goes without them; asked for by name it is said.
+#                if len(named or single) == 1:
+#                    raise Stop("%s never goes through the exit: %s" % (
+#                        group_name(s, g), english(g.get("note", ""))))
+#                continue
+#            if on and g.get("opt_in") and live[at] is None:
+#                if len(named or single) != 1:
+#                    print(" " + grey("left off: %s - turn it on by its own name" % group_name(s, g)))
+#                    continue
+#                if not sure("%s: %s. Go ahead?" % (group_name(s, g), english(g.get("note", "")))):
+#                    return
+#            if named or kind:
+#                live[at] = set(g["domains"]) if on else None
+#            else:
+#                left_ = (live[at] or set()) | {word} if on else (live[at] or set()) - {word}
+#                live[at] = left_ or None
+#    # The operator's own loose domains are saved by a form of their own.
+#    mine = live.pop(("custom", "main"), None)
+#    said = tell("template-save", id=t["id"], g=["%s.%s" % k for k, d in live.items() if d is not None],
+#                d=sorted({x for d in live.values() for x in d or ()}))
+#    before = next(((set(d) if o else None) for s, g, o, d in rows if s["key"] == "custom"), None)
+#    if mine != before:
+#        ticked = lambda tbl: [r["domain"] for r in A.STORE.q("SELECT domain FROM " + tbl)
+#                              if (lambda every, ids: every or t["id"] in ids)(
+#                                  *A.rule_templates(tbl, r["domain"]))]
+#        tell("template-rules", id=t["id"], c=sorted(mine or ()), b=ticked("blocked_domains"),
+#             f=ticked("dns_forwards"))
+#    print(" " + said)
 #
 #
 ## ------------------------------------------------------------------- servers
@@ -51256,43 +51387,250 @@ exit 0
 ## ----------------------------------------------------------------- vpn, bot
 #VPN = {"wireguard": "wg", "openvpn": "ovpn", "l2tp": "l2tp"}
 #SOLD = {"wireguard": "wg_devices", "openvpn": "ovpn_devices", "l2tp": "l2tp_accounts"}
+## What each can be told: the form's field, and what it is.
+#VPN_FIELDS = {
+#    "wireguard": {"port": ("port", "UDP port"), "mtu": ("mtu", "1280 to 1500, or off for the usual"),
+#                  "keepalive": ("keepalive", "seconds, 0 to 120"),
+#                  "name": ("name", "the tunnel's name in the customer's app"),
+#                  "ips-per-day": ("ips", "addresses one config may connect from in a day, or off"),
+#                  "unused-days": ("unused", "delete a config unused for so many days, or off"),
+#                  "endpoint": ("endpoint", "configs name the relay by: ip or domain"),
+#                  "self": ("self", "customers make their own configs: on or off"),
+#                  "bind": ("bind", "register the address they connect from: on or off")},
+#    "openvpn": {"udp": ("udp", "UDP port, or off"), "tcp": ("tcp", "TCP port, or off"),
+#                "endpoint": ("endpoint", "profiles name the relay by: ip or domain")},
+#    "l2tp": {"ipsec": ("ipsec", "on or off"),
+#             "key": ("psk", "the shared key of IPsec; asked for, never shown while typed")}}
+#
+#
+#def vpn_named(name):
+#    if name not in VPN:
+#        raise Stop("one of: %s" % ", ".join(VPN))
+#    return VPN[name]
+#
+#
+#def vpn_plans():
+#    """The plans the panel offers to tick, as it lists them."""
+#    return A.STORE.q("SELECT id, name, owner_admin FROM plans WHERE is_trial = 0"
+#                     " ORDER BY active DESC, price")
+#
+#
+#def vpn_form(name):
+#    """The panel's form for this VPN as it would be drawn now."""
+#    key, s = VPN[name], A.setting
+#    plans, relays = A.wg_list(key + "_plans"), A.wg_list(key + "_relays")
+#    form = {"on": s(key + "_on"),
+#            "relay": [r for r in A.relay_list() if relays is None or r in relays],
+#            "plan": [str(p["id"]) for p in vpn_plans()] if plans is None else plans,
+#            "plans_mode": "all" if plans is None else "some"}
+#    if name == "wireguard":
+#        form.update(port=A.wg_port(), ips=s("wg_ips_per_day").strip(), mtu=s("wg_mtu").strip(),
+#                    keepalive=A.wg_keepalive(), unused=s("wg_unused_days").strip(), name=A.wg_name(),
+#                    endpoint=s("wg_endpoint") or "ip",
+#                    self="0" if s("wg_self") == "0" else "1", bind="0" if s("wg_bind_ip") == "0" else "1")
+#    elif name == "openvpn":
+#        form.update(udp=A.ovpn_port(A.STORE, "udp"), tcp=A.ovpn_port(A.STORE, "tcp"),
+#                    endpoint=s("ovpn_endpoint") or "ip")
+#    else:
+#        form.update(ipsec="0" if s("l2tp_ipsec") == "0" else "1", psk=s("l2tp_psk"))
+#    return form
+#
+#
+#def vpn_save(name, **new):
+#    form = dict(vpn_form(name), **new)
+#    tell(VPN[name] + "-save", **form)
+#    if form["on"] == "1":
+#        print(" saved; on the relays within a minute")
+#    else:
+#        print(" saved; %s itself is off:  d-dns vpn on %s" % (name, name))
 #
 #
 #def vpn_list():
 #    rows = []
 #    for name, key in VPN.items():
-#        port = {"wireguard": "%s udp" % A.wg_port(),
-#                "openvpn": ", ".join("%s %s" % (A.ovpn_port(A.STORE, x), x) for x in ("udp", "tcp")
-#                                     if A.ovpn_port(A.STORE, x)),
-#                "l2tp": "1701 udp" + (", IPsec" if A.setting("l2tp_ipsec") == "1" else "")}[name]
-#        rows.append([name, "on" if A.setting(key + "_on") == "1" else "off", port,
+#        f = vpn_form(name)
+#        port = {"wireguard": lambda: "%s udp" % f["port"],
+#                "openvpn": lambda: ", ".join("%s %s" % (f[x], x) for x in ("udp", "tcp") if f[x]),
+#                "l2tp": lambda: "1701 udp" + (", IPsec" if f["ipsec"] == "1" else "")}[name]()
+#        rows.append([name, "on" if f["on"] == "1" else "off", port,
+#                     "all" if f["plans_mode"] == "all" else len(f["plan"]), len(f["relay"]),
 #                     A.STORE.one("SELECT count(*) c FROM " + SOLD[name])["c"]])
-#    table(["VPN", "", "PORT", "CONFIGS"], rows)
-#    print("\n " + grey("ports, relays and plans of each: in the admin panel"))
+#    table(["VPN", "", "PORT", "PLANS", "RELAYS", "CONFIGS"], rows)
+#    print("\n " + grey("one in full:  d-dns vpn show <name>"))
+#
+#
+#def vpn_value(name, field, form):
+#    v = form[VPN_FIELDS[name][field][0]]
+#    if field == "key":
+#        return "set" if v else "not set"
+#    if field in ("self", "bind", "ipsec"):
+#        return "on" if v == "1" else "off"
+#    return str(v) if v not in ("", 0) else "off"
+#
+#
+#def vpn_show(name):
+#    vpn_named(name)
+#    f = vpn_form(name)
+#    names = {str(p["id"]): p["name"] for p in vpn_plans()}
+#    facts([(name, "on" if f["on"] == "1" else "off")]
+#          + [(k, vpn_value(name, k, f)) for k in VPN_FIELDS[name]]
+#          + [("plans", "all" if f["plans_mode"] == "all" else
+#              ", ".join(names.get(i, "#" + i) for i in f["plan"]) or "none"),
+#             ("relays", ", ".join(f["relay"]) or "none")])
 #
 #
 #def vpn_power(name, on):
-#    if name not in VPN:
-#        raise Stop("one of: %s" % ", ".join(VPN))
-#    if on and name == "l2tp" and A.setting("l2tp_ipsec") == "1" and not A.setting("l2tp_psk"):
-#        raise Stop("L2TP needs its shared key first: set it in the admin panel")
-#    doors = {"wireguard": [(A.wg_port(), "udp")], "l2tp": [], "openvpn": [
-#        (A.ovpn_port(A.STORE, p), p) for p in ("udp", "tcp")]}[name]
-#    for port, proto in doors if on else []:
-#        taken = A.relay_port_taken(int(port), VPN[name], proto) if int(port or 0) else ""
-#        if taken:
-#            raise Stop("port %s on the relay belongs to %s" % (port, english(taken)))
-#    A.put_setting(VPN[name] + "_on", "1" if on else "0")
-#    A.audit("terminal", "", VPN[name] + "-save", "on=%d" % on, "ok")
-#    print(" %s is %s; on the relays within a minute" % (name, "on" if on else "off"))
+#    key = vpn_named(name)
+#    if not on:
+#        # Off must work whatever else is wrong with its settings.
+#        A.put_setting(key + "_on", "0")
+#        A.audit("terminal", "", key + "-save", "on=0", "ok")
+#        print(" %s is off; on the relays within a minute" % name)
+#        return
+#    f = vpn_form(name)
+#    if name == "l2tp" and f["ipsec"] == "1" and not f["psk"]:
+#        raise Stop("L2TP needs its shared key first:  d-dns vpn set l2tp key")
+#    tell(key + "-save", **dict(f, on="1"))
+#    print(" %s is on; on the relays within a minute" % name)
+#
+#
+#def vpn_set(name, field, value):
+#    vpn_named(name)
+#    if field not in VPN_FIELDS[name]:
+#        raise Stop("change one of: %s" % ", ".join(VPN_FIELDS[name]))
+#    form_key, about = VPN_FIELDS[name][field]
+#    if field == "key":
+#        if value:
+#            raise Stop("the key is asked for, so it stays out of the shell's history")
+#        value = secret("the shared key, 6 to 64 (empty: one is made)", empty=True)
+#        if not value:
+#            value = A.l2tp_random(16)
+#            print(" the new key: %s" % bold(value))
+#    elif not value:
+#        raise Stop("missing: value - %s" % about)
+#    elif field in ("self", "bind", "ipsec"):
+#        value = "1" if on_off(value) else "0"
+#    elif field == "endpoint":
+#        if value not in ("ip", "domain"):
+#            raise Stop("ip or domain")
+#    elif field != "name":
+#        value = "" if value == "off" else number(value, field)
+#        value = "0" if not value and field in ("udp", "tcp", "keepalive") else value
+#    # Each of these is written into what the customers already have.
+#    if field in ("port", "udp", "tcp", "key", "ipsec"):
+#        n = A.STORE.one("SELECT count(*) c FROM " + SOLD[name])["c"]
+#        if n and not sure("the %d customers' configs there are now need changing too; go ahead?" % n):
+#            return
+#    vpn_save(name, **{form_key: value})
+#
+#
+#def vpn_plan(name, which, on):
+#    """One plan, or all of them, let onto this VPN or taken off it."""
+#    vpn_named(name)
+#    if which == "all":
+#        return vpn_save(name, plans_mode="all" if on else "some", plan=[])
+#    ident, f = str(plan(which)["id"]), vpn_form(name)
+#    if on and f["plans_mode"] == "all":
+#        return print(" every plan has it already")
+#    if f["plans_mode"] == "all":
+#        print(" " + grey("from now on only the plans picked; a new plan has to be let in"))
+#    vpn_save(name, plans_mode="some", plan=[i for i in f["plan"] if i != ident] + [ident] * on)
+#
+#
+#def vpn_relay(name, which, on):
+#    vpn_named(name)
+#    known, f = A.relay_list(), vpn_form(name)
+#    picked = known if which == "all" else [server(which, known)]
+#    vpn_save(name, relay=[r for r in known if (r in picked and on) or
+#                          (r in f["relay"] and r not in picked)])
+#
+#
+#BOT_FIELDS = {"admins": ("admins", "Telegram number ids of its admins, with commas"),
+#              "support": ("support", "the text under Help"),
+#              "language": ("lang", "fa or en"),
+#              "emoji": ("premium", "premium emoji: on or off"),
+#              "channel": ("channel", "a channel to join first: @name, or -100... and its invitation "
+#                          "link; or none")}
+#
+#
+#def bot_env():
+#    return A.read_env(A.bot_place()[0])
+#
+#
+#def bot_form():
+#    """The panel's form for the bot, as it is now. No token: the one it has."""
+#    env = bot_env()
+#    channel = env.get("JOIN_CHANNEL", "")
+#    return {"token": "", "admins": env.get("ADMIN_IDS", ""),
+#            "support": env.get("SUPPORT_TEXT", "").replace("\\n", " "),
+#            "lang": env.get("BOT_LANG") or "fa", "premium": env.get("PREMIUM_EMOJI") or "1",
+#            "channel": channel,
+#            "channel_link": env.get("JOIN_LINK", "") if channel.startswith("-") else ""}
+#
+#
+#def bot_new(field, value):
+#    """What one of BOT_FIELDS puts in the form."""
+#    value = value.strip()
+#    if field == "language":
+#        if value not in ("fa", "en"):
+#            raise Stop("fa or en")
+#    elif field == "emoji":
+#        value = "1" if on_off(value) else "0"
+#    elif field == "channel":
+#        words = [] if value in ("none", "off", "") else value.split()
+#        return {"channel": (words + [""])[0], "channel_link": (words + ["", ""])[1]}
+#    elif field == "admins" and not re.findall(r"\d{4,15}", value):
+#        raise Stop("the number ids, from @userinfobot")
+#    return {BOT_FIELDS[field][0]: value}
+#
+#
+#def bot_setup():
+#    """The bot from nothing, or its token changed. The token is only ever
+#    asked for: on the command line it would stay in the shell's history."""
+#    if not asking():
+#        raise Stop("this asks its questions in a terminal")
+#    env, form = bot_env(), bot_form()
+#    print(" 1. in Telegram, send /newbot to @BotFather; it gives the token")
+#    print(" 2. open the new bot and press Start, or it cannot write to you")
+#    print(" 3. @userinfobot tells you your own number id\n")
+#    form["token"] = secret("the token%s" % (" (empty: as it is)" if env.get("BOT_TOKEN") else ""),
+#                           twice=False, empty=bool(env.get("BOT_TOKEN")))
+#    if not form["token"] and not env.get("BOT_TOKEN"):
+#        print(" nothing was changed")
+#        return
+#    for field, (_, about) in BOT_FIELDS.items():
+#        now = bot_value(field, form)
+#        print(" %s%s: " % (about, " [%s]" % now if now else ""), end="", flush=True)
+#        value = sys.stdin.readline().strip()
+#        if value:
+#            form.update(bot_new(field, value))
+#    act("bot-setup", **form)
+#
+#
+#def bot_value(field, form):
+#    v = form[BOT_FIELDS[field][0]]
+#    if field == "emoji":
+#        return "off" if v == "0" else "on"
+#    if field == "channel":
+#        return " ".join(x for x in (v, form["channel_link"]) if x) or "none"
+#    return v
+#
+#
+#def bot_set(field, value):
+#    if field not in BOT_FIELDS:
+#        raise Stop("change one of: %s; a new token:  d-dns bot setup" % ", ".join(BOT_FIELDS))
+#    if not bot_env().get("BOT_TOKEN"):
+#        raise Stop("set the bot up first:  d-dns bot setup")
+#    act("bot-setup", **dict(bot_form(), **bot_new(field, value)))
 #
 #
 #def bot_show():
 #    installed, ready, running, last = A.bot_state()[:4]
 #    told = A.STORE.one("SELECT count(*) c FROM users WHERE telegram_id IS NOT NULL")["c"]
 #    facts([("bot", "running" if running else "not running" if ready else
-#            "not set up - do it in the admin panel"),
-#           ("link", A.setting("bot_link") or "-"), ("customers on it", told)])
+#            "not set up:  d-dns bot setup"),
+#           ("link", A.setting("bot_link") or "-"), ("customers on it", told)]
+#          + ([(k, bot_value(k, bot_form())) for k in BOT_FIELDS] if ready else []))
 #
 #
 #def bot_send(target, text):
@@ -51405,7 +51743,7 @@ exit 0
 #def sure(question):
 #    if YES:
 #        return True
-#    if not sys.stdin.isatty() and not os.environ.get("D_DNS_ASK"):
+#    if not asking():
 #        raise Stop("that needs a yes: add --yes")
 #    print(" %s [y/N]: " % question, end="", flush=True)
 #    if sys.stdin.readline().strip().lower() in ("y", "yes"):
@@ -51414,11 +51752,25 @@ exit 0
 #    return False
 #
 #
-#def secret(what):
-#    if not sys.stdin.isatty():
+#def asking():
+#    return sys.stdin.isatty() or bool(os.environ.get("D_DNS_ASK"))
+#
+#
+#def on_off(value):
+#    value = value.strip().lower()
+#    if value not in ("on", "off", "yes", "no", "1", "0"):
+#        raise Stop("on or off")
+#    return value in ("on", "yes", "1")
+#
+#
+#def secret(what, twice=True, empty=False):
+#    """Typed without being shown, and never taken from the command line."""
+#    if not asking():
 #        raise Stop("%s is asked for in a terminal" % what)
-#    first = getpass.getpass(" %s: " % what)
-#    if first != getpass.getpass(" once more: "):
+#    first = getpass.getpass(" %s: " % what).strip()
+#    if not first and empty:
+#        return ""
+#    if twice and first != getpass.getpass(" once more: ").strip():
 #        raise Stop("the two are not the same")
 #    return first
 #
@@ -51561,6 +51913,16 @@ exit 0
 #    },
 #    "templates": {
 #        "list": (templates_list, [], "every template"),
+#        "services": (templates_services, [("template", "which template", None), ("word", "", "")],
+#                     "what goes through the exit in it"),
+#        "on": (lambda t, w: templates_switch(t, w, True),
+#               [("template", "which template", None),
+#                ("services...", "what: steam, steam.download, games, a domain, or all", None)],
+#               "send services through the exit"),
+#        "off": (lambda t, w: templates_switch(t, w, False),
+#                [("template", "which template", None),
+#                 ("services...", "what: steam, steam.download, games, a domain, or all", None)],
+#                "leave services direct"),
 #        "new": (lambda n: act("template-new", name=n), [("name...", "name", None)], "make one"),
 #        "delete": (one_of(template, lambda t: act("template-delete", id=t["id"]),
 #                          "delete the template %s?"),
@@ -51597,9 +51959,29 @@ exit 0
 #        "on": (lambda n: vpn_power(n, True), [("vpn", "which: " + ", ".join(VPN), None)], "turn on"),
 #        "off": (lambda n: sure("%s stops for everyone on it; go ahead?" % n) and vpn_power(n, False),
 #                [("vpn", "which: " + ", ".join(VPN), None)], "turn off"),
+#        "show": (vpn_show, [("vpn", "which: " + ", ".join(VPN), None)], "one, with all its settings"),
+#        "set": (vpn_set, [("vpn", "which: " + ", ".join(VPN), None),
+#                          ("setting", "what: a setting as `show` names it", None),
+#                          ("value", "the new value (nothing for a key)", "?")],
+#                "change a port or another setting"),
+#        "allow": (lambda n, p: vpn_plan(n, p, True), [("vpn", "which: " + ", ".join(VPN), None),
+#                                                      ("plan...", "which plan, or all", None)],
+#                  "let a plan's customers have it"),
+#        "deny": (lambda n, p: vpn_plan(n, p, False), [("vpn", "which: " + ", ".join(VPN), None),
+#                                                      ("plan...", "which plan, or all", None)],
+#                 "take it from a plan"),
+#        "relay-on": (lambda n, r: vpn_relay(n, r, True),
+#                     [("vpn", "which: " + ", ".join(VPN), None), ("relay", "which relay, or all", None)],
+#                     "run it on a relay"),
+#        "relay-off": (lambda n, r: vpn_relay(n, r, False),
+#                      [("vpn", "which: " + ", ".join(VPN), None), ("relay", "which relay, or all", None)],
+#                      "leave a relay out"),
 #    },
 #    "bot": {
-#        "show": (bot_show, [], "is it running"),
+#        "show": (bot_show, [], "is it running, and its settings"),
+#        "setup": (bot_setup, [], "set it up, step by step; or change its token"),
+#        "set": (bot_set, [("setting", "what: " + ", ".join(BOT_FIELDS), None),
+#                          ("value...", "the new value", None)], "change one setting"),
 #        "on": (lambda: act("bot-power", to="on"), [], "start it"),
 #        "off": (lambda: sure("stop the bot?") and act("bot-power", to="off"), [], "stop it"),
 #        "test": (lambda: act("bot-test"), [], "a test message to its admins"),
@@ -51630,9 +52012,33 @@ exit 0
 #
 #
 ## --------------------------------------------------------- for d-dns's lists
-#def picks(kind):
-#    """What a list in the menu offers: a value to pass on, a label, a hint."""
+#def picks(kind, of=""):
+#    """What a list in the menu offers: a value to pass on, a label, a hint.
+#    In a list of things to switch, the label starts with [x] or [ ]."""
 #    q = A.STORE.q
+#    mark = lambda on, s: "[%s] %s" % ("x" if on else " ", s)
+#    if kind == "services":
+#        return [("%s.%s" % (s["key"], g["key"]), mark(on, group_name(s, g)), "%s%s" % (
+#                 "%d of %d domains" % (len(live), len(g["domains"])) if on else "direct",
+#                 " - " + english(g["note"]) if g.get("note") else ""))
+#                for s, g, on, live in groups_of(template(of)) if g["domains"] and not g.get("locked")]
+#    if kind == "own_templates":
+#        return [(t["id"], t["name"] + theirs(t), "")
+#                for t in q("SELECT * FROM templates WHERE is_default = 0 ORDER BY id")]
+#    if kind == "vpn_plans":
+#        f = vpn_form(of) if vpn_named(of) else {}
+#        return [(p["id"], mark(str(p["id"]) in f["plan"], p["name"] + theirs(p)), "") for p in vpn_plans()]
+#    if kind == "vpn_relays":
+#        f = vpn_form(of) if vpn_named(of) else {}
+#        return [(r, mark(r in f["relay"], r), A.setting("server_name:" + r) or "")
+#                for r in A.relay_list()]
+#    if kind == "vpn_fields":
+#        f = vpn_form(of) if vpn_named(of) else {}
+#        return [(k, "%s: %s" % (k, vpn_value(of, k, f)), about)
+#                for k, (_, about) in VPN_FIELDS[of].items()]
+#    if kind == "bot_fields":
+#        return [(k, "%s: %s" % (k, bot_value(k, bot_form())), about)
+#                for k, (_, about) in BOT_FIELDS.items()]
 #    if kind == "users":
 #        return [("u%d" % u["id"], name_of(u) + ("  (online)" if A.is_online(u) else ""),
 #                 "u%d, %s, %s used, %s" % (u["id"], u["status"], size(u["used_bytes"]),
@@ -51697,7 +52103,7 @@ exit 0
 #        given = given[:len(spec) - 1] + [" ".join(given[len(spec) - 1:])]
 #    if len(given) > len(spec):
 #        raise Stop("too much was given; try  d-dns %s -h" % group)
-#    ask = sys.stdin.isatty() or os.environ.get("D_DNS_ASK")
+#    ask = asking()
 #    for name, question, default in spec[len(given):]:
 #        optional = default is not None and default.startswith("?")
 #        if default is not None and not (optional and ask):
@@ -51743,7 +52149,7 @@ exit 0
 #    try:
 #        load()
 #        if group == "pick":
-#            for value, label, hint in picks(rest[0] if rest else ""):
+#            for value, label, hint in picks(*(rest or [""])[:2]):
 #                tidy = lambda s: plain(s).replace("|", "/")
 #                print("%s\t%s\t%s" % (value, tidy(label) or "-", tidy(hint)))
 #            return 0

@@ -475,10 +475,13 @@ sudo d-dns receipts approve 12   # همین‌طور: plans، codes، tickets
 sudo d-dns servers               # همهٔ رله‌ها و نودها: سلامت، نسخه، ترافیک
 sudo d-dns routes info x.com     # با یک دامنه چه می‌شود، و چرا
 sudo d-dns stats 30              # مشتری‌ها، ترافیک، سرویس‌ها، درآمد
-sudo d-dns settings              # همین‌طور: vpn، bot، templates، admins
+sudo d-dns templates on Games steam netflix    # سرویس‌های یک قالب؛ off یعنی مستقیم
+sudo d-dns vpn set wireguard port 51820        # همین‌طور: vpn show، allow، deny، relay-on
+sudo d-dns bot setup             # راه‌اندازی ربات تلگرام، قدم‌به‌قدم
+sudo d-dns settings              # همین‌طور: admins
 ```
 
-چند کار فقط در پنل است: عکس رسیدها، انتخاب سرویس‌های هر قالب، راه‌اندازی ربات، و پورت و پلن‌های هر VPN.
+توکن ربات و کلید مشترک L2TP فقط پرسیده می‌شوند و از خود دستور خوانده نمی‌شوند، چون تاریخچهٔ ترمینال نگهشان می‌دارد. عکس رسیدها فقط در پنل است.
 
 **دستیار** — Claude روی کامپیوتر خودتان را از راه SSH به سرور خارج وصل کنید و بپرسید چرا چیزی کار نمی‌کند. نه پورت تازه‌ای باز می‌شود و نه کلید API روی سرور لازم است:
 
