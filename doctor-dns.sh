@@ -46409,13 +46409,13 @@ exit 0
 #            keep = "%s.before-restore-%s" % (
 #                DB, datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S"))
 #            try:
+#                # Both hold the old file open; swapped under them, it is lost.
+#                if not systemctl("stop", "smartdns-admin", "smartdns-panel"):
+#                    raise ValueError("the panel could not be stopped; nothing was replaced")
 #                STORE = Store(DB)
 #                STORE.snapshot(keep)
 #                os.chmod(keep, 0o600)
 #                STORE.close()
-#                # Both hold the old file open; swapped under them, it is lost.
-#                if not systemctl("stop", "smartdns-admin", "smartdns-panel"):
-#                    raise ValueError("the panel could not be stopped; nothing was replaced")
 #                os.replace(staged, DB)
 #                for suffix in ("-wal", "-shm"):
 #                    if os.path.exists(DB + suffix):
@@ -49687,6 +49687,7 @@ exit 0
 #ETC = os.environ.get("SMARTDNS_ETC", "/etc/smart-dns")
 #DB = os.environ.get("SMARTDNS_DB", "/var/lib/smart-dns/panel.db")
 #VERSION_FILE = os.environ.get("SMARTDNS_VERSION_FILE", "/var/lib/smart-dns/version")
+#STATE = os.environ.get("SMARTDNS_STATE", "/var/lib/smart-dns/install-state")
 #ADMIN_BIN = os.environ.get("SMARTDNS_ADMIN_BIN", "/usr/local/bin/smartdns-admin")
 #ENV_FILES = [ETC + "/*.env", "/etc/doctor-dns-bot*.env"]
 #PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -49701,6 +49702,15 @@ exit 0
 #
 #def iso(t):
 #    return t.isoformat(timespec="seconds")
+#
+#
+#def exit_ip():
+#    """This machine's own address, as the installer wrote it down."""
+#    try:
+#        with open(STATE, encoding="utf-8") as fh:
+#            return [l.split()[1] for l in fh if l.startswith("exit-ip ")][-1]
+#    except (OSError, IndexError):
+#        return ""
 #
 #
 #def read_only():
@@ -49740,6 +49750,7 @@ exit 0
 #                                self.ours |= set(re.findall(r"\d+\.\d+\.\d+\.\d+", v))
 #                except OSError:
 #                    pass
+#        self.ours.add(exit_ip())
 #        self.people = {}
 #        try:
 #            for r in db.execute("SELECT id, username, phone, doh_token FROM users"):
@@ -50249,6 +50260,7 @@ exit 0
 #                    "y", "yes"):
 #                print("nothing was changed")
 #                return 0
+#        sys.stdout.flush()
 #        return subprocess.call([ADMIN_BIN, "--proposal", what, argv[1]])
 #    if what not in ("list", "show") or (what == "show" and (len(argv) != 2
 #                                                            or not argv[1].isdigit())):
@@ -50282,12 +50294,7 @@ exit 0
 #
 #
 #def connect():
-#    here = "SERVER_IP"
-#    try:
-#        with open("/var/lib/smart-dns/install-state", encoding="utf-8") as fh:
-#            here = [l.split()[1] for l in fh if l.startswith("exit-ip ")][-1]
-#    except (OSError, IndexError):
-#        pass
+#    here = exit_ip() or "SERVER_IP"
 #    print("""To connect Claude to this server, run this on your own computer (Claude Code):
 #
 #    claude mcp add doctor-dns -- ssh root@%s sudo d-dns mcp

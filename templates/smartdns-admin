@@ -18947,13 +18947,13 @@ def command(argv):
             keep = "%s.before-restore-%s" % (
                 DB, datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S"))
             try:
+                # Both hold the old file open; swapped under them, it is lost.
+                if not systemctl("stop", "smartdns-admin", "smartdns-panel"):
+                    raise ValueError("the panel could not be stopped; nothing was replaced")
                 STORE = Store(DB)
                 STORE.snapshot(keep)
                 os.chmod(keep, 0o600)
                 STORE.close()
-                # Both hold the old file open; swapped under them, it is lost.
-                if not systemctl("stop", "smartdns-admin", "smartdns-panel"):
-                    raise ValueError("the panel could not be stopped; nothing was replaced")
                 os.replace(staged, DB)
                 for suffix in ("-wal", "-shm"):
                     if os.path.exists(DB + suffix):
