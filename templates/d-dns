@@ -97,7 +97,18 @@ usage() {
     line "rules [...]" "every template: its port, customers and rules"
     line "speed [list|off]" "the speed limits in force"
     line "resolver" "which DNS the relay asks, and does it answer"
-    head_ "On the exit"
+    head_ "On the exit  (each lists its commands with -h)"
+    line "users [...]" "customers: find, new, plan, extend, block, wallet..."
+    line "plans | receipts | codes" "what is sold, what was paid, discounts"
+    line "tickets [...]" "read, reply, close"
+    line "routes [...]" "domains: through the exit, another DNS, blocked"
+    line "templates [...]" "the templates, and who is on them"
+    line "servers [...]" "how each is; add, install, upgrade, cap, logs"
+    line "vpn [on|off <name>]" "WireGuard, OpenVPN, L2TP"
+    line "bot [...]" "the Telegram bot: on, off, test, send"
+    line "stats [days]" "customers, traffic, services, money"
+    line "admins [...]" "the other admins, and what was done"
+    line "settings [set ...]" "DNS, Telegram, calendar, automatic backup"
     line "admin [...]" "the admin panel: address, port, path, password"
     line "bot-logs" "the Telegram bot's logs"
     line "backup [file]" "save the database"
@@ -114,7 +125,7 @@ usage() {
     printf '\n  Each of these has its own help: d-dns <command> -h\n\n'
 }
 
-COMMANDS="status doctor logs restart report customers domains watch rules speed resolver admin bot-logs backup restore assistant proposals tunnel cert update uninstall menu completion version help"
+COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin bot-logs backup restore assistant proposals tunnel cert update uninstall menu completion version help"
 completion() {
     cat <<EOF
 # bash completion for d-dns
@@ -132,6 +143,19 @@ _d_dns() {
             proposals) words="list show apply reject undo" ;;
             logs) words="-e -f -n" ;;
             doctor) words="--no-fix --json" ;;
+            users) words="list show usage online waiting ending new plan extend add-gb quota days speed devices template add-ip del-ip wallet password reset block unblock delete extend-all add-gb-all purge" ;;
+            plans) words="list new set on off delete" ;;
+            receipts) words="list approve reject" ;;
+            codes) words="list new on off delete" ;;
+            tickets) words="list show reply close open" ;;
+            routes) words="list info test add del dns undns block unblock" ;;
+            templates) words="list new delete" ;;
+            servers) words="list logs add install name exit cap remove upgrade upgrade-stop alerts" ;;
+            vpn) words="list on off" ;;
+            bot) words="show on off test send" ;;
+            stats) words="show" ;;
+            admins) words="list off on delete log" ;;
+            settings) words="show set backup-now" ;;
             restore) COMPREPLY=(\$(compgen -f -- "\$cur")); return ;;
         esac
     fi
@@ -308,7 +332,9 @@ browse() {
             if [ -n "$two" ] || [ "$rsel" != -1 ]; then row+="${rl[top + i]:-}"; fi
             frame+="$row"$'\e[K\n'
         done
-        gap=""; [ "${#rl[@]}" -le "$((top + room))" ] || gap=" $SEP more below"
+        gap=""
+        if [ "$rsel" = -1 ]; then [ "${#SEC[@]}" -le "$((k + room))" ] || gap=" $SEP more below"
+        else [ "${#rl[@]}" -le "$((top + room))" ] || gap=" $SEP more below"; fi
         frame+=$'\e[K\n'
         if [ -n "$query" ]; then
             frame+=" ${BLUE}search:$N $B$query$N${BLUE}_$N"$'\e[K\n'
@@ -438,7 +464,7 @@ sure() {
 need() {
     [ -n "$role" ] || die "doctor dns is not installed on this machine"
     case "$1" in
-        relay) relayish || die "this belongs on the relay; this machine is the $role" ;;
+        relay) relayish || die "this belongs on the relay; this machine is the $role${2:+ - here it is:  d-dns $2}" ;;
         exit) exitish || die "this belongs on the exit; this machine is a $role" ;;
     esac
 }
@@ -455,12 +481,25 @@ do_doctor() { smartdns-doctor "$@"; }
 do_logs() { smartdns-logs "$@"; }
 do_report() { smartdns-logs --report; }
 do_restart() { smartdns-restart "$@"; }
-do_customers() { need relay; if [ $# = 0 ]; then smartdns-acl list; else smartdns-acl "$@"; fi; }
-do_domains() { need relay; if [ $# = 0 ]; then smartdns list; else smartdns "$@"; fi; }
+do_customers() { need relay users; if [ $# = 0 ]; then smartdns-acl list; else smartdns-acl "$@"; fi; }
+do_domains() { need relay routes; if [ $# = 0 ]; then smartdns list; else smartdns "$@"; fi; }
 do_watch() { need relay; smartdns-watch "$@"; }
 do_rules() { need relay; smartdns-rules "$@"; }
 do_speed() { need relay; if [ $# = 0 ]; then smartdns-shape list; else smartdns-shape "$@"; fi; }
 do_resolver() { need relay; smartdns resolver; }
+do_users() { need exit; smartdns-manage users "$@"; }
+do_plans() { need exit; smartdns-manage plans "$@"; }
+do_receipts() { need exit; smartdns-manage receipts "$@"; }
+do_codes() { need exit; smartdns-manage codes "$@"; }
+do_tickets() { need exit; smartdns-manage tickets "$@"; }
+do_routes() { need exit; smartdns-manage routes "$@"; }
+do_templates() { need exit; smartdns-manage templates "$@"; }
+do_servers() { need exit; smartdns-manage servers "$@"; }
+do_vpn() { need exit; smartdns-manage vpn "$@"; }
+do_bot() { need exit; smartdns-manage bot "$@"; }
+do_stats() { need exit; smartdns-manage stats "$@"; }
+do_admins() { need exit; smartdns-manage admins "$@"; }
+do_settings() { need exit; smartdns-manage settings "$@"; }
 do_admin() { need exit; smartdns-access "$@"; }
 do_bot_logs() { need exit; smartdns-bot-logs "$@"; }
 do_cert() { smartdns-cert "$@"; }
@@ -639,8 +678,188 @@ confirmed() {   # QUESTION COMMAND...
     sure "$1 - go ahead?" && run "${@:2}"
 }
 
-part_customers() {
+# One row of something the panel keeps, picked from a list, into REPLY.
+from_list() {   # KIND TITLE
+    local -a ids=() rows=()
+    local id label hint
+    while IFS=$'\t' read -r id label hint; do
+        ids+=("$id"); rows+=("$label|$hint|")
+    done < <(smartdns-manage pick "$1" | tr -d '\r')
+    [ "${#ids[@]}" -gt 0 ] || { title "$2"; echo "   there is none yet"; pause; return 1; }
+    pick "$2" "${rows[@]}" || return 1
+    REPLY="${ids[CHOICE]}"
+}
+on_one() {   # KIND TITLE COMMAND...   pick one, then run with it
+    from_list "$1" "$2" && run "${@:3}" "$REPLY"
+}
+on_two() {   # KIND TITLE KIND TITLE COMMAND...
+    local first
+    from_list "$1" "$2" || return 0; first="$REPLY"
+    from_list "$3" "$4" && run "${@:5}" "$first" "$REPLY"
+}
+switch() {   # TITLE COMMAND...
+    pick "$1" "On||" "Off||" || return 0
+    if [ "$CHOICE" = 0 ]; then run "${@:2}" on; else run "${@:2}" off; fi
+}
+
+# Everything about one customer, until somebody goes back.
+open_customer() {
+    local who do=(show usage plan extend add-gb quota days speed devices template add-ip del-ip
+                  wallet password reset block unblock delete)
+    while from_list users "Which customer?"; do
+        who="$REPLY"
+        while pick "Customer $who" \
+            'Everything about them|plan, traffic, time, addresses|' \
+            'Traffic by day and service|the last two weeks|' \
+            'Give a plan|d-dns users plan|' \
+            'Add days|brings an ended one back - d-dns users extend|' \
+            'Add traffic|d-dns users add-gb|' \
+            'Set the whole allowance|d-dns users quota|' \
+            'Set the days left|d-dns users days|' \
+            'Speed limit|d-dns users speed|' \
+            'How many devices|d-dns users devices|' \
+            'Change the template|d-dns users template|' \
+            'Register an address|d-dns users add-ip|' \
+            '!Take an address off|d-dns users del-ip|' \
+            'Wallet: add or take|d-dns users wallet|' \
+            '!New password|they are signed out everywhere|' \
+            '!Zero the usage|d-dns users reset|' \
+            '!Block|the service stops - d-dns users block|' \
+            'Unblock|d-dns users unblock|' \
+            '!Delete for good|d-dns users delete|'
+        do
+            case "${do[CHOICE]}" in
+                plan) on_two_of "$who" plans "Which plan?" plan ;;
+                template) on_two_of "$who" templates "Which template?" template ;;
+                delete) run users delete "$who"; break ;;
+                *) run users "${do[CHOICE]}" "$who" ;;
+            esac
+        done
+    done
+}
+on_two_of() { from_list "$2" "$3" && run users "$4" "$1" "$REPLY"; }
+open_ticket() {
+    local which do=(show reply close open)
+    while from_list tickets "Which ticket?"; do
+        which="$REPLY"
+        while pick "Ticket #$which" 'Read it||' 'Reply||' 'Close it||' 'Open it again||'; do
+            run tickets "${do[CHOICE]}" "$which"
+        done
+    done
+}
+add_server() {
+    local kinds=(relay node single)
+    pick "Add which kind?" 'Relay|a server in Iran, next to the ones there are|' \
+        'Node|another server abroad|' 'Single server|a relay and an exit in one|' || return 0
+    asked "its public address" servers add "${kinds[CHOICE]}"
+}
+pick_calendar() {
+    pick "Calendar" "Jalali||" "Gregorian||" || return 0
+    if [ "$CHOICE" = 0 ]; then run settings set calendar jalali; else run settings set calendar gregorian; fi
+}
+
+part_users() {
     part "Customers" \
+        'Open a customer|plan, days, traffic, speed, block, password, addresses, wallet, delete|open_customer' \
+        'Everyone|with usage and time left - d-dns users|run users list' \
+        'Who is online|d-dns users online|run users online' \
+        'Waiting for a plan|signed up and not connected - d-dns users waiting|run users waiting' \
+        'Whose time ends soon|within a week - d-dns users ending|run users ending' \
+        'New customer|d-dns users new|run users new' \
+        'Give a plan|d-dns users plan <who> <plan>|on_two users "Which customer?" plans "Which plan?" users plan' \
+        'Add days|d-dns users extend <who> <days>|on_one users "Which customer?" users extend' \
+        'Add traffic|d-dns users add-gb <who> <gb>|on_one users "Which customer?" users add-gb' \
+        '!Add days to everyone|d-dns users extend-all <days>|run users extend-all' \
+        '!Add traffic to everyone|d-dns users add-gb-all <gb>|run users add-gb-all' \
+        '!Delete the leftovers|ended, never bought, or blocked - d-dns users purge|run users purge'
+}
+part_sales() {
+    part "Sales" \
+        'Receipts waiting|d-dns receipts|run receipts list' \
+        'Approve a receipt|d-dns receipts approve|on_one receipts "Approve which?" receipts approve' \
+        '!Reject a receipt|d-dns receipts reject|on_one receipts "Reject which?" receipts reject' \
+        'Every receipt|the last 50 - d-dns receipts all|run receipts all' \
+        'Plans|d-dns plans|run plans list' \
+        'New plan|d-dns plans new|run plans new' \
+        'Change a plan|price, days, traffic, speed... - d-dns plans set|on_one plans "Which plan?" plans set' \
+        'Sell a plan again|d-dns plans on|on_one plans "Which plan?" plans on' \
+        'Stop selling a plan|d-dns plans off|on_one plans "Which plan?" plans off' \
+        '!Delete a plan|d-dns plans delete|on_one plans "Which plan?" plans delete' \
+        'Discount codes|d-dns codes|run codes list' \
+        'New discount code|d-dns codes new|run codes new' \
+        'Turn a code on|d-dns codes on|on_one codes "Which code?" codes on' \
+        'Turn a code off|d-dns codes off|on_one codes "Which code?" codes off' \
+        '!Delete a code|d-dns codes delete|on_one codes "Which code?" codes delete'
+}
+part_talk() {
+    part "Tickets & bot" \
+        'Open a ticket|read, reply, close|open_ticket' \
+        'Open tickets|d-dns tickets|run tickets list' \
+        'Every ticket|the last 50 - d-dns tickets all|run tickets all' \
+        'Is the bot running?|d-dns bot|run bot show' \
+        'Message to customers|says how many it reaches first - d-dns bot send|run bot send' \
+        'Test message|to the admins of the bot - d-dns bot test|run bot test' \
+        'Start the bot|d-dns bot on|run bot on' \
+        '!Stop the bot|d-dns bot off|run bot off' \
+        'Logs of the bot|d-dns bot-logs|run bot-logs'
+}
+part_routes() {
+    part "Domains" \
+        'What happens to a domain|and why - d-dns routes info|asked "domain" routes info' \
+        'Does it open from here?|d-dns routes test|asked "domain" routes test' \
+        'Every rule of your own|d-dns routes|run routes list' \
+        'Send a domain through the exit|d-dns routes add|asked "domain" routes add' \
+        '!Stop sending a domain|d-dns routes del|on_one custom_domains "Which domain?" routes del' \
+        'Separate DNS for a domain|and direct - d-dns routes dns|asked "domain" routes dns' \
+        '!Take a separate DNS off|d-dns routes undns|on_one dns_forwards "Which domain?" routes undns' \
+        'Block a domain|for everyone - d-dns routes block|asked "domain" routes block' \
+        'Unblock a domain|d-dns routes unblock|on_one blocked_domains "Which domain?" routes unblock' \
+        'Templates|d-dns templates|run templates list' \
+        'New template|d-dns templates new|asked "name" templates new' \
+        '!Delete a template|its customers go to the default|on_one templates "Which template?" templates delete'
+}
+part_servers() {
+    part "Servers" \
+        'Every server|health, version, traffic now - d-dns servers|run servers list' \
+        'Latest alerts|d-dns servers alerts|run servers alerts' \
+        'Logs of a server|d-dns servers logs|on_one servers "Which server?" servers logs' \
+        'Add a server|and the line that installs it - d-dns servers add|add_server' \
+        'A fresh install line|d-dns servers install|on_one servers "Which server?" servers install' \
+        'Name a server|d-dns servers name|on_one servers "Which server?" servers name' \
+        'Which exit a relay uses|d-dns servers exit|on_two relays "Which relay?" exits "Through which exit?" servers exit' \
+        'Monthly traffic cap|d-dns servers cap|on_one servers "Which server?" servers cap' \
+        'Monthly cap of this exit|d-dns servers cap exit|run servers cap exit' \
+        'Upgrade the others|to the version of this one - d-dns servers upgrade|confirmed "the other servers are upgraded, one by one" servers upgrade' \
+        'Stop that upgrade|d-dns servers upgrade-stop|run servers upgrade-stop' \
+        '!Remove a server|d-dns servers remove|on_one servers "Which server?" servers remove'
+}
+part_vpn() {
+    part "VPN" \
+        'WireGuard, OpenVPN and L2TP|on or off, port, configs - d-dns vpn|run vpn list' \
+        'Turn one on|d-dns vpn on|on_one vpn "Which one?" vpn on' \
+        '!Turn one off|d-dns vpn off|on_one vpn "Which one?" vpn off'
+}
+part_stats() {
+    part "Statistics" \
+        'The last week|customers, traffic, services, money - d-dns stats|run stats' \
+        'Today|d-dns stats 1|run stats 1' \
+        'The last month|d-dns stats 30|run stats 30' \
+        'Traffic of one customer|d-dns users usage|on_one users "Which customer?" users usage'
+}
+part_settings() {
+    part "Settings" \
+        'Show them|d-dns settings|run settings show' \
+        'DNS of the relays|d-dns settings set dns|asked "one or two addresses, or own" settings set dns' \
+        'Buying needs Telegram|d-dns settings set telegram-required|switch "Buying needs a connected Telegram" settings set telegram-required' \
+        'Customer panel opens by itself|d-dns settings set portal|switch "The customer panel opens by itself" settings set portal' \
+        '!Public DNS|the relays answer everybody - d-dns settings set public-dns|switch "Public DNS" settings set public-dns' \
+        'Calendar|Jalali or Gregorian|pick_calendar' \
+        'Alert when a server is silent|d-dns settings set alert-after|asked "after how many minutes" settings set alert-after' \
+        'Automatic backup|to the admins of the bot - d-dns settings set backup-auto|asked "every how many days (off to stop)" settings set backup-auto'
+}
+
+part_customers() {
+    part "$([ "$role" = single ] && echo Addresses || echo Customers)" \
         'Everyone, with usage|d-dns customers list|run customers list' \
         'One address|d-dns customers usage|pick_customer "Whose usage?" && run customers usage "$REPLY"' \
         'Register an address|d-dns customers add <address> [name]|add_address' \
@@ -656,7 +875,7 @@ part_customers() {
 }
 
 part_domains() {
-    part "Domains" \
+    part "$([ "$role" = single ] && echo "This server's rules" || echo Domains)" \
         'What happens to a domain|what this relay answers for it - d-dns domains test|asked "domain" domains test' \
         'What every template does with it|d-dns rules check <domain>|asked "domain" rules check' \
         'Find routed domains|by a word - d-dns domains find|asked "word" domains find' \
@@ -692,7 +911,12 @@ part_admin() {
         '!A new secret path|the old address stops working - d-dns admin path|confirmed "the old address stops working" admin path' \
         'Username|d-dns admin username <name>|asked "new username" admin username' \
         'Password|d-dns admin password|run admin password' \
-        '!New path and password at once|d-dns admin rotate|confirmed "the old address and password stop working" admin rotate'
+        '!New path and password at once|d-dns admin rotate|confirmed "the old address and password stop working" admin rotate' \
+        'The other admins|and resellers - d-dns admins|run admins list' \
+        '!Turn an admin off|d-dns admins off|on_one admins "Which admin?" admins off' \
+        'Turn an admin on|d-dns admins on|on_one admins "Which admin?" admins on' \
+        '!Delete an admin|d-dns admins delete|on_one admins "Which admin?" admins delete' \
+        'What the admins did|d-dns admins log|run admins log'
 }
 
 part_tunnel() {
@@ -718,6 +942,7 @@ pick_backup() {
 part_backup() {
     part "Backup" \
         'Save the database now|into '"$BACKUPS"' - d-dns backup|run backup' \
+        'Send one to the bot|its admins get the file - d-dns settings backup-now|run settings backup-now' \
         '!Restore a backup|shows what is in it first - d-dns restore <file>|pick_backup && run restore "$REPLY"'
 }
 
@@ -745,8 +970,11 @@ main_menu() {
         'Status|what runs here, and how it is doing|run status'
         'Restart|every part of doctor dns|restart_all'
     )
+    if exitish; then
+        part_users; part_sales; part_talk; part_routes; part_servers; part_vpn; part_stats
+        part_settings; part_admin; part_assistant
+    fi
     if relayish; then part_customers; part_domains; fi
-    if exitish; then part_admin; part_assistant; fi
     [ "$role" = relay ] || [ "$role" = exit ] && part_tunnel
     part "Health" "${rows[@]}"
     part_logs

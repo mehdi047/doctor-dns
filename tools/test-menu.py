@@ -68,6 +68,9 @@ tool("smartdns-acl", 'echo "smartdns-acl $*" >> "$CALLS"\n'
      '[ "$1" != list ] || printf "ADDRESS NAME USED\\n5.1.2.3 ali 1G\\n5.1.2.4 reza 2G\\n"')
 tool("smartdns-assistant", '[ "$1" != figures ] || { echo "3 online, 1.5 GB today"; exit; }\n'
      'echo "smartdns-assistant $*" >> "$CALLS"')
+tool("smartdns-manage", '[ "$1" != pick ] || { case "$2" in users) printf "u1\\tali\\tactive\\nu2\\treza  (online)\\tactive\\n" ;;\n'
+     ' plans) printf "7\\tGold\\t30 days\\n" ;; tickets) printf "5\\tslow\\t\\n" ;; esac; exit; }\n'
+     'echo "smartdns-manage $*" >> "$CALLS"')
 tool("df", 'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/x 100 16 84 16%% /\\n"')
 tool("systemctl", 'shift; for u in "$@"; do [ "$u" = "${FAKE_DOWN:-}" ] && echo failed || echo active; done')
 vfile = os.path.join(tmp, "version")
@@ -81,6 +84,8 @@ def machine(role):
 
 
 RELAY, EXIT = machine("relay"), machine("exit")
+SINGLE = machine("relay")
+open(os.path.join(SINGLE, "panel.env"), "w").write("X=1\n")
 
 
 def drive(etc, answers, *argv, **env):
@@ -129,11 +134,15 @@ for argv, want, etc in (
         (["doctor", "--json"], "smartdns-doctor --json", RELAY), (["admin"], "smartdns-access", EXIT),
         (["proposals", "apply", "3"], "smartdns-assistant proposals apply 3", EXIT),
         (["mcp", "--show-names"], "smartdns-assistant mcp --show-names", EXIT),
+        (["users", "extend", "ali", "5"], "smartdns-manage users extend ali 5", EXIT),
+        (["stats", "30"], "smartdns-manage stats 30", EXIT),
         (["domains", "add", "a.com; touch /tmp/x"], "smartdns add a.com; touch /tmp/x", RELAY)):
     rc, out, calls = drive(etc, [], *argv)
     check("d-dns %s" % " ".join(argv), calls.strip() == want, calls)
 rc, out, calls = drive(EXIT, [], "customers")
 check("what belongs on the relay is refused on the exit", rc != 0 and calls == "", calls)
+rc, out, calls = drive(RELAY, [], "users")
+check("so are the panel's jobs, on a relay", rc != 0 and calls == "", calls)
 rc, out, calls = drive(RELAY, [], "backup")
 check("and the other way round", rc != 0 and calls == "", calls)
 
@@ -206,7 +215,31 @@ print("on an exit")
 rc, out, calls = drive(EXIT, ["0"])
 check("it opens on the exit's menu", "exit" in out and "Admin panel" in out and "Assistant" in out
       and "Backup" in out, out[:400])
-check("with nothing that belongs on a relay", ") Domains" not in out and ") Customers" not in out, out)
+for part in ("Customers", "Sales", "Tickets & bot", "Domains", "Servers", "VPN", "Statistics", "Settings"):
+    check("it offers %s" % part, re.search(r"^ +\d+\) %s$" % re.escape(part), out, re.M) is not None, out)
+rc, out, calls = drive(EXIT, pick(EXIT, "Customers") + ["0", "0"])
+check("its customers are the panel's, not a relay's addresses", "Give a plan" in out and "Zero every counter" not in out, out)
+rc, out, calls = chosen(EXIT, ("Customers", "Open a customer"), "2", "5", "", "0", "0", "0")
+check("one is opened, and something done to them", calls.strip() == "smartdns-manage users add-gb u2", calls)
+rc, out, calls = chosen(EXIT, ("Customers", "Open a customer"), "1", "3", "1", "", "1", "", "0", "0", "0")
+check("  their menu stays open for the next thing", calls.splitlines() == [
+    "smartdns-manage users plan u1 7", "smartdns-manage users show u1"], calls)
+rc, out, calls = chosen(EXIT, ("Customers", "Give a plan"), "1", "1", "")
+check("a plan and a customer are both picked", calls.strip() == "smartdns-manage users plan u1 7", calls)
+rc, out, calls = chosen(EXIT, ("Sales", "Turn a code on"), "")
+check("an empty list says so", calls == "" and "there is none yet" in out, out[-300:])
+rc, out, calls = chosen(EXIT, ("Tickets & bot", "Open a ticket"), "1", "2", "", "0", "0", "0")
+check("a ticket is opened and answered", calls.strip() == "smartdns-manage tickets reply 5", calls)
+rc, out, calls = chosen(EXIT, ("Servers", "Add a server"), "2", "5.6.7.8", "")
+check("a server is added by kind and address", calls.strip() == "smartdns-manage servers add node 5.6.7.8", calls)
+rc, out, calls = chosen(EXIT, ("Settings", "Public DNS"), "2", "")
+check("a setting is switched off", calls.strip() == "smartdns-manage settings set public-dns off", calls)
+rc, out, calls = chosen(EXIT, ("Domains", "Separate DNS for a domain"), "x.com $(id)", "")
+check("a typed domain is one argument", calls.strip() == "smartdns-manage routes dns x.com $(id)", calls)
+rc, out, _ = drive(SINGLE, ["0"])
+labels = re.findall(r"^ +\d+\) (.+)$", out, re.M)
+check("a single server has both sides, no part twice", len(labels) == len(set(labels)) and {
+    "Customers", "Addresses", "Domains", "This server's rules"} <= set(labels), str(labels))
 rc, out, calls = chosen(EXIT, ("Admin panel", "Show its address"), "")
 check("the admin panel's address is one choice away", calls.strip() == "smartdns-access", calls)
 rc, out, calls = chosen(EXIT, ("Assistant", "What it proposed"), "")
@@ -309,6 +342,14 @@ if pty:
             check("%dx%d%s: the name fits it, and so does the rest" % (size[1], size[0], " inside a part" if press else ""),
                   sign.strip() in out and (not_ is None or not_ not in out) and len(pic) <= size[0]
                   and max(map(len, pic)) <= size[1], "\n".join(pic))
+    status, out, calls = keys(EXIT, *"open a cust", "\r", *"reza", "\r", *"add traf", "\r", "\n", "q", "q", "q")
+    check("on the exit a customer is found by name, then what to do", calls.strip() == "smartdns-manage users add-gb u2"
+          and status == 0, calls)
+    for size in ((45, 120), (24, 80), (20, 42)):
+        out = keys(EXIT, *[D] * 30, size=size)[1]
+        pic = shown(out).replace("\r", "").split("\n")
+        check("%dx%d: all the exit's parts can be reached" % (size[1], size[0]), len(pic) <= size[0]
+              and max(map(len, pic)) <= size[1] and all(p in out for p in ("Customers", "Sales", "System")), "\n".join(pic))
     check("the name is blue", "\x1b[38;5;39m" + " ╔╦╗" in out, repr(out[:200]))
     out = keys(RELAY, "q")[1]
     check("the cursor is given back", out.rstrip().endswith("\x1b[?25h"), repr(out[-60:]))
@@ -320,7 +361,7 @@ check("the large name is the installer's own", len(name) == 6 and all("'  " + n 
 ran = set(re.findall(r"\b(smartdns(?:-[a-z-]+)?) (?:\"\$@\"|[a-z-]+)", "\n".join(
     l for l in SRC.splitlines() if re.match(r"do_|    smartdns", l)))) - {"smartdns-dns"}
 check("it runs the tools it should", {"smartdns", "smartdns-acl", "smartdns-logs", "smartdns-restart",
-                                      "smartdns-doctor", "smartdns-assistant"} <= ran, str(ran))
+                                      "smartdns-doctor", "smartdns-assistant", "smartdns-manage"} <= ran, str(ran))
 for cmd in sorted(ran):
     check("%s is installed by the installer" % cmd,
           re.search(r"(payload \w+|\| sed [^\n]*) > /usr/local/bin/%s\b" % re.escape(cmd), logic) is not None)

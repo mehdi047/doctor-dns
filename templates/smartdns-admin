@@ -18667,7 +18667,9 @@ class _Doer(Admin):
         self.said, self.headers, self._audit = "", {}, None
 
     def redirect(self, path, headers=None):
-        self.said = path.partition("?m=")[2]
+        # The message is not always first: "wallet?u=3&m=...".
+        found = re.search(r"[?&]m=(.*)", path, re.S)
+        self.said = found.group(1) if found else ""
 
 
 def do_change(change):

@@ -755,6 +755,25 @@ sudo d-dns backup                # on the exit: save the database
 sudo d-dns restore <file>        # put one back; shows what is in it first
 ```
 
+On the exit it does the admin panel's jobs too, through the panel's own checks
+and into the same log of what the admins did. Whatever a command needs and was
+not given, it asks for; `-h` after any of them lists what it can do:
+
+```sh
+sudo d-dns users                 # everyone; `d-dns users ali` finds one
+sudo d-dns users new ali         # an account, with a temporary password
+sudo d-dns users plan ali Gold   # give a plan
+sudo d-dns users extend ali 5    # five more days; add-gb for traffic
+sudo d-dns receipts approve 12   # also: plans, codes, tickets
+sudo d-dns servers               # every relay and node: health, version, traffic
+sudo d-dns routes info x.com     # what happens to a domain, and why
+sudo d-dns stats 30              # customers, traffic, services, money
+sudo d-dns settings              # also: vpn, bot, templates, admins
+```
+
+A few things stay in the panel: receipts' pictures, which services a template
+opens, setting the bot up, and the ports and plans of each VPN.
+
 **The assistant** — connect Claude, on your own computer, to the exit over SSH
 and ask it why something does not work. No new port, no API key on the server:
 

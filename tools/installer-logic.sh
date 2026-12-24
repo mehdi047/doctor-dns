@@ -3417,6 +3417,9 @@ EOF
         payload SMARTDNS_ASSISTANT > /usr/local/bin/smartdns-assistant
         chmod +x /usr/local/bin/smartdns-assistant
         note_file /usr/local/bin/smartdns-assistant
+        payload SMARTDNS_MANAGE > /usr/local/bin/smartdns-manage
+        chmod +x /usr/local/bin/smartdns-manage
+        note_file /usr/local/bin/smartdns-manage
 
         # Generated once and kept. Regenerating on every run would move the URL
         # and change the password under the operator each time they upgraded.
