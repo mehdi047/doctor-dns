@@ -7782,6 +7782,11 @@ ICON_PATHS.update({
     "terminal": "<path d='m4 17 6-6-6-6M12 19h8'/>",
     "plus": "<path d='M12 5v14M5 12h14'/>",
     "minus": "<path d='M5 12h14'/>",
+    "github": "<path d='M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 "
+              "0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 "
+              "9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4'/>"
+              "<path d='M9 18c-4.51 2-5-2-7-2'/>",
+    "telegram": "<path d='m22 2-7 20-4-9-9-4z'/><path d='M22 2 11 13'/>",
     "cpu": "<rect x='5' y='5' width='14' height='14' rx='2'/><rect x='9' y='9' width='6' "
            "height='6' rx='1'/><path d='M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3'/>",
     "memory": "<rect x='2' y='7' width='20' height='10' rx='2'/><path d='M6 11v2M10 11v2M14 "
@@ -8531,6 +8536,12 @@ html th:last-child{border-start-end-radius:var(--r-in);border-end-end-radius:var
 td{padding:10px 8px}
 html table.users th,html table.users td{padding-inline:6px}
 html table.site-tags th{background:none}
+/* The project's pages, under the version. */
+.foot-links{display:flex;justify-content:center;gap:8px;padding:2px 0 10px}
+.foot-links>*{display:grid;place-items:center;width:32px;height:32px;border-radius:var(--r-in);
+ color:var(--muted);transition:color .2s,background .2s}
+.foot-links a:hover{color:var(--accent);background:var(--row)}
+html .foot-links .ic{width:17px;height:17px;margin:0}
 /* Small labels, all of them pills. */
 .pill,.fh-pill,.srv-st,.df,.spct,.rb,.onb-s em,html .ql-tag{border-radius:99px}
 .pill{padding:2px 10px;font-size:11.5px;font-weight:600}
@@ -8565,6 +8576,24 @@ def brand_html():
 def footer_html():
     v = app_version()
     return "<footer>doctor dns%s</footer>" % (" v" + html.escape(v) if v else "")
+
+
+# The project's Telegram address. Empty until there is one: the icon is then
+# only an icon, and becomes a link by itself once this is filled in.
+TELEGRAM_URL = ""
+
+
+def foot_links():
+    """The project's own pages, as small icons under the version. Only inside
+    the panel, not on its login page. noreferrer: this page's address holds
+    the panel's secret path, and no other site should be told it."""
+    out = []
+    for icon, name, url in (("github", "GitHub", "https://github.com/" + GITHUB_REPO),
+                            ("telegram", "Telegram", TELEGRAM_URL)):
+        out.append("<a href='%s' target='_blank' rel='noopener noreferrer' title='%s' "
+                   "aria-label='%s'>%s</a>" % (html.escape(url, True), name, name, svg_icon(icon))
+                   if url else "<span title='%s'>%s</span>" % (name, svg_icon(icon)))
+    return "<div class='foot-links'>%s</div>" % "".join(out)
 
 
 def font_face(prefix):
@@ -12772,7 +12801,8 @@ def page(title, body, cfg, active="", msg=None, msg_kind="good"):
                                         svg_icon("logout"),
                                         svg_icon(NAV_ICONS.get(active, "dot")), html.escape(title),
                                         "<span class='sub'>%s</span>" % sub if sub else "",
-                                        THEME_BUTTON, banner, body, footer_html(),
+                                        THEME_BUTTON, banner, body,
+                                        footer_html() + foot_links(),
                                         CARD_LABELS_JS))
 
 
