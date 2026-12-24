@@ -3190,6 +3190,7 @@ note_file /usr/local/bin/smartdns-doctor
 if [ -d /usr/share/bash-completion/completions ]; then
     note_file /usr/share/bash-completion/completions/d-dns
     /usr/local/bin/d-dns completion > /usr/share/bash-completion/completions/d-dns || true
+    chmod 644 /usr/share/bash-completion/completions/d-dns
 fi
 install_payload CERT_SERVICE /etc/systemd/system/smartdns-cert.service || true
 install_payload CERT_TIMER   /etc/systemd/system/smartdns-cert.timer   || true
@@ -27368,7 +27369,9 @@ exit 0
 #--renew)
 #    # certbot decides what is due, so almost every run does nothing. The
 #    # redirect is only opened when something actually needs renewing.
-#    if certbot renew --dry-run >/dev/null 2>&1 || true; then :; fi
+#    # Without a terminal certbot first sleeps for up to eight minutes, and an
+#    # upgrade waiting for its own certificate would wait as long.
+#    if certbot renew --dry-run --no-random-sleep-on-renew >/dev/null 2>&1 || true; then :; fi
 #    for path in "$LIVE"/*/; do
 #        [ -d "$path" ] || continue
 #        domain="$(basename "$path")"

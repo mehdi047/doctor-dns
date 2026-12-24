@@ -3190,6 +3190,7 @@ note_file /usr/local/bin/smartdns-doctor
 if [ -d /usr/share/bash-completion/completions ]; then
     note_file /usr/share/bash-completion/completions/d-dns
     /usr/local/bin/d-dns completion > /usr/share/bash-completion/completions/d-dns || true
+    chmod 644 /usr/share/bash-completion/completions/d-dns
 fi
 install_payload CERT_SERVICE /etc/systemd/system/smartdns-cert.service || true
 install_payload CERT_TIMER   /etc/systemd/system/smartdns-cert.timer   || true
