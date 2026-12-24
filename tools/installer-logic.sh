@@ -1604,7 +1604,7 @@ esac
 banner() {
     local cols="${COLUMNS:-}" c="" n=""
     case "$cols" in ""|*[!0-9]*) cols="$(tput cols 2>/dev/null || echo 80)" ;; esac
-    if [ -t 1 ]; then c=$'\033[1;36m'; n=$'\033[0m'; fi
+    if [ -t 1 ]; then c=$'\033[1;94m'; n=$'\033[0m'; fi
     printf '\n%s' "$c"
     if [ "$cols" -ge 90 ] 2>/dev/null; then
         printf '%s\n' \

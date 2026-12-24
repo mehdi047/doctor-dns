@@ -68,6 +68,7 @@ tool("smartdns-acl", 'echo "smartdns-acl $*" >> "$CALLS"\n'
      '[ "$1" != list ] || printf "ADDRESS NAME USED\\n5.1.2.3 ali 1G\\n5.1.2.4 reza 2G\\n"')
 tool("smartdns-assistant", '[ "$1" != figures ] || { echo "3 online, 1.5 GB today"; exit; }\n'
      'echo "smartdns-assistant $*" >> "$CALLS"')
+tool("df", 'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/x 100 16 84 16%% /\\n"')
 tool("systemctl", 'shift; for u in "$@"; do [ "$u" = "${FAKE_DOWN:-}" ] && echo failed || echo active; done')
 vfile = os.path.join(tmp, "version")
 open(vfile, "w").write("0.9.9\n")
@@ -138,15 +139,15 @@ check("and the other way round", rc != 0 and calls == "", calls)
 
 print("on a relay")
 rc, out, calls = drive(RELAY, ["0"])
-check("it opens on the relay's menu, with its version", rc == 0 and "d-dns 0.9.9" in out and "relay" in out, out[:300])
-check("how it is doing is on top", "CPU" in out and "Disk" in out and "2 addresses registered" in out, out)
+check("it opens on the relay's menu, with its version", rc == 0 and re.search("relay [-·] 0.9.9", out), out[:300])
+check("how it is doing is on top", re.search("[*♥] healthy", out) and "disk" in out
+      and "2 addresses" in out, out)
 check("the top menu quits, and says so", "0) quit" in out, out)
-for part in ("Customers", "Domains", "Tunnel", "Status", "Logs", "Restart", "Check & fix",
-             "Certificate", "Update", "Uninstall"):
+for part in ("Customers", "Domains", "Tunnel", "Health", "Logs", "System"):
     check("it offers %s" % part, re.search(r"^ +\d+\) %s$" % re.escape(part), out, re.M) is not None, out)
 check("nothing that belongs on an exit", "Admin panel" not in out and "Backup" not in out)
 rc, out, _ = drive(RELAY, ["0"], FAKE_DOWN="nginx")
-check("a part that is down is named, and where to go", "nginx is not running" in out, out)
+check("a part that is down is named, and where to go", re.search("nginx is down.* see Health", out) and "healthy" not in out, out)
 
 
 SEEN = {}
@@ -190,11 +191,11 @@ rc, out, calls = chosen(RELAY, ("Tunnel", "Turn it off"), "y", "")
 check("the tunnel goes back to plain TCP from here", calls.strip() == "smartdns-tunnel off", calls)
 rc, out, calls = chosen(RELAY, ("Logs", "What a customer asks for, live"), "", "")
 check("watching everybody is an empty answer", calls.strip() == "smartdns-watch", calls)
-rc, out, calls = chosen(RELAY, ("Restart",), "y", "")
+rc, out, calls = chosen(RELAY, ("Health", "Restart"), "y", "")
 check("restarting asks first on a relay, where customers notice", calls.strip() == "smartdns-restart", calls)
-rc, out, calls = chosen(RELAY, ("Check & fix",), "")
+rc, out, calls = chosen(RELAY, ("Health", "Check & fix"), "")
 check("check & fix runs the doctor", calls.strip() == "smartdns-doctor", calls)
-rc, out, calls = chosen(RELAY, ("Uninstall",), "yes", "")
+rc, out, calls = chosen(RELAY, ("System", "Uninstall"), "yes", "")
 check("uninstalling wants the word typed", "nothing was changed" in out, out[-300:])
 rc, out, calls = drive(RELAY, ["x", "99", "0"])
 check("an answer that is not on the menu is ignored", rc == 0 and calls == "", calls)
@@ -251,7 +252,7 @@ if pty:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))
         out = b""
 
-        def drain(quiet=0.7):
+        def drain(quiet=0.4):
             nonlocal out
             while select.select([fd], [], [], quiet)[0]:
                 try:
@@ -261,6 +262,8 @@ if pty:
                 if not got:
                     return
                 out += got
+                if len(out) > 2000000:
+                    return
         drain()
         for p in presses:
             try:
@@ -271,16 +274,43 @@ if pty:
         os.close(fd)
         _, status = os.waitpid(pid, 0)
         calls = open(CALLS).read() if os.path.exists(CALLS) else ""
+        calls = "\n".join(l for l in calls.splitlines() if l != "smartdns-acl list")
         return status, out.decode("utf-8", "replace"), calls
-    n = int(pick(RELAY, "Check & fix")[0])
-    status, out, calls = keys(RELAY, *["\x1b[B"] * (n - 1), "\r", "\n", "q")
-    check("arrows and enter open an item", "smartdns-doctor" in calls and status == 0, calls + repr(out[-300:]))
-    status, out, calls = keys(RELAY, *str(n), "\r", "\n", "q")
-    check("so does its number", "smartdns-doctor" in calls, calls)
-    check("the hint of the chosen one is under the list", "finds what is wrong" in out)
-    check("the name is on top, small in a small window", "╔╦╗╔═╗╔═╗" in out and "██████╗" not in out)
-    big = keys(RELAY, "q", size=(45, 120))[1].split("\x1b[H")[-2]
-    check("  and as the installer draws it in a large one", "██████╗" in big and "Uninstall" in big, repr(big[:400]))
+    U, D, R, L, ESC = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1b"
+
+    def shown(text):
+        """The last picture drawn, without its colours."""
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text.split("\x1b[H")[-1])
+    parts = re.findall(r"^ +\d+\) (.+)$", drive(RELAY, ["0"])[1], re.M)
+    down = [D] * parts.index("Health")
+    status, out, calls = keys(RELAY, *down, "\r", "\r", "\n", "q")
+    check("down to a part, into it, and enter runs its first", "smartdns-doctor" in calls and status == 0,
+          calls + repr(out[-300:]))
+    status, out, calls = keys(RELAY, *down, R, D, D, U, "\r", "\n", "q")
+    check("right goes to the other side, up and down move there", "smartdns status" in calls, calls)
+    status, out, calls = keys(RELAY, R, D, L, *down, R, "\r", "\n", "q")
+    check("and left comes back", "smartdns-doctor" in calls, calls)
+    status, out, calls = keys(RELAY, *"check fix", "\r", "\n", "q")
+    check("typing finds it wherever it is", calls.strip() == "smartdns-doctor", calls)
+    status, out, calls = keys(RELAY, *"zzz", "\r", ESC, "q")
+    check("nothing found: enter does nothing, esc clears it", calls == "" and "nothing here by that name" in out
+          and status == 0, calls)
+    status, out, calls = keys(RELAY, *"*[$(", "\x7f", "\x7f", "\x7f", "\x7f", "q")
+    check("signs in a search are only text", status == 0 and calls == "" and "Customers" in out, repr(out[-300:]))
+    status, out, calls = keys(RELAY, *"remove an", "\r", *"reza", "\r", "y\n", "\n", "q")
+    check("a customer is found by typing their name", calls.strip().endswith("smartdns-acl del 5.1.2.4"), calls)
+    status, out, calls = keys(RELAY, *"stop routing")
+    check("the chosen one says its command", "d-dns domains del <domain>" in shown(out), shown(out))
+    for size, sign, not_ in (((45, 120), "  ██████╗   ██████╗", None), ((24, 80), "██████╗  ██████╗  ██████╗████████╗", None),
+                             ((20, 42), "╔╦╗╔═╗╔═╗", "██████╗")):
+        for press in ((), (R,)):
+            out = keys(RELAY, *press, size=size)[1]
+            pic = shown(out).replace("\r", "").split("\n")
+            check("%dx%d%s: the name fits it, and so does the rest" % (size[1], size[0], " inside a part" if press else ""),
+                  sign.strip() in out and (not_ is None or not_ not in out) and len(pic) <= size[0]
+                  and max(map(len, pic)) <= size[1], "\n".join(pic))
+    check("the name is blue", "\x1b[38;5;39m" + " ╔╦╗" in out, repr(out[:200]))
+    out = keys(RELAY, "q")[1]
     check("the cursor is given back", out.rstrip().endswith("\x1b[?25h"), repr(out[-60:]))
 
 print("every command it runs is installed")

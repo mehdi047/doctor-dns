@@ -1604,7 +1604,7 @@ esac
 banner() {
     local cols="${COLUMNS:-}" c="" n=""
     case "$cols" in ""|*[!0-9]*) cols="$(tput cols 2>/dev/null || echo 80)" ;; esac
-    if [ -t 1 ]; then c=$'\033[1;36m'; n=$'\033[0m'; fi
+    if [ -t 1 ]; then c=$'\033[1;94m'; n=$'\033[0m'; fi
     printf '\n%s' "$c"
     if [ "$cols" -ge 90 ] 2>/dev/null; then
         printf '%s\n' \
@@ -48375,9 +48375,10 @@ exit 0
 ##
 ## usage: d-dns [command]          with no command: the menu
 ##
-## Moving in the menu: the arrow keys (or j and k) and Enter, or an item's
-## number; q goes back. Where the terminal cannot do that - a pipe, a very
-## simple one - the same menu is a numbered list to answer.
+## The menu has two sides: the parts on the left, what each can do on the right.
+## The arrow keys and Enter move through it, and typing searches all of it.
+## Where the terminal cannot do that - a pipe, a very simple one - the same menu
+## is a numbered list to answer.
 #set -uo pipefail
 #
 ## Where this machine's config lives. Variables only so a test can point them
@@ -48397,25 +48398,27 @@ exit 0
 #elif [ -f "$ETC/node.env" ]; then role=node; fi
 #
 ## ------------------------------------------------------------------ colours
-#B=""; D=""; N=""; GREEN=""; RED=""; YEL=""; GREY=""; SEL=""; BAR="|"
+#B=""; N=""; BLUE=""; GREEN=""; RED=""; YEL=""; GREY=""; SEL=""; SELRED=""
 #if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then
-#    B=$'\e[1m'; D=$'\e[2m'; N=$'\e[0m'; RED=$'\e[31m'; YEL=$'\e[33m'
+#    B=$'\e[1m'; N=$'\e[0m'
 #    if [ "$(tput colors 2>/dev/null || echo 8)" -ge 256 ]; then
-#        GREEN=$'\e[38;5;42m'; GREY=$'\e[38;5;245m'; SEL=$'\e[48;5;236m'
+#        BLUE=$'\e[38;5;39m'; GREEN=$'\e[38;5;42m'; RED=$'\e[38;5;203m'; YEL=$'\e[38;5;221m'
+#        GREY=$'\e[38;5;245m'; SEL=$'\e[48;5;25m\e[97m'; SELRED=$'\e[48;5;124m\e[97m'
 #    else
-#        GREEN=$'\e[32m'; GREY=$'\e[2m'; SEL=$'\e[7m'
+#        BLUE=$'\e[94m'; GREEN=$'\e[32m'; RED=$'\e[31m'; YEL=$'\e[33m'
+#        GREY=$'\e[2m'; SEL=$'\e[44m\e[97m'; SELRED=$'\e[41m\e[97m'
 #    fi
 #fi
 ## The drawn signs, where the terminal's language can show them.
-#DOT="*"; ON="#"; OFF="."; UPDOWN="up/down"; SEP="-"; GO=">"
+#DRAWN=""; HEART="*"; LINE="-"; BEAT="/\\"; WALL="|"; MARK=">"; SEP="-"; KEYS="arrows move"
 #case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
-#    *[Uu][Tt][Ff]*) BAR="▌"; DOT="●"; ON="▰"; OFF="▱"; UPDOWN="↑↓"; SEP="·"; GO="›" ;;
+#    *[Uu][Tt][Ff]*) DRAWN=1; HEART="♥"; LINE="─"; BEAT="╱╲"; WALL="│"; MARK="▸"; SEP="·"; KEYS="← → ↑ ↓ move" ;;
 #esac
 #
-## The name, as the installer draws it, and a small one for a small window.
-## Empty where the terminal cannot show it.
-#LOGO_BIG=(); LOGO_SMALL=()
-#if [ "$DOT" = "●" ] && [ -t 1 ]; then
+## The name, as the installer draws it; the same letters closer together, for a
+## window of 80 columns; and a small one. Empty where the terminal cannot show it.
+#LOGO_BIG=(); LOGO_MID=(); LOGO_SMALL=()
+#if [ -n "$DRAWN" ] && [ -t 1 ]; then
 #    LOGO_BIG=(
 #    ' ██████╗   ██████╗   ██████╗ ████████╗  ██████╗  ██████╗     ██████╗  ███╗   ██╗ ███████╗'
 #    ' ██╔══██╗ ██╔═══██╗ ██╔════╝ ╚══██╔══╝ ██╔═══██╗ ██╔══██╗    ██╔══██╗ ████╗  ██║ ██╔════╝'
@@ -48424,19 +48427,23 @@ exit 0
 #    ' ██████╔╝ ╚██████╔╝ ╚██████╗    ██║    ╚██████╔╝ ██║  ██║    ██████╔╝ ██║ ╚████║ ███████║'
 #    ' ╚═════╝   ╚═════╝   ╚═════╝    ╚═╝     ╚═════╝  ╚═╝  ╚═╝    ╚═════╝  ╚═╝  ╚═══╝ ╚══════╝'
 #    )
+#    LOGO_MID=(
+#    '██████╗  ██████╗  ██████╗████████╗ ██████╗ ██████╗   ██████╗ ███╗   ██╗███████╗'
+#    '██╔══██╗██╔═══██╗██╔════╝╚══██╔══╝██╔═══██╗██╔══██╗  ██╔══██╗████╗  ██║██╔════╝'
+#    '██║  ██║██║   ██║██║        ██║   ██║   ██║██████╔╝  ██║  ██║██╔██╗ ██║███████╗'
+#    '██║  ██║██║   ██║██║        ██║   ██║   ██║██╔══██╗  ██║  ██║██║╚██╗██║╚════██║'
+#    '██████╔╝╚██████╔╝╚██████╗   ██║   ╚██████╔╝██║  ██║  ██████╔╝██║ ╚████║███████║'
+#    '╚═════╝  ╚═════╝  ╚═════╝   ╚═╝    ╚═════╝ ╚═╝  ╚═╝  ╚═════╝ ╚═╝  ╚═══╝╚══════╝'
+#    )
 #    LOGO_SMALL=(
 #    ' ╔╦╗╔═╗╔═╗╔╦╗╔═╗╦═╗  ╔╦╗╔╗╔╔═╗'
 #    '  ║║║ ║║   ║ ║ ║╠╦╝   ║║║║║╚═╗'
 #    ' ═╩╝╚═╝╚═╝ ╩ ╚═╝╩╚═  ═╩╝╝╚╝╚═╝'
 #    )
 #fi
-## The small one, with a few words beside it; just the words without it.
 #small_logo() {
-#    local i
-#    if [ "${#LOGO_SMALL[@]}" = 0 ]; then printf ' %s%s%s %s%s%s\n' "$GREEN" "$BAR" "$N" "$B" "$1" "$N"; return; fi
-#    for i in 0 1 2; do
-#        printf '%s%s%s%s\n' "$GREEN" "${LOGO_SMALL[i]}" "$N" "$([ "$i" != 1 ] || printf '   %s%s%s' "$B" "$1" "$N")"
-#    done
+#    if [ "${#LOGO_SMALL[@]}" = 0 ]; then printf ' %s%sdoctor dns%s\n' "$BLUE" "$B" "$N"; return; fi
+#    printf "$BLUE%s$N\n" "${LOGO_SMALL[@]}"
 #}
 #
 #die() { printf '%s\n' "$*" >&2; exit 1; }
@@ -48444,10 +48451,10 @@ exit 0
 #exitish()  { [ "$role" = exit ] || [ "$role" = single ]; }
 #
 ## ------------------------------------------------------------------- help
-#line() { printf '    %s%-26s%s %s\n' "$YEL" "$1" "$N" "$2"; }
-#head_() { printf '\n  %s%s%s\n' "$GREEN" "$1" "$N"; }
+#line() { printf '    %s%-26s%s %s\n' "$BLUE" "$1" "$N" "$2"; }
+#head_() { printf '\n  %s%s%s\n' "$B" "$1" "$N"; }
 #usage() {
-#    echo; small_logo "d-dns $VERSION${role:+   $role}"
+#    echo; small_logo; printf '\n  %sd-dns%s %s\n' "$B" "$N" "$VERSION${role:+ $SEP $role}"
 #    printf '\n  usage: sudo d-dns [command]      with no command: the menu\n'
 #    head_ "Service"
 #    line "status" "what runs here, and how it is doing"
@@ -48507,9 +48514,20 @@ exit 0
 #}
 #
 ## ---------------------------------------------------------------- the engine
-## A menu is a list of rows: "#HEADING", or "label|hint|action" - with ! before
-## the label for something dangerous. The action is evaluated when chosen; what
-## somebody typed reaches a command as "$REPLY", quoted, never evaluated.
+## The menu is a list of parts (SEC) and of items, each with its part, label,
+## hint and action. ! before a label is something dangerous. The action is
+## evaluated when chosen; what somebody typed reaches a command as "$REPLY",
+## quoted, never evaluated.
+#SEC=(); IT_S=(); IT_L=(); IT_H=(); IT_A=()
+#part() {   # NAME "label|hint|action"...
+#    local row name="$1"; shift
+#    SEC+=("$name")
+#    for row in "$@"; do
+#        IT_S+=("$((${#SEC[@]} - 1))"); IT_L+=("${row%%|*}"); row="${row#*|}"
+#        IT_H+=("${row%%|*}"); IT_A+=("${row#*|}")
+#    done
+#}
+#
 #FANCY=""
 #if [ -t 0 ] && [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] && [ -z "${D_DNS_PLAIN:-}" ]; then FANCY=1; fi
 #SAVED_TTY=""
@@ -48517,165 +48535,249 @@ exit 0
 #cursor_off() { printf '\e[?25l'; stty -echo 2>/dev/null; }
 #if [ -n "$FANCY" ]; then SAVED_TTY="$(stty -g 2>/dev/null)"; trap cursor_on EXIT; fi
 #
-## One key press into KEY: a letter, up, down, enter, esc - or "" when nothing
-## came in the time given.
+## One key press into KEY: what was typed, or up, down, left, right, enter, esc,
+## back, tab; fails when nothing came in the time given.
 #read_key() {
 #    local rest
 #    KEY=""
 #    IFS= read -rsn1 ${1:+-t "$1"} KEY || { [ $? -gt 128 ] && { KEY=""; return 1; }; KEY=eof; return 0; }
 #    case "$KEY" in
 #        "") KEY=enter ;;
+#        $'\t') KEY=tab ;;
+#        $'\x7f'|$'\b') KEY=back ;;
 #        $'\e')
 #            IFS= read -rsn2 -t 0.05 rest || rest=""
 #            case "$rest" in
-#                "[A"|OA) KEY=up ;; "[B"|OB) KEY=down ;;
+#                "[A"|OA) KEY=up ;; "[B"|OB) KEY=down ;; "[C"|OC) KEY=right ;; "[D"|OD) KEY=left ;;
 #                "[H"|OH) KEY=home ;; "[F"|OF) KEY=end ;;
 #                "[5") KEY=home; read -rsn1 -t 0.05 rest ;; "[6") KEY=end; read -rsn1 -t 0.05 rest ;;
-#                "[C"|OC) KEY=enter ;; "[D"|OD|"") KEY=esc ;;
+#                "") KEY=esc ;;
 #                *) KEY=other ;;
 #            esac ;;
-#        k) KEY=up ;; j) KEY=down ;;
+#        [[:cntrl:]]) KEY=other ;;
 #    esac
 #    return 0
 #}
 #
-## choose TITLE ROW...   CHOICE is the row's place among the items (1 up), 0 for
-## back. HEADER names a function whose lines go on top, drawn again now and then.
-## LOGO=1 puts the name above it all.
-#HEADER=""; BACK=back; START=1; LOGO=""
-#choose() {
-#    local title="$1"; shift
-#    local -a label=() hint=() at=() heads=()
-#    local row i n=0 pending=""
-#    for row in "$@"; do
-#        case "$row" in
-#            "#"*) pending="${row#\#}" ;;
-#            *) n=$((n + 1)); label[n]="${row%%|*}"; row="${row#*|}"; hint[n]="${row%%|*}"
-#               heads[n]="$pending"; pending="" ;;
-#        esac
-#    done
-#    CHOICE=0
-#    local back="$BACK" header="$HEADER" sel="$START" logo="$LOGO"
-#    BACK=back; HEADER=""; START=1; LOGO=""
-#    [ "$sel" -ge 1 ] && [ "$sel" -le "$n" ] || sel=1
+## A numbered list to answer, where nothing can be drawn. CHOICE is the place,
+## from 1; 0 for back; none for an answer that is not on it.
+#numbered() {   # TITLE BACK LABEL...
+#    local title="$1" back="$2" i row; shift 2
+#    printf '\n%s%s%s\n\n' "$B" "$title" "$N"
+#    i=0
+#    for row in "$@"; do i=$((i + 1)); printf '  %2d) %s\n' "$i" "${row#!}"; done
+#    printf '\n   0) %s\n\nchoice: ' "$back"
+#    read -r row || exit 0
+#    CHOICE=none
+#    case "$row" in 0|q) CHOICE=0; return ;; ""|*[!0-9]*) return ;; esac
+#    [ "${#row}" -le 4 ] && [ "$((10#$row))" -ge 1 ] && [ "$((10#$row))" -le "$i" ] && CHOICE=$((10#$row))
+#}
 #
-#    if [ -z "$FANCY" ]; then
-#        if [ -n "$logo" ]; then echo; small_logo "$title"
-#        else printf '\n%s%s%s\n' "$B" "$title" "$N"; fi
-#        [ -z "$header" ] || "$header"
-#        for ((i = 1; i <= n; i++)); do
-#            [ -z "${heads[i]}" ] || printf '\n  %s\n' "${heads[i]}"
-#            printf '  %2d) %s\n' "$i" "${label[i]#!}"
-#        done
-#        printf '\n   0) %s\n\nchoice: ' "$back"
-#        read -r row || exit 0
-#        case "$row" in 0|q) return 0 ;; ""|*[!0-9]*) CHOICE=none; return 0 ;; esac
-#        [ "${#row}" -le 4 ] && [ "$((10#$row))" -ge 1 ] && [ "$((10#$row))" -le "$n" ] || { CHOICE=none; return 0; }
-#        CHOICE=$((10#$row)); return 0
-#    fi
-#
-#    local rows cols top=1 room frame typed="" text pad colour head_text="" wide
-#    local -a body=()
-#    [ -z "$header" ] || head_text="$("$header")"
+## Draw the parts and their items, and wait for one. CHOICE is its place in the
+## items, from 0; empty for leaving. AT_SEC, AT_POS and AT_SIDE are where it
+## starts and where it was left. With a second argument: the name and the
+## server's health on top.
+#AT_SEC=0; AT_POS=0; AT_SIDE=0
+#browse() {
+#    local title="$1" home="${2:-}" query="" tick=0 fresh="" i k n row text word pad
+#    local rows cols room left right lsel rsel top=0 two sel colour frame gap
+#    local -a vis=() rl=() logo=()
+#    CHOICE=""
+#    [ "${#SEC[@]}" -gt 1 ] || AT_SIDE=1
+#    [ -z "$home" ] || vitals
 #    cursor_off
 #    printf '\e[H\e[2J'
 #    while :; do
+#        if [ -z "$fresh" ]; then
+#            vis=()
+#            for i in "${!IT_L[@]}"; do
+#                if [ -z "$query" ]; then [ "${IT_S[i]}" = "$AT_SEC" ] || continue
+#                else
+#                    text="${SEC[IT_S[i]]} ${IT_L[i]} ${IT_H[i]}"; text="${text,,}"
+#                    set -f
+#                    for word in ${query,,}; do case "$text" in *"$word"*) ;; *) set +f; continue 2 ;; esac; done
+#                    set +f
+#                fi
+#                vis+=("$i")
+#            done
+#            fresh=1
+#        fi
+#        n=${#vis[@]}
+#        [ "$AT_POS" -lt "$n" ] || AT_POS=$((n - 1)); [ "$AT_POS" -ge 0 ] || AT_POS=0
+#
 #        read -r rows cols < <(stty size 2>/dev/null || echo "24 80")
 #        [ "${rows:-0}" -gt 0 ] || rows=24; [ "${cols:-0}" -gt 0 ] || cols=80
-#        wide=$((cols - 2)); [ "$wide" -le 64 ] || wide=64
-#        # Every line of the list, headings and gaps too, and where each item is.
-#        body=()
-#        for ((i = 1; i <= n; i++)); do
-#            if [ -n "${heads[i]}" ]; then
-#                [ "$i" = 1 ] || body+=("")
-#                body+=("   ${GREY}${heads[i]}${N}")
+#        frame=""; room=$((rows - 4))
+#        if [ -n "$home" ]; then
+#            logo=()
+#            if [ "$cols" -ge 90 ] && [ "$rows" -ge 22 ]; then logo=(${LOGO_BIG[@]+"${LOGO_BIG[@]}"})
+#            elif [ "$cols" -ge 80 ] && [ "$rows" -ge 22 ]; then logo=(${LOGO_MID[@]+"${LOGO_MID[@]}"})
+#            elif [ "$cols" -ge 34 ] && [ "$rows" -ge 17 ]; then logo=(${LOGO_SMALL[@]+"${LOGO_SMALL[@]}"}); fi
+#            if [ "${#logo[@]}" -gt 0 ]; then
+#                [ "$rows" -lt 26 ] || { frame+=$'\e[K\n'; room=$((room - 1)); }
+#                for row in "${logo[@]}"; do frame+="$BLUE$row$N"$'\e[K\n'; done
+#                frame+=$'\e[K\n'; room=$((room - ${#logo[@]} - 1))
 #            fi
-#            text="${label[i]#!}"; colour="$GREEN"
-#            [ "$text" = "${label[i]}" ] || colour="$RED"
-#            text="${text:0:$((wide - 9))}"
-#            at[i]=${#body[@]}
-#            if [ "$i" = "$sel" ]; then
-#                printf -v pad '%*s' "$((wide - 7 - ${#text}))" ''
-#                body+=(" ${GREEN}${BAR}${N}${SEL}${B} $(printf '%2d' "$i")  ${text}${pad}${N}")
-#            else
-#                body+=("   ${colour}$(printf '%2d' "$i")${N}  ${text}")
-#            fi
-#        done
-#        frame=" ${GREEN}${BAR}${N} ${B}${title}${N}"$'\e[K\n\e[K\n'
-#        room=$((rows - 6))
-#        i=0; [ -z "$head_text" ] || i=$(($(printf '%s\n' "$head_text" | wc -l) + 1))
-#        if [ -n "$logo" ] && [ "${#LOGO_BIG[@]}" -gt 0 ]; then
-#            # The large one where everything still fits under it.
-#            if [ "$cols" -ge 90 ] && [ "$((room - i - 7))" -ge "${#body[@]}" ]; then
-#                text=""
-#                for row in "${LOGO_BIG[@]}"; do text+="${GREEN}${row}${N}"$'\e[K\n'; done
-#                frame="$text"$'\e[K\n'"$frame"; room=$((room - 7))
-#            elif [ "$cols" -ge "$((36 + ${#title}))" ] && [ "$rows" -ge 20 ]; then
-#                frame=""
-#                while IFS= read -r row; do frame+="$row"$'\e[K\n'; done < <(small_logo "$title")
-#                frame+=$'\e[K\n'; room=$((room - 2))
-#            fi
-#        fi
-#        if [ -n "$head_text" ]; then
-#            i=$((i - 1))
-#            # On a short screen the list matters more than the figures.
-#            if [ "$((room - i - 1))" -ge 8 ]; then
-#                room=$((room - i - 1))
-#                while IFS= read -r row; do frame+="$row"$'\e[K\n'; done <<<"$head_text"
-#                frame+=$'\e[K\n'
-#            fi
+#            # The heart, its line with the beat moving along it, and the news.
+#            pad=""; k=$((tick % 12))
+#            for ((i = 0; i < 12; i++)); do
+#                if [ "$i" = "$k" ]; then pad+="$BEAT"; else pad+="$LINE"; fi
+#            done
+#            colour="$GREEN"; [ -z "$HURTS" ] || colour="$RED"
+#            if [ "$cols" -ge 60 ]; then text="$title"; else text=""; pad=""; fi
+#            row="${HURTS:-healthy}"; row="${row:0:$((cols - 6 - ${#pad} - ${#text}))}"
+#            frame+=" $colour$HEART $B$row$N $colour$pad$N  $GREY$text$N"$'\e[K\n'
+#            frame+="   $GREY${FACTS:0:$((cols - 4))}$N"$'\e[K\n\e[K\n'
+#            room=$((room - 3))
+#        else
+#            frame+=" $BLUE$B$title$N"$'\e[K\n\e[K\n'; room=$((room - 2))
 #        fi
 #        [ "$room" -ge 3 ] || room=3
-#        if [ "${#body[@]}" -le "$room" ]; then top=0
-#        else
-#            [ "${at[sel]}" -ge "$top" ] || top=${at[sel]}
-#            [ "${at[sel]}" -lt "$((top + room))" ] || top=$((${at[sel]} - room + 1))
-#            [ "$sel" != 1 ] || top=0
+#
+#        # The left side, as wide as its longest name; alone, one side at a time,
+#        # in a window too narrow for both.
+#        left=0; two=""
+#        if [ "${#SEC[@]}" -gt 1 ]; then
+#            for row in "${SEC[@]}"; do [ "${#row}" -le "$left" ] || left=${#row}; done
+#            left=$((left + 5)); [ "$cols" -lt 48 ] || two=1
 #        fi
-#        for ((i = top; i < top + room && i < ${#body[@]}; i++)); do frame+="${body[i]}"$'\e[K\n'; done
-#        text="${hint[sel]}"
-#        frame+=$'\e[K\n'" ${GREEN}${GO}${N} ${text:0:$((cols - 4))}"$'\e[K\n'
-#        text="$UPDOWN move $SEP Enter open $SEP 1-$n jump $SEP q $back"
-#        [ "${#body[@]}" -le "$room" ] || text="$text $SEP more below or above"
-#        frame+="   ${GREY}${text:0:$((cols - 4))}${typed:+   $typed}${N}"$'\e[K'
+#        right=$((cols - 2)); [ -z "$two" ] || right=$((cols - left - 4))
+#        [ "$right" -le 66 ] || right=66
+#        lsel=$AT_SEC; rsel=-1
+#        [ "$AT_SIDE" = 0 ] && [ -z "$query" ] || rsel=$AT_POS
+#
+#        rl=(); sel=0
+#        for ((k = 0; k < n; k++)); do
+#            i=${vis[k]}; text="${IT_L[i]#!}"
+#            [ -z "$query" ] || [ "${#SEC[@]}" -le 1 ] || text="$text  (${SEC[IT_S[i]]})"
+#            text="${text:0:$((right - 3))}"
+#            if [ "$k" = "$rsel" ]; then
+#                sel=${#rl[@]}; colour="$SEL"; [ "${IT_L[i]#!}" = "${IT_L[i]}" ] || colour="$SELRED"
+#                printf -v pad '%*s' "$((right - 2 - ${#text}))" ''
+#                rl+=("$colour$B $text$pad$N")
+#                [ -z "${IT_H[i]}" ] || rl+=("   $GREY${IT_H[i]:0:$((right - 4))}$N")
+#            else rl+=(" $text"); fi
+#        done
+#        [ "$n" -gt 0 ] || rl=(" ${GREY}nothing here by that name$N")
+#        [ -n "$two" ] || [ "$rsel" != -1 ] || rl=()
+#        # Keep the chosen one, and the line under it, inside the window.
+#        [ "$sel" -ge "$top" ] || top=$sel
+#        [ "$((sel + 1))" -lt "$((top + room))" ] || top=$((sel + 2 - room))
+#        [ "$top" -le "$((${#rl[@]} - room))" ] || top=$((${#rl[@]} - room))
+#        [ "$top" -ge 0 ] || top=0
+#        k=0; [ "$lsel" -lt "$room" ] || k=$((lsel - room + 1))
+#        for ((i = 0; i < room; i++)); do
+#            [ "$i" -lt "${#rl[@]}" ] || [ "$((i + k))" -lt "${#SEC[@]}" ] || break
+#            row=""
+#            if [ -n "$two" ] || { [ "$left" -gt 0 ] && [ "$rsel" = -1 ]; }; then
+#                text="${SEC[i + k]:-}"
+#                printf -v pad '%*s' "$((left - 3 - ${#text}))" ''
+#                if [ "$((i + k))" != "$lsel" ] || [ -n "$query" ]; then row="   $text$pad"
+#                elif [ "$rsel" = -1 ]; then row=" $BLUE$MARK$N$SEL$B $text $N${pad# }"
+#                else row=" $BLUE$MARK $B$text$N$pad"; fi
+#                [ -z "$two" ] || row+="$GREY$WALL$N "
+#            fi
+#            if [ -n "$two" ] || [ "$rsel" != -1 ]; then row+="${rl[top + i]:-}"; fi
+#            frame+="$row"$'\e[K\n'
+#        done
+#        gap=""; [ "${#rl[@]}" -le "$((top + room))" ] || gap=" $SEP more below"
+#        frame+=$'\e[K\n'
+#        if [ -n "$query" ]; then
+#            frame+=" ${BLUE}search:$N $B$query$N${BLUE}_$N"$'\e[K\n'
+#            text="Enter open $SEP Esc clear the search$gap"
+#        else
+#            frame+=" ${GREY}type to search$N"$'\e[K\n'
+#            text="$KEYS $SEP Enter open $SEP q $([ -n "$home" ] && echo quit || echo back)$gap"
+#        fi
+#        frame+=" $GREY${text:0:$((cols - 2))}$N"$'\e[K'
 #        printf '\e[H%s\e[J' "$frame"
 #
-#        if ! read_key 5; then
-#            [ -z "$header" ] || head_text="$("$header")"
-#            typed=""; continue
+#        if ! read_key 1; then
+#            tick=$((tick + 1))
+#            [ -z "$home" ] || [ "$((tick % 10))" != 0 ] || vitals
+#            continue
 #        fi
 #        case "$KEY" in
-#            up) sel=$((sel > 1 ? sel - 1 : n)); typed="" ;;
-#            down) sel=$((sel < n ? sel + 1 : 1)); typed="" ;;
-#            home) sel=1; typed="" ;; end) sel=$n; typed="" ;;
-#            enter) CHOICE=$sel; break ;;
-#            q|Q|esc|eof) CHOICE=0; break ;;
-#            [0-9])
-#                # 1 and then 0 reaches the tenth.
-#                typed="$typed$KEY"
-#                [ "$((10#$typed))" -le "$n" ] || typed="$KEY"
-#                [ "$((10#$typed))" -ge 1 ] && [ "$((10#$typed))" -le "$n" ] && sel=$((10#$typed)) || typed=""
-#                ;;
+#            up|down|home|end)
+#                if [ "$rsel" = -1 ]; then
+#                    n=${#SEC[@]}; i=$AT_SEC
+#                else i=$AT_POS; fi
+#                [ "$n" -gt 0 ] || continue
+#                case "$KEY" in up) i=$(((i + n - 1) % n)) ;; down) i=$(((i + 1) % n)) ;;
+#                    home) i=0 ;; end) i=$((n - 1)) ;; esac
+#                if [ "$rsel" = -1 ]; then AT_SEC=$i; AT_POS=0; top=0; fresh=""; else AT_POS=$i; fi ;;
+#            right|tab) [ -n "$query" ] || AT_SIDE=1 ;;
+#            left) [ -n "$query" ] || [ "${#SEC[@]}" -le 1 ] || AT_SIDE=0 ;;
+#            enter)
+#                if [ "$rsel" = -1 ]; then AT_SIDE=1
+#                elif [ "$n" -gt 0 ]; then
+#                    CHOICE=${vis[AT_POS]}
+#                    # Come back to it in its own part, not in the search.
+#                    AT_SEC=${IT_S[CHOICE]}; AT_SIDE=1; k=0
+#                    for i in "${!IT_L[@]}"; do
+#                        [ "$i" != "$CHOICE" ] || break
+#                        [ "${IT_S[i]}" != "$AT_SEC" ] || k=$((k + 1))
+#                    done
+#                    AT_POS=$k; break
+#                fi ;;
+#            esc)
+#                if [ -n "$query" ]; then query=""; AT_POS=0; fresh=""
+#                elif [ "$AT_SIDE" = 1 ] && [ "${#SEC[@]}" -gt 1 ]; then AT_SIDE=0
+#                else break; fi ;;
+#            back)
+#                if [ -n "$query" ]; then query="${query%?}"; AT_POS=0; top=0; fresh=""
+#                elif [ "${#SEC[@]}" -gt 1 ]; then AT_SIDE=0; fi ;;
+#            eof) break ;;
+#            q|Q) if [ -z "$query" ]; then break; fi; query+="$KEY"; AT_POS=0; fresh="" ;;
+#            other) ;;
+#            *)  if [ "$KEY" = " " ] && [ -z "$query" ]; then continue; fi
+#                [ "${#query}" -ge 30 ] || query+="$KEY"
+#                AT_POS=0; top=0; fresh="" ;;
 #        esac
 #    done
 #    printf '\e[H\e[2J'
 #    cursor_on
 #}
 #
-## menu TITLE ROW...  a menu that stays until somebody goes back.
-#menu() {
-#    local title="$1" back="$BACK" header="$HEADER" logo="$LOGO" last=1 row i; shift
-#    while :; do
-#        BACK="$back" HEADER="$header" START="$last" LOGO="$logo"
-#        choose "$title" "$@"
-#        case "$CHOICE" in 0) return 0 ;; none) continue ;; esac
-#        last=$CHOICE; i=0
-#        for row in "$@"; do
-#            case "$row" in "#"*) continue ;; esac
-#            i=$((i + 1)); [ "$i" = "$last" ] && break
+## pick TITLE "label|hint"...   one of a list, into CHOICE from 0; fails for back.
+#pick() {
+#    local title="$1"; shift
+#    if [ -z "$FANCY" ]; then
+#        while :; do
+#            numbered "$title" back "${@%%|*}"
+#            case "$CHOICE" in none) continue ;; 0) return 1 ;; esac
+#            CHOICE=$((CHOICE - 1)); return 0
 #        done
-#        row="${row#*|}"
-#        eval "${row#*|}"
+#    fi
+#    local -a SEC=() IT_S=() IT_L=() IT_H=() IT_A=()
+#    local AT_SEC=0 AT_POS=0 AT_SIDE=1
+#    part "$title" "$@"
+#    browse "$title"
+#    [ -n "$CHOICE" ]
+#}
+#
+## The whole menu, until somebody leaves it.
+#menu() {
+#    local title="$1" s i
+#    local -a mine=() names=()
+#    while [ -n "$FANCY" ]; do
+#        browse "$title" home
+#        [ -n "$CHOICE" ] || return 0
+#        eval "${IT_A[CHOICE]}"
+#    done
+#    while :; do
+#        printf '\n%s\n' "$title"; vitals; show_vitals
+#        numbered "doctor dns" quit "${SEC[@]}"
+#        case "$CHOICE" in none) continue ;; 0) return 0 ;; esac
+#        s=$((CHOICE - 1)); mine=(); names=()
+#        for i in "${!IT_L[@]}"; do
+#            [ "${IT_S[i]}" = "$s" ] && { mine+=("$i"); names+=("${IT_L[i]}"); }
+#        done
+#        while :; do
+#            numbered "${SEC[s]}" back "${names[@]}"
+#            case "$CHOICE" in none) continue ;; 0) break ;; esac
+#            eval "${IT_A[mine[CHOICE - 1]]}"
+#        done
 #    done
 #}
 #
@@ -48684,12 +48786,12 @@ exit 0
 #    printf '\n %spress enter to go back%s ' "$GREY" "$N"
 #    read -r _ || exit 0
 #}
-#title() { [ -z "$FANCY" ] || printf '\n %s%s%s %s%s%s\n' "$GREEN" "$BAR" "$N" "$B" "$1" "$N"; }
+#title() { [ -z "$FANCY" ] || printf '\n %s%s%s%s\n\n' "$BLUE" "$B" "$1" "$N"; }
 #
 ## Run one of d-dns's own commands from the menu, showing it first - so the next
 ## time it can be typed. Ctrl-C ends the command, not the menu.
 #run() {
-#    printf '\n %s$ d-dns %s%s\n\n' "$GREEN" "$*" "$N"
+#    printf '\n %s$ d-dns %s%s\n\n' "$BLUE" "$*" "$N"
 #    trap ':' INT
 #    ( trap - INT; "do_${1//-/_}" "${@:2}" )
 #    trap - INT
@@ -48717,8 +48819,8 @@ exit 0
 #do_status() {
 #    case "${1:-}" in -h|--help) echo "usage: d-dns status - what runs here, and how it is doing"; return 0 ;; esac
 #    need any
-#    printf ' %s%s%s %sdoctor dns %s%s  %s\n\n' "$GREEN" "$BAR" "$N" "$B" "$VERSION" "$N" "$role"
-#    dashboard; echo
+#    printf ' %s%sdoctor dns%s %s %s %s\n\n' "$BLUE" "$B" "$N" "$VERSION" "$SEP" "$role"
+#    vitals; show_vitals; echo
 #    if relayish; then smartdns status; else smartdns-doctor --no-fix; fi
 #}
 #do_doctor() { smartdns-doctor "$@"; }
@@ -48830,24 +48932,11 @@ exit 0
 #    installer --uninstall
 #}
 #
-## ------------------------------------------------------------- the dashboard
-#meter() {   # LABEL PERCENT
-#    local pct="$2" i s="" colour="$GREEN"
-#    [ "$pct" -lt 80 ] || colour="$YEL"; [ "$pct" -lt 92 ] || colour="$RED"
-#    for i in 1 2 3 4 5 6 7 8; do
-#        if [ "$((i * 100))" -le "$((pct * 8 + 50))" ]; then s+="$ON"; else s+="$OFF"; fi
-#    done
-#    printf '%s %s%s%s %d%%' "$1" "$colour" "$s" "$N" "$pct"
-#}
-#CPU_LAST=""
-#cpu_now() {
-#    local _ a b c d e f g h
-#    read -r _ a b c d e f g h _ < /proc/stat || return 1
-#    echo "$((a + b + c + f + g + h)) $((a + b + c + d + e + f + g + h))"
-#}
-#
-#dashboard() {
-#    local units="" u s names="" state i=0 down=""
+## ---------------------------------------------------------------- the health
+## HURTS: what is wrong, in a few words, or nothing. FACTS: a line about it.
+#HURTS=""; FACTS=""
+#vitals() {
+#    local units="" u s="" state="" up="" mem disk i=0
 #    case "$role" in
 #        exit) units="smartdns-panel:panel smartdns-admin:admin nginx:nginx" ;;
 #        node) units="smartdns-node:node nginx:nginx" ;;
@@ -48857,35 +48946,35 @@ exit 0
 #           [ "$role" = single ] && units="$units smartdns-panel:panel smartdns-admin:admin" ;;
 #    esac
 #    [ -f "$ETC/tunnel/tunnel.toml" ] || [ -f "$ETC/tunnel/tunnel.env" ] && units="$units smartdns-tunnel:tunnel"
-#    s=""
 #    for u in $units; do s="$s ${u%%:*}"; done
 #    # shellcheck disable=SC2086
 #    state="$(systemctl is-active $s 2>/dev/null)"
-#    names="  "
+#    HURTS=""
+#    # shellcheck disable=SC2086
+#    set -- $units
 #    while read -r s; do
-#        set -- $units; shift "$i" 2>/dev/null || break; u="${1:-}"; i=$((i + 1))
-#        [ -n "$u" ] || break
-#        if [ "$s" = active ]; then names+=" ${GREEN}${DOT}${N} ${u#*:}  "
-#        elif [ "${u#*:}" = tunnel ] && [ "$s" = inactive ]; then names+=" ${GREY}${DOT} tunnel off${N}  "
-#        else names+=" ${RED}${DOT}${N} ${u#*:}  "; down="$down ${u#*:}"; fi
+#        i=$((i + 1)); [ "$i" -le $# ] || break
+#        u="${!i}"; u="${u#*:}"
+#        if [ "$s" = active ]; then up="$up${up:+ $SEP }$u"
+#        # A tunnel that is off was switched off.
+#        elif [ "$u" = tunnel ] && [ "$s" = inactive ]; then up="$up${up:+ $SEP }tunnel off"
+#        else HURTS="$HURTS${HURTS:+, }$u is down"; fi
 #    done <<<"$state"
-#    printf '%s\n' "$names"
-#
-#    local one two cpu=0 mem disk
-#    one="$(cpu_now 2>/dev/null)"; sleep 0.15; two="$(cpu_now 2>/dev/null)"
-#    if [ -n "$one" ] && [ -n "$two" ] && [ "${two#* }" -gt "${one#* }" ]; then
-#        cpu=$((100 * (${two% *} - ${one% *}) / (${two#* } - ${one#* })))
-#    fi
-#    mem="$(awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{if (t) printf "%d", 100*(t-a)/t}' /proc/meminfo 2>/dev/null)"
-#    disk="$(df -P / 2>/dev/null | awk 'NR==2{sub("%","",$5); print $5}')"
-#    printf '   %s   %s   %s\n' "$(meter CPU "$cpu")" "$(meter RAM "${mem:-0}")" "$(meter Disk "${disk:-0}")"
+#    mem="$(awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{if (t && a) printf "%d", 100*(t-a)/t}' /proc/meminfo 2>/dev/null)"
+#    disk="$(df -P / 2>/dev/null | sed -n '2s/.* \([0-9]\{1,3\}\)% .*/\1/p')"
+#    [ "${disk:-0}" -lt 92 ] || HURTS="$HURTS${HURTS:+, }disk ${disk}% full"
+#    [ "${mem:-0}" -lt 95 ] || HURTS="$HURTS${HURTS:+, }memory ${mem}% full"
+#    [ -z "$HURTS" ] || HURTS="$HURTS $SEP see Health"
 #
 #    s=""
 #    if exitish && [ -f "$DB" ]; then s="$(smartdns-assistant figures 2>/dev/null)"
-#    elif relayish; then s="$(smartdns-acl list 2>/dev/null | awk '$1 ~ /^[0-9.]+$/ && $1 ~ /\./ {n++} END{printf "%d addresses registered", n}')"; fi
-#    u="$(awk '{d=int($1/86400); h=int($1%86400/3600); if (d) printf "up %dd %dh", d, h; else printf "up %dh %dm", h, int($1%3600/60)}' /proc/uptime 2>/dev/null)"
-#    printf '   %s%s%s%s\n' "$GREY" "${s:+$s $SEP }" "$u" "$N"
-#    [ -z "$down" ] || printf '   %s!%s is not running %s open Check & fix%s\n' "$RED" "$down" "$SEP" "$N"
+#    elif relayish; then s="$(smartdns-acl list 2>/dev/null | awk '$1 ~ /^[0-9.]+$/ && $1 ~ /\./ {n++} END{printf "%d addresses", n}')"; fi
+#    FACTS="$up${s:+ $SEP $s} $SEP memory ${mem:-?}% $SEP disk ${disk:-?}%"
+#}
+#show_vitals() {
+#    if [ -z "$HURTS" ]; then printf ' %s%s healthy%s\n' "$GREEN" "$HEART" "$N"
+#    else printf ' %s%s %s%s\n' "$RED" "$HEART" "$HURTS" "$N"; fi
+#    printf '   %s%s%s\n' "$GREY" "$FACTS" "$N"
 #}
 #
 ## ---------------------------------------------------------------- the menus
@@ -48897,11 +48986,8 @@ exit 0
 #        case "$ip" in *.*.*.*) ips+=("$ip"); rows+=("$(printf '%-16s %s' "$ip" "$name")|$rest|") ;; esac
 #    done < <(smartdns-acl list 2>/dev/null | tr '|' ' ')
 #    [ "${#ips[@]}" -gt 0 ] || { echo "   no address is registered yet"; pause; return 1; }
-#    while :; do
-#        choose "$1" "${rows[@]}"
-#        case "$CHOICE" in none) continue ;; 0) return 1 ;; esac
-#        REPLY="${ips[CHOICE - 1]}"; return 0
-#    done
+#    pick "$1" "${rows[@]}" || return 1
+#    REPLY="${ips[CHOICE]}"
 #}
 #add_address() {
 #    local ip
@@ -48925,45 +49011,38 @@ exit 0
 #    sure "$1 - go ahead?" && run "${@:2}"
 #}
 #
-#menu_customers() {
-#    menu "Customers" \
-#        '#ADDRESSES' \
+#part_customers() {
+#    part "Customers" \
 #        'Everyone, with usage|d-dns customers list|run customers list' \
 #        'One address|d-dns customers usage|pick_customer "Whose usage?" && run customers usage "$REPLY"' \
 #        'Register an address|d-dns customers add <address> [name]|add_address' \
 #        '!Remove an address|d-dns customers del <address>|pick_customer "Remove which?" && confirmed "remove $REPLY" customers del "$REPLY"' \
-#        '#USAGE AND SPEED' \
 #        '!Zero the counter of one address|d-dns customers reset <address>|pick_customer "Zero whose usage?" && confirmed "zero the usage of $REPLY" customers reset "$REPLY"' \
 #        '!Zero every counter|d-dns customers reset --all|confirmed "zero the usage of everyone" customers reset --all' \
 #        'Speed limits in force|d-dns speed list|run speed list' \
 #        '!Remove every speed limit|unlimited until the next sync - d-dns speed off|confirmed "every customer goes unlimited until the next sync" speed off' \
-#        '#ACCESS' \
 #        'Closed to strangers, or open?|d-dns customers enforce status|run customers enforce status' \
 #        '!Close it: registered addresses only|d-dns customers enforce on|confirmed "only registered addresses will get through" customers enforce on' \
 #        '!Open it to everyone|d-dns customers enforce off|confirmed "anyone who finds this relay could use it" customers enforce off' \
 #        'Save the list to disk now|d-dns customers save|run customers save'
 #}
 #
-#menu_domains() {
-#    menu "Domains" \
-#        '#LOOK' \
+#part_domains() {
+#    part "Domains" \
 #        'What happens to a domain|what this relay answers for it - d-dns domains test|asked "domain" domains test' \
 #        'What every template does with it|d-dns rules check <domain>|asked "domain" rules check' \
 #        'Find routed domains|by a word - d-dns domains find|asked "word" domains find' \
 #        'Every routed domain|a long list - d-dns domains list|run domains list' \
-#        '#CHANGE' \
 #        'Route a domain through the exit|d-dns domains add <domain>|asked "domain" domains add' \
 #        '!Stop routing a domain|d-dns domains del <domain>|asked "domain" domains del' \
 #        'Never route a domain|even under a routed one - d-dns domains bypass|asked "domain" domains bypass' \
 #        'Undo that|d-dns domains unbypass <domain>|asked "domain" domains unbypass' \
-#        '#TEMPLATES' \
 #        'Every template|its port, customers and rules - d-dns rules|run rules' \
 #        'One template in full|d-dns rules show <name>|asked "template name" rules show'
 #}
 #
-#menu_logs() {
+#part_logs() {
 #    local rows=(
-#        '#LOGS'
 #        'Recent logs|each part, running or not - d-dns logs|run logs'
 #        'Only warnings and errors|d-dns logs -e|run logs -e'
 #        'Live|Ctrl-C to stop - d-dns logs -f|run logs -f'
@@ -48972,27 +49051,24 @@ exit 0
 #    )
 #    exitish && rows+=('Telegram bot|d-dns bot-logs|run bot-logs')
 #    relayish && rows+=(
-#        '#WATCH'
 #        'What a customer asks for, live|d-dns watch [customer]|watch_customer'
 #        'Which DNS this relay asks|and does it answer - d-dns resolver|run resolver'
 #    )
-#    menu "Logs" "${rows[@]}"
+#    part "Logs" "${rows[@]}"
 #}
 #
-#menu_admin() {
-#    menu "Admin panel" \
-#        '#ADDRESS' \
+#part_admin() {
+#    part "Admin panel" \
 #        'Show its address|forgot it? start here - d-dns admin|run admin' \
 #        'Another port|d-dns admin port <port>|asked "new port" admin port' \
 #        '!A new secret path|the old address stops working - d-dns admin path|confirmed "the old address stops working" admin path' \
-#        '#SIGNING IN' \
 #        'Username|d-dns admin username <name>|asked "new username" admin username' \
 #        'Password|d-dns admin password|run admin password' \
 #        '!New path and password at once|d-dns admin rotate|confirmed "the old address and password stop working" admin rotate'
 #}
 #
-#menu_tunnel() {
-#    menu "Tunnel" \
+#part_tunnel() {
+#    part "Tunnel" \
 #        'Is it carrying traffic?|d-dns tunnel|run tunnel' \
 #        'Turn it on|d-dns tunnel on|run tunnel on' \
 #        '!Turn it off|traffic goes straight to the exit - d-dns tunnel off|confirmed "traffic goes straight to the exit from now on" tunnel off' \
@@ -49008,20 +49084,17 @@ exit 0
 #        rows=("$(basename "$f")|$(du -h "$f" | cut -f1)|" ${rows[@]+"${rows[@]}"})
 #    done
 #    [ "${#files[@]}" -gt 0 ] || { title "Restore"; ask "path of the backup file"; return; }
-#    while :; do
-#        choose "Restore which?" "${rows[@]}"
-#        case "$CHOICE" in none) continue ;; 0) return 1 ;; esac
-#        REPLY="${files[CHOICE - 1]}"; return 0
-#    done
+#    pick "Restore which?" "${rows[@]}" || return 1
+#    REPLY="${files[CHOICE]}"
 #}
-#menu_backup() {
-#    menu "Backup" \
+#part_backup() {
+#    part "Backup" \
 #        'Save the database now|into '"$BACKUPS"' - d-dns backup|run backup' \
 #        '!Restore a backup|shows what is in it first - d-dns restore <file>|pick_backup && run restore "$REPLY"'
 #}
 #
-#menu_assistant() {
-#    menu "Assistant" \
+#part_assistant() {
+#    part "Assistant" \
 #        'What it proposed|and apply, reject or undo it - d-dns proposals|run proposals' \
 #        'Connect it|the line to run on your own computer - d-dns assistant|run assistant'
 #}
@@ -49039,33 +49112,22 @@ exit 0
 #
 #main_menu() {
 #    need any
-#    local rows=('#MANAGE')
-#    relayish && rows+=(
-#        'Customers|registered addresses, usage and access|menu_customers'
-#        'Domains|which sites go through the exit|menu_domains'
-#    )
-#    exitish && rows+=(
-#        'Admin panel|its address, port, path and password|menu_admin'
-#        'Assistant|connect an AI assistant, and see what it proposed|menu_assistant'
-#    )
-#    [ "$role" = relay ] || [ "$role" = exit ] && rows+=('Tunnel|between the relay and the exit|menu_tunnel')
-#    [ "$role" = node ] && rows=()
-#    rows+=(
-#        '#SERVICE'
-#        'Status|what runs here, and how it is doing|run status'
-#        'Logs|recent, live, errors only, or one file to send|menu_logs'
-#        'Restart|every part of doctor dns|restart_all'
+#    local rows=(
 #        'Check & fix|finds what is wrong and offers to fix it - d-dns doctor|run doctor'
-#        '#SYSTEM'
-#        'Certificate|get or renew one for a domain|asked "domain" cert'
+#        'Status|what runs here, and how it is doing|run status'
+#        'Restart|every part of doctor dns|restart_all'
 #    )
-#    exitish && rows+=('Backup|save the database, or put one back|menu_backup')
-#    rows+=(
-#        'Update|install the latest version|run update; again'
+#    if relayish; then part_customers; part_domains; fi
+#    if exitish; then part_admin; part_assistant; fi
+#    [ "$role" = relay ] || [ "$role" = exit ] && part_tunnel
+#    part "Health" "${rows[@]}"
+#    part_logs
+#    if exitish; then part_backup; fi
+#    part "System" \
+#        'Certificate|get or renew one for a domain - d-dns cert|asked "domain" cert' \
+#        'Update|install the latest version - d-dns update|run update; again' \
 #        '!Uninstall|remove doctor dns from this machine|run uninstall; again'
-#    )
-#    HEADER=dashboard BACK=quit LOGO=1
-#    menu "d-dns $VERSION   $role" "${rows[@]}"
+#    menu "$role $SEP $VERSION"
 #}
 #
 ## ------------------------------------------------------------------- start
