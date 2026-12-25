@@ -43,7 +43,7 @@ from where you are, the same file is at
 [More on installing](#install-in-detail) - single servers, nodes, upgrades,
 ports.
 
-**Alpha.** Help us carry this project forward with your bug reports.
+Help us carry this project forward with your bug reports.
 
 They are worth more than anything else right now. If something breaks, or a
 service you expected to work does not,
@@ -109,6 +109,9 @@ certificate naming no console host at all.
 | **Telegram bot** | a ready bot for customers (buy, send the slip, register an address in one tap, the wallet, the invitation link, every server's DNS, DoT and DoH, tickets) and for the operator (approve a receipt with one button, answer tickets, a daily report, a message to many customers at once, with photos and videos); a channel customers must join first; set up from the admin panel; a seller sets up their own |
 | **WireGuard** | beside the DNS, for where DNS does not work: one config per relay, as a QR in the bot and on the customer's page; only the service's own sites go through it, the rest of the phone's internet goes direct, so it is not a VPN; by default a config works only from the customer's registered addresses; off until the admin turns it on |
 | **IP addresses beside the domains** | for a game that connects straight to an address and never asks a name: add addresses or ranges on the domains page, in a group if you like, and tick them in each template as you do a domain; the customers' WireGuard and OpenVPN send just those through the relay to the exit; counted, speed-limited, and closed to every other address, so it is never a VPN. L2TP can carry all of a customer's internet, if you tick it |
+| **The servers' own DNS** | instead of a public resolver: unbound on the exit finds every answer from the root, and the relays ask it, falling back to the public pick if it stops |
+| **Port sharing** | for operators who also sell a VPN: free the exit's 443 and 80 for it, and share the relays' by name |
+| **Assistant** | say what is wrong in your own words and it looks: read-only, on the AI service and key you give it; what it proposes is applied only when you press the button |
 | **English** | the admin panel, the customer's page and the bot, in Persian or English |
 | **API** | to plug in a sales bot of your own: [docs/bot-api.md](docs/bot-api.md) (in Persian) |
 | **TLS** | certificates obtained and renewed automatically, asking for nothing but a domain name |
@@ -966,7 +969,10 @@ Long live free internet🌐
 <a href="https://coffeebede.com/agentmehdi47"><img class="img-fluid" src="https://coffeebede.ir/DashboardTemplateV2/app-assets/images/banner/default-yellow.svg" /></a>
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+From version 1.0.0: [GNU AGPL-3.0](LICENSE). You are free to use it, sell a
+service with it and change it; if you pass a changed version on, or run one that
+others use over the network, its source has to be open to them too. Versions
+before 1.0.0 were under the [MIT License](LICENSE-MIT), and stay so.
 
 The domain list is assembled from public sources and from testing; it is not
 exhaustive and will drift as services change.
