@@ -67,7 +67,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # What this file is. Written to the machine once an install finishes, so the
 # next run can tell whether it is an upgrade, a re-run, or somebody about to
 # put an older version over a newer one by accident.
-VERSION="1.0.1"
+VERSION="1.0.2"
 
 # What this install did, so uninstall can undo exactly that and nothing more.
 # Without it, removal would be guesswork: whether dnsmasq was ours or already
@@ -108,8 +108,25 @@ spin_stop() {
     fi
     return 0
 }
-# However the script ends - done, died, Ctrl+C - the spinner goes with it.
-trap 'spin_stop' EXIT
+# However the script ends - done, died, Ctrl+C - the spinner goes with it. And
+# a command that failed with nobody looking (set -e) is named: the script used
+# to stop there without a word, and its owner had nothing to report.
+# $BASH_COMMAND is the line as written here, so no value in it is shown.
+STOPPED=""
+on_exit() {
+    local rc=$?
+    spin_stop
+    [ "$rc" != 0 ] && [ -n "$STOPPED" ] || return 0
+    {
+        printf '\n%sERROR:%s the installer stopped (code %s) at line %s\n\n' "$RD" "$N" "$rc" "$STOPPED"
+        [ -z "$CUR_STEP" ] || printf '  during: %s\n' "$CUR_STEP"
+        [ -z "$FANCY" ] || { printf '  the last lines of %s:\n' "$LOG_FILE"; tail -n 15 "$LOG_FILE" | sed 's/^/    /'; }
+        printf '  please report it, with this message:\n  https://github.com/mehdi047/doctor-dns/issues\n\n'
+    } >&4 2>/dev/null
+}
+set -E
+trap 'STOPPED="$LINENO: $BASH_COMMAND"' ERR
+trap 'on_exit' EXIT
 step_done() {
     [ -n "$CUR_STEP" ] || return 0
     spin_stop
@@ -2298,7 +2315,7 @@ fi
 [ "$ROLE" = single ] || valid_ip "$PEER_IP" || die "'$PEER_IP' is not an IPv4 address"
 
 if [ -z "$SELF_IP" ]; then
-    guess="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)"
+    guess="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1 || true)"
     printf '\n'
     read -r -p "  public address of THIS server [${guess}]: " SELF_IP
     SELF_IP="${SELF_IP:-$guess}"
@@ -2344,7 +2361,7 @@ fi
 # way; that is what customers connect to.
 LISTEN_IP="$RELAY_IP"; TURN_EXTERNAL="$RELAY_IP"
 if is_relay && ! ip -4 -o addr show 2>/dev/null | grep -qw "inet $RELAY_IP"; then
-    local_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)"
+    local_ip="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1 || true)"
     if [ -n "$local_ip" ] && [ "$local_ip" != "$RELAY_IP" ]; then
         LISTEN_IP="$local_ip"; TURN_EXTERNAL="$RELAY_IP/$local_ip"
         info "$RELAY_IP is not on this machine - listening on $local_ip, which it is mapped to"
@@ -2739,9 +2756,10 @@ fi
 # FIFO with no pacing or fair queueing, where a download filling the link
 # made everyone else's packets wait behind it (jitter). Taking the root
 # queue away makes the kernel put its default back, with the new choice;
-# at boot the setting comes first anyway.
-QDISC_DEV="$(ip route show default 2>/dev/null | awk '{print $5; exit}')"
-QDISC_WANT="$(sysctl -n net.core.default_qdisc 2>/dev/null)"
+# at boot the setting comes first anyway. A container (LXC, OpenVZ) has no
+# net.core.default_qdisc - it is the host's - and nothing is changed there.
+QDISC_DEV="$(ip route show default 2>/dev/null | awk '{print $5; exit}' || true)"
+QDISC_WANT="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
 if [ -n "$QDISC_DEV" ] && [ -n "$QDISC_WANT" ] && command -v tc >/dev/null 2>&1 \
         && ! tc qdisc show dev "$QDISC_DEV" | grep -q "^qdisc $QDISC_WANT "; then
     tc qdisc del dev "$QDISC_DEV" root >/dev/null 2>&1 || true
@@ -2751,11 +2769,11 @@ if [ -n "$QDISC_DEV" ] && [ -n "$QDISC_WANT" ] && command -v tc >/dev/null 2>&1 
         info "$QDISC_DEV now queues with $QDISC_WANT"
     fi
 fi
-info "congestion=$(sysctl -n net.ipv4.tcp_congestion_control) qdisc=$(sysctl -n net.core.default_qdisc)"
+info "congestion=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown) qdisc=${QDISC_WANT:-unknown}"
 
 # ---------------------------------------------------------------- nginx
 step "nginx"
-MOD="$(find /usr/lib/nginx/modules -name ngx_stream_module.so 2>/dev/null | head -1)"
+MOD="$(find /usr/lib/nginx/modules -name ngx_stream_module.so 2>/dev/null | head -1 || true)"
 [ -n "$MOD" ] || die "the nginx stream module is missing - libnginx-mod-stream did not install"
 info "stream module: $MOD"
 # Google refuses Gemini and its other AI services to some exits' IPv4 addresses
@@ -3840,7 +3858,7 @@ if is_relay; then
     # Two things, not one. A domain we do not route has to answer, and has to
     # answer with somebody else's address. Counting its records was wrong:
     # example.com has more than one, and how many is not ours to assert.
-    unrouted="$(dig +short +time=3 @127.0.0.1 example.com A 2>/dev/null)"
+    unrouted="$(dig +short +time=3 @127.0.0.1 example.com A 2>/dev/null || true)"
     check "an unrouted domain still resolves" \
           "$([ -n "$unrouted" ] && echo yes || echo no)" "yes"
     # example.com is the sentinel because it is stable and nobody needs it
