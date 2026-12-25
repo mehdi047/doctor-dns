@@ -95,11 +95,19 @@ plain = socket.socket
 class Counted(plain):
     def connect(self, addr):
         tried.append(self.family)
+        if addr[0] == DEAD[0]:
+            # Never answered, whatever network this runs on: a VPN on the
+            # machine accepts connections to addresses that do not exist.
+            time.sleep(min(self.gettimeout() or 30, 30))
+            raise TimeoutError("timed out")
         return super().connect(addr)
 
 
 bot.socket.socket = Counted
 bot.CONNECT_WAIT = 1
+# This is about the bot's own connections; a proxy set on the machine the test
+# runs on would take them all, and the made-up name with them.
+bot.urllib.request.getproxies = lambda: {}
 
 print("an address that never answers")
 tg = bot.Telegram({"telegram": "http://telegram.test:%d" % port, "token": "1:x"})
