@@ -9,10 +9,10 @@
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/mehdi047/doctor-dns?label=license&color=555"></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white">
   <img alt="Debian / Ubuntu" src="https://img.shields.io/badge/Debian%20%2F%20Ubuntu-22.04%2B-E95420?logo=ubuntu&logoColor=white">
-  <a href="https://t.me/BlackProtocolsGroup"><img alt="Telegram: @BlackProtocolsGroup" src="https://img.shields.io/badge/Telegram-@BlackProtocolsGroup-26A5E4?logo=telegram&logoColor=white"></a>
+  <a href="https://t.me/doctor_dns"><img alt="Telegram: @doctor_dns" src="https://img.shields.io/badge/Telegram-@doctor__dns-26A5E4?logo=telegram&logoColor=white"></a>
 </p>
 
-<p align="center"><a href="#نصب">نصب</a> · <a href="#چه-شکلیه">تصویرها</a> · <a href="README.md">English</a> · <a href="https://github.com/mehdi047/doctor-dns/issues">گزارش مشکل</a> · <a href="https://github.com/mehdi047/doctor-dns/releases">نسخه‌ها</a></p>
+<p align="center"><a href="#نصب">نصب</a> · <a href="#چه-شکلیه">تصویرها</a> · <a href="README.md">English</a> · <a href="https://github.com/mehdi047/doctor-dns/issues">گزارش مشکل</a> · <a href="https://github.com/mehdi047/doctor-dns/releases">نسخه‌ها</a> · <a href="https://t.me/doctor_dns">تلگرام</a></p>
 
 # doctor dns
 
