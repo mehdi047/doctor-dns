@@ -381,6 +381,25 @@ good("and with it", "vpn allow openvpn Silver")
 check("  is both", set(admin.wg_list("ovpn_plans")) == set(ids.values()))
 good("none", "vpn deny openvpn all")
 check("  is none, not all", admin.wg_list("ovpn_plans") == [])
+# The free trial is a plan like the others here. It used to be missing from the
+# list, so choosing "only these" took the VPNs from everyone on it.
+S.run("INSERT INTO plans (name, template_id, days, created_at, is_trial) VALUES ('Taste', 1, 1, ?, 1)", (now(),))
+trial = str(one("SELECT id FROM plans WHERE name = 'Taste'")["id"])
+for vpn, key, tab in (("wireguard", "wg", admin.wg_admin_page), ("openvpn", "ovpn", admin.ovpn_admin_page),
+                      ("l2tp", "l2tp", admin.l2tp_admin_page)):
+    was = admin.setting(key + "_plans")
+    good("%s: every plan but one" % vpn, "vpn allow %s all" % vpn)
+    do("vpn deny %s Silver" % vpn)
+    check("  the free trial still has it", trial in admin.wg_list(key + "_plans"), admin.wg_list(key + "_plans"))
+    good("  taken from the free trial", "vpn deny %s Taste" % vpn)
+    check("  and it has not", trial not in admin.wg_list(key + "_plans"))
+    good("  and given back", "vpn allow %s Taste" % vpn)
+    check("  and it has", trial in admin.wg_list(key + "_plans"))
+    html_ = tab("p")
+    check("  its tab lists it, ticked and named as the trial",
+          "name='plan' value='%s' checked" % trial in html_ and "تست رایگان</small>" in html_)
+    S.run("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key + "_plans", was))
+S.run("DELETE FROM plans WHERE id = ?", (int(trial),))
 good("off a relay", "vpn relay-off openvpn " + RELAY)
 check("  is on none", admin.wg_list("ovpn_relays") == [])
 good("one in full", "vpn show openvpn", lambda o: "1194" in o and "none" in o)

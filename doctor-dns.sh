@@ -38754,6 +38754,17 @@ exit 0
 #            and (only is None or r in only)]
 #
 #
+#def vpn_plans():
+#    """The plans to tick for WireGuard, OpenVPN and L2TP: every one, the free
+#    trial last - a customer trying the service out may want its VPNs too."""
+#    return STORE.q("SELECT id, name, is_trial, owner_admin FROM plans"
+#                   " ORDER BY is_trial, active DESC, price")
+#
+#
+#def vpn_plan_label(plan):
+#    return html.escape(plan["name"]) + (" <small>🎁 تست رایگان</small>" if plan["is_trial"] else "")
+#
+#
 #def wg_create(uid, relay=None):
 #    """A new config for a customer, on the relay chosen or the first that
 #    has WireGuard ready: its sentence, starting with ! when it was refused."""
@@ -38838,9 +38849,9 @@ exit 0
 #                               "<code dir='ltr'>%s</code>%s — %s" % (
 #                                   html.escape(r), " (<code dir='ltr'>%s</code>)"
 #                                   % html.escape(dom) if dom else "", state)))
-#    plans = STORE.q("SELECT id, name FROM plans WHERE is_trial = 0 ORDER BY active DESC, price")
+#    plans = vpn_plans()
 #    plan_rows = "".join(tick("plan", str(x["id"]), picked_plans is None
-#                             or str(x["id"]) in picked_plans, html.escape(x["name"]))
+#                             or str(x["id"]) in picked_plans, vpn_plan_label(x))
 #                        for x in plans) or "<span class='muted'>هنوز پلنی نیست</span>"
 #    endpoint = wg_setting("wg_endpoint") or "ip"
 #    # Grouped rows - what a setting is on one side, its control on the
@@ -39279,8 +39290,8 @@ exit 0
 #    plan_rows = "".join(
 #        "<label class='tick'><input type='checkbox' name='plan' value='%d'%s><span>%s</span></label>"
 #        % (x["id"], " checked" if picked_plans is None or str(x["id"]) in picked_plans else "",
-#           html.escape(x["name"]))
-#        for x in STORE.q("SELECT id, name FROM plans WHERE is_trial = 0 ORDER BY active DESC, price")
+#           vpn_plan_label(x))
+#        for x in vpn_plans()
 #    ) or "<span class='muted'>هنوز پلنی نیست</span>"
 #    out.append(
 #        "<div class='card'><h2>🔒 تنظیمات OpenVPN</h2>"
@@ -39394,9 +39405,9 @@ exit 0
 #                 else "آماده" if seen and time.time() - seen < 600 else "در انتظار رله")
 #        relay_rows.append(tick("relay", r, picked_relays is None or r in picked_relays,
 #                               "<code dir='ltr'>%s</code> — %s" % (html.escape(r), state)))
-#    plans = STORE.q("SELECT id, name FROM plans WHERE is_trial = 0 ORDER BY active DESC, price")
+#    plans = vpn_plans()
 #    plan_rows = "".join(tick("plan", str(x["id"]), picked_plans is None
-#                             or str(x["id"]) in picked_plans, html.escape(x["name"]))
+#                             or str(x["id"]) in picked_plans, vpn_plan_label(x))
 #                        for x in plans) or "<span class='muted'>هنوز پلنی نیست</span>"
 #    psk = setting("l2tp_psk")
 #    ipsec = setting("l2tp_ipsec") != "0"
@@ -54494,8 +54505,7 @@ exit 0
 #
 #def vpn_plans():
 #    """The plans the panel offers to tick, as it lists them."""
-#    return A.STORE.q("SELECT id, name, owner_admin FROM plans WHERE is_trial = 0"
-#                     " ORDER BY active DESC, price")
+#    return A.vpn_plans()
 #
 #
 #def vpn_form(name):

@@ -652,8 +652,7 @@ def vpn_named(name):
 
 def vpn_plans():
     """The plans the panel offers to tick, as it lists them."""
-    return A.STORE.q("SELECT id, name, owner_admin FROM plans WHERE is_trial = 0"
-                     " ORDER BY active DESC, price")
+    return A.vpn_plans()
 
 
 def vpn_form(name):
