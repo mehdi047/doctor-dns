@@ -201,7 +201,7 @@ check("  without a QR, the file and text still", "<img" not in sync.wg_config_pa
     dict(h, id=dev, qr="")) and "/wg/%d.conf" % dev in sync.wg_config_page(dict(h, id=dev, qr="")))
 ssrc = open(os.path.join(ROOT, "templates", "smartdns-sync"), encoding="utf-8").read()
 check("the page has it beside DoH, and its addresses",
-      "body.append(wg_box(info))" in ssrc and 'r"/wg/(\\d{1,12})(\\.conf)?"' in ssrc
+      "doh_box(info), wg_box(info), ovpn_box(info), l2tp_box(info)]" in ssrc and 'r"/wg/(\\d{1,12})(\\.conf)?"' in ssrc
       and 'if path in ("/wg-new", "/wg-del"):' in ssrc
       and '"Content-Disposition": "attachment; filename=%s" % res["file"]' in ssrc)
 
@@ -258,7 +258,7 @@ check("the admin decides whether customers make their own",
       "name='self' value='1'" in asrc and '"wg_self": "1" if one("self") == "1" else "0",' in asrc)
 logic = open(os.path.join(HERE, "installer-logic.sh"), encoding="utf-8").read()
 check("the exit gets qrencode for the QR, and uninstall may take it",
-      'python3 openssl nftables qrencode"' in logic
+      'python3 openssl nftables qrencode wireguard-tools"' in logic
       and "wireguard-tools qrencode $packages" in logic)
 docs_text = open(os.path.join(ROOT, "docs", "bot-api.md"), encoding="utf-8").read()
 check("the bot API's page says how", "/users/{telegram_id}/wg" in docs_text)

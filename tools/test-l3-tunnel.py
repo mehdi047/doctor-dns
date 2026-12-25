@@ -92,7 +92,7 @@ def function(name, text=LOGIC):
 if BASH:
     variables = "\n".join(re.findall(
         r"^(?:TUNNEL_(?:LOCAL_HTTPS|LOCAL_HTTP|LOCAL_API|LOCAL_SPOTIFY|LOCAL_BLIZZARD"
-        r"|REVERSE_TRANSPORTS|DIRECT_TRANSPORTS|L3_TRANSPORTS|L3_REMOVED))=.*$", LOGIC, re.M))
+        r"|REVERSE_TRANSPORTS|L3_TRANSPORTS))=.*$", LOGIC, re.M))
     harness = os.path.join(tmp, "h.sh")
     with open(harness, "w", newline="\n", encoding="utf-8") as fh:
         fh.write('set -u\nB=""; N=""\ninfo() { :; }\nwarn() { :; }\ndie() { echo "DIE $*"; exit 1; }\n')
@@ -125,7 +125,7 @@ if BASH:
              "2\n2\n2\n8477\n")
     check("  asked for as direct, the second choice, xdi among its carriers", got == "l3 xdi 8477", got)
     menu = sh("ask_tunnel", "2\n2\n\n\n")
-    check("  its three carriers, and only those - udp and quic left BackPack in v2.0.0",
+    check("  its three carriers, and only those",
           all(re.search(r"\) %s " % t, menu) for t in ("pck", "xdi", "sni"))
           and not re.search(r"\) (quic|udp) ", menu)
           and not re.search(r"\) (stealth|wss|kcp|tcp) ", menu), menu[-400:])
@@ -138,14 +138,14 @@ else:
     relay_end = exit_end = ""
 
 check("  taken from the environment too, as TUNNEL_DIRECTION=l3",
-      'case "$TUNNEL_DIRECTION" in reverse|direct|l3) ;;' in LOGIC)
+      'case "$TUNNEL_DIRECTION" in reverse|l3) ;;' in LOGIC)
 
 print("the relay's end and the exit's")
 sync.CFG = {"SELF_IP": RELAY}
 spec = {"direction": "l3", "transport": "xdi", "port": 8477}
 mine, theirs, iface = sync.l3_block(RELAY)
 r = tomllib.loads(sync.tunnel_toml_text(spec, EXIT, SECRET))["l3"]
-e = tomllib.loads(admin.exit_tunnel_toml(RELAY, spec, SECRET, "/tmp/x"))["l3"]
+e = tomllib.loads(admin.exit_tunnel_toml(RELAY, spec, SECRET))["l3"]
 check("the relay dials the exit on the tunnel's port", r["mode"] == "dial"
       and r["addr"] == "%s:8477" % EXIT)
 check("  and keeps the five ports on its loopback, each to the exit's own across the tunnel",
@@ -190,7 +190,7 @@ carried = [(name, base + i, port) for i, (name, _, port) in enumerate(sync.TUNNE
 sync.CFG = {"SELF_IP": RELAY}
 r = tomllib.loads(sync.tunnel_toml_text(spec, NODE, SECRET, carried))["l3"]
 sync.CFG = {"SELF_IP": NODE}
-n = tomllib.loads(sync.exit_side_toml(RELAY, spec, SECRET, "/tmp/x"))["l3"]
+n = tomllib.loads(sync.exit_side_toml(RELAY, spec, SECRET))["l3"]
 nmine, ntheirs, niface = sync.l3_block(RELAY, NODE)
 check("the relay dials the node, the proxy's ports on its own loopback ports for it",
       r["mode"] == "dial" and r["addr"] == "%s:8477" % NODE
@@ -273,9 +273,9 @@ check("offered for the main exit and the nodes alike",
       "<option value='l3'%s>" in admin_src and "if to == exit_address() else" not in admin_src
       and 'if direction == "l3":\n        return "nodes?m=!' not in admin_src)
 check("what each direction can carry is said when something else is picked",
-      set(admin.TRANSPORT_LIMIT) == set(admin.TUNNEL_TRANSPORTS) == {"reverse", "direct", "l3"}
+      set(admin.TRANSPORT_LIMIT) == set(admin.TUNNEL_TRANSPORTS) == set(sync.TUNNEL_TRANSPORTS) == {"reverse", "l3"}
       and admin.TUNNEL_TRANSPORTS["l3"] == ("xdi", "pck", "sni")
-      and set(sync.TUNNEL_TRANSPORTS["l3"]) - set(admin.TUNNEL_TRANSPORTS["l3"]) == {"udp", "quic"}
+      and sync.TUNNEL_TRANSPORTS == admin.TUNNEL_TRANSPORTS
       and "sni" in admin.TRANSPORT_WORDS)
 
 shutil.rmtree(tmp, ignore_errors=True)

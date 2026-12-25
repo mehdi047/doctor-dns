@@ -110,6 +110,10 @@ check("only a GET without dns= is a browser",
 check("and it is sent to the setup page on the panel's port, with only its token",
       "return 302 https://__DOH_HOST__:8443/doh-setup$doh_setup_tail;" in logic
       and "doh-setup$uri" not in logic)
+both = logic + open(os.path.join(ROOT, "templates/exit-nginx.conf"), encoding="utf-8").read()
+check("a link to the panel with no port keeps the rest of the link",
+      both.count("return 302 https://__DOH_HOST__:8443$request_uri;") >= 3
+      and "return 302 https://__DOH_HOST__:8443/;" not in both)
 start = logic.index("# doh begin\nhttp {")
 doh = logic[start:logic.index("# doh end", start)]
 check("all of it inside the DoH block, so a relay without DoH has none of it",

@@ -68,7 +68,8 @@ for conf in ("templates/relay-nginx.conf", "templates/exit-nginx.conf"):
           and "__DOH_CERT__" not in text)
     check("  the gate's DoH door lets through only those names, and shuts the rest",
           text.count("include /etc/nginx/smartdns-doh-names.map;") == 2
-          and '""      127.0.0.1:9;' in text and "listen 5297;" in text
+          and ('""      127.0.0.1:9;' in text or '""      $gate_share;' in text)
+          and "listen 5297;" in text
           and "listen 8853 ssl;" in text and "proxy_set_header X-Gate 1;" in text
           and 'proxy_set_header X-Gate "";' in text)
 logic = read("tools/installer-logic.sh")
@@ -79,7 +80,7 @@ check("and leaves them to smartdns-sync once DoH has a name of its own",
       "[ -s /etc/smart-dns/doh-name ]" in body and "return 0" in body)
 check("before nginx is written, on an install and on DoH coming on",
       'if [ -n "$DOH_ON" ]; then doh_includes; fi' in logic
-      and logic.index("    doh_includes\n    if [ -z \"$was\" ]") < logic.index("install_payload RELAY_NGINX /etc/nginx/nginx.conf || true"))
+      and logic.index("    doh_includes\n    door_includes\n    if [ -z \"$was\" ]") < logic.index("install_payload RELAY_NGINX /etc/nginx/nginx.conf || true"))
 cert = read("templates/smartdns-cert")
 check("smartdns-cert issues one certificate for several names",
       "--names)" in cert and 'issue "$NAME" "$@"' in cert
@@ -259,6 +260,7 @@ check("the card shows the name customers get, and each relay's progress",
       "users.example.com" in card and "در حال گرفتن گواهی" in card
       and "challenge failed" in card and "value='dns.example.net'" in card
       and "برگشت به نام خود رله" in card, card[:500])
+check("  and that DoQ goes with the name too", card.count("DoH، DoT و DoQ") == 2)
 act(name="")
 check("and clearing it goes back",
       not admin.STORE.one("SELECT 1 FROM settings WHERE key = 'doh_name'"))

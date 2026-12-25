@@ -27,12 +27,14 @@ import hashlib
 import hmac
 import html
 import http.server
+import contextlib
 import ipaddress
 import json
 import os
 import re
 import secrets
 import signal
+import socket
 import shutil
 import sqlite3
 import ssl
@@ -104,7 +106,8 @@ CREATE TABLE IF NOT EXISTS ips (
 );
 
 -- WireGuard configs: a customer's phone reaching one relay over WireGuard,
--- and through it only that relay - its DNS and the services it routes. Each
+-- and through it only that relay - its DNS and the services it routes, and
+-- the addresses the customer's template has ticked (custom_ips). Each
 -- has a fixed address of its own, registered in ips beside the addresses
 -- customers type (ips.wg = 1), so templates, counters and the gate treat it
 -- like any other; the triggers below keep the two rows together. The private
@@ -151,6 +154,27 @@ CREATE TABLE IF NOT EXISTS ovpn_devices (
     last_endpoint TEXT
 );
 
+-- L2TP/IPsec accounts: one per customer, the same on every relay - a name
+-- and a password (sealed) for PPP. Connected, the internet address the
+-- customer came from is registered for them (ips.wg = 3) while the session
+-- lasts: l2tp_sessions holds which relay saw it.
+CREATE TABLE IF NOT EXISTS l2tp_accounts (
+    user_id       INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    name          TEXT NOT NULL UNIQUE,
+    password      BLOB NOT NULL,
+    created_at    TEXT NOT NULL,
+    last_seen     TEXT,
+    last_endpoint TEXT,
+    last_relay    TEXT
+);
+CREATE TABLE IF NOT EXISTS l2tp_sessions (
+    relay   TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ip      TEXT NOT NULL,
+    since   TEXT NOT NULL,
+    PRIMARY KEY (relay, user_id)
+);
+
 -- The OpenVPN CA, the relays' certificate and the tls-crypt key, sealed.
 CREATE TABLE IF NOT EXISTS ovpn_pki (
     name  TEXT PRIMARY KEY,
@@ -185,6 +209,22 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
     token      TEXT PRIMARY KEY,
     expires_at TEXT NOT NULL
 );
+
+-- What every admin did, and how it went: each action in the admin panel,
+-- each sign-in (and failed one), and each call an admin API key made. For
+-- the owner, to see who changed what. Passwords and keys never in it; kept
+-- 180 days.
+CREATE TABLE IF NOT EXISTS admin_audit (
+    id      INTEGER PRIMARY KEY,
+    at      TEXT NOT NULL,
+    who     TEXT NOT NULL,
+    ip      TEXT,
+    action  TEXT NOT NULL,
+    detail  TEXT,
+    result  TEXT,
+    message TEXT
+);
+CREATE INDEX IF NOT EXISTS admin_audit_at ON admin_audit(at);
 
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX IF NOT EXISTS ips_user ON ips(user_id);
@@ -351,6 +391,19 @@ CREATE TABLE IF NOT EXISTS ip_log (
     at      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ip_log_user ON ip_log(user_id, at);
+
+-- What happened to a customer's registered addresses, for them and for the
+-- admin to read: added, removed, by whom - the customer, an admin by name,
+-- a bot, or the service itself when an older address made way. Kept 90 days.
+CREATE TABLE IF NOT EXISTS ip_history (
+    id      INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ip      TEXT NOT NULL,
+    action  TEXT NOT NULL,
+    by      TEXT NOT NULL,
+    at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ip_history_user ON ip_history(user_id, at);
 
 -- Discount codes the admin hands out, and who used which: a percent or a
 -- sum off a plan, until a date, for so many uses, once a customer or not,
@@ -535,6 +588,28 @@ CREATE TABLE IF NOT EXISTS forward_templates (
     domain      TEXT NOT NULL REFERENCES dns_forwards(domain) ON DELETE CASCADE,
     template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
     PRIMARY KEY (domain, template_id)
+);
+
+-- The operator's own IP addresses, sent through the exit for what never asks
+-- a name - only over a customer's tunnel. Beside custom_domains and ticked in
+-- a template the same way: by its group, or "custom" for one in none, less
+-- any switched off there (template_domains_off, by its network).
+CREATE TABLE IF NOT EXISTS custom_ips (
+    cidr     TEXT PRIMARY KEY,
+    note     TEXT,
+    added_at TEXT NOT NULL,
+    group_id INTEGER
+);
+-- The two ends of the way they take between a relay and an exit: each
+-- server's number and its key, sealed.
+CREATE TABLE IF NOT EXISTS ip_way_ends (
+    host        TEXT NOT NULL,
+    side        TEXT NOT NULL,
+    num         INTEGER NOT NULL,
+    public_key  TEXT NOT NULL,
+    private_key BLOB NOT NULL,
+    PRIMARY KEY (host, side),
+    UNIQUE (side, num)
 );
 
 -- Host health, one row per sample per machine. Written every thirty seconds
@@ -788,6 +863,9 @@ MIGRATIONS = [
     # allowance was set by hand.
     ("users", "plan_id", "INTEGER"),
     ("transactions", "plan_id", "INTEGER"),
+    # Where the operator put the plan in the list the customer sees; none
+    # yet is the old order, by template and then price.
+    ("plans", "sort_order", "INTEGER"),
     # A discount on it: the code, and the plan's price before it.
     ("transactions", "code_id", "INTEGER"),
     ("transactions", "list_price", "INTEGER"),
@@ -851,6 +929,12 @@ MIGRATIONS = [
     ("users", "extra_devices", "INTEGER NOT NULL DEFAULT 0"),
     # An address that is a WireGuard config's, not one the customer typed.
     ("ips", "wg", "INTEGER NOT NULL DEFAULT 0"),
+    # The addresses the config had in it when the customer last took it, so
+    # they can be told when the template's have changed since.
+    ("wg_devices", "routes", "TEXT"),
+    # An L2TP account's own address, while L2TP carries everything
+    # (ips.wg = 4): what counts, limits and lets it through goes by that.
+    ("l2tp_accounts", "address", "TEXT"),
 ]
 
 # A WireGuard config and its address in ips go together, whichever goes
@@ -866,6 +950,12 @@ WG_TRIGGERS = [
     " BEGIN DELETE FROM ovpn_devices WHERE address = OLD.ip OR address_tcp = OLD.ip; END",
     "CREATE TRIGGER IF NOT EXISTS ovpn_device_gone AFTER DELETE ON ovpn_devices"
     " BEGIN DELETE FROM ips WHERE wg = 2 AND ip IN (OLD.address, OLD.address_tcp); END",
+    # An L2TP account gone: its sessions and the addresses they registered.
+    "CREATE TRIGGER IF NOT EXISTS l2tp_account_gone AFTER DELETE ON l2tp_accounts"
+    " BEGIN DELETE FROM l2tp_sessions WHERE user_id = OLD.user_id;"
+    " DELETE FROM ips WHERE wg = 3 AND user_id = OLD.user_id; END",
+    "CREATE TRIGGER IF NOT EXISTS l2tp_address_gone AFTER DELETE ON l2tp_accounts"
+    " BEGIN DELETE FROM ips WHERE wg = 4 AND user_id = OLD.user_id; END",
 ]
 
 # Indexes that have to exist whether the table was created by SCHEMA or grown
@@ -914,12 +1004,41 @@ BENCH_RESOLVERS = ["1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2", "1.1.1.3", "1.0.0
                    "208.67.222.222", "208.67.220.220", "94.140.14.14", "94.140.15.15"]
 
 
+def resolver_spec(store):
+    """unbound's TTLs and buffers as the admin panel set them, for every
+    unbound the servers run - the relays and nodes hold them to their range."""
+    out = {}
+    for key in ("min_ttl", "max_ttl", "rcvbuf", "sndbuf"):
+        value = store.setting("resolver_" + key) or ""
+        if value.isdigit():
+            out[key] = int(value)
+    return out
+
+
+def share_spec(store):
+    """The admin panel's port sharing, for the relays: [{kind, name, port}]."""
+    try:
+        raw = json.loads(store.setting("port_shares") or "[]")
+    except ValueError:
+        return []
+    return [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) else []
+
+
+def exit_ports_spec(store):
+    """Where the admin panel put the exits' 443 and 80, for the nodes."""
+    out = {}
+    for key, default in (("https", 443), ("http", 80)):
+        value = store.setting("exit_%s_port" % key) or ""
+        out[key] = int(value) if value.isdigit() else default
+    return out
+
+
 def bench_wanted(store):
     """What the relays should time: the list, and the operator's own pick if
     it is not on it; "now" changes when the operator asks to time them again."""
     ips = list(BENCH_RESOLVERS)
     for ip in (store.setting("dns_upstream") or "").split():
-        if ip not in ips:
+        if valid_ip(ip) and ip not in ips:
             ips.append(ip)
     return {"ips": ips, "now": store.setting("bench_now") or ""}
 
@@ -928,13 +1047,9 @@ def note_bench(store, who, timed):
     """How fast each resolver answered a relay or node, as it measured."""
     if not isinstance(timed, dict) or not isinstance(timed.get("ms"), dict):
         return
-    try:
-        at = int(timed.get("at") or 0)
-    except (TypeError, ValueError):
-        return
-    text = json.dumps({"at": at,
-                       "ms": {str(k)[:15]: (int(v) if isinstance(v, (int, float)) else None)
-                              for k, v in list(timed["ms"].items())[:32]}},
+    text = json.dumps({"at": report_int(timed.get("at"), most=time.time() + 86400) or 0,
+                       "ms": {k: report_int(v, most=600000)
+                              for k, v in list(timed["ms"].items())[:32] if valid_ip(k)}},
                       sort_keys=True)
     if store.setting("resolver_bench:" + who) != text:
         store.set_setting("resolver_bench:" + who, text)
@@ -947,7 +1062,7 @@ THRESHOLDS = [(0.80, 1), (0.95, 2)]
 WARNED_EXPIRING = 4
 EXPIRING_DAYS = 3
 
-IPV4 = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
+IPV4 = re.compile(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})")
 
 
 class Throttle:
@@ -964,7 +1079,7 @@ class Throttle:
 
     def _prune(self, key, window):
         cutoff = time.time() - window
-        kept = [t for t in self.hits.get(key, []) if t > cutoff]
+        kept = [h for h in self.hits.get(key, []) if h[0] > cutoff]
         if kept:
             self.hits[key] = kept
         else:
@@ -977,15 +1092,31 @@ class Throttle:
             kept = self._prune(key, window)
             if len(kept) < limit:
                 return True, 0
-            return False, int(window - (time.time() - kept[0])) + 1
+            return False, int(window - (time.time() - kept[0][0])) + 1
+
+    def take(self, key, limit, window, tag=None):
+        """check and hit in one step, before the guess is looked at: counted
+        after, any number sent at once would all have been let through."""
+        with self.lock:
+            kept = self._prune(key, window)
+            if len(kept) >= limit:
+                return False, int(window - (time.time() - kept[0][0])) + 1
+            self.hits.setdefault(key, []).append((time.time(), tag))
+            return True, 0
 
     def hit(self, key):
         with self.lock:
-            self.hits.setdefault(key, []).append(time.time())
+            self.hits.setdefault(key, []).append((time.time(), None))
 
-    def clear(self, key):
+    def clear(self, key, tag=None):
+        """Forget a key's hits - or only those of one tag, so signing in to
+        an account of one's own does not wipe the guesses at another's."""
         with self.lock:
-            self.hits.pop(key, None)
+            left = [h for h in self.hits.get(key, []) if tag is not None and h[1] != tag]
+            if left:
+                self.hits[key] = left
+            else:
+                self.hits.pop(key, None)
 
 
 THROTTLE = Throttle()
@@ -1077,8 +1208,45 @@ def parse_ts(s):
 
 
 def valid_ip(s):
-    m = IPV4.match(s or "")
-    return bool(m) and all(0 <= int(p) <= 255 for p in m.groups())
+    """An IPv4 address written the one way it is written: no leading zeros
+    and no other digits, or one address could be on two accounts."""
+    try:
+        return isinstance(s, str) and str(ipaddress.IPv4Address(s)) == s
+    except ValueError:
+        return False
+
+
+def tidy_ips(db):
+    """Addresses an older version took in another spelling - 198.51.100.009,
+    or in Persian digits - put the one way; a second copy goes."""
+    for row in db.execute("SELECT id, ip FROM ips").fetchall():
+        m = None if valid_ip(row["ip"]) else IPV4.fullmatch((row["ip"] or "").strip())
+        if not m:
+            continue
+        ip = ".".join(str(int(p)) for p in m.groups())
+        if valid_ip(ip) and not db.execute("SELECT 1 FROM ips WHERE ip = ?", (ip,)).fetchone():
+            db.execute("UPDATE ips SET ip = ? WHERE id = ?", (ip, row["id"]))
+        else:
+            db.execute("DELETE FROM ips WHERE id = ?", (row["id"],))
+
+
+def report_num(v, least=-2 ** 62, most=2 ** 62):
+    """A number out of a server's report, or None for anything else - text,
+    NaN, or one the database cannot hold."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return v if least <= v <= most else None        # NaN is neither
+
+
+def report_int(v, least=0, most=2 ** 62):
+    v = report_num(v, least, most)
+    return None if v is None else int(v)
+
+
+def one_line(text):
+    """Text somebody else wrote, on one line: a name with line breaks in it
+    could add lines of its own to a receipt the operator reads."""
+    return " ".join(re.sub("[\u202a-\u202e\u2066-\u2069]", "", str(text or "")).split())
 
 
 def normal_phone(s):
@@ -1131,10 +1299,55 @@ def hash_password(password, salt):
 
 
 def check_password(user, password):
-    if not user["password_hash"] or not user["password_salt"]:
+    """`user` may be None. A name nobody has takes as long to refuse as a
+    wrong password does, or the time would tell which names have accounts."""
+    if not user or not user["password_hash"] or not user["password_salt"]:
+        hash_password(password, "00" * 16)
         return False
     return hmac.compare_digest(
         hash_password(password, user["password_salt"]), user["password_hash"])
+
+
+def token_key(token):
+    """What the database keeps of a session: enough to know it again, not
+    enough to sign in with."""
+    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+
+
+class StoreLock:
+    """The store's one lock. An error inside rolls back whatever was written:
+    left alone, half a job would be saved by the next one's commit. The same
+    thread may take it again, to read a setting in the middle of a job."""
+
+    def __init__(self, store):
+        self._lock, self._store = threading.RLock(), store
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, kind, value, tb):
+        try:
+            if kind is not None and self._store.db.in_transaction:
+                self._store.db.rollback()
+        finally:
+            self._lock.release()
+
+
+def keep_private(path):
+    """The database, its journal and its folder: root's alone. It holds the
+    customers, and the installer made it readable to every local user."""
+    for name in (path, path + "-wal", path + "-shm"):
+        try:
+            os.chmod(name, 0o600)
+        except OSError:
+            pass
+    folder = os.path.dirname(os.path.abspath(path))
+    if os.path.basename(folder) == "smart-dns":
+        try:
+            os.chmod(folder, 0o700)
+        except OSError:
+            pass
 
 
 def human(n):
@@ -1460,7 +1673,7 @@ class Store:
     """
 
     def __init__(self, path):
-        self.lock = threading.Lock()
+        self.lock = StoreLock(self)
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
@@ -1487,6 +1700,22 @@ class Store:
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                     (key, value),
                 )
+            tidy_ips(self.db)
+            # Sessions an older version kept as they are, not as a hash.
+            for row in self.db.execute("SELECT token FROM panel_sessions"
+                                       " WHERE length(token) != 64").fetchall():
+                self.db.execute("UPDATE panel_sessions SET token = ? WHERE token = ?",
+                                (token_key(row["token"]), row["token"]))
+            self.db.commit()
+        keep_private(path)
+
+    @contextlib.contextmanager
+    def tx(self):
+        """Several writes that are one: all of them, or on any error none.
+        The admin panel's process waits too, from the first read on."""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            yield self.db
             self.db.commit()
 
     def setting(self, key, default=""):
@@ -1537,7 +1766,7 @@ class Store:
             " (telegram_id, username, first_name, created_at, status,"
             "  quota_bytes, quota_mode, quota_reset_at, expires_at)"
             " VALUES (?, ?, ?, ?, 'pending', 0, 'oneoff', NULL, NULL)",
-            (tg_id, username, first_name, now()),
+            (tg_id, username, one_line(first_name) or None, now()),
         )
         return self.user_by_telegram(tg_id)
 
@@ -1562,7 +1791,7 @@ class Store:
             "  created_at, status, quota_bytes, quota_mode, quota_reset_at,"
             "  expires_at)"
             " VALUES (NULL, ?, ?, ?, ?, ?, 'pending', 0, 'oneoff', NULL, NULL)",
-            (username, hash_password(password, salt), salt, first_name, now()),
+            (username, hash_password(password, salt), salt, one_line(first_name), now()),
         )
         return self.user_by_username(username)
 
@@ -1579,14 +1808,14 @@ class Store:
         self.run(
             "INSERT INTO panel_sessions (token, user_id, created_at, expires_at)"
             " VALUES (?, ?, ?, ?)",
-            (token, user_id, now(),
+            (token_key(token), user_id, now(),
              (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(
                  timespec="seconds")))
         return token
 
     def plans_for_sale(self, seller=None):
-        """The plans a customer may buy, grouped the way they are shown: by
-        template, then cheapest first.
+        """The plans a customer may buy, in the order the operator put them -
+        else grouped by template, then cheapest first.
 
         Each one carries the names of the games it covers. A customer asked to
         choose between "کامل" and "بازی" cannot tell what either one is; a
@@ -1597,7 +1826,7 @@ class Store:
             " p.devices, p.note, p.template_id, t.name AS template FROM plans p"
             " JOIN templates t ON t.id = p.template_id"
             " WHERE p.active = 1 AND p.is_trial = 0 AND COALESCE(p.owner_admin, 0) = ?"
-            " ORDER BY t.id, p.price, p.id", (seller or 0,))]
+            " ORDER BY COALESCE(p.sort_order, 1000000), t.id, p.price, p.id", (seller or 0,))]
         for row in rows:
             row["games"] = games_in_template(self, row.pop("template_id"))
         return rows
@@ -1780,13 +2009,6 @@ class Store:
                 # route them simply has no rule for them anywhere. One of them
                 # switched off inside the template is left out the same way.
                 "custom": self.custom_for(tid),
-                # Whether this profile still wants epic-pin's work. Those pins
-                # name exact hosts, so they beat any rule that routes the
-                # parent domain - which means a template that has ticked the
-                # backend group would tick it and see nothing happen. The
-                # relay leaves the pins out of a profile that asked to route
-                # them, and keeps them everywhere else.
-                "pins": ("bypass", "epic") not in self.template_groups(tid),
             }
             # The operator's blocks and forwards for this template, which the
             # relay writes into its resolver alone.
@@ -1878,10 +2100,12 @@ class Store:
         """
         path = "/tmp/smartdns-backup-%s.db" % datetime.now(timezone.utc).strftime(
             "%Y%m%d-%H%M%S")
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
         with self.lock:
             self.db.execute("VACUUM INTO ?", (path,))
         copy = sqlite3.connect(path)
         copy.execute("DELETE FROM metrics")
+        copy.execute("DELETE FROM admin_sessions")
         copy.commit()
         copy.execute("VACUUM")
         copy.close()
@@ -1925,7 +2149,11 @@ class Store:
     def record_metrics(self, host, sample):
         if not isinstance(sample, dict) or "error" in sample:
             return
-        cols = [f for f in METRIC_FIELDS if sample.get(f) is not None]
+        # Each figure on its own: one that is no number is left out, and the
+        # rest of the report still counts.
+        sample = {f: report_num(sample.get(f), least=-36500 if f == "cert_days" else 0)
+                  for f in METRIC_FIELDS}
+        cols = [f for f in METRIC_FIELDS if sample[f] is not None]
         # An empty sample builds "INSERT INTO metrics (host, at, ) VALUES ..",
         # which sqlite rejects and which took the whole sync request down with
         # it - a relay running an older agent sends no metrics at all, and that
@@ -2001,8 +2229,9 @@ class Store:
                 # both beside the total; one that does not is an older relay,
                 # and its growth goes down as download rather than nowhere.
                 pair = (split or {}).get(ip)
-                if pair:
-                    up, down = int(pair[0]), int(pair[1])
+                pair = [report_int(n) for n in pair] if isinstance(pair, list) else []
+                if len(pair) == 2 and None not in pair:
+                    up, down = pair
                     old = self.db.execute(
                         "SELECT last_up, last_down FROM ip_counters"
                         " WHERE ip = ? AND relay = ?", (ip, relay)).fetchone()
@@ -2468,10 +2697,11 @@ def set_devices(db, uid, total, extra=None):
                    (total, max(0, int(extra)), uid))
     # The registered addresses only: WireGuard configs are one per relay,
     # not devices, and stay.
-    ips = db.execute("SELECT id FROM ips WHERE user_id = ? AND wg = 0"
+    ips = db.execute("SELECT id, ip FROM ips WHERE user_id = ? AND wg = 0"
                      " ORDER BY added_at DESC, id DESC", (uid,)).fetchall()
     for row in ips[total:]:
         db.execute("DELETE FROM ips WHERE id = ?", (row[0],))
+        ip_history_log(db, uid, "replaced", row[1], "system")
     return total
 
 
@@ -2608,10 +2838,17 @@ def reserved_of(store, uid):
 def start_reserved(store, user, stamp=None):
     """The running plan has ended: start the next reserved one, fresh, and
     tell the customer. Its sentence, or None when nothing was reserved - a
-    reserved plan deleted since is passed over."""
+    reserved plan deleted since is passed over. The account is read again
+    here: more days or gigabytes given a moment ago, and nothing has ended."""
     stamp = stamp or datetime.now(timezone.utc)
     while True:
-        with store.lock:
+        with store.tx():
+            fresh = store.db.execute("SELECT * FROM users WHERE id = ?",
+                                     (user["id"],)).fetchone()
+            ends = parse_ts(fresh["expires_at"]) if fresh else None
+            if not fresh or not (ends and ends <= stamp) and not (
+                    fresh["quota_bytes"] and fresh["used_bytes"] >= fresh["quota_bytes"]):
+                return None
             row = store.db.execute("SELECT * FROM reserved_plans WHERE user_id = ?"
                                    " ORDER BY id LIMIT 1", (user["id"],)).fetchone()
             if not row:
@@ -2623,7 +2860,6 @@ def start_reserved(store, user, stamp=None):
                     "UPDATE users SET reserve_done_plan = (SELECT name FROM plans WHERE id = ?),"
                     " reserve_done_at = ? WHERE id = ?",
                     (row["plan_id"], stamp.isoformat(timespec="seconds"), user["id"]))
-            store.db.commit()
         if done:
             break
     log(INFO, "user #%d: reserved plan #%d started" % (user["id"], row["plan_id"]))
@@ -2684,13 +2920,26 @@ def discount_for(store, user, plan, raw):
     return max(0, price - off), row, None
 
 
-def use_discount(db, code_id, user_id, tid):
-    """A code counted as used, inside the purchase's transaction."""
+def use_discount(db, code_id, user_id, tid, strict=False):
+    """A code counted as used, inside the purchase's transaction. `strict`:
+    only if it still may be - two purchases at once both saw it unused - and
+    False when not. A receipt being approved was paid with it already."""
     if not code_id:
-        return
+        return True
+    if strict:
+        row = db.execute("SELECT * FROM discount_codes WHERE id = ?", (code_id,)).fetchone()
+        if not row or not row["active"] or row["max_uses"] and row["uses"] >= row["max_uses"]:
+            return False
+        if row["once"] and (
+                db.execute("SELECT 1 FROM discount_uses WHERE code_id = ? AND user_id = ?",
+                           (code_id, user_id)).fetchone()
+                or db.execute("SELECT 1 FROM transactions WHERE code_id = ? AND user_id = ?"
+                              " AND status = 'pending'", (code_id, user_id)).fetchone()):
+            return False
     db.execute("INSERT INTO discount_uses (code_id, user_id, transaction_id, at)"
                " VALUES (?, ?, ?, ?)", (code_id, user_id, tid, now()))
     db.execute("UPDATE discount_codes SET uses = uses + 1 WHERE id = ?", (code_id,))
+    return True
 
 
 def discount_view(store, user, raw):
@@ -2720,7 +2969,7 @@ def buy_with_wallet(store, user, plan_id, code=None):
         return refused("telegram_required", "برای خرید، اول حسابتان را به تلگرام وصل کنید")
     try:
         pid = int(plan_id or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         pid = 0
     if not pid:
         return refused("plan_required", "اول پلن را انتخاب کنید")
@@ -2734,7 +2983,7 @@ def buy_with_wallet(store, user, plan_id, code=None):
     price, row, why = discount_for(store, user, plan, code)
     if why:
         return refused("bad_code", why)
-    with store.lock:
+    with store.tx():
         cur = store.db.execute(
             "INSERT INTO transactions (user_id, amount, kind, note, status, created_at,"
             " decided_at, plan_id, code_id, list_price)"
@@ -2742,7 +2991,10 @@ def buy_with_wallet(store, user, plan_id, code=None):
             (user["id"], price, now(), now(), plan["id"], row["id"] if row else None,
              plan["price"] if row else None))
         tid = cur.lastrowid
-        use_discount(store.db, row["id"] if row else None, user["id"], tid)
+        if not use_discount(store.db, row["id"] if row else None, user["id"], tid, strict=True):
+            store.db.rollback()
+            return refused("bad_code", "این کد تخفیف را قبلاً استفاده کرده‌اید"
+                           if row["once"] else "ظرفیت این کد تخفیف تمام شده")
         balance = move_wallet(store.db, user["id"], -price, "purchase",
                               "پلن «%s»" % plan["name"], tid=tid)
         if balance is None:
@@ -2754,7 +3006,10 @@ def buy_with_wallet(store, user, plan_id, code=None):
                            " — %s تومان کم دارید" % (format(have, ","), format(price, ","),
                                                      format(price - have, ",")))
         done = put_plan(store.db, user["id"], plan["id"])
-        store.db.commit()
+        if not done:
+            store.db.rollback()
+            return refused("plan_not_on_sale", "این پلن دیگر فروخته نمی‌شود، یکی دیگر را "
+                                               "انتخاب کنید")
     log(INFO, "user #%d bought plan #%d from the wallet: %d, %d left"
         % (user["id"], plan["id"], price, balance))
     emit_admin(store, "wallet.bought", {
@@ -2805,12 +3060,12 @@ def create_receipt(store, user, body):
     device = body.get("kind") == "device"
     try:
         amount = max(0, int(body.get("amount") or 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         amount = 0
     plan = None
     try:
         wanted = int(body.get("plan_id") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         wanted = 0
     if device:
         offer = device_offer(store, user)
@@ -2871,7 +3126,63 @@ def create_receipt(store, user, body):
             else "رسید فرستاده شد. پس از بررسی حسابتان شارژ می‌شود"}
 
 
-def register_ip(store, user_id, ip, limited=False):
+IP_HISTORY_DAYS = 90
+
+
+def ip_history_log(db, user_id, action, ip, by):
+    """One line of an account's address history - inside the caller's
+    transaction. `action`: add, remove or replaced; `by`: customer, bot,
+    system, or "admin:<name>"."""
+    stamp = datetime.now(timezone.utc)
+    db.execute("INSERT INTO ip_history (user_id, ip, action, by, at) VALUES (?, ?, ?, ?, ?)",
+               (user_id, ip, action, by, stamp.isoformat(timespec="seconds")))
+    db.execute("DELETE FROM ip_history WHERE at < ?",
+               ((stamp - timedelta(days=IP_HISTORY_DAYS)).isoformat(timespec="seconds"),))
+
+
+def ip_history(store, user_id, limit=30):
+    """The newest lines of an account's address history."""
+    return [dict(r) for r in store.q(
+        "SELECT ip, action, by, at FROM ip_history WHERE user_id = ?"
+        " ORDER BY at DESC, id DESC LIMIT ?", (user_id, limit))]
+
+
+def remove_ip(store, user_id, ip, by):
+    """Take a registered address off an account - never a config's own."""
+    with store.lock:
+        db = store.db
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            cur = db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 0",
+                             (user_id, ip))
+            if cur.rowcount:
+                ip_history_log(db, user_id, "remove", ip, by)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    if not cur.rowcount:
+        return refused("ip_not_found", "این آی‌پی روی این حساب نیست")
+    return {"ok": True, "message": "آی‌پی %s حذف شد" % ip}
+
+
+def change_ip(store, user_id, old, new, by, limited=False):
+    """One registered address swapped for another: the new one registered
+    first - held to the same rules - and the old one taken off after."""
+    if old == new:
+        return refused("same_ip", "آی‌پی تازه با قبلی یکی است")
+    if not store.one("SELECT 1 FROM ips WHERE user_id = ? AND ip = ? AND wg = 0",
+                     (user_id, old)):
+        return refused("ip_not_found", "این آی‌پی روی این حساب نیست")
+    res = register_ip(store, user_id, new, limited=limited, by=by)
+    if not res.get("ok"):
+        return res
+    if store.one("SELECT 1 FROM ips WHERE user_id = ? AND ip = ? AND wg = 0", (user_id, old)):
+        remove_ip(store, user_id, old, by)
+    return {"ok": True, "message": "آی‌پی %s جای %s را گرفت" % (new, old)}
+
+
+def register_ip(store, user_id, ip, limited=False, by="customer"):
     """Put an address on an account - the web panel's button and the API's
     call both land here. `limited`: the customer themselves, held to the
     admin's number of new addresses a day; the admin is not.
@@ -2893,6 +3204,10 @@ def register_ip(store, user_id, ip, limited=False):
             if owner and owner["user_id"] != user_id:
                 db.rollback()
                 return refused("ip_taken", "این آی‌پی به حساب دیگری ثبت شده است")
+            if owner and owner["wg"] == 3:
+                # Registered by their own L2TP session: typed now, so kept.
+                db.execute("DELETE FROM ips WHERE ip = ? AND wg = 3", (ip,))
+                owner = None
             if owner and owner["wg"]:
                 db.rollback()
                 return refused("ip_config", "این آدرسِ یکی از کانفیگ‌های شماست، نه آی‌پی اینترنت شما")
@@ -2927,9 +3242,11 @@ def register_ip(store, user_id, ip, limited=False):
                 for old in existing[: len(existing) - user["max_ips"] + 1]:
                     if old["ip"] != ip:
                         db.execute("DELETE FROM ips WHERE id = ?", (old["id"],))
+                        ip_history_log(db, user_id, "replaced", old["ip"], by)
             if new:
                 db.execute("INSERT INTO ips (user_id, ip, added_at) VALUES (?, ?, ?)",
                            (user_id, ip, stamp))
+                ip_history_log(db, user_id, "add", ip, by)
             else:
                 db.execute("UPDATE ips SET added_at = ? WHERE ip = ? AND user_id = ?",
                            (stamp, ip, user_id))
@@ -3164,7 +3481,8 @@ def wg_config(store, device_id):
     if not server or priv is None:
         return ""
     # Only the relay goes through the tunnel: its DNS, and the addresses its
-    # DNS gives for the services it routes, which are its own.
+    # DNS gives for the services it routes, which are its own - and the
+    # addresses the customer's template lists.
     mtu, keep = wg_mtu(store), wg_keepalive(store)
     return ("[Interface]\n"
             "PrivateKey = %s\n"
@@ -3175,12 +3493,30 @@ def wg_config(store, device_id):
             "[Peer]\n"
             "PublicKey = %s\n"
             "Endpoint = %s:%d\n"
-            "AllowedIPs = %s/32\n"
+            "AllowedIPs = %s\n"
             "%s"
             % (priv.decode("ascii"), dev["address"], dev["relay"],
                "MTU = %d\n" % mtu if mtu else "", server,
-               wg_endpoint_host(store, dev["relay"]), wg_port(store), dev["relay"],
+               wg_endpoint_host(store, dev["relay"]), wg_port(store),
+               ", ".join([dev["relay"] + "/32"] + wg_routes(store, dev)),
                "PersistentKeepalive = %d\n" % keep if keep else ""))
+
+
+def wg_routes(store, dev):
+    user = store.one("SELECT * FROM users WHERE id = ?", (dev["user_id"],))
+    return ipway_routes(store, user, dev["relay"]) if user else []
+
+
+def wg_taken(store, dev):
+    """The customer has the config as it is now."""
+    store.run("UPDATE wg_devices SET routes = ? WHERE id = ?",
+              (" ".join(wg_routes(store, dev)), dev["id"]))
+
+
+def wg_stale(store, dev):
+    """Whether the template's addresses changed since they took it: the app
+    keeps the old ones until the config is imported again."""
+    return (dev["routes"] or "") != " ".join(wg_routes(store, dev))
 
 
 def wg_self(store):
@@ -3231,6 +3567,7 @@ def wg_view(store, user, relays):
                      "last": show_date(d["last_handshake"], cal, True)
                      if d["last_handshake"] else "",
                      "online": bool(d["last_handshake"] and d["last_handshake"] > recent),
+                     "stale": wg_stale(store, d),
                      "blocked": d["blocked_day"] == day}
                     for d in devices]}
     view["room"] = len(view["relays"])
@@ -3263,6 +3600,7 @@ def wg_handout(store, uid, device_id):
     if not text:
         return refused("wg_not_ready", "کانفیگ هنوز آماده نیست؛ یک دقیقهٔ دیگر دوباره "
                                        "امتحان کنید")
+    wg_taken(store, dev)
     qr = wg_qr_png(text)
     return {"ok": True, "id": dev["id"], "config": text, "file": wg_file_name(wg_name(store),
                                                                               dev["id"]),
@@ -3377,7 +3715,7 @@ def record_wg_state(store, relay, state):
             continue
         try:
             hs = int(seen.get("hs") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             hs = 0
         ep = str(seen.get("ep") or "")
         ep = ep if valid_ip(ep) else ""
@@ -3618,6 +3956,11 @@ def ovpn_config(store, dev, proto):
                pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
 
 
+def ovpn_plan_allows(store, user):
+    only = wg_list(store, "ovpn_plans")
+    return only is None or (user["plan_id"] is not None and str(user["plan_id"]) in only)
+
+
 def ovpn_relays_for(store, user, relays):
     """The relays this customer may have a profile on: those they are given
     as DNS addresses, in the same order, where the admin left OpenVPN on."""
@@ -3626,7 +3969,7 @@ def ovpn_relays_for(store, user, relays):
 
 
 def ovpn_offered(store, user, relays):
-    return bool(ovpn_on(store) and user["status"] != "suspended"
+    return bool(ovpn_on(store) and user["status"] != "suspended" and ovpn_plan_allows(store, user)
                 and (ovpn_port(store, "udp") or ovpn_port(store, "tcp"))
                 and ovpn_relays_for(store, user, relays))
 
@@ -3640,7 +3983,8 @@ def ovpn_view(store, user, relays):
     shown = shown_relays(store, user, relays)
     devices = sorted(devices, key=lambda d: (shown.index(d["relay"]) if d["relay"] in shown
                                              else len(shown), d["id"]))
-    return {"on": ovpn_offered(store, user, relays) or bool(devices and ovpn_on(store)),
+    return {"on": ovpn_offered(store, user, relays)
+            or bool(devices and ovpn_on(store) and ovpn_plan_allows(store, user)),
             "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
             "devices": [{"id": d["id"], "relay": d["relay"],
                          "server": wg_server_label(store, d["relay"], relays, shown),
@@ -3657,6 +4001,8 @@ def ovpn_handout_all(store, user, relays):
         return refused("ovpn_off", "OpenVPN روی این سرویس روشن نیست")
     if user["status"] == "suspended":
         return refused("suspended", "این حساب مسدود است")
+    if not ovpn_plan_allows(store, user):
+        return refused("ovpn_plan", "پلن این حساب OpenVPN ندارد")
     have = {d["relay"] for d in ovpn_devices_of(store, user["id"])}
     for r in ovpn_relays_for(store, user, relays):
         if r not in have:
@@ -3711,16 +4057,26 @@ def ovpn_spec(store, relay):
     # listeners and cuts off a profile used from anywhere else. Unbound, a
     # profile worked from any address in the world.
     bind = wg_bind(store)
-    rows = store.q("SELECT cn, address, address_tcp, user_id FROM ovpn_devices"
-                   " WHERE relay = ? ORDER BY id", (relay,))
+    # A plan the admin took OpenVPN from: its customers' profiles are not the
+    # relay's any more (ccd-exclusive refuses them), as L2TP's accounts.
+    rows = [r for r in store.q("SELECT d.cn, d.address, d.address_tcp, d.user_id, u.plan_id,"
+                               " u.template_id"
+                               " FROM ovpn_devices d JOIN users u ON u.id = d.user_id"
+                               " WHERE d.relay = ? ORDER BY d.id", (relay,))
+            if ovpn_plan_allows(store, r)]
     typed = {}
     if bind:
         for r in store.q("SELECT i.user_id, i.ip FROM ips i JOIN ovpn_devices d"
                          " ON d.user_id = i.user_id WHERE d.relay = ? AND i.wg = 0", (relay,)):
             typed.setdefault(r["user_id"], set()).add(r["ip"])
+    # The addresses of each customer's template, which the relay gives the
+    # app as it connects: nothing to download again when they change.
+    lists = ipway_lists(store) if ipway_ready(store, relay) else {}
     out = {"on": True, "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
            "relay": relay, "pki_hash": digest, "bind": bind,
-           "clients": [dict({"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"]},
+           "clients": [dict({"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"],
+                             "routes": lists.get(ipway_template(store, r), [])
+                             if lists else []},
                             **({"ips": sorted(typed.get(r["user_id"], ()))} if bind else {}))
                        for r in rows]}
     if store.setting("ovpn_pki:" + relay) != digest:
@@ -3749,6 +4105,488 @@ def record_ovpn_state(store, relay, state):
         ep = str(seen.get("ep") or "")
         store.run("UPDATE ovpn_devices SET last_seen = ?, last_endpoint = ? WHERE cn = ?"
                   " AND relay = ?", (stamp, ep if valid_ip(ep) else None, str(cn), relay))
+
+
+# ---------------------------------------------------------------- L2TP/IPsec
+# L2TP is a sign-in, not a tunnel for the services: a phone's own L2TP client
+# sends what is for the VPN server - the relay, where the services are -
+# outside the tunnel. While a customer's account is connected to a relay, the
+# address it came from is registered for them (ips.wg = 3), and taken off
+# when they hang up: a phone whose address keeps changing needs nothing typed.
+# One pre-shared key for the service, the admin's to type - or IPsec off, for
+# routers and clients that have none; a name and password per customer, the
+# same on every relay. The same block is in the admin panel and in the panel.
+L2TP_PASS_LEN = 12
+# What a key may be: what swanctl takes between quotes, and a phone's form.
+L2TP_PSK_RE = re.compile(r"^[A-Za-z0-9!@#%^&*_+=.,:/?~-]{6,64}$")
+L2TP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+
+
+def l2tp_random(n):
+    return "".join(L2TP_ALPHABET[b % len(L2TP_ALPHABET)] for b in os.urandom(n))
+
+
+def l2tp_on(store):
+    return store.setting("l2tp_on") == "1"
+
+
+def l2tp_relay_enabled(store, relay):
+    only = wg_list(store, "l2tp_relays")
+    return only is None or relay in only
+
+
+def l2tp_plan_allows(store, user):
+    only = wg_list(store, "l2tp_plans")
+    return only is None or (user["plan_id"] is not None and str(user["plan_id"]) in only)
+
+
+def l2tp_ipsec(store):
+    """IPsec under L2TP, unless the admin turned it off."""
+    return store.setting("l2tp_ipsec") != "0"
+
+
+def l2tp_psk(store):
+    """The pre-shared key the admin typed, or "" - none typed, or IPsec off.
+    Every customer is given it: it is IPsec's, not their account's."""
+    psk = store.setting("l2tp_psk") or ""
+    return psk if l2tp_ipsec(store) and L2TP_PSK_RE.fullmatch(psk) else ""
+
+
+def l2tp_ready(store):
+    """On, and either IPsec off or a key typed: IPsec without a key is no
+    L2TP anybody can use."""
+    return l2tp_on(store) and (not l2tp_ipsec(store) or bool(l2tp_psk(store)))
+
+
+def l2tp_through(store):
+    """Whether L2TP carries all of a customer's internet through the relay -
+    the admin's choice, off unless ticked - rather than only signing them in."""
+    return l2tp_ready(store) and store.setting("l2tp_through") == "1"
+
+
+def l2tp_addresses(store):
+    """While it does, a fixed address for every account, registered in ips
+    (ips.wg = 4): so what is counted, limited, let through and which template
+    all go by it, as with a WireGuard config. Off, none has one."""
+    if not l2tp_through(store):
+        if store.one("SELECT 1 FROM ips WHERE wg = 4 LIMIT 1"):
+            store.run("DELETE FROM ips WHERE wg = 4")
+        return
+    for a in store.q("SELECT a.user_id, a.address FROM l2tp_accounts a WHERE NOT EXISTS"
+                     " (SELECT 1 FROM ips i WHERE i.user_id = a.user_id AND i.wg = 4"
+                     "  AND i.ip = a.address)"):
+        with store.lock:
+            address = a["address"]
+            if not address:
+                taken = {r[0] for r in store.db.execute(
+                    "SELECT address FROM l2tp_accounts WHERE address IS NOT NULL")}
+                address = next((x for x in ("10.68.%d.%d" % (n // 256, n % 256)
+                                            for n in range(2, 256 * 255)
+                                            if n % 256 not in (0, 255)) if x not in taken), None)
+                if address is None:
+                    return
+                store.db.execute("UPDATE l2tp_accounts SET address = ? WHERE user_id = ?",
+                                 (address, a["user_id"]))
+            store.db.execute("INSERT OR IGNORE INTO ips (user_id, ip, added_at, wg)"
+                             " VALUES (?, ?, ?, 4)", (a["user_id"], address, now()))
+            store.db.commit()
+
+
+def l2tp_account(store, uid, create=True):
+    """(name, password) of the customer's account, made the first time; None
+    when there is none, or its password is sealed on another machine."""
+    row = store.one("SELECT * FROM l2tp_accounts WHERE user_id = ?", (uid,))
+    if row is None and create:
+        store.run("INSERT OR IGNORE INTO l2tp_accounts (user_id, name, password, created_at)"
+                  " VALUES (?, ?, ?, ?)", (uid, "dd%d" % uid,
+                                           seal(l2tp_random(L2TP_PASS_LEN).encode("ascii")), now()))
+        row = store.one("SELECT * FROM l2tp_accounts WHERE user_id = ?", (uid,))
+    if row is None:
+        return None
+    pw = unseal(row["password"])
+    return (row["name"], pw.decode("ascii")) if pw else None
+
+
+def l2tp_relays_for(store, user, relays):
+    return [r for r in shown_relays(store, user, relays)
+            if l2tp_relay_enabled(store, r) and user["id"] not in kept_off(store, r, relays)]
+
+
+def l2tp_offered(store, user, relays):
+    return bool(l2tp_ready(store) and user["status"] != "suspended"
+                and l2tp_plan_allows(store, user) and l2tp_relays_for(store, user, relays))
+
+
+def l2tp_view(store, user, relays):
+    """A customer's L2TP, for their page and the bot: the servers, their
+    name and password, and the key - the account made the first time."""
+    if not l2tp_offered(store, user, relays):
+        return {"on": False}
+    acct = l2tp_account(store, user["id"])
+    if not acct:
+        return {"on": False}
+    row = store.one("SELECT * FROM l2tp_accounts WHERE user_id = ?", (user["id"],))
+    recent = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
+    shown = shown_relays(store, user, relays)
+    live = {r["relay"]: r["ip"] for r in store.q(
+        "SELECT relay, ip FROM l2tp_sessions WHERE user_id = ?", (user["id"],))}
+    return {"on": True, "name": acct[0], "password": acct[1], "psk": l2tp_psk(store),
+            "ipsec": l2tp_ipsec(store), "through": l2tp_through(store),
+            "servers": [{"relay": r, "server": wg_server_label(store, r, relays, shown),
+                         "note": server_note(store, user, r), "connected": live.get(r, "")}
+                        for r in l2tp_relays_for(store, user, relays)],
+            "online": bool(row["last_seen"] and row["last_seen"] > recent),
+            "endpoint": row["last_endpoint"] or ""}
+
+
+def l2tp_spec(store, relay):
+    """What a relay's sync is told: L2TP on or off, the key, and the accounts
+    of every customer who may use it - a plan that has ended included, so
+    the gate shows them why, as with WireGuard."""
+    if not l2tp_ready(store) or not l2tp_relay_enabled(store, relay):
+        return {"on": False}
+    accounts, full = [], l2tp_through(store)
+    for r in store.q("SELECT a.name, a.password, a.address, u.* FROM l2tp_accounts a JOIN users u"
+                     " ON u.id = a.user_id WHERE u.status != 'suspended' ORDER BY a.user_id"):
+        if not l2tp_plan_allows(store, r):
+            continue
+        pw = unseal(r["password"])
+        if pw:
+            accounts.append(dict({"name": r["name"], "password": pw.decode("ascii")},
+                                 **({"addr": r["address"]} if full and r["address"] else {})))
+    return {"on": True, "ipsec": l2tp_ipsec(store), "psk": l2tp_psk(store), "through": full,
+            "accounts": accounts}
+
+
+def l2tp_register(db, uid, ip, stamp):
+    """The session's address registered for its customer, unless it is
+    somebody's already - their own typed one, or another customer's behind
+    the same carrier address. True when it is theirs now, one way or other."""
+    owner = db.execute("SELECT user_id FROM ips WHERE ip = ?", (ip,)).fetchone()
+    if owner:
+        return owner["user_id"] == uid
+    db.execute("INSERT INTO ips (user_id, ip, added_at, wg) VALUES (?, ?, ?, 3)", (uid, ip, stamp))
+    return True
+
+
+def record_l2tp_state(store, relay, state):
+    """What a relay says of its L2TP: what went wrong, and who is connected
+    from where - each address registered while its session lasts, and the
+    ones of sessions that ended taken off."""
+    if not isinstance(state, dict):
+        return
+    error = str(state.get("error") or "")[:300]
+    if store.setting("l2tp_error:" + relay) != error:
+        store.set_setting("l2tp_error:" + relay, error)
+    sessions = state.get("sessions")
+    if not isinstance(sessions, dict):
+        sessions = {}
+    stamp = now()
+    with store.lock:
+        db = store.db
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            names = {r["name"]: r["user_id"] for r in db.execute(
+                "SELECT name, user_id FROM l2tp_accounts")}
+            live = {}
+            for name, ip in list(sessions.items())[:5000]:
+                uid = names.get(str(name))
+                if uid is None or not valid_ip(str(ip)):
+                    continue
+                live[uid] = str(ip)
+            old = {r["user_id"]: r["ip"] for r in db.execute(
+                "SELECT user_id, ip FROM l2tp_sessions WHERE relay = ?", (relay,))}
+            for uid, ip in old.items():
+                if live.get(uid) != ip:
+                    db.execute("DELETE FROM l2tp_sessions WHERE relay = ? AND user_id = ?",
+                               (relay, uid))
+                    if not db.execute("SELECT 1 FROM l2tp_sessions WHERE user_id = ? AND ip = ?",
+                                      (uid, ip)).fetchone():
+                        db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 3",
+                                   (uid, ip))
+            for uid, ip in live.items():
+                if l2tp_register(db, uid, ip, stamp) and old.get(uid) != ip:
+                    db.execute("INSERT OR REPLACE INTO l2tp_sessions (relay, user_id, ip, since)"
+                               " VALUES (?, ?, ?, ?)", (relay, uid, ip, stamp))
+                db.execute("UPDATE l2tp_accounts SET last_seen = ?, last_endpoint = ?,"
+                           " last_relay = ? WHERE user_id = ?", (stamp, ip, relay, uid))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    store.set_setting("l2tp_seen:" + relay, str(int(time.time())))
+    l2tp_prune(store)
+
+
+# A relay that has not reported for this long: its sessions are over, as far
+# as anyone can tell, and the addresses they registered come off.
+L2TP_STALE = 600
+
+
+def l2tp_prune(store, stamp=None):
+    stamp = stamp or time.time()
+    for r in store.q("SELECT DISTINCT relay FROM l2tp_sessions"):
+        try:
+            seen = int(store.setting("l2tp_seen:" + r["relay"]) or 0)
+        except ValueError:
+            seen = 0
+        if stamp - seen > L2TP_STALE:
+            l2tp_forget_relay(store, r["relay"])
+
+
+def l2tp_forget_relay(store, relay):
+    """A relay taken off, or silent: its sessions and the addresses they
+    registered gone."""
+    with store.lock:
+        for r in store.db.execute("SELECT user_id, ip FROM l2tp_sessions WHERE relay = ?",
+                                  (relay,)).fetchall():
+            store.db.execute("DELETE FROM l2tp_sessions WHERE relay = ? AND user_id = ?",
+                             (relay, r["user_id"]))
+            if not store.db.execute("SELECT 1 FROM l2tp_sessions WHERE user_id = ? AND ip = ?",
+                                    (r["user_id"], r["ip"])).fetchone():
+                store.db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 3",
+                                 (r["user_id"], r["ip"]))
+        store.db.commit()
+
+
+# ---------------------------------------------------- the operator's addresses
+# IP addresses the operator adds beside their own domains, for what connects straight to an address and
+# never asks a name: a customer's WireGuard and OpenVPN send just those to the
+# relay, which passes them to an exit over a WireGuard between the two servers
+# (smartdns-ipway, on both). The exit dials the relay. Each server has one
+# key, made here and kept sealed, and a number: a relay's is its address in
+# 10.69.0.0/16, an exit's is its port on every relay, IPWAY_PORT + number.
+IPWAY_PORT = 51830
+IPWAY_EXITS = 8
+IPWAY_RELAYS = 250
+IPWAY_MAX = 200              # of them in all
+IPWAY_WIDEST = 8             # the shortest prefix a line may have
+IPWAY_MOST = 1 << 27         # addresses they may cover together
+IPWAY_CLOSED = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3")]
+
+
+def ipway_line(text):
+    """The networks one line names: an address, a range with a slash, or
+    first-last. ValueError says what is wrong with it."""
+    text = text.strip()
+    try:
+        if "-" in text:
+            a, b = (ipaddress.IPv4Address(x.strip()) for x in text.split("-", 1))
+            return list(ipaddress.summarize_address_range(a, b))
+        return [ipaddress.IPv4Network(text, strict=False)]
+    except (ValueError, TypeError):
+        raise ValueError("«%s» آی‌پی یا رنج IPv4 درست نیست" % text[:40])
+
+
+def ipway_parse(text, relays=(), have=()):
+    """[(network, note)] of what the admin typed, one to a line with a note
+    after it. `have`: the networks already there, for the limits on them all.
+    ValueError, in the admin's words, for the first bad line."""
+    out, seen = [], set()
+    for line in (text or "").splitlines():
+        line = line.split("#", 1)[0].strip() if line.strip().startswith("#") else line.strip()
+        if not line:
+            continue
+        # "1.2.3.4 - 1.2.3.9 note": a range written with spaces round its dash.
+        m = re.match(r"^([0-9.]+)\s*-\s*([0-9.]+)(?:\s+(.*))?$", line)
+        what, note = ("%s-%s" % (m.group(1), m.group(2)), m.group(3) or "") if m \
+            else (line.split(None, 1) + [""])[:2]
+        for net in ipway_line(what):
+            if net.prefixlen < IPWAY_WIDEST:
+                raise ValueError("«%s» خیلی بزرگ است؛ بزرگ‌ترین رنج مجاز /%d است"
+                                 % (what[:40], IPWAY_WIDEST))
+            if any(net.overlaps(c) for c in IPWAY_CLOSED):
+                raise ValueError("«%s» آی‌پی اینترنتی نیست (خصوصی یا رزروشده)" % what[:40])
+            hit = next((r for r in relays if ipaddress.ip_address(r) in net), None)
+            if hit:
+                # The customer's tunnel itself goes to the relay.
+                raise ValueError("«%s» آی‌پی رلهٔ خودتان (%s) را هم دارد؛ رنج کوچک‌تری بگذارید"
+                                 % (what[:40], hit))
+            if str(net) not in seen:
+                seen.add(str(net))
+                out.append((str(net), note.strip()[:60]))
+    every = seen | set(have)
+    if len(every) > IPWAY_MAX:
+        raise ValueError("روی هم تا %d آی‌پی یا رنج می‌شود داشت" % IPWAY_MAX)
+    whole = ipaddress.collapse_addresses(ipaddress.ip_network(n) for n in every)
+    if sum(n.num_addresses for n in whole) > IPWAY_MOST:
+        raise ValueError("مجموع این رنج‌ها خیلی بزرگ است؛ این بخش برای چند سرور مشخص است، "
+                         "نه کل اینترنت")
+    return out
+
+
+def ipway_lists(store):
+    """{template id: [network, ...]} of the templates that have any, each
+    without overlaps - chosen as custom_for chooses the domains."""
+    rows = store.q("SELECT cidr, group_id FROM custom_ips ORDER BY cidr")
+    out = {}
+    for t in store.q("SELECT id, is_default FROM templates") if rows else ():
+        ticked, off = store.template_groups(t["id"]), store.template_domains_off(t["id"])
+        nets = [ipaddress.ip_network(r["cidr"]) for r in rows if t["is_default"] or (
+            ("custom" if r["group_id"] is None else "cg%d" % r["group_id"], "main") in ticked
+            and r["cidr"] not in off)]
+        if nets:
+            out[t["id"]] = [str(n) for n in ipaddress.collapse_addresses(nets)]
+    return out
+
+
+def ipway_template(store, user):
+    """The template this customer is on: their own, or the default."""
+    row = store.one("SELECT id FROM templates WHERE id = ?", (user["template_id"],)) \
+        or store.one("SELECT id FROM templates WHERE is_default = 1")
+    return row["id"] if row else 0
+
+
+def ipway_ready(store, relay):
+    """Whether this relay has carried them to an exit: until then no config
+    names an address, or the customer's way to it would only be closed."""
+    row = store.one("SELECT value FROM settings WHERE key = ?", ("ipway_ready:" + relay,))
+    return bool(row and row["value"] == "1")
+
+
+def ipway_routes(store, user, relay):
+    """What this customer's tunnel to this relay carries beside the relay."""
+    if not ipway_ready(store, relay):
+        return []
+    return ipway_lists(store).get(ipway_template(store, user), [])
+
+
+def ipway_end(store, host, side):
+    """This server's number and keys: (number, private, public) - made the
+    first time, and made again when sealed on another machine. None when no
+    number is left."""
+    row = store.one("SELECT * FROM ip_way_ends WHERE host = ? AND side = ?", (host, side))
+    if row:
+        priv = unseal(row["private_key"])
+        if priv:
+            return row["num"], priv.decode("ascii"), row["public_key"]
+        priv, pub = wg_keypair()
+        store.run("UPDATE ip_way_ends SET public_key = ?, private_key = ? WHERE host = ?"
+                  " AND side = ?", (pub, seal(priv.encode("ascii")), host, side))
+        return row["num"], priv, pub
+    priv, pub = wg_keypair()
+    numbers = range(IPWAY_EXITS) if side == "exit" else range(1, IPWAY_RELAYS + 1)
+    with store.lock:
+        # Another thread may have made it since.
+        if not store.db.execute("SELECT 1 FROM ip_way_ends WHERE host = ? AND side = ?",
+                                (host, side)).fetchone():
+            used = {r[0] for r in store.db.execute(
+                "SELECT num FROM ip_way_ends WHERE side = ?", (side,))}
+            num = next((n for n in numbers if n not in used), None)
+            if num is None:
+                return None
+            store.db.execute("INSERT INTO ip_way_ends (host, side, num, public_key, private_key)"
+                             " VALUES (?, ?, ?, ?, ?)",
+                             (host, side, num, pub, seal(priv.encode("ascii"))))
+            store.db.commit()
+            return num, priv, pub
+    return ipway_end(store, host, side)
+
+
+def ipway_prune(store, relays, exits):
+    """The numbers of servers no longer here, free again."""
+    for r in store.q("SELECT host, side FROM ip_way_ends"):
+        if r["host"] not in (exits if r["side"] == "exit" else relays):
+            store.run("DELETE FROM ip_way_ends WHERE host = ? AND side = ?",
+                      (r["host"], r["side"]))
+
+
+def ipway_wanted(store):
+    """The lists, while a customer has a tunnel to reach them by; else {}."""
+    row = {r["key"]: r["value"] for r in store.q(
+        "SELECT key, value FROM settings WHERE key IN ('wg_on', 'ovpn_on', 'l2tp_on',"
+        " 'l2tp_through')")}
+    if row.get("wg_on") == "1" or row.get("ovpn_on") == "1" \
+            or (row.get("l2tp_on") == "1" and row.get("l2tp_through") == "1"):
+        return ipway_lists(store)
+    return {}
+
+
+def ipway_relay_spec(store, relay, relays, nodes, main, by_ip, off):
+    """What a relay's sync is told. `by_ip`: the active customers' addresses,
+    as the allowed list has them; `off`: customers who are not this relay's."""
+    out = {"role": "relay", "links": [], "lists": {}, "clients": {}, "custom": {},
+           "order": [], "through": None}
+    if relay not in relays or store.setting("single:" + relay) == "1":
+        return out
+    mine = {ip: v for ip, v in by_ip.items() if v["uid"] not in off
+            and ip.startswith(("10.66.", "10.67.", "10.68."))}
+    if l2tp_through(store) and l2tp_relay_enabled(store, relay):
+        out["through"] = sorted(ip for ip in mine if ip.startswith("10.68."))
+    lists, plan = ipway_wanted(store), relay_exits(store, relay, relays, nodes, main)
+    if not lists or not plan:
+        return out
+    exits = plan["order"]
+    ipway_prune(store, set(relays), {main} | set(nodes))
+    me = ipway_end(store, relay, "relay")
+    if not me:
+        return out
+    slots = {}
+    for ip in exits:
+        end = ipway_end(store, ip, "exit")
+        if end:
+            slots[ip] = end[0]
+            out["links"].append({"slot": end[0], "peer": end[2], "port": IPWAY_PORT + end[0],
+                                 "exit": ip})
+    capped = set(plan["capped"] or ())
+    out.update(
+        addr="10.69.0.%d" % me[0], priv=me[1],
+        lists={str(t): v for t, v in lists.items()},
+        # Exits past their monthly cap only when nothing else answers.
+        order=[slots[ip] for ip in sorted((e for e in exits if e in slots),
+                                          key=lambda e: e in capped)],
+        clients={ip: str(v["tid"]) for ip, v in mine.items() if v["tid"] in lists},
+        custom={ip: slots[to] for ip, to in customer_exits(
+            store, [main] + list(nodes), relay).items() if ip in mine and to in slots})
+    return out
+
+
+def ipway_exit_spec(store, host, relays, opener=None):
+    """What an exit is told - the main one by the admin panel, a node by its
+    sync. Only what the relays' answers have already made is read here."""
+    out = {"role": "exit", "relays": [], "nets": []}
+    lists = ipway_wanted(store)
+    row = store.one("SELECT * FROM ip_way_ends WHERE host = ? AND side = 'exit'", (host,))
+    if not lists or not row:
+        return out
+    priv = (opener or unseal)(row["private_key"])
+    if not priv:
+        return out
+    every = ipaddress.collapse_addresses(
+        ipaddress.ip_network(n) for v in lists.values() for n in v)
+    ends = store.q("SELECT host, num, public_key FROM ip_way_ends WHERE side = 'relay'"
+                   " ORDER BY num")
+    out.update(addr="10.69.255.%d" % (row["num"] + 1), priv=priv.decode("ascii"),
+               nets=[str(n) for n in every],
+               relays=[{"ip": r["host"], "addr": "10.69.0.%d" % r["num"],
+                        "pub": r["public_key"], "port": IPWAY_PORT + row["num"]}
+                       for r in ends if r["host"] in relays])
+    return out
+
+
+def record_ipway_state(store, host, state):
+    """What a server says of it: whether it is on, which exits a relay
+    reaches, and what went wrong - for the admin panel. A relay that has
+    reached one is ready from then on."""
+    if not isinstance(state, dict):
+        return
+    links = {}
+    if isinstance(state.get("links"), dict):
+        hosts = {str(r["num"]): r["host"] for r in store.q(
+            "SELECT host, num FROM ip_way_ends WHERE side = 'exit'")}
+        for slot, age in list(state["links"].items())[:IPWAY_EXITS]:
+            if str(slot) in hosts:
+                links[hosts[str(slot)]] = isinstance(age, int) and 0 <= age < 180
+    text = json.dumps({"on": bool(state.get("on")), "links": links,
+                       "error": str(state.get("error") or "")[:300]},
+                      ensure_ascii=False, sort_keys=True)
+    if store.setting("ipway_state:" + host) != text:
+        store.set_setting("ipway_state:" + host, text)
+    if any(links.values()) and not ipway_ready(store, host):
+        store.set_setting("ipway_ready:" + host, "1")
+        log(INFO, "relay %s carries the templates' addresses to an exit" % host)
 
 
 # ---------------------------------------------------------------- at rest
@@ -3935,7 +4773,8 @@ SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_b
 # Where the sealed keys are kept. Counted with the pictures, never resealed by
 # seal_existing - each is sealed as it is written.
 SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
-               ("ovpn_pki", "value"))
+               ("ovpn_pki", "value"), ("l2tp_accounts", "password"),
+               ("assistant_ai", "api_key"), ("ip_way_ends", "private_key"))
 
 
 def seal_existing(store):
@@ -4042,7 +4881,7 @@ def record_exit_usage(store, rows):
                     up, down = (int(n[0]), int(n[1])) if isinstance(n, list) else (0, int(n))
                 except (TypeError, ValueError, IndexError):
                     continue
-                if up >= 0 and down >= 0 and up + down > 0 and valid_ip(str(to)):
+                if 0 <= up < 2 ** 61 and 0 <= down < 2 ** 61 and up + down > 0 and valid_ip(str(to)):
                     record_server(store.db, owner["user_id"], "exit", str(to), up, down)
             store.db.commit()
 
@@ -4093,11 +4932,8 @@ def record_services(store, rows, catalogue):
             continue
         per = {}
         for name, n in names.items():
-            try:
-                n = int(n)
-            except (TypeError, ValueError):
-                continue
-            if n > 0:
+            n = report_int(n)
+            if n:
                 key = service_of(str(name), index)
                 per[key] = per.get(key, 0) + n
         for key, n in per.items():
@@ -4115,7 +4951,7 @@ def record_dns(store, relay, seen):
     for ip, n in list(seen.items())[:5000]:
         try:
             n = int(n)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         row = store.one("SELECT last_dns FROM ip_counters WHERE ip = ? AND relay = ?",
                         (ip, relay))
@@ -4130,26 +4966,27 @@ def record_dns(store, relay, seen):
 
 
 def record_doh(store, stats):
-    """smartdns-doh's counts from a relay: DoH by account, DoT by address."""
+    """smartdns-doh's counts from a relay: DoH by account, DoT and DoQ by address."""
     if not isinstance(stats, dict):
         return
     day = usage_buckets()["1d"]
-    totals = {"doh": 0, "dot": 0}
+    totals = {"doh": 0, "dot": 0, "doq": 0}
     users = set()
     for uid, n in list((stats.get("doh") or {}).items())[:5000]:
         try:
             uid, n = int(uid), int(n)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         totals["doh"] += max(0, n)
         if uid > 0:
             users.add(uid)
-    for ip, n in list((stats.get("dot") or {}).items())[:5000]:
+    for kind, ip, n in ([("dot",) + x for x in list((stats.get("dot") or {}).items())[:5000]]
+                        + [("doq",) + x for x in list((stats.get("doq") or {}).items())[:5000]]):
         try:
             n = int(n)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
-        totals["dot"] += max(0, n)
+        totals[kind] += max(0, n)
         owner = store.one("SELECT user_id FROM ips WHERE ip = ?", (str(ip),))
         if owner:
             users.add(owner["user_id"])
@@ -4773,7 +5610,7 @@ def doh_view(store, user, relays=()):
     that knows only one; `servers` below has them all."""
     for s in customer_servers(store, user, relays):
         if s["dot"]:
-            return {"url": s["doh"], "dot_host": s["dot"]}
+            return {"url": s["doh"], "dot_host": s["dot"], "doq": s["doq"]}
     host = store.setting("doh_host")
     if not host:
         return None
@@ -4794,7 +5631,9 @@ def customer_servers(store, user, relays):
         out.append({"ip": ip, "n": n, "note": server_note(store, user, ip),
                     "single": store.setting("single:" + ip) == "1",
                     "dot": host or None,
-                    "doh": "https://%s/dns-query/%s" % (host, token) if host else None})
+                    "doh": "https://%s/dns-query/%s" % (host, token) if host else None,
+                    "doq": "quic://%s" % host
+                    if host and store.setting("doq:" + ip) == "1" else None})
     return out
 
 
@@ -4865,15 +5704,12 @@ def ticket_text(body, field, limit):
 
 
 def ticket_rate_ok(user):
-    ok, _ = THROTTLE.check("ticket:%d" % user["id"], *TICKET_RATE)
-    if ok:
-        THROTTLE.hit("ticket:%d" % user["id"])
-    return ok
+    return THROTTLE.take("ticket:%d" % user["id"], *TICKET_RATE)[0]
 
 
 def ticket_open(store, user, body):
     """A new ticket with its first message."""
-    subject = ticket_text(body, "subject", TICKET_SUBJECT_MAX)
+    subject = one_line(ticket_text(body, "subject", TICKET_SUBJECT_MAX))
     text = ticket_text(body, "body", TICKET_BODY_MAX)
     if not subject:
         return refused("subject_required", "موضوع تیکت را بنویسید")
@@ -4913,7 +5749,7 @@ def ticket_open(store, user, body):
 def ticket_row(store, user, tid):
     try:
         tid = int(tid)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     # Always by owner as well as by number: a customer guessing numbers
     # must not read somebody else's conversation.
@@ -4990,7 +5826,7 @@ def ticket_picture(store, user, mid):
     """A message's picture, for its own customer only."""
     try:
         mid = int(mid)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         mid = 0
     row = store.one("SELECT m.image_blob, m.image_type FROM ticket_messages m"
                     " JOIN tickets t ON t.id = m.ticket_id"
@@ -5052,16 +5888,16 @@ def password_again(user, password):
     whenever they liked. None when it matches, else the refusal."""
     if not user["password_hash"]:
         return refused("no_password", "این حساب رمز ندارد؛ با پشتیبانی تماس بگیرید")
-    # The limit is asked first. Asked only after a wrong guess, it never
-    # stopped the right one - whoever held a borrowed session could guess on
-    # for as long as they liked and be let in the moment they got it.
-    ok, wait = THROTTLE.check("pw:%d" % user["id"], limit=8, window=900)
+    # The limit is asked first, and the try counted there. Asked only after a
+    # wrong guess, it never stopped the right one - whoever held a borrowed
+    # session could guess on for as long as they liked and be let in the
+    # moment they got it.
+    ok, wait = THROTTLE.take("pw:%d" % user["id"], limit=8, window=900)
     if not ok:
         return refused("slow_down", "تلاش زیاد بوده. %d دقیقه دیگر." % max(1, wait // 60))
     if check_password(user, password or ""):
         THROTTLE.clear("pw:%d" % user["id"])
         return None
-    THROTTLE.hit("pw:%d" % user["id"])
     return refused("wrong_password", "رمز فعلی درست نیست")
 
 
@@ -5074,10 +5910,9 @@ def link_code(store, user, password):
     wrong = password_again(user, password)
     if wrong:
         return wrong
-    ok, _ = THROTTLE.check("link:%d" % user["id"], 10, 3600)
+    ok, _ = THROTTLE.take("link:%d" % user["id"], 10, 3600)
     if not ok:
         return refused("slow_down", "کد زیاد گرفته‌اید؛ کمی بعد دوباره")
-    THROTTLE.hit("link:%d" % user["id"])
     code = "".join(secrets.choice(LINK_ALPHABET) for _ in range(8))
     new_code(store, user["id"], "link", code, LINK_MINUTES)
     return {"ok": True, "code": code, "minutes": LINK_MINUTES,
@@ -5141,7 +5976,7 @@ def give_credentials(store, user, username, name):
                                        "یا زیرخط باشد")
     if store.user_by_username(wanted):
         return refused("username_taken", "این نام کاربری گرفته شده؛ یکی دیگر بنویسید")
-    name = unicodedata.normalize("NFC", str(name or "")).strip()[:60] or user["first_name"]
+    name = one_line(unicodedata.normalize("NFC", str(name or "")))[:60] or user["first_name"]
     password = new_password()
     salt = secrets.token_hex(16)
     try:
@@ -5243,20 +6078,18 @@ def reset_request(store, username, ip):
     same = {"ok": True, "message": "اگر این حساب به تلگرام وصل باشد، کد شش‌رقمی "
                                    "به تلگرامتان فرستاده شد؛ %d دقیقه اعتبار دارد."
                                    % RESET_MINUTES}
-    ok, wait = THROTTLE.check("resetip:%s" % ip, 10, 3600)
+    ok, wait = THROTTLE.take("resetip:%s" % ip, 10, 3600)
     if not ok:
         return refused("slow_down", "درخواست زیاد بوده؛ %d دقیقه دیگر."
                        % max(1, wait // 60))
-    THROTTLE.hit("resetip:%s" % ip)
     username = normal_username(username)
     user = store.user_by_username(username) if username else None
     if not user or not user["telegram_id"] or not telegram_ready(store):
         log(INFO, "reset asked for %r from %s: no linked account" % (username, ip))
         return same
-    ok, _ = THROTTLE.check("reset:%d" % user["id"], 3, 3600)
+    ok, _ = THROTTLE.take("reset:%d" % user["id"], 3, 3600)
     if not ok:
         return same
-    THROTTLE.hit("reset:%d" % user["id"])
     code = "%06d" % secrets.randbelow(10 ** 6)
     new_code(store, user["id"], "reset", code, RESET_MINUTES)
     emit(store, user, "password.reset_code", {
@@ -5271,7 +6104,7 @@ def reset_request(store, username, ip):
 def reset_confirm(store, username, code, password, ip):
     """Six digits and a new password; a signed-in session when they match."""
     wrong = refused("bad_code", "کد درست نیست یا منقضی شده")
-    ok, wait = THROTTLE.check("resetip:%s" % ip, 10, 3600)
+    ok, wait = THROTTLE.take("resetip:%s" % ip, 10, 3600)
     if not ok:
         return refused("slow_down", "تلاش زیاد بوده؛ %d دقیقه دیگر." % max(1, wait // 60))
     if len(password or "") < 8:
@@ -5281,19 +6114,24 @@ def reset_confirm(store, username, code, password, ip):
     row = store.one("SELECT * FROM user_codes WHERE user_id = ? AND kind = 'reset'",
                     (user["id"],)) if user else None
     if not row:
-        THROTTLE.hit("resetip:%s" % ip)
         return wrong
     ends = parse_ts(row["expires_at"])
     if not ends or datetime.now(timezone.utc) >= ends or row["attempts"] >= RESET_TRIES:
         store.run("DELETE FROM user_codes WHERE user_id = ? AND kind = 'reset'", (user["id"],))
         return wrong
+    # The try is counted before the code is looked at, on this very code, so
+    # a handful sent at once are still RESET_TRIES guesses at most.
+    if not store.run("UPDATE user_codes SET attempts = attempts + 1 WHERE user_id = ?"
+                     " AND kind = 'reset' AND code_hash = ? AND attempts < ?",
+                     (user["id"], row["code_hash"], RESET_TRIES)).rowcount:
+        return wrong
     if not hmac.compare_digest(row["code_hash"],
                                code_hash(user["id"], "reset", str(code or ""))):
-        store.run("UPDATE user_codes SET attempts = attempts + 1 WHERE user_id = ?"
-                  " AND kind = 'reset'", (user["id"],))
-        THROTTLE.hit("resetip:%s" % ip)
         return wrong
-    store.run("DELETE FROM user_codes WHERE user_id = ? AND kind = 'reset'", (user["id"],))
+    # Good for one use: of two with the right code, the first.
+    if not store.run("DELETE FROM user_codes WHERE user_id = ? AND kind = 'reset'"
+                     " AND code_hash = ?", (user["id"], row["code_hash"])).rowcount:
+        return wrong
     store.set_password(user["id"], password)
     # Whoever else was signed in - perhaps the reason for the reset - is out.
     store.run("DELETE FROM panel_sessions WHERE user_id = ?", (user["id"],))
@@ -5364,6 +6202,17 @@ def webhook_backoff(attempts):
     return min(3600, 30 * 2 ** max(0, attempts - 1))
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A webhook goes to the address it was given and nowhere else: followed,
+    a redirect could send it to a service on this machine."""
+
+    def redirect_request(self, *a, **k):
+        return None
+
+
+WEBHOOK_OPENER = urllib.request.build_opener(NoRedirect)
+
+
 def deliver_one(store, row, key, opener=None):
     """Send one queued message. True when the bot took it (any 2xx)."""
     event = json.loads(row["payload"])
@@ -5377,7 +6226,7 @@ def deliver_one(store, row, key, opener=None):
     req.add_header("X-DoctorDNS-Signature",
                    webhook_signature(key["webhook_secret"] or "", int(time.time()), body))
     try:
-        res = (opener or urllib.request.urlopen)(req, timeout=WEBHOOK_TIMEOUT)
+        res = (opener or WEBHOOK_OPENER.open)(req, timeout=WEBHOOK_TIMEOUT)
         code = res.status
         res.close()
         error = None if 200 <= code < 300 else "HTTP %d" % code
@@ -5456,10 +6305,8 @@ def apply_plan(store, uid, plan_id, stamp=None):
     """The admin panel's Store.apply_plan, word for word in effect: any plan
     while one runs is reserved for when it ends, otherwise it starts fresh,
     and a suspended account stays suspended."""
-    with store.lock:
-        done = put_plan(store.db, uid, plan_id, stamp)
-        store.db.commit()
-    return done
+    with store.tx() as db:
+        return put_plan(db, uid, plan_id, stamp)
 
 
 def plan_event(store, uid):
@@ -5526,9 +6373,17 @@ def decide_receipt(store, tid, to, amount=None):
                     % (format(credit, ","), format(balance or 0, ","))})
         return {"ok": True, "message": "رسید تأیید شد؛ %s تومان به کیف پول اضافه شد"
                 % format(credit, ",")}
-    cur = store.run("UPDATE transactions SET status = ?, decided_at = ?,"
-                    " receipt_blob = NULL WHERE id = ? AND status = 'pending'",
-                    (to, now(), tid))
+    # The decision, the plan and the code together: approved with no plan
+    # given would leave a customer who paid with nothing, and no way to press
+    # the button again.
+    done = None
+    with store.tx() as db:
+        cur = db.execute("UPDATE transactions SET status = ?, decided_at = ?,"
+                         " receipt_blob = NULL WHERE id = ? AND status = 'pending'",
+                         (to, now(), tid))
+        if cur.rowcount and to == "approved":
+            done = put_plan(db, row["user_id"], row["plan_id"]) if row["plan_id"] else None
+            use_discount(db, row["code_id"], row["user_id"], tid)
     if not cur.rowcount:
         return refused("already_decided", "این رسید قبلاً بررسی شده")
     if to == "rejected":
@@ -5537,11 +6392,6 @@ def decide_receipt(store, tid, to, amount=None):
             "text": "رسید پرداخت شما تأیید نشد. اگر فکر می‌کنید اشتباهی شده، "
                     "با پشتیبانی در تماس باشید."})
         return {"ok": True, "message": "رسید رد شد"}
-    done = apply_plan(store, row["user_id"], row["plan_id"]) if row["plan_id"] else None
-    if row["code_id"]:
-        with store.lock:
-            use_discount(store.db, row["code_id"], row["user_id"], tid)
-            store.db.commit()
     if done:
         log(INFO, "receipt #%d approved by bot: user #%d, plan #%d"
             % (tid, row["user_id"], row["plan_id"]))
@@ -5646,17 +6496,24 @@ def receipt_text(store, tid):
     if waiting:
         lines.append("🔖 پلن رزرو در صف: %d" % waiting)
     lines.append("🕒 زمان: %s" % show_date(t["created_at"], cal, True))
-    return "\n".join(lines)
+    # The name and the note are the customer's words: a line break in one
+    # would be a line of this message.
+    return "\n".join(one_line(line) for line in lines)
 
 
 def who_label(user):
-    return (user["first_name"] or user["username"] or user["phone"]
+    return (one_line(user["first_name"]) or one_line(user["username"]) or user["phone"]
             or ("تلگرام %s" % user["telegram_id"] if user["telegram_id"]
                 else "#%d" % user["id"]))
 
 
-# How long a relay or node may go without a report before the operator is told.
-ALERT_SILENT = 180
+# How long a relay or node may go without a report before the operator is told
+# - the admin panel's setting, in minutes. Three minutes was too eager (#28):
+# the way from Iran to the panel drops for a few minutes now and then while
+# the relay serves its customers all along, and the operator got "down" and
+# "back" for nothing.
+ALERT_SILENT = 360
+ALERT_SILENT_RANGE = (2, 120)
 # How long a relay may report without the panel's answers reaching it.
 ALERT_UNANSWERED = 300
 
@@ -5708,8 +6565,28 @@ def record_unanswered(store, relay, seconds):
           else "✅ %s %s دوباره جواب پنل را می‌گیرد." % (kind, relay))
 
 
+def silent_after(store):
+    """Seconds without a report before a server is called quiet."""
+    raw = store.setting("alert_silent_minutes") or ""
+    low, high = ALERT_SILENT_RANGE
+    return int(raw) * 60 if raw.isdigit() and low <= int(raw) <= high else ALERT_SILENT
+
+
+def server_answers(ip, port=443, timeout=4):
+    """The server takes a connection from here - it is up, whatever has
+    become of its reports."""
+    try:
+        socket.create_connection((ip, port), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
 def check_servers(store, relays, nodes):
-    """A relay or node that has stopped reporting, or started again."""
+    """A relay or node that has stopped reporting, or started again. Before
+    calling one down, the panel knocks on it itself: a server that answers
+    is up, and what is lost is only the way its reports come by."""
+    wait = silent_after(store)
     for kind, ips in (("رله", relays), ("نود", nodes)):
         for ip in ips:
             if kind == "رله" and store.setting("single:" + ip) == "1":
@@ -5720,10 +6597,23 @@ def check_servers(store, relays, nodes):
             seen = parse_ts(row["at"]) if row and row["at"] else None
             if not seen:
                 continue            # never reported: not installed yet
-            quiet = (datetime.now(timezone.utc) - seen).total_seconds() > ALERT_SILENT
-            alert(store, "silent:" + ip, not quiet,
-                  "⚠️ %s %s بیش از ۳ دقیقه است گزارش نداده." % (kind_here, ip) if quiet
-                  else "✅ %s %s دوباره وصل است." % (kind_here, ip))
+            gone = (datetime.now(timezone.utc) - seen).total_seconds()
+            quiet = gone > wait
+            if not quiet:
+                alert(store, "silent:" + ip, True, "✅ %s %s دوباره وصل است." % (kind_here, ip))
+                continue
+            if store.setting("alert_state:silent:" + ip) == "down":
+                continue            # said already; no knocking every pass
+            minutes = int(gone) // 60
+            if server_answers(ip):
+                text = ("⚠️ %s %s روشن است و از سرور خارج جواب می‌دهد، ولی %d دقیقه است "
+                        "گزارشش به پنل نرسیده؛ احتمالاً راه بین این سرور و پنل قطع و وصل "
+                        "می‌شود. مشتری‌ها معمولاً مشکلی ندارند، ولی کاربرها و تنظیمات تازه "
+                        "تا وصل شدن دوباره به آن نمی‌رسند." % (kind_here, ip, minutes))
+            else:
+                text = ("⚠️ %s %s %d دقیقه است گزارش نداده و از سرور خارج هم جواب "
+                        "نمی‌دهد." % (kind_here, ip, minutes))
+            alert(store, "silent:" + ip, False, text)
 
 
 def cap_config(store, host):
@@ -6479,6 +7369,27 @@ def sub_info(store, token):
     return dict(dict(u), ok=True)
 
 
+def keep_tunnel_health(store, relay, health):
+    def stamp(v):
+        return str(v)[:32] if v and parse_ts(str(v)) else None
+    try:
+        ms = int(health.get("ms")) if health.get("ms") is not None else None
+    except (TypeError, ValueError, OverflowError):
+        ms = None
+    new = {"down": bool(health.get("down")), "ms": ms,
+           "checked_at": stamp(health.get("checked_at")),
+           "down_since": stamp(health.get("down_since")), "at": now()}
+    key = "relay_tunnel_health:" + relay
+    try:
+        old = json.loads(store.setting(key) or "{}")
+    except ValueError:
+        old = {}
+    last = parse_ts(old.get("at") or "")
+    if (old.get("down") != new["down"] or last is None
+            or datetime.now(timezone.utc) - last > timedelta(seconds=120)):
+        store.set_setting(key, json.dumps(new, sort_keys=True))
+
+
 def relay_tunnel(store, relay, relays, installer_tunnel):
     """What the admin panel set for this relay's tunnel, for its sync: None
     for the first relay while the exit's installer tunnels to it - that one
@@ -6495,6 +7406,23 @@ def relay_tunnel(store, relay, relays, installer_tunnel):
     if not isinstance(spec, dict) or not spec.get("transport"):
         return {"on": False}
     return dict(spec, on=True)
+
+
+def tunnel_sent(store, relay, tun):
+    """Note what this relay is being sent for its tunnel, and since when -
+    the admin panel changes this exit's end only once the relay has the new
+    setting: changed first, it cut the tunnel the relay was to fetch it
+    through, on a pair whose direct path is filtered."""
+    if tun is not None:
+        text = json.dumps(tun, sort_keys=True)
+        try:
+            old = json.loads(store.setting("relay_tunnel_sent:" + relay) or "{}")
+        except ValueError:
+            old = {}
+        if not isinstance(old, dict) or old.get("spec") != text:
+            store.set_setting("relay_tunnel_sent:" + relay,
+                              json.dumps({"spec": text, "at": int(time.time())}))
+    return tun
 
 
 def probe_job(store):
@@ -6538,6 +7466,11 @@ def enforce_quotas(store):
     users.warned and the customer is told on their own panel page, which
     reaches everybody - most accounts have no Telegram behind them and never
     did, so a message was only ever going to some of them.
+
+    The accounts are read once, and the admin panel is another process: days
+    or gigabytes given while this runs are not in what was read. So each
+    write says again, itself, what it was decided on, and one that no longer
+    holds changes nothing - the next sync looks afresh.
     """
     stamp = datetime.now(timezone.utc)
     for u in store.q("SELECT * FROM users"):
@@ -6549,7 +7482,8 @@ def enforce_quotas(store):
         if nxt:
             store.run("UPDATE users SET used_bytes = 0, warned = warned & ?,"
                       " status = CASE WHEN status = 'over_quota' THEN 'active' ELSE status END,"
-                      " reset_next = ? WHERE id = ?", (WARNED_EXPIRING, nxt, u["id"]))
+                      " reset_next = ? WHERE id = ? AND reset_next IS ?",
+                      (WARNED_EXPIRING, nxt, u["id"], u["reset_next"]))
             log(INFO, "usage of user #%d reset, as every %d days" % (u["id"], u["reset_days"]))
             continue
 
@@ -6563,8 +7497,10 @@ def enforce_quotas(store):
             if u["status"] in ("active", "over_quota") and start_reserved(store, u, stamp):
                 continue
             if u["status"] == "active":
-                store.run("UPDATE users SET status = 'expired' WHERE id = ?",
-                          (u["id"],))
+                if not store.run("UPDATE users SET status = 'expired' WHERE id = ?"
+                                 " AND status = 'active' AND expires_at IS ?",
+                                 (u["id"], u["expires_at"])).rowcount:
+                    continue
                 print("expired: user %d after %s" % (u["id"], human(used)),
                       flush=True)
                 emit(store, u, "plan.expired", {
@@ -6579,8 +7515,10 @@ def enforce_quotas(store):
                 and due - stamp <= timedelta(days=EXPIRING_DAYS)
                 and not store.one("SELECT 1 FROM reserved_plans WHERE user_id = ?",
                                   (u["id"],))):
-            store.run("UPDATE users SET warned = warned | ? WHERE id = ?",
-                      (WARNED_EXPIRING, u["id"]))
+            if not store.run("UPDATE users SET warned = warned | ? WHERE id = ?"
+                             " AND expires_at IS ?",
+                             (WARNED_EXPIRING, u["id"], u["expires_at"])).rowcount:
+                continue
             left = max(1, int((due - stamp).total_seconds() // 86400) + 1)
             emit(store, u, "plan.expiring", {
                 "expires_at": u["expires_at"], "days_left": left,
@@ -6597,8 +7535,9 @@ def enforce_quotas(store):
                 store.run(
                     "UPDATE users SET used_bytes = 0, warned = 0,"
                     " status = CASE WHEN status = 'over_quota' THEN 'active' ELSE status END,"
-                    " quota_reset_at = ? WHERE id = ?",
-                    ((stamp + timedelta(days=days)).isoformat(timespec="seconds"), u["id"]),
+                    " quota_reset_at = ? WHERE id = ? AND quota_reset_at IS ?",
+                    ((stamp + timedelta(days=days)).isoformat(timespec="seconds"), u["id"],
+                     u["quota_reset_at"]),
                 )
                 continue
 
@@ -6609,7 +7548,10 @@ def enforce_quotas(store):
             # Its allowance is over: a plan reserved for this starts instead.
             if start_reserved(store, u, stamp):
                 continue
-            store.run("UPDATE users SET status = 'over_quota' WHERE id = ?", (u["id"],))
+            if not store.run("UPDATE users SET status = 'over_quota' WHERE id = ?"
+                             " AND status = 'active' AND quota_bytes > 0"
+                             " AND used_bytes >= quota_bytes", (u["id"],)).rowcount:
+                continue
             print("over quota: user %d at %s of %s"
                   % (u["id"], human(used), human(quota)), flush=True)
             emit(store, u, "quota.exhausted", {
@@ -6624,8 +7566,11 @@ def enforce_quotas(store):
         crossed = [(fraction, bit) for fraction, bit in THRESHOLDS
                    if used >= quota * fraction and not (u["warned"] & bit)]
         for fraction, bit in crossed:
-            store.run("UPDATE users SET warned = warned | ? WHERE id = ?",
-                      (bit, u["id"]))
+            if not store.run("UPDATE users SET warned = warned | ? WHERE id = ?"
+                             " AND quota_bytes = ? AND used_bytes >= ?",
+                             (bit, u["id"], quota, used)).rowcount:
+                crossed = []
+                break
         # One message for the highest line crossed: an account that jumps
         # past both in one sync gets "95%", not two messages at once.
         if crossed:
@@ -6666,7 +7611,7 @@ def log_access(h, prefix, code, path, who=""):
     and who asked. Server errors at error level; everything else is info."""
     try:
         code = int(code)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         code = 0
     ms = (time.monotonic() - getattr(h, "_t0", time.monotonic())) * 1000
     # 501 is a scanner's GET to a POST-only port: the visitor's mistake.
@@ -6697,6 +7642,9 @@ class TLSServer(http.server.ThreadingHTTPServer):
 
     ctx=None serves plain http. That is for tests - serve_api never does.
     """
+    # Waiting to be accepted: Python's own 5 is full the moment a page's
+    # pictures and a few customers arrive together, and the rest hang.
+    request_queue_size = 512
     daemon_threads = True
 
     def __init__(self, addr, handler, ctx):
@@ -6759,7 +7707,7 @@ class API(http.server.BaseHTTPRequestHandler):
         took = time.monotonic() - getattr(self, "_t0", time.monotonic())
         try:
             fine = int(code) == 200
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             fine = False
         if path == "/sync" and fine and took < 2:
             return
@@ -6805,6 +7753,8 @@ class API(http.server.BaseHTTPRequestHandler):
             return self.reply(401, {"error": "unauthorised"})
         try:
             length = int(self.headers.get("Content-Length", 0))
+            if length < 0:
+                return self.reply(400, {"error": "bad length"})
             # Base64 inflates by a third, and the largest thing a relay sends
             # is a receipt. Anything past that is refused unread rather than
             # buffered.
@@ -6812,6 +7762,8 @@ class API(http.server.BaseHTTPRequestHandler):
                 return self.reply(413, {"error": "too large"})
             body = json.loads(self.rfile.read(length) or b"{}")
         except Exception:
+            return self.reply(400, {"error": "bad json"})
+        if not isinstance(body, dict):
             return self.reply(400, {"error": "bad json"})
 
         if self.path == "/node":
@@ -6867,10 +7819,9 @@ class API(http.server.BaseHTTPRequestHandler):
             return None
 
         if self.path == "/sync":
-            counters = body.get("counters") or {}
-            clean = {
-                ip: int(v) for ip, v in counters.items() if valid_ip(ip) and int(v) >= 0
-            }
+            counters = body.get("counters") if isinstance(body.get("counters"), dict) else {}
+            clean = {ip: report_int(v) for ip, v in counters.items()
+                     if valid_ip(ip) and report_int(v) is not None}
             who = self.relay_name(body)
             split = body.get("split") if isinstance(body.get("split"), dict) else None
             self.store.fold_counters(who, clean, split)
@@ -6901,10 +7852,10 @@ class API(http.server.BaseHTTPRequestHandler):
             # What the service check found from here, the customer's way.
             probed = body.get("probe_result")
             if isinstance(probed, dict) and isinstance(probed.get("results"), dict):
-                clean = {str(h)[:253]: [str(v[0])[:8], str(v[1])[:40], int(v[2])]
+                clean = {str(h)[:253]: [str(v[0])[:8], str(v[1])[:40], report_int(v[2])]
                          for h, v in list(probed["results"].items())[:2000]
                          if isinstance(v, list) and len(v) == 3
-                         and isinstance(v[2], (int, float))}
+                         and report_int(v[2]) is not None}
                 self.store.run("INSERT OR REPLACE INTO probe_results (source, job_id, at, data)"
                                " VALUES (?, ?, ?, ?)", (who, str(probed.get("id"))[:40], now(),
                                                         json.dumps(clean)))
@@ -6928,6 +7879,11 @@ class API(http.server.BaseHTTPRequestHandler):
                 self.store.set_setting("doh_host:" + who, doh_host)
             if doh_host and not self.store.setting("doh_host"):
                 self.store.set_setting("doh_host", doh_host)
+            # Whether it serves DNS over QUIC on that name: quic:// is offered
+            # for this relay only while it does.
+            doq = "1" if doh_host and body.get("doq") is True else "0"
+            if self.store.setting("doq:" + who) != doq:
+                self.store.set_setting("doq:" + who, doq)
             # Which resolvers the relay asks and how the admin's last pick
             # went there, for the settings page. Written only when it changes.
             # How the admin panel's name for DoH is going on this relay.
@@ -6955,7 +7911,7 @@ class API(http.server.BaseHTTPRequestHandler):
                         self.store.set_setting(key, text)
             # The address its customers are given as DNS now (#16).
             dns_ip = str(body.get("dns_ip") or "")
-            if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", dns_ip) \
+            if valid_ip(dns_ip) \
                     and self.store.setting("relay_dns:" + who) != dns_ip:
                 self.store.set_setting("relay_dns:" + who, dns_ip)
             # The operator's own tunnel, set by the installer: whether it
@@ -6972,6 +7928,11 @@ class API(http.server.BaseHTTPRequestHandler):
                     same = False
                 if not same:
                     self.store.set_setting("relay_custom_tunnel:" + who, text)
+            # Which BackPack the relay has: v2.1.0's options need it at both ends.
+            have = str(body.get("backpack") or "")
+            if re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}", have) \
+                    and self.store.setting("relay_backpack:" + who) != have:
+                self.store.set_setting("relay_backpack:" + who, have)
             # How the tunnel the admin panel set for this relay is going.
             state = body.get("tunnel_state")
             if isinstance(state, dict):
@@ -6980,6 +7941,12 @@ class API(http.server.BaseHTTPRequestHandler):
                                    "error": str(state.get("error") or "")[:400]}, sort_keys=True)
                 if self.store.setting("relay_tunnel_state:" + who) != text:
                     self.store.set_setting("relay_tunnel_state:" + who, text)
+            # Whether the relay's tunnel carries anything, as its own calls
+            # through it found - for the relays card. Written when it turns,
+            # else every two minutes.
+            health = body.get("tunnel_health")
+            if isinstance(health, dict):
+                keep_tunnel_health(self.store, who, health)
             state = body.get("doh_name")
             if isinstance(state, dict):
                 text = json.dumps({k: str(state.get(k) or "")[:400]
@@ -6989,8 +7956,9 @@ class API(http.server.BaseHTTPRequestHandler):
                     self.store.set_setting("doh_name_state:" + who, text)
             checked = body.get("forward_check")
             if isinstance(checked, dict) and isinstance(checked.get("ms"), dict):
-                text = json.dumps({"at": int(checked.get("at") or 0), "ms": {
-                    str(d)[:253]: {str(s)[:21]: (int(v) if isinstance(v, (int, float)) else None)
+                text = json.dumps({"at": report_int(
+                        checked.get("at"), most=time.time() + 86400) or 0, "ms": {
+                    str(d)[:253]: {str(s)[:21]: report_int(v, most=600000)
                                    for s, v in list(servers.items())[:4]}
                     for d, servers in list(checked["ms"].items())[:200]
                     if isinstance(servers, dict)}}, sort_keys=True)
@@ -7006,6 +7974,17 @@ class API(http.server.BaseHTTPRequestHandler):
                 record_ovpn_state(self.store, who, body.get("ovpn_state"))
             except Exception as e:
                 log_exception("OpenVPN state not recorded: %r" % e)
+            try:
+                state = body.get("l2tp_state")
+                if isinstance(state, dict) and not state.get("on"):
+                    state = dict(state, sessions={})
+                record_l2tp_state(self.store, who, state)
+            except Exception as e:
+                log_exception("L2TP state not recorded: %r" % e)
+            try:
+                record_ipway_state(self.store, who, body.get("ipway_state"))
+            except Exception as e:
+                log_exception("the addresses' way not recorded: %r" % e)
             report = body.get("upstream")
             if isinstance(report, dict):
                 text = json.dumps(report, ensure_ascii=False, sort_keys=True)[:2000]
@@ -7036,6 +8015,10 @@ class API(http.server.BaseHTTPRequestHandler):
                     prune_usage(self.store)
                 except Exception as e:
                     log_exception("usage prune failed: %r" % e)
+            try:
+                l2tp_addresses(self.store)
+            except Exception as e:
+                log_exception("L2TP addresses not given: %r" % e)
             by_ip, profiles = self.store.profiles(CATALOGUE, DEFAULT_TEMPLATE[0])
             # The label goes into the nftables element as a comment, so that
             # `smartdns-acl list` on the relay is readable without the
@@ -7059,6 +8042,13 @@ class API(http.server.BaseHTTPRequestHandler):
             except Exception as e:
                 doh = {}
                 log_exception("DoH tokens not built: %r" % e)
+            try:
+                ip_way = ipway_relay_spec(self.store, who, self.relays, self.nodes,
+                                          exit_self(), by_ip, off)
+            except Exception as e:
+                # None: the relay keeps what it has.
+                ip_way = None
+                log_exception("the addresses' way not built: %r" % e)
             return self.reply(200, {"allowed": allowed, "profiles": profiles,
                                     "extra_domains": extra, "doh": doh,
                                     # Names that leave from the relay itself (#20).
@@ -7074,6 +8064,12 @@ class API(http.server.BaseHTTPRequestHandler):
                                     # the relay checks them before it takes them.
                                     "upstream": (self.store.setting("dns_upstream")
                                                  or DEFAULT_UPSTREAM).split(),
+                                    # unbound's TTLs and buffers, when it is
+                                    # the servers' own resolver.
+                                    "resolver": resolver_spec(self.store),
+                                    # The operator's own service sharing 443
+                                    # and 80 with the customers.
+                                    "shares": share_spec(self.store),
                                     # Whose DNS to keep for the support report.
                                     "qlog": qlog_wanted(self.store),
                                     # The name the admin panel gave DoH, if any.
@@ -7088,15 +8084,12 @@ class API(http.server.BaseHTTPRequestHandler):
                                     "probe": probe_job(self.store),
                                     # This relay's tunnel, when the admin
                                     # panel is the one to say.
-                                    "tunnel": relay_tunnel(self.store, who, self.relays,
-                                                           self.tunnel),
+                                    "tunnel": tunnel_sent(self.store, who, relay_tunnel(
+                                        self.store, who, self.relays, self.tunnel)),
                                     # The spare address to answer with, while
                                     # the relay's own is filtered (#16); ""
                                     # for its own.
                                     "answer_ip": self.store.setting("relay_answer_ip:" + who) or "",
-                                    # The address that forwards EA's QoS
-                                    # coordinator to the exit (#10); "" for off.
-                                    "qos_ip": self.store.setting("relay_qos_ip:" + who) or "",
                                     # Which exit this relay uses, and the
                                     # others after it for when it is down.
                                     "exits": relay_exits(self.store, who, self.relays,
@@ -7137,8 +8130,15 @@ class API(http.server.BaseHTTPRequestHandler):
                                     # relay's - none on a single machine.
                                     "wg": wg_spec(self.store, who)
                                     if who in self.relays else {"on": False},
+                                    # The templates' IP addresses, for those
+                                    # who reach it by a tunnel.
+                                    "ip_way": ip_way,
                                     # OpenVPN, the same way.
                                     "ovpn": ovpn_spec(self.store, who)
+                                    if who in self.relays else {"on": False},
+                                    # L2TP: the sign-in that registers a
+                                    # customer's address while connected.
+                                    "l2tp": l2tp_spec(self.store, who)
                                     if who in self.relays else {"on": False},
                                     })
 
@@ -7151,12 +8151,20 @@ class API(http.server.BaseHTTPRequestHandler):
             return self.reply(200, sub_info(self.store, body.get("token")))
         if self.path == "/user-claim":
             return self.reply(200, self.do_user_claim(body))
+        if self.path == "/user-ip-remove":
+            return self.reply(200, self.do_user_ip(body, "remove"))
+        if self.path == "/user-ip-change":
+            return self.reply(200, self.do_user_ip(body, "change"))
         if self.path == "/user-signup":
             return self.reply(200, self.do_user_signup(body))
         if self.path == "/user-password-login":
             return self.reply(200, self.do_user_password_login(body))
         if self.path == "/user-receipt":
             return self.reply(200, self.do_user_receipt(body))
+        if self.path == "/user-logout":
+            self.store.run("DELETE FROM panel_sessions WHERE token = ?",
+                           (token_key(str(body.get("session") or "")),))
+            return self.reply(200, {"ok": True})
         if self.path == "/user-password":
             return self.reply(200, self.do_user_password(body))
         if self.path == "/user-password-first":
@@ -7190,7 +8198,7 @@ class API(http.server.BaseHTTPRequestHandler):
                 return self.reply(200, {"ok": False, "message": "نشست معتبر نیست"})
             try:
                 dev = int(body.get("id") or 0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 dev = 0
             if self.path == "/user-wg-new":
                 res = wg_customer_new(self.store, user, self.relays, body.get("relay"))
@@ -7208,7 +8216,7 @@ class API(http.server.BaseHTTPRequestHandler):
                 return self.reply(200, {"ok": False, "message": "نشست معتبر نیست"})
             try:
                 dev = int(body.get("id") or 0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 dev = 0
             res = (ovpn_handout_all(self.store, user, self.relays)
                    if self.path == "/user-ovpn-all"
@@ -7327,8 +8335,13 @@ class API(http.server.BaseHTTPRequestHandler):
                     key = "node_tunnel_state:%s:%s" % (who, r_ip)
                     if self.store.setting(key) != ("1" if up else "0"):
                         self.store.set_setting(key, "1" if up else "0")
+        record_ipway_state(self.store, who, body.get("ipway_state"))
         return 200, {"relays": list(self.relays),
+                     "ip_way": ipway_exit_spec(self.store, who, self.relays),
                      "upstream": (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split(),
+                     "resolver": resolver_spec(self.store),
+                     # Where 443 and 80 moved to, on every exit.
+                     "exit_ports": exit_ports_spec(self.store),
                      # The resolvers to time from here, as the relays do.
                      "bench": bench_wanted(self.store),
                      "upgrade": upgrade_order(self.store, who),
@@ -7356,7 +8369,7 @@ class API(http.server.BaseHTTPRequestHandler):
     def _session_user(self, token):
         row = self.store.one(
             "SELECT u.* FROM panel_sessions s JOIN users u ON u.id = s.user_id"
-            " WHERE s.token = ? AND s.expires_at > ?", (token or "", now()))
+            " WHERE s.token = ? AND s.expires_at > ?", (token_key(token), now()))
         if row:
             # Named on the request line: which customer, never the session.
             self._who = "user #%d" % row["id"]
@@ -7385,7 +8398,7 @@ class API(http.server.BaseHTTPRequestHandler):
         password = body.get("password") or ""
         if len(password) < 8:
             return {"ok": False, "message": "رمز باید دست‌کم ۸ نویسه باشد"}
-        name = (body.get("name") or "").strip()[:60]
+        name = one_line(body.get("name"))[:60]
 
         if self.store.user_by_username(username):
             return {"ok": False,
@@ -7421,24 +8434,23 @@ class API(http.server.BaseHTTPRequestHandler):
 
     def do_user_password_login(self, body):
         ip = body.get("ip", "")
-        ok, wait = THROTTLE.check("login:%s" % ip, limit=8, window=900)
+        username = normal_username(body.get("username"))
+        ok, wait = THROTTLE.take("login:%s" % ip, limit=8, window=900, tag=username or "")
         if not ok:
             log(WARN, "api login throttled for %s: too many failed attempts" % ip)
             return {"ok": False, "message":
                     "تلاش زیاد بوده. %d دقیقه دیگر امتحان کنید."
                     % max(1, wait // 60)}
 
-        username = normal_username(body.get("username"))
         user = self.store.user_by_username(username) if username else None
         # One message for an unknown name and a wrong password. Two different
         # messages tell anybody who asks which names have accounts.
-        if not user or not check_password(user, body.get("password") or ""):
-            THROTTLE.hit("login:%s" % ip)
+        if not check_password(user, body.get("password") or ""):
             # The name tried and where from - enough to answer "I can't get
             # in". Never the password.
             log(INFO, "api login failed for %r from %s" % (username, ip))
             return {"ok": False, "message": "نام کاربری یا رمز درست نیست"}
-        THROTTLE.clear("login:%s" % ip)
+        THROTTLE.clear("login:%s" % ip, tag=username)
         self._who = "user #%d" % user["id"]
         log(INFO, "api login: user #%d (%s) from %s" % (user["id"], username, ip))
         return {"ok": True, "session": self.store.open_session(user["id"]),
@@ -7472,7 +8484,7 @@ class API(http.server.BaseHTTPRequestHandler):
         self.store.set_password(user["id"], new)
         self.store.run(
             "DELETE FROM panel_sessions WHERE user_id = ? AND token != ?",
-            (user["id"], body.get("session")))
+            (user["id"], token_key(body.get("session"))))
         log(INFO, "user #%d chose their own password" % user["id"])
         return {"ok": True, "message": "رمز شما ذخیره شد"}
 
@@ -7493,12 +8505,11 @@ class API(http.server.BaseHTTPRequestHandler):
         # Same throttle as signing in: this is a password guess like any
         # other, and a stolen session should not buy unlimited attempts. Asked
         # before the password, so that the right guess is held up too.
-        ok, wait = THROTTLE.check("pw:%d" % user["id"], limit=8, window=900)
+        ok, wait = THROTTLE.take("pw:%d" % user["id"], limit=8, window=900)
         if not ok:
             return {"ok": False, "message":
                     "تلاش زیاد بوده. %d دقیقه دیگر." % max(1, wait // 60)}
         if not check_password(user, body.get("current") or ""):
-            THROTTLE.hit("pw:%d" % user["id"])
             return {"ok": False, "message": "رمز فعلی درست نیست"}
 
         new = body.get("new") or ""
@@ -7515,7 +8526,7 @@ class API(http.server.BaseHTTPRequestHandler):
         kept = body.get("session")
         self.store.run(
             "DELETE FROM panel_sessions WHERE user_id = ? AND token != ?",
-            (user["id"], kept))
+            (user["id"], token_key(kept)))
         print("password changed for user %d" % user["id"], flush=True)
         return {"ok": True,
                 "message": "رمز عوض شد. اگر جای دیگری وارد بودید، خارج شدید"}
@@ -7552,6 +8563,27 @@ class API(http.server.BaseHTTPRequestHandler):
             return {"ok": False, "message": "آی‌پی نامعتبر"}
         return self.do_claim_register(user["id"], ip)
 
+    def do_user_ip(self, body, what):
+        """The customer taking one of their addresses off, or swapping it for
+        another - a new one held to the admin's daily limit, like the button."""
+        user = self._session_user(body.get("session"))
+        if not user:
+            return {"ok": False, "message": "نشست معتبر نیست"}
+        if self._must_choose(user):
+            return self._must_choose(user)
+        old = str(body.get("ip") or "")
+        if not valid_ip(old):
+            return {"ok": False, "message": "آی‌پی نامعتبر"}
+        if what == "remove":
+            res = remove_ip(self.store, user["id"], old, "customer")
+        else:
+            new = str(body.get("new") or "")
+            if not valid_ip(new):
+                return {"ok": False, "message": "آی‌پی تازه نامعتبر است"}
+            res = change_ip(self.store, user["id"], old, new, "customer", limited=True)
+        res.pop("error", None)
+        return res
+
     def do_claim_register(self, user_id, ip):
         res = register_ip(self.store, user_id, ip, limited=True)
         res.pop("error", None)
@@ -7581,6 +8613,7 @@ class API(http.server.BaseHTTPRequestHandler):
             # WireGuard: offered or not, and the customer's configs.
             "wg": wg_view(self.store, user, self.relays),
             "ovpn": ovpn_view(self.store, user, self.relays),
+            "l2tp": l2tp_view(self.store, user, self.relays),
             "used": user["used_bytes"],
             "quota": user["quota_bytes"],
             "status": user["status"],
@@ -7619,6 +8652,8 @@ class API(http.server.BaseHTTPRequestHandler):
                          "dns_seen_at": r["dns_seen_at"] if "dns_seen_at" in r.keys() else None}
                         for r in ips],
             "devices": user["max_ips"] or 1,
+            # What happened to the addresses, newest first.
+            "ip_history": ip_history(self.store, user["id"], 20),
             "device_offer": device_offer(self.store, user),
             # The wallet: whether it can be topped up, and its last moves.
             "wallet_on": wallet_on(self.store),
@@ -7873,8 +8908,9 @@ def user_view(store, user, relays):
         # already theirs to fetch.
         "wg_on": bool(wg_on(store) and (wg_offered(store, user, relays)
                                         or wg_devices_of(store, user["id"]))),
-        "ovpn_on": bool(ovpn_on(store) and (ovpn_offered(store, user, relays)
-                                            or ovpn_devices_of(store, user["id"]))),
+        "ovpn_on": bool(ovpn_on(store) and ovpn_plan_allows(store, user)
+                        and (ovpn_offered(store, user, relays) or ovpn_devices_of(store, user["id"]))),
+        "l2tp_on": l2tp_offered(store, user, relays),
         "max_ips": user["max_ips"],
         "extra_devices": user["extra_devices"] or 0,
         "device_offer": device_offer(store, user),
@@ -7899,6 +8935,24 @@ def user_view(store, user, relays):
                              "amount": waiting["amount"],
                              "plan": waiting["name"]} if waiting else None),
     }
+
+
+AUDIT_DAYS = 180
+
+
+def audit(store, who, ip, action, detail="", result="", message=""):
+    """One line in the admin actions log - never a reason for the action to
+    fail. Lines older than AUDIT_DAYS go as new ones come."""
+    try:
+        stamp = datetime.now(timezone.utc)
+        store.run("INSERT INTO admin_audit (at, who, ip, action, detail, result, message)"
+                  " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                  (stamp.isoformat(timespec="seconds"), str(who)[:64], str(ip or "")[:64],
+                   str(action)[:64], str(detail or "")[:500], result, str(message or "")[:300]))
+        store.run("DELETE FROM admin_audit WHERE at < ?",
+                  ((stamp - timedelta(days=AUDIT_DAYS)).isoformat(timespec="seconds"),))
+    except Exception as e:
+        log(WARN, "admin actions log not written: %s" % e)
 
 
 def admin_user_view(store, user, relays):
@@ -7935,6 +8989,8 @@ class AdminAPI:
 
     def admin_log(self, what):
         log(INFO, "bot-api admin (key %r): %s" % (self._key["name"], what))
+        audit(self.store, "api:%s" % self._key["name"], self.client_address[0],
+              "api", what, "ok")
 
     def mine(self, alias="u"):
         """A reseller's key reaches only the reseller's customers."""
@@ -8072,7 +9128,7 @@ class AdminAPI:
             return err
         try:
             pid = int(body.get("plan_id") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pid = 0
         if not self.store.one("SELECT 1 FROM plans WHERE id = ? AND COALESCE(owner_admin, 0)"
                               " = ?", (pid, getattr(self, "_seller", None) or 0)):
@@ -8124,7 +9180,7 @@ class AdminAPI:
             return err
         try:
             days = int(body.get("days"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             days = 0
         if not 1 <= days <= 90:
             return 400, refused("bad_days", "days باید عددی از ۱ تا ۹۰ باشد")
@@ -8144,17 +9200,19 @@ class AdminAPI:
         new_end_s = new_end.isoformat(timespec="seconds")
         reset = parse_ts(user["quota_reset_at"]) if user["quota_mode"] == "monthly" else None
         with self.store.lock:
-            self.store.db.execute(
+            cur = self.store.db.execute(
                 "UPDATE users SET expires_at = ?, warned = warned & ?,"
                 " quota_reset_at = COALESCE(?, quota_reset_at),"
                 # A suspended account stays suspended; an expired one revived
                 # is active again.
                 " status = CASE WHEN ? AND status = 'expired' THEN 'active' ELSE status END"
-                " WHERE id = ?",
+                " WHERE id = ? AND expires_at IS ? AND status = ?",
                 (new_end_s, ~WARNED_EXPIRING,
                  (reset + timedelta(days=days)).isoformat(timespec="seconds") if reset else None,
-                 1 if revived else 0, user["id"]))
+                 1 if revived else 0, user["id"], user["expires_at"], user["status"]))
             self.store.db.commit()
+        if not cur.rowcount:            # changed since it was read: look again
+            return self.api_admin_extend(body, uid)
         self.admin_log("user #%d +%d days%s" % (user["id"], days, " (revived)" if revived else ""))
         message = "%d روز به سرویس شما اضافه شد%s. پایان تازه: %s" % (
             days, " (%s)" % note if note else "", show_date(new_end_s, calendar_of(self.store)))
@@ -8174,7 +9232,7 @@ class AdminAPI:
             return err
         try:
             gb = int(body.get("gb"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             gb = 0
         if not 1 <= gb <= 1000:
             return 400, refused("bad_gb", "gb باید عددی از ۱ تا ۱۰۰۰ باشد")
@@ -8184,16 +9242,16 @@ class AdminAPI:
         end = parse_ts(user["expires_at"])
         if user["status"] == "expired" or (end and end <= datetime.now(timezone.utc)):
             return 409, refused("expired", "دورهٔ این حساب تمام شده")
-        quota = user["quota_bytes"] + gb * GB
-        reactivated = user["status"] == "over_quota" and user["used_bytes"] < quota
-        with self.store.lock:
-            self.store.db.execute(
+        with self.store.tx() as db:
+            was = db.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+            quota = was["quota_bytes"] + gb * GB
+            reactivated = was["status"] == "over_quota" and was["used_bytes"] < quota
+            db.execute(
                 # The warnings about the allowance are due again; a suspended
                 # account stays suspended.
                 "UPDATE users SET quota_bytes = ?, warned = warned & ?,"
                 " status = CASE WHEN ? THEN 'active' ELSE status END WHERE id = ?",
                 (quota, WARNED_EXPIRING, 1 if reactivated else 0, user["id"]))
-            self.store.db.commit()
         self.admin_log("user #%d +%d GB%s" % (user["id"], gb, " (active again)" if reactivated else ""))
         message = "%d گیگابایت به حجم شما اضافه شد%s." % (gb, " (%s)" % note if note else "")
         emit(self.store, user, "plan.quota_added", {"gb": gb, "quota_bytes": quota,
@@ -8202,6 +9260,77 @@ class AdminAPI:
         return 200, {"ok": True, "gb": gb, "reactivated": reactivated, "quota_bytes": quota,
                      "used_bytes": user["used_bytes"], "message": message,
                      "user": admin_user_view(self.store, user, self.relays)}
+
+    def api_admin_add_ip(self, body, uid):
+        """An address put on any account by the operator - without the daily
+        limit a customer has; with {"replace": old}, in that one's place.
+        Another account's address, or a config's own, is still refused."""
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        ip = str(body.get("ip") or "").strip()
+        if not public_ipv4(ip):
+            return 400, refused("bad_ip", "آی‌پی نامعتبر است؛ آی‌پی عمومی اینترنت مشتری لازم است")
+        old = str(body.get("replace") or "").strip()
+        by = "api:%s" % self._key["name"]
+        res = (change_ip(self.store, user["id"], old, ip, by) if old
+               else register_ip(self.store, user["id"], ip, limited=False, by=by))
+        if not res.get("ok"):
+            return (404 if res.get("error") == "ip_not_found" else 409), res
+        self.admin_log("user #%d ip %s%s" % (user["id"], ip, " in place of %s" % old if old else ""))
+        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+        return 200, {"ok": True, "message": res["message"],
+                     "user": admin_user_view(self.store, user, self.relays)}
+
+    def api_admin_remove_ip(self, body, uid, ip):
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        res = remove_ip(self.store, user["id"], ip, "api:%s" % self._key["name"])
+        if not res.get("ok"):
+            return 404, res
+        self.admin_log("user #%d ip %s removed" % (user["id"], ip))
+        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+        return 200, {"ok": True, "message": res["message"],
+                     "user": admin_user_view(self.store, user, self.relays)}
+
+    def api_admin_servers(self, body):
+        """Each relay as the exit last heard of it: its version, its tunnel,
+        which DNS it asks - the servers' own or a public one - and whether it
+        serves DoH, DoT and DoQ. The owner's key only: a seller's has no
+        servers of their own."""
+        if getattr(self, "_seller", None):
+            return 403, refused("owner_only", "فقط کلید صاحب سرویس")
+
+        def kept(key):
+            try:
+                return json.loads(self.store.setting(key) or "null")
+            except ValueError:
+                return None
+        out = []
+        for relay in self.relays:
+            up = kept("upstream_state:" + relay) or {}
+            local = up.get("local") if isinstance(up.get("local"), dict) else None
+            applied = up.get("applied") or []
+            tunnel = kept("relay_tunnel_state:" + relay)
+            seen = self.store.one("SELECT at FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1",
+                                  (relay,))
+            out.append({
+                "ip": relay,
+                "version": self.store.setting("version:" + relay) or "",
+                "last_seen": seen["at"] if seen else None,
+                "tunnel": tunnel if isinstance(tunnel, dict) else None,
+                "resolver": {
+                    # "own": unbound on the exit, through the tunnel.
+                    "using": "own" if applied == ["127.0.0.1#5335"] else "public",
+                    "servers": [] if applied == ["127.0.0.1#5335"] else applied,
+                    "ms": local.get("ms") if local else None,
+                    "error": str(up.get("error") or "")},
+                "doh": self.store.setting("doh_host:" + relay) or "",
+                "doq": self.store.setting("doq:" + relay) == "1"})
+        pick = (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split()
+        return 200, {"ok": True, "resolver_pick": "own" if pick[:1] == ["local"] else "public",
+                     "upstream": [x for x in pick if x != "local"], "relays": out}
 
     def api_admin_tickets(self, body):
         which = (self.query.get("status") or ["open"])[0]
@@ -8307,6 +9436,7 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         ("GET", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_get"),
         ("DELETE", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_delete"),
         ("GET", re.compile(r"/api/v1/users/(\d{1,20})/ovpn$"), "ovpn_all"),
+        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/l2tp$"), "l2tp"),
         ("POST", re.compile(r"/api/v1/users/(\d{1,20})/credentials$"), "credentials"),
         ("POST", re.compile(r"/api/v1/users/(\d{1,20})/password$"), "password"),
         ("POST", re.compile(r"/api/v1/users/(\d{1,20})/login-link$"), "login_link"),
@@ -8339,6 +9469,10 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/wallet$"), "admin_wallet"),
         ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/extend$"), "admin_extend"),
         ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/quota$"), "admin_quota"),
+        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/ips$"), "admin_add_ip"),
+        ("DELETE", re.compile(r"/api/v1/admin/users/(\d{1,12})/ips/([0-9.]{7,15})$"),
+         "admin_remove_ip"),
+        ("GET", re.compile(r"/api/v1/admin/servers$"), "admin_servers"),
         ("GET", re.compile(r"/api/v1/admin/tickets$"), "admin_tickets"),
         ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})$"), "admin_ticket"),
         ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})/messages/(\d{1,12})/image$"),
@@ -8492,18 +9626,34 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
                     return self.reply(422, refused(
                         "idempotency_key_reused",
                         "این Idempotency-Key قبلاً برای درخواست دیگری به کار رفته"))
+                if not seen["status"]:
+                    return self.reply(409, refused(
+                        "idempotency_unknown",
+                        "پنل وسط این درخواست قطع شده و معلوم نیست انجام شده یا نه؛ اول وضعیت "
+                        "مشتری را ببینید و اگر انجام نشده با کلید تازه بفرستید"))
                 return self.reply(seen["status"], json.loads(seen["response"]),
                                   {"Idempotent-Replayed": "true"})
-            code, obj = run()
-            if code < 500:
-                cutoff = (datetime.now(timezone.utc) - timedelta(days=IDEMPOTENCY_DAYS)
-                          ).isoformat(timespec="seconds")
-                self.store.run("DELETE FROM api_idempotency WHERE created_at < ?",
-                               (cutoff,))
-                self.store.run("INSERT INTO api_idempotency (token_id, key, request,"
-                               " status, response, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                               (key["id"], idem, fingerprint, code,
-                                json.dumps(obj, ensure_ascii=False), now()))
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=IDEMPOTENCY_DAYS)
+                      ).isoformat(timespec="seconds")
+            self.store.run("DELETE FROM api_idempotency WHERE created_at < ?", (cutoff,))
+            # Written down before the work, with no answer yet: should the
+            # panel die in the middle, the same request sent again is told so
+            # rather than done twice.
+            mine = (key["id"], idem)
+            self.store.run("INSERT INTO api_idempotency (token_id, key, request,"
+                           " status, response, created_at) VALUES (?, ?, ?, 0, '', ?)",
+                           mine + (fingerprint, now()))
+            code = 500
+            try:
+                code, obj = run()
+                if code < 500:
+                    self.store.run("UPDATE api_idempotency SET status = ?, response = ?"
+                                   " WHERE token_id = ? AND key = ?",
+                                   (code, json.dumps(obj, ensure_ascii=False)) + mine)
+            finally:
+                if code >= 500:
+                    self.store.run("DELETE FROM api_idempotency WHERE token_id = ? AND key = ?",
+                                   mine)
         return self.reply(code, obj)
 
     # -- what it does ----------------------------------------------------
@@ -8536,7 +9686,7 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
     def api_create_user(self, body):
         try:
             tg = int(body.get("telegram_id"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             tg = 0
         if not 0 < tg < 10 ** 20:
             return 400, refused("bad_telegram_id", "telegram_id باید عدد مثبت باشد")
@@ -8577,7 +9727,7 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
     def api_link(self, body):
         try:
             tg = int(body.get("telegram_id"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             tg = 0
         if not 0 < tg < 10 ** 20:
             return 400, refused("bad_telegram_id", "telegram_id باید عدد مثبت باشد")
@@ -8602,7 +9752,7 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         if not public_ipv4(ip):
             return 400, refused("bad_ip", "آی‌پی نامعتبر است؛ آی‌پی عمومی اینترنت "
                                           "مشتری لازم است")
-        res = register_ip(self.store, user["id"], ip, limited=True)
+        res = register_ip(self.store, user["id"], ip, limited=True, by="bot")
         if not res["ok"]:
             return 409, res
         return 200, {"ok": True, "message": res["message"],
@@ -8612,11 +9762,10 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         user, err = self.customer(tg)
         if err:
             return err
-        cur = self.store.run("DELETE FROM ips WHERE user_id = ? AND ip = ?",
-                             (user["id"], ip))
-        if not cur.rowcount:
-            return 404, refused("ip_not_found", "این آی‌پی روی این حساب نیست")
-        return 200, {"ok": True, "message": "آی‌پی %s حذف شد" % ip,
+        res = remove_ip(self.store, user["id"], ip, "bot")
+        if not res.get("ok"):
+            return 404, res
+        return 200, {"ok": True, "message": res["message"],
                      "user": user_view(self.store, user, self.relays)}
 
     def api_add_receipt(self, body, tg):
@@ -8713,6 +9862,17 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
             return err
         res = ovpn_handout_all(self.store, user, self.relays)
         return (200 if res.get("ok") else 409), res
+
+    def api_l2tp(self, body, tg):
+        """The customer's L2TP sign-in: servers, name, password and key - the
+        account made the first time."""
+        user, err = self.customer(tg)
+        if err:
+            return err
+        view = l2tp_view(self.store, user, self.relays)
+        if not view.get("on"):
+            return 409, refused("l2tp_off", "L2TP برای این حساب روشن نیست")
+        return 200, dict(view, ok=True)
 
     def api_doh_reset(self, body, tg):
         user, err = self.customer(tg)

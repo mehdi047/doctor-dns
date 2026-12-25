@@ -72,9 +72,9 @@ check("both listeners drop addresses not in the set",
       text)
 check("and the ones kept out for a while", "udp dport 1194 ip saddr @deny drop" in text)
 check("the set holds the customers' addresses", "elements = { 203.0.113.5 }" in text)
-check("the forward lock is still there", 'iifname "ovpn-*" drop' in text)
+check("the forward lock is still there", 'iifname "ovpn-*" oifname != "ddip*" drop' in text)
 loose = sync.ovpn_nft_text({"udp": 1194}, False, ())
-check("unbound: no door, only the lock", "chain input" not in loose and 'iifname "ovpn-*" drop' in loose)
+check("unbound: no door, only the lock", "chain input" not in loose and 'iifname "ovpn-*" oifname != "ddip*" drop' in loose)
 peers = sync.ovpn_peer_ips([{"cn": "dd-1-aaaaaaaaaaaa", "ips": ["203.0.113.5", "junk"]},
                             {"cn": "bad name", "ips": ["203.0.113.9"]}])
 check("each profile's addresses, bad entries dropped",

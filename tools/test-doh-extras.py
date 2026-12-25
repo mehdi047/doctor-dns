@@ -205,7 +205,7 @@ with open(os.path.join(sdir, "half.tmp"), "w") as fh:
 sync.DOH_STATS_DIR = sdir
 got = sync.take_doh_stats()
 check("the relay reads the finished files and deletes them, not a half-written one",
-      got == {"doh": {"7": 3}, "dot": {"203.0.113.5": 3}}
+      got == {"doh": {"7": 3}, "dot": {"203.0.113.5": 3}, "doq": {}}
       and os.listdir(sdir) == ["half.tmp"], repr(got))
 check("what was not delivered is still there next time", sync.take_doh_stats() == got)
 
@@ -252,9 +252,11 @@ check("addresses nobody has are ignored", True)
 
 panel.record_doh(store, {"doh": {str(u["id"]): 30, "0": 2}, "dot": {"203.0.113.6": 5, "198.51.100.9": 1}})
 panel.record_doh(store, {"doh": {str(u["id"]): 10}})
+panel.record_doh(store, {"doq": {"203.0.113.6": 3}})
 day = panel.usage_buckets()["1d"]
 daily = {r["kind"]: r["queries"] for r in store.q("SELECT * FROM doh_daily WHERE day = ?", (day,))}
-check("daily figures add up, DoH and DoT apart", daily == {"doh": 42, "dot": 6}, repr(daily))
+check("daily figures add up, DoH, DoT and DoQ apart", daily == {"doh": 42, "dot": 6, "doq": 3},
+      repr(daily))
 who = sorted(r["user_id"] for r in store.q("SELECT user_id FROM doh_users WHERE day = ?", (day,)))
 check("and each customer who used either counts once, DoT by their address",
       who == sorted([u["id"], v["id"]]), repr(who))
@@ -307,6 +309,15 @@ admin.STORE = admin.Store(admin.DB)
 card = admin.doh_card()
 check("the home page shows the week: customers, DoH and DoT queries",
       "DNS امن" in card and ">2<" in card and ">42<" in card and ">6<" in card, card[:300])
+check("  and DoQ beside them", "کوئری DoQ" in card and "<th>DoQ</th>" in card and ">3<" in card)
+st = doh.Stats()
+st.count("doq", "203.0.113.6"); st.count("dot", "203.0.113.6")
+got = st.take()
+check("smartdns-doh counts DoQ on its own, by address",
+      got["doq"] == {"203.0.113.6": 1} and got["dot"] == {"203.0.113.6": 1})
+check("  and the relay carries it to the panel",
+      'for kind in ("doh", "dot", "doq"):' in read("templates/smartdns-sync")
+      and 'STATS.count("doq" if kind == "doq" else "dot", ip)' in read("templates/smartdns-doh"))
 store.run("DELETE FROM doh_daily")
 check("and says so when nobody used it", "کسی از DNS امن استفاده نکرده" in admin.doh_card())
 check("the bot has the button", '"callback_data": "dohnew"' in read("examples/telegram-bot/bot.py"))

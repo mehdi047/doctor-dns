@@ -1,0 +1,1517 @@
+#!/usr/bin/env python3
+"""smartdns-manage - what the admin panel does, from the terminal.
+
+usage: d-dns <group> [command] [...]     on the exit; d-dns help lists them
+
+Everything here goes through the admin panel's own code: the same checks, the
+same messages, the same line in the admins' log. What a command needs and was
+not given it asks for, so its name alone is enough. Anything that cannot be
+taken back is asked about first; --yes says so beforehand.
+
+A customer is written as a username, a number, or u12.
+"""
+import getpass
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+
+sys.dont_write_bytecode = True
+ADMIN_BIN = os.environ.get("SMARTDNS_ADMIN_BIN", "/usr/local/bin/smartdns-admin")
+DB = os.environ.get("SMARTDNS_DB", "/var/lib/smart-dns/panel.db")
+A = None                # the admin panel's code
+YES = []
+
+
+class Stop(Exception):
+    """An answer that is a no, in words."""
+
+
+def load():
+    """The admin panel's code, with its database open."""
+    global A
+    loader = importlib.machinery.SourceFileLoader("smartdns_admin_code", ADMIN_BIN)
+    A = importlib.util.module_from_spec(importlib.util.spec_from_loader("smartdns_admin_code",
+                                                                       loader))
+    loader.exec_module(A)
+    A.log = lambda level, msg: None
+    A.FROM_SHELL.append(1)
+    A.DB = DB
+    A.CFG = A.load_config()
+    A.STORE, A.CATALOGUE = A.Store(DB), A.load_catalogue()
+
+
+# ------------------------------------------------------------------- showing
+TTY = sys.stdout.isatty()
+paint = lambda code, s: "\033[%sm%s\033[0m" % (code, s) if TTY else s
+grey = lambda s: paint("38;5;245", s)
+bold = lambda s: paint("1", s)
+
+
+def plain(s):
+    """Somebody else's words: nothing in them that a terminal would act on."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]", " ",
+                  str(s if s is not None else "")).strip()
+
+
+def english(s):
+    return A.to_english(re.sub("[\u200e\u200f\u2066-\u2069]", "", str(s))).replace(" و ", " and ")
+
+
+def table(heads, rows, empty="nothing here"):
+    if not rows:
+        print(" " + grey(empty))
+        return
+    rows = [[plain(c) for c in r] for r in rows]
+    wide = [max(len(str(x)) for x in col) for col in zip(heads, *rows)]
+    line = lambda r: "  ".join(c.ljust(w) for c, w in zip(r, wide)).rstrip()
+    print(" " + grey(line(heads)))
+    for r in rows:
+        print(" " + line(r))
+
+
+def facts(pairs):
+    wide = max(len(k) for k, _ in pairs)
+    for k, v in pairs:
+        print(" %s  %s" % (grey(k.ljust(wide)), plain(v)))
+
+
+def size(n):
+    n = n or 0
+    return "%.1f GB" % (n / 1024 ** 3) if n >= 1024 ** 3 or not n else "%d MB" % (n / 1024 ** 2)
+
+
+def toman(n):
+    return "%s toman" % format(int(n or 0), ",")
+
+
+def day(ts):
+    return (ts or "")[:10] or "-"
+
+
+def left(ts):
+    end = A.parse_ts(ts)
+    if not end:
+        return "no end"
+    days = (end - datetime.now(timezone.utc)).total_seconds() / 86400
+    return "ended" if days <= 0 else "%d days left" % days if days >= 1 else "last day"
+
+
+def tell(name, /, **form):
+    """One of the panel's actions, as its form would send it: what it said."""
+    who = "terminal"
+    params = {k: [str(x) for x in v] if isinstance(v, (list, tuple)) else [str(v)]
+              for k, v in form.items() if v is not None}
+    doer = A._Doer()
+    line = A.audit(who, "", name, A.describe(params))
+    try:
+        doer.action(name, params)
+    except Exception as e:
+        A.audit_result(line, "error", str(e))
+        raise Stop("it did not work: %s" % e)
+    said, ok = doer.said.lstrip("!"), not doer.said.startswith("!")
+    A.audit_result(line, "ok" if ok else "fail", said)
+    said = english(said)
+    if not ok:
+        raise Stop(said)
+    return said or "done"
+
+
+def act(name, /, **form):
+    print(" " + tell(name, **form))
+
+
+# ------------------------------------------------------------------- finding
+def number(s, what="number"):
+    s = str(s).translate(A.MONEY_DIGITS).replace(",", "").strip()
+    if not re.fullmatch(r"\d+(\.\d+)?", s):
+        raise Stop("%s: a number, please" % what)
+    return s
+
+
+def customer(who):
+    who = str(who).strip()
+    m = re.fullmatch(r"[uU#]?(\d{1,9})", who)
+    row = A.STORE.one("SELECT * FROM users WHERE username = ? COLLATE NOCASE", (who,))
+    if row is None and m:
+        row = A.STORE.one("SELECT * FROM users WHERE id = ?", (int(m.group(1)),))
+    if row is None:
+        row = A.STORE.one("SELECT * FROM users WHERE phone = ? AND phone != ''", (who,)) or \
+            A.STORE.one("SELECT u.* FROM users u JOIN ips i ON i.user_id = u.id WHERE i.ip = ?",
+                        (who,))
+    if row is None:
+        raise Stop("no customer called %s" % who[:60])
+    return row
+
+
+def name_of(u):
+    return plain(u["username"] or u["first_name"] or u["phone"] or "-")
+
+
+def by_id(tbl, what, ident, col=None):
+    """A row by its number, or by its name where it has one."""
+    m = re.fullmatch(r"#?(\d{1,9})", str(ident).strip())
+    row = A.STORE.one("SELECT * FROM %s WHERE id = ?" % tbl, (int(m.group(1)),)) if m else None
+    if row is None and col:
+        row = A.STORE.one("SELECT * FROM %s WHERE %s = ? COLLATE NOCASE" % (tbl, col),
+                          (str(ident).strip(),))
+    if row is None:
+        raise Stop("no such %s: %s" % (what, str(ident)[:60]))
+    return row
+
+
+def theirs(row):
+    return "  (a reseller's)" if row["owner_admin"] else ""
+
+
+plan = lambda x: by_id("plans", "plan", x, "name")
+template = lambda x: by_id("templates", "template", x, "name")
+code = lambda x: by_id("discount_codes", "code", x, "code")
+seller = lambda x: by_id("admins", "admin", x, "username")
+ticket = lambda x: by_id("tickets", "ticket", x)
+
+
+def server(ip, among=None):
+    known = among if among is not None else A.relay_list() + A.node_list()
+    for host in known:
+        if ip == host or (ip and ip == A.setting("server_name:" + host)):
+            return host
+    raise Stop("no such server; one of: %s" % ", ".join(known))
+
+
+# ----------------------------------------------------------------- customers
+def user_rows(where="1", args=(), limit=200):
+    return A.STORE.q("SELECT u.*, p.name AS plan FROM users u LEFT JOIN plans p"
+                     " ON p.id = u.plan_id WHERE " + where + " ORDER BY u.id DESC LIMIT ?",
+                     tuple(args) + (limit,))
+
+
+def show_users(rows, empty="no customer"):
+    table(["ID", "NAME", "STATUS", "USED", "OF", "TIME", "PLAN"],
+          [["u%d" % u["id"], ("* " if A.is_online(u) else "") + name_of(u), u["status"],
+            size(u["used_bytes"]), size(u["quota_bytes"]) if u["quota_bytes"] else "no limit",
+            left(u["expires_at"]) if u["status"] != "pending" else "-", u["plan"] or "-"]
+           for u in rows], empty)
+
+
+def users_list(word=""):
+    like = "%" + word + "%"
+    rows = user_rows("(? = '' OR u.username LIKE ? OR u.first_name LIKE ? OR u.phone LIKE ?"
+                     " OR u.id IN (SELECT user_id FROM ips WHERE ip LIKE ?))",
+                     (word, like, like, like, like))
+    show_users(rows)
+    n = A.STORE.one("SELECT count(*) c FROM users")["c"]
+    print("\n " + grey("%d of %d   * online now" % (len(rows), n)))
+
+
+def users_online():
+    show_users(user_rows("u.last_seen >= ?", (A.online_since(),)), "nobody is online")
+
+
+def users_waiting():
+    show_users(user_rows("u.status = 'pending'"), "nobody is waiting for a plan")
+
+
+def users_ending(days="7"):
+    end = datetime.now(timezone.utc) + timedelta(days=float(number(days)))
+    show_users(user_rows("u.status IN ('active', 'over_quota') AND u.expires_at IS NOT NULL"
+                         " AND u.expires_at <= ?", (end.isoformat(timespec="seconds"),)),
+               "nobody's time ends that soon")
+
+
+def users_show(who):
+    u = customer(who)
+    p = A.STORE.one("SELECT name FROM plans WHERE id = ?", (u["plan_id"] or 0,))
+    t = A.STORE.one("SELECT name FROM templates WHERE id = ?", (u["template_id"] or 0,)) or \
+        A.STORE.one("SELECT name FROM templates WHERE is_default = 1")
+    ips = A.STORE.q("SELECT ip, added_at FROM ips WHERE user_id = ? ORDER BY added_at", (u["id"],))
+    print(" %s  %s\n" % (bold(name_of(u)), grey("u%d" % u["id"])))
+    facts([("status", u["status"] + (", online" if A.is_online(u) else "")),
+           ("plan", p["name"] if p else "-"), ("template", t["name"] if t else "-"),
+           ("traffic", "%s of %s" % (size(u["used_bytes"]), size(u["quota_bytes"])
+                                     if u["quota_bytes"] else "no limit")),
+           ("time", "%s, %s" % (day(u["expires_at"]), left(u["expires_at"]))
+            if u["expires_at"] else "no end"),
+           ("speed", "%g Mbit" % (u["speed_kbps"] / 1000) if u["speed_kbps"] else "no limit"),
+           ("wallet", toman(u["wallet"])), ("devices", u["max_ips"] or 1),
+           ("addresses", ", ".join(r["ip"] for r in ips) or "none yet"),
+           ("telegram", "connected" if u["telegram_id"] else "not connected"),
+           ("phone", u["phone"] or "-"), ("joined", day(u["created_at"])),
+           ("last seen", (u["last_seen"] or "never")[:16].replace("T", " "))])
+
+
+def users_usage(who, days="14"):
+    u = customer(who)
+    since = A.tehran_day(max(1, min(90, int(float(number(days))))) - 1)
+    rows = A.STORE.q("SELECT bucket, up, down FROM usage WHERE user_id = ? AND grain = '1d'"
+                     " AND bucket >= ? ORDER BY bucket", (u["id"], since))
+    most = max([r["up"] + r["down"] for r in rows] or [1]) or 1
+    table(["DAY", "DOWN", "UP", ""], [
+        [r["bucket"], size(r["down"]), size(r["up"]),
+         "#" * round(30 * (r["up"] + r["down"]) / most)] for r in rows], "no traffic")
+    top = A.STORE.q("SELECT service, sum(bytes) b FROM usage_service WHERE user_id = ? AND day >= ?"
+                    " GROUP BY service ORDER BY b DESC LIMIT 10", (u["id"], since))
+    if top:
+        print()
+        table(["SERVICE", "TRAFFIC"], [[r["service"], size(r["b"])] for r in top])
+
+
+def users_new(name, plan_id=""):
+    name = name.strip().lower()
+    if not re.fullmatch(r"[a-z0-9_.-]{3,32}", name):
+        raise Stop("a username is 3 to 32 of: a-z 0-9 _ . -")
+    if A.STORE.one("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (name,)):
+        raise Stop("that username is taken")
+    p = plan(plan_id) if plan_id else None
+    password = A.temp_password()
+    store = A.panel_mod().Store(DB)
+    uid = store.create_web_user(name, name, password)["id"]
+    A.STORE.reset_password(uid, password)
+    A.audit("terminal", "", "user-new", "username=%s" % name, "ok")
+    print(" customer u%d is made\n" % uid)
+    facts([("username", name), ("password", password + "   (they change it at first sign-in)")])
+    if p:
+        print()
+        act("user-plan", id=uid, plan_id=p["id"])
+    else:
+        print("\n " + grey("not connected yet: give a plan with  d-dns users plan %s" % name))
+
+
+def keep(u, **new):
+    """The customer's allowance as it is, with what is new."""
+    # The panel's form lets a waiting customer in whatever is saved; with no
+    # allowance yet, that would be without a limit.
+    if u["status"] == "pending":
+        raise Stop("they have no plan yet; give one:  d-dns users plan u%d" % u["id"])
+    form = {"id": u["id"], "quota_gb": repr((u["quota_bytes"] or 0) / 1024 ** 3)}
+    form.update(new)
+    act("user-save", **form)
+
+
+def users_password(who):
+    u = customer(who)
+    if not u["username"]:
+        raise Stop("this account has no username to sign in with")
+    if not sure("a new password for %s? They are signed out everywhere." % name_of(u)):
+        return
+    password = A.temp_password()
+    if not A.STORE.reset_password(u["id"], password):
+        raise Stop("it did not work; try again")
+    A.audit("terminal", "", "user-password-reset", "id=%d" % u["id"], "ok")
+    facts([("username", u["username"]), ("password", password)])
+    print(" " + grey("signed out everywhere; they change it at first sign-in"))
+
+
+def users_purge(kind):
+    kinds = {k: st for k, st, _, _ in A.PURGE_KINDS}
+    if kind not in kinds:
+        raise Stop("one of: %s" % ", ".join(kinds))
+    gone, kept = A.purge_ids(kinds[kind])
+    print(" %d to delete; %d kept for their wallet or a waiting receipt" % (len(gone), kept))
+    if gone and sure("delete these %d customers for good?" % len(gone)):
+        act("users-purge", kind=kind)
+
+
+# --------------------------------------------------------------------- sales
+def plans_list():
+    n = {r["plan_id"]: r["c"] for r in A.STORE.q("SELECT plan_id, count(*) c FROM users"
+                                                 " GROUP BY plan_id")}
+    table(["ID", "NAME", "ON SALE", "DAYS", "TRAFFIC", "PRICE", "SPEED", "DEVICES", "TEMPLATE",
+           "HOLDERS"],
+          [[p["id"], p["name"] + theirs(p), "yes" if p["active"] else "no", p["days"],
+            size(p["quota_bytes"]) if p["quota_bytes"] else "no limit",
+            "trial" if p["is_trial"] else format(p["price"] or 0, ","),
+            "%g Mbit" % (p["speed_kbps"] / 1000) if p["speed_kbps"] else "-", p["devices"] or 1,
+            p["template"] or "?", n.get(p["id"], 0)] for p in A.STORE.q(
+                "SELECT p.*, t.name AS template FROM plans p LEFT JOIN templates t"
+                " ON t.id = p.template_id ORDER BY COALESCE(p.sort_order, 1000000), p.id")],
+          "no plan yet:  d-dns plans new")
+
+
+def plan_form(p=None, **new):
+    """The plan's form as the panel would fill it, with what is new."""
+    f = {"id": 0, "name": "", "days": "30", "quota_gb": "0", "price": "0", "speed_mb": "0",
+         "devices": "1", "note": "", "trial": "", "template_id": ""}
+    if p is not None:
+        f.update({"id": p["id"], "name": p["name"], "days": p["days"],
+                  "quota_gb": repr((p["quota_bytes"] or 0) / 1024 ** 3), "price": p["price"] or 0,
+                  "speed_mb": "%g" % ((p["speed_kbps"] or 0) / 1000), "devices": p["devices"] or 1,
+                  "note": p["note"] or "", "trial": "1" if p["is_trial"] else "",
+                  "template_id": p["template_id"]})
+    f.update(new)
+    if not float(f["quota_gb"] or 0):
+        f["unlimited"] = "1"
+    act("plan-save", **f)
+
+
+def plans_new(name, days, gb, price, speed, devices, tpl):
+    t = template(tpl) if tpl else A.STORE.one("SELECT * FROM templates ORDER BY is_default DESC, id")
+    plan_form(name=name, days=number(days, "days"), quota_gb=number(gb, "traffic"),
+              price=number(price, "price"), speed_mb=number(speed or "0", "speed"),
+              devices=number(devices or "1", "devices"), template_id=t["id"] if t else "")
+
+
+FIELDS = {"name": "name", "days": "days", "gb": "quota_gb", "price": "price", "speed": "speed_mb",
+          "devices": "devices", "note": "note", "template": "template_id"}
+
+
+def plans_set(ident, field, value):
+    p = plan(ident)
+    if field not in FIELDS:
+        raise Stop("change one of: %s" % ", ".join(FIELDS))
+    if field == "template":
+        value = template(value)["id"]
+    elif field not in ("name", "note"):
+        value = number(value, field)
+    plan_form(p, **{FIELDS[field]: value})
+
+
+def receipts_list(which="pending"):
+    if which not in ("pending", "all"):
+        raise Stop("pending or all")
+    rows = A.STORE.q("SELECT t.*, u.username, u.first_name, u.phone, p.name AS plan"
+                     " FROM transactions t JOIN users u ON u.id = t.user_id LEFT JOIN plans p"
+                     " ON p.id = t.plan_id WHERE (? = 'all' OR t.status = 'pending')"
+                     " ORDER BY t.id DESC LIMIT 50", (which,))
+    table(["ID", "WHEN", "CUSTOMER", "AMOUNT", "FOR", "STATUS", "NOTE"],
+          [[r["id"], r["created_at"][:16].replace("T", " "), name_of(r), format(r["amount"] or 0, ","),
+            r["plan"] or r["kind"], r["status"], r["note"] or ""] for r in rows],
+          "no receipt is waiting")
+    if any(r["receipt_type"] and r["status"] == "pending" for r in rows):
+        print("\n " + grey("their pictures are in the admin panel, under receipts"))
+
+
+def codes_list():
+    table(["ID", "CODE", "OFF", "USED", "ENDS", "ON"],
+          [[c["id"], c["code"], "%d%%" % c["value"] if c["kind"] == "percent" else
+            format(c["value"], ","), "%d%s" % (c["uses"] or 0, "/%d" % c["max_uses"]
+                                               if c["max_uses"] else ""),
+            day(c["expires_at"]) if c["expires_at"] else "never", "yes" if c["active"] else "no"]
+           for c in A.STORE.q("SELECT * FROM discount_codes ORDER BY id DESC")],
+          "no discount code yet:  d-dns codes new")
+
+
+def codes_new(word, value, days, uses):
+    percent = value.strip().endswith("%")
+    act("discount-save", code=word, kind="percent" if percent else "amount",
+        value=number(value.strip().rstrip("%"), "discount"), days=days or "", max_uses=uses or "",
+        once="1")
+
+
+# ------------------------------------------------------------------- tickets
+def tickets_list(which="open"):
+    if which not in ("open", "all"):
+        raise Stop("open or all")
+    table(["ID", "UPDATED", "CUSTOMER", "STATUS", "SUBJECT"],
+          [[t["id"], t["updated_at"][:16].replace("T", " "), name_of(t), t["status"], t["subject"]]
+           for t in A.STORE.q("SELECT t.*, u.username, u.first_name, u.phone FROM tickets t"
+                              " JOIN users u ON u.id = t.user_id WHERE (? = 'all' OR"
+                              " t.status != 'closed') ORDER BY t.status = 'open' DESC,"
+                              " t.updated_at DESC LIMIT 50", (which,))], "no open ticket")
+
+
+def tickets_show(ident):
+    t = ticket(ident)
+    print(" %s  %s\n" % (bold(plain(t["subject"])), grey("#%d, %s, %s" % (
+        t["id"], name_of(customer("u%d" % t["user_id"])), t["status"]))))
+    for m in A.STORE.q("SELECT * FROM ticket_messages WHERE ticket_id = ? ORDER BY id", (t["id"],)):
+        print(" %s" % grey("%s  %s" % ("you" if m["from_admin"] else "customer",
+                                       m["created_at"][:16].replace("T", " "))))
+        for line in (m["body"] or "").splitlines():
+            print("   " + plain(line))
+        if m["image_type"]:
+            print("   " + grey("(a picture - see it in the admin panel)"))
+        print()
+
+
+# ------------------------------------------------------------------- domains
+def routes_list():
+    print(" " + bold("Through the exit") + grey("  beside the catalogue"))
+    table(["DOMAIN", "NOTE"], [[r["domain"], r["note"] or ""] for r in A.STORE.q(
+        "SELECT * FROM custom_domains ORDER BY domain")], "none")
+    print("\n " + bold("Separate DNS") + grey("  asked of that DNS, and direct"))
+    table(["DOMAIN", "DNS", "NOTE"], [[r["domain"], r["servers"], r["note"] or ""] for r in A.STORE.q(
+        "SELECT * FROM dns_forwards ORDER BY domain")], "none")
+    print("\n " + bold("Blocked"))
+    table(["DOMAIN", "NOTE"], [[r["domain"], r["note"] or ""] for r in A.STORE.q(
+        "SELECT * FROM blocked_domains ORDER BY domain")], "none")
+
+
+def routes_info(domain):
+    name = A.clean_domain(domain)
+    owner = A.domain_owner(name)
+    tails = [".".join(name.split(".")[i:]) for i in range(name.count("."))]
+    has = lambda tbl: A.STORE.one("SELECT * FROM %s WHERE domain IN (%s)" % (
+        tbl, ",".join("?" * len(tails))), tuple(tails))
+    dns, block = has("dns_forwards"), has("blocked_domains")
+    facts([("domain", name),
+           ("service", "%s (by %s)" % (owner[1], owner[4]) if owner else "not in the catalogue"),
+           ("by template", ", ".join("%s: %s" % (plain(t), "exit" if r else "direct")
+                                     for t, r in A.domain_templates(owner)) or "direct"),
+           ("separate DNS", "%s for %s - wins over the template" % (dns["servers"], dns["domain"])
+            if dns else "no"),
+           ("blocked", "yes, by %s - wins over everything" % block["domain"] if block else "no")])
+
+
+def routes_test(domain):
+    name = A.clean_domain(domain)
+    state, detail, ms = A.check_host(name)
+    print(" %s from this exit: %s  %s%s" % (name, bold(state), english(detail or ""),
+                                           "  %d ms" % ms if ms else ""))
+    return 0 if state == "ok" else 1
+
+
+def templates_list():
+    table(["ID", "NAME", "DEFAULT", "CUSTOMERS", "PLANS"], [
+        [t["id"], t["name"] + theirs(t), "yes" if t["is_default"] else "",
+         A.STORE.one("SELECT count(*) c FROM users WHERE template_id = ? OR (? AND template_id"
+                     " IS NULL)", (t["id"], t["is_default"]))["c"],
+         A.STORE.one("SELECT count(*) c FROM plans WHERE template_id = ?", (t["id"],))["c"]]
+        for t in A.STORE.q("SELECT * FROM templates ORDER BY id")])
+    print("\n " + grey("what one opens:  d-dns templates services <template>"))
+
+
+def groups_of(t):
+    """What the panel's page of this template has: (service, group, whether it
+    goes through the exit, its domains that do)."""
+    have, off = A.STORE.template_groups(t["id"]), A.STORE.template_domains_off(t["id"])
+    out = []
+    for svc in A.catalogue_now():
+        for g in svc["groups"]:
+            on = (svc["key"], g["key"]) in have and not g.get("locked")
+            out.append((svc, g, on, [d for d in g["domains"] if d not in off] if on else []))
+    return out
+
+
+def group_name(svc, g):
+    label, part = english(svc["label"]), english(g["label"])
+    return label if len(svc["groups"]) == 1 else "%s: %s" % (label, part)
+
+
+def templates_services(ident, word=""):
+    t = template(ident)
+    rows = [["on" if on else "never" if g.get("locked") else "off", group_name(svc, g),
+             "%s.%s" % (svc["key"], g["key"]) if len(svc["groups"]) > 1 else svc["key"],
+             "%d of %d" % (len(live), len(g["domains"]))] for svc, g, on, live in groups_of(t)]
+    rows = [r for r in rows if word.lower() in " ".join(r[1:3]).lower()]
+    print(" %s\n" % bold(plain(t["name"])))
+    table(["", "SERVICE", "CALLED", "DOMAINS"], rows, "no such service")
+    print("\n " + grey("the default template is not changed; make another" if t["is_default"] else
+                       "d-dns templates on|off <template> <called, a kind such as games, a domain, or all>"))
+
+
+def templates_switch(ident, words, on):
+    """Services, parts of one, whole kinds or single domains, through the
+    panel's own form: what is left ticked is what is sent."""
+    t = template(ident)
+    if t["is_default"]:
+        raise Stop("the default template is not changed; make another:  d-dns templates new")
+    rows = groups_of(t)
+    live = {(s["key"], g["key"]): set(d) if o else None for s, g, o, d in rows}
+    for word in words.lower().split():
+        named = [(s, g) for s, g, _, _ in rows if word == s["key"] or word == "%s.%s" % (s["key"], g["key"])]
+        kind = [(s, g) for s, g, _, _ in rows if word == "all" or word == g.get("section", s.get("section"))]
+        single = [(s, g) for s, g, _, _ in rows if word in g["domains"]]
+        if not (named or kind or single):
+            raise Stop("no such service, kind or domain: %s" % word[:60])
+        for s, g in named or kind or single:
+            at = (s["key"], g["key"])
+            if on and g.get("locked"):
+                # A whole kind goes without them; asked for by name it is said.
+                if len(named or single) == 1:
+                    raise Stop("%s never goes through the exit: %s" % (
+                        group_name(s, g), english(g.get("note", ""))))
+                continue
+            if on and g.get("opt_in") and live[at] is None:
+                if len(named or single) != 1:
+                    print(" " + grey("left off: %s - turn it on by its own name" % group_name(s, g)))
+                    continue
+                if not sure("%s: %s. Go ahead?" % (group_name(s, g), english(g.get("note", "")))):
+                    return
+            if named or kind:
+                live[at] = set(g["domains"]) if on else None
+            else:
+                left_ = (live[at] or set()) | {word} if on else (live[at] or set()) - {word}
+                live[at] = left_ or None
+    # The operator's own loose domains are saved by a form of their own.
+    mine = live.pop(("custom", "main"), None)
+    said = tell("template-save", id=t["id"], g=["%s.%s" % k for k, d in live.items() if d is not None],
+                d=sorted({x for d in live.values() for x in d or ()}))
+    before = next(((set(d) if o else None) for s, g, o, d in rows if s["key"] == "custom"), None)
+    if mine != before:
+        ticked = lambda tbl: [r["domain"] for r in A.STORE.q("SELECT domain FROM " + tbl)
+                              if (lambda every, ids: every or t["id"] in ids)(
+                                  *A.rule_templates(tbl, r["domain"]))]
+        tell("template-rules", id=t["id"], c=sorted(mine or ()), b=ticked("blocked_domains"),
+             f=ticked("dns_forwards"))
+    print(" " + said)
+
+
+# ------------------------------------------------------------------- servers
+def servers_list():
+    here, rows = A.exit_address(), []
+    for host in ["exit"] + A.relay_list() + A.node_list():
+        m = A.STORE.one("SELECT * FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1", (host,))
+        kind = "exit" if host == "exit" else "node" if host in A.node_list() else \
+            "single" if A.is_single_server(host) else "relay"
+        pct = lambda a, b: "%d%%" % (100 * m[a] / m[b]) if m and m[b] else "-"
+        rows.append([here if host == "exit" else host, kind,
+                     A.setting("server_name:" + (here if host == "exit" else host)) or "-",
+                     A.app_version() if host == "exit" else A.setting("version:" + host) or "-",
+                     english(A.ago(m["at"])) if m else "never", pct("mem_used", "mem_total"),
+                     pct("disk_used", "disk_total"),
+                     "%.1f/%.1f" % ((m["rx_bps"] or 0) * 8 / 1e6, (m["tx_bps"] or 0) * 8 / 1e6)
+                     if m else "-", A.setting("relay_exit:" + host) or ""])
+    table(["ADDRESS", "KIND", "NAME", "VERSION", "REPORTED", "MEMORY", "DISK", "MBIT IN/OUT",
+           "GOES OUT OF"], rows)
+
+
+def servers_logs(ip, lines="60"):
+    host = server(ip)
+    r = A.STORE.one("SELECT * FROM relay_logs WHERE relay = ?", (host,))
+    if not r:
+        raise Stop("it has not sent its logs yet; they come every five minutes")
+    try:
+        parts = json.loads(r["parts"] or "[]")
+    except (ValueError, IndexError):
+        parts = []
+    print(" " + grey("as of " + r["at"][:16].replace("T", " ")))
+    for _, label, text in parts or [["", "log", r["text"]]]:
+        print("\n " + bold(english(label)))
+        for line in (text or "").splitlines()[-int(number(lines)):]:
+            print("   " + plain(line))
+
+
+def install_line(ip):
+    """The one line that installs a server, ready to copy."""
+    for r in A.STORE.q("SELECT key, value FROM settings WHERE key LIKE 'join:%'"):
+        try:
+            if json.loads(r["value"]).get("ip") == ip:
+                print("\n run this on %s - it works for 30 minutes:\n" % ip)
+                print("   " + A.join_command("", r["key"][5:]))
+                return
+        except ValueError:
+            pass
+
+
+def servers_add(kind, ip):
+    if kind not in ("relay", "node", "single"):
+        raise Stop("one of: relay, node, single")
+    act(kind + "-add", ip=ip.strip())
+    install_line(ip.strip())
+
+
+def servers_install(ip):
+    act("join-new", ip=server(ip))
+    install_line(server(ip))
+
+
+def servers_remove(ip):
+    host = server(ip)
+    act("node-del" if host in A.node_list() else "relay-del", ip=host)
+
+
+def servers_cap(host, gb, first="1"):
+    host = "exit" if host in ("exit", A.exit_address()) else server(host)
+    act("cap-save", host=host, gb="" if gb in ("0", "off") else number(gb), day=first)
+
+
+def servers_alerts():
+    table(["WHEN", "", "WHAT"], [[r["at"][:16].replace("T", " "), "ok" if r["ok"] else "!",
+                                  english(r["text"])] for r in A.STORE.q(
+        "SELECT * FROM alerts ORDER BY id DESC LIMIT 40")], "no alert")
+
+
+# ----------------------------------------------------------------- vpn, bot
+VPN = {"wireguard": "wg", "openvpn": "ovpn", "l2tp": "l2tp"}
+SOLD = {"wireguard": "wg_devices", "openvpn": "ovpn_devices", "l2tp": "l2tp_accounts"}
+# What each can be told: the form's field, and what it is.
+VPN_FIELDS = {
+    "wireguard": {"port": ("port", "UDP port"), "mtu": ("mtu", "1280 to 1500, or off for the usual"),
+                  "keepalive": ("keepalive", "seconds, 0 to 120"),
+                  "name": ("name", "the tunnel's name in the customer's app"),
+                  "ips-per-day": ("ips", "addresses one config may connect from in a day, or off"),
+                  "unused-days": ("unused", "delete a config unused for so many days, or off"),
+                  "endpoint": ("endpoint", "configs name the relay by: ip or domain"),
+                  "self": ("self", "customers make their own configs: on or off"),
+                  "bind": ("bind", "register the address they connect from: on or off")},
+    "openvpn": {"udp": ("udp", "UDP port, or off"), "tcp": ("tcp", "TCP port, or off"),
+                "endpoint": ("endpoint", "profiles name the relay by: ip or domain")},
+    "l2tp": {"ipsec": ("ipsec", "on or off"),
+             "key": ("psk", "the shared key of IPsec; asked for, never shown while typed")}}
+
+
+def vpn_named(name):
+    if name not in VPN:
+        raise Stop("one of: %s" % ", ".join(VPN))
+    return VPN[name]
+
+
+def vpn_plans():
+    """The plans the panel offers to tick, as it lists them."""
+    return A.STORE.q("SELECT id, name, owner_admin FROM plans WHERE is_trial = 0"
+                     " ORDER BY active DESC, price")
+
+
+def vpn_form(name):
+    """The panel's form for this VPN as it would be drawn now."""
+    key, s = VPN[name], A.setting
+    plans, relays = A.wg_list(key + "_plans"), A.wg_list(key + "_relays")
+    form = {"on": s(key + "_on"),
+            "relay": [r for r in A.relay_list() if relays is None or r in relays],
+            "plan": [str(p["id"]) for p in vpn_plans()] if plans is None else plans,
+            "plans_mode": "all" if plans is None else "some"}
+    if name == "wireguard":
+        form.update(port=A.wg_port(), ips=s("wg_ips_per_day").strip(), mtu=s("wg_mtu").strip(),
+                    keepalive=A.wg_keepalive(), unused=s("wg_unused_days").strip(), name=A.wg_name(),
+                    endpoint=s("wg_endpoint") or "ip",
+                    self="0" if s("wg_self") == "0" else "1", bind="0" if s("wg_bind_ip") == "0" else "1")
+    elif name == "openvpn":
+        form.update(udp=A.ovpn_port(A.STORE, "udp"), tcp=A.ovpn_port(A.STORE, "tcp"),
+                    endpoint=s("ovpn_endpoint") or "ip")
+    else:
+        form.update(ipsec="0" if s("l2tp_ipsec") == "0" else "1", psk=s("l2tp_psk"))
+    return form
+
+
+def vpn_save(name, **new):
+    form = dict(vpn_form(name), **new)
+    tell(VPN[name] + "-save", **form)
+    if form["on"] == "1":
+        print(" saved; on the relays within a minute")
+    else:
+        print(" saved; %s itself is off:  d-dns vpn on %s" % (name, name))
+
+
+def vpn_list():
+    rows = []
+    for name, key in VPN.items():
+        f = vpn_form(name)
+        port = {"wireguard": lambda: "%s udp" % f["port"],
+                "openvpn": lambda: ", ".join("%s %s" % (f[x], x) for x in ("udp", "tcp") if f[x]),
+                "l2tp": lambda: "1701 udp" + (", IPsec" if f["ipsec"] == "1" else "")}[name]()
+        rows.append([name, "on" if f["on"] == "1" else "off", port,
+                     "all" if f["plans_mode"] == "all" else len(f["plan"]), len(f["relay"]),
+                     A.STORE.one("SELECT count(*) c FROM " + SOLD[name])["c"]])
+    table(["VPN", "", "PORT", "PLANS", "RELAYS", "CONFIGS"], rows)
+    print("\n " + grey("one in full:  d-dns vpn show <name>"))
+
+
+def vpn_value(name, field, form):
+    v = form[VPN_FIELDS[name][field][0]]
+    if field == "key":
+        return "set" if v else "not set"
+    if field in ("self", "bind", "ipsec"):
+        return "on" if v == "1" else "off"
+    return str(v) if v not in ("", 0) else "off"
+
+
+def vpn_show(name):
+    vpn_named(name)
+    f = vpn_form(name)
+    names = {str(p["id"]): p["name"] for p in vpn_plans()}
+    facts([(name, "on" if f["on"] == "1" else "off")]
+          + [(k, vpn_value(name, k, f)) for k in VPN_FIELDS[name]]
+          + [("plans", "all" if f["plans_mode"] == "all" else
+              ", ".join(names.get(i, "#" + i) for i in f["plan"]) or "none"),
+             ("relays", ", ".join(f["relay"]) or "none")])
+
+
+def vpn_power(name, on):
+    key = vpn_named(name)
+    if not on:
+        # Off must work whatever else is wrong with its settings.
+        A.put_setting(key + "_on", "0")
+        A.audit("terminal", "", key + "-save", "on=0", "ok")
+        print(" %s is off; on the relays within a minute" % name)
+        return
+    f = vpn_form(name)
+    if name == "l2tp" and f["ipsec"] == "1" and not f["psk"]:
+        raise Stop("L2TP needs its shared key first:  d-dns vpn set l2tp key")
+    tell(key + "-save", **dict(f, on="1"))
+    print(" %s is on; on the relays within a minute" % name)
+
+
+def vpn_set(name, field, value):
+    vpn_named(name)
+    if field not in VPN_FIELDS[name]:
+        raise Stop("change one of: %s" % ", ".join(VPN_FIELDS[name]))
+    form_key, about = VPN_FIELDS[name][field]
+    if field == "key":
+        if value:
+            raise Stop("the key is asked for, so it stays out of the shell's history")
+        value = secret("the shared key, 6 to 64 (empty: one is made)", empty=True)
+        if not value:
+            value = A.l2tp_random(16)
+            print(" the new key: %s" % bold(value))
+    elif not value:
+        raise Stop("missing: value - %s" % about)
+    elif field in ("self", "bind", "ipsec"):
+        value = "1" if on_off(value) else "0"
+    elif field == "endpoint":
+        if value not in ("ip", "domain"):
+            raise Stop("ip or domain")
+    elif field != "name":
+        value = "" if value == "off" else number(value, field)
+        value = "0" if not value and field in ("udp", "tcp", "keepalive") else value
+    # Each of these is written into what the customers already have.
+    if field in ("port", "udp", "tcp", "key", "ipsec"):
+        n = A.STORE.one("SELECT count(*) c FROM " + SOLD[name])["c"]
+        if n and not sure("the %d customers' configs there are now need changing too; go ahead?" % n):
+            return
+    vpn_save(name, **{form_key: value})
+
+
+def vpn_plan(name, which, on):
+    """One plan, or all of them, let onto this VPN or taken off it."""
+    vpn_named(name)
+    if which == "all":
+        return vpn_save(name, plans_mode="all" if on else "some", plan=[])
+    ident, f = str(plan(which)["id"]), vpn_form(name)
+    if on and f["plans_mode"] == "all":
+        return print(" every plan has it already")
+    if f["plans_mode"] == "all":
+        print(" " + grey("from now on only the plans picked; a new plan has to be let in"))
+    vpn_save(name, plans_mode="some", plan=[i for i in f["plan"] if i != ident] + [ident] * on)
+
+
+def vpn_relay(name, which, on):
+    vpn_named(name)
+    known, f = A.relay_list(), vpn_form(name)
+    picked = known if which == "all" else [server(which, known)]
+    vpn_save(name, relay=[r for r in known if (r in picked and on) or
+                          (r in f["relay"] and r not in picked)])
+
+
+BOT_FIELDS = {"admins": ("admins", "Telegram number ids of its admins, with commas"),
+              "support": ("support", "the text under Help"),
+              "language": ("lang", "fa or en"),
+              "emoji": ("premium", "premium emoji: on or off"),
+              "channel": ("channel", "a channel to join first: @name, or -100... and its invitation "
+                          "link; or none")}
+
+
+def bot_env():
+    return A.read_env(A.bot_place()[0])
+
+
+def bot_form():
+    """The panel's form for the bot, as it is now. No token: the one it has."""
+    env = bot_env()
+    channel = env.get("JOIN_CHANNEL", "")
+    return {"token": "", "admins": env.get("ADMIN_IDS", ""),
+            "support": env.get("SUPPORT_TEXT", "").replace("\\n", " "),
+            "lang": env.get("BOT_LANG") or "fa", "premium": env.get("PREMIUM_EMOJI") or "1",
+            "channel": channel,
+            "channel_link": env.get("JOIN_LINK", "") if channel.startswith("-") else ""}
+
+
+def bot_new(field, value):
+    """What one of BOT_FIELDS puts in the form."""
+    value = value.strip()
+    if field == "language":
+        if value not in ("fa", "en"):
+            raise Stop("fa or en")
+    elif field == "emoji":
+        value = "1" if on_off(value) else "0"
+    elif field == "channel":
+        words = [] if value in ("none", "off", "") else value.split()
+        return {"channel": (words + [""])[0], "channel_link": (words + ["", ""])[1]}
+    elif field == "admins" and not re.findall(r"\d{4,15}", value):
+        raise Stop("the number ids, from @userinfobot")
+    return {BOT_FIELDS[field][0]: value}
+
+
+def bot_setup():
+    """The bot from nothing, or its token changed. The token is only ever
+    asked for: on the command line it would stay in the shell's history."""
+    if not asking():
+        raise Stop("this asks its questions in a terminal")
+    env, form = bot_env(), bot_form()
+    print(" 1. in Telegram, send /newbot to @BotFather; it gives the token")
+    print(" 2. open the new bot and press Start, or it cannot write to you")
+    print(" 3. @userinfobot tells you your own number id\n")
+    form["token"] = secret("the token%s" % (" (empty: as it is)" if env.get("BOT_TOKEN") else ""),
+                           twice=False, empty=bool(env.get("BOT_TOKEN")))
+    if not form["token"] and not env.get("BOT_TOKEN"):
+        print(" nothing was changed")
+        return
+    for field, (_, about) in BOT_FIELDS.items():
+        now = bot_value(field, form)
+        print(" %s%s: " % (about, " [%s]" % now if now else ""), end="", flush=True)
+        value = sys.stdin.readline().strip()
+        if value:
+            form.update(bot_new(field, value))
+    act("bot-setup", **form)
+
+
+def bot_value(field, form):
+    v = form[BOT_FIELDS[field][0]]
+    if field == "emoji":
+        return "off" if v == "0" else "on"
+    if field == "channel":
+        return " ".join(x for x in (v, form["channel_link"]) if x) or "none"
+    return v
+
+
+def bot_set(field, value):
+    if field not in BOT_FIELDS:
+        raise Stop("change one of: %s; a new token:  d-dns bot setup" % ", ".join(BOT_FIELDS))
+    if not bot_env().get("BOT_TOKEN"):
+        raise Stop("set the bot up first:  d-dns bot setup")
+    act("bot-setup", **dict(bot_form(), **bot_new(field, value)))
+
+
+def bot_show():
+    installed, ready, running, last = A.bot_state()[:4]
+    told = A.STORE.one("SELECT count(*) c FROM users WHERE telegram_id IS NOT NULL")["c"]
+    facts([("bot", "running" if running else "not running" if ready else
+            "not set up:  d-dns bot setup"),
+           ("link", A.setting("bot_link") or "-"), ("customers on it", told)]
+          + ([(k, bot_value(k, bot_form())) for k in BOT_FIELDS] if ready else []))
+
+
+def bot_send(target, text):
+    keys = [t[0] for t in A.broadcast_targets()]
+    if target not in keys:
+        raise Stop("to one of: %s" % ", ".join(keys))
+    ids, without = A.broadcast_audience(target)
+    print(" it reaches %d customers; %d more have no Telegram" % (len(ids), without))
+    if ids and sure("send it?"):
+        act("broadcast-send", target=target, text=text)
+
+
+# --------------------------------------------------------------------- stats
+def stats_show(days="7"):
+    n = max(1, min(90, int(float(number(days)))))
+    since = A.tehran_day(n - 1)
+    one = lambda sql, *a: A.STORE.one(sql, a)[0] or 0
+    ago = (datetime.now(timezone.utc) - timedelta(days=n)).isoformat(timespec="seconds")
+    facts([("online now", one("SELECT count(*) FROM users WHERE last_seen >= ?", A.online_since())),
+           ("customers", ", ".join("%d %s" % (r["c"], r["status"]) for r in A.STORE.q(
+               "SELECT status, count(*) c FROM users GROUP BY status ORDER BY c DESC")) or "none"),
+           ("new in %d days" % n, one("SELECT count(*) FROM users WHERE created_at >= ?", ago)),
+           ("traffic today", size(one("SELECT sum(up + down) FROM usage WHERE grain = '1d'"
+                                      " AND bucket = ?", A.tehran_day()))),
+           ("traffic, %d days" % n, size(one("SELECT sum(up + down) FROM usage WHERE grain = '1d'"
+                                             " AND bucket >= ?", since))),
+           ("approved receipts", "%s in %d days" % (toman(one(
+               "SELECT sum(amount) FROM transactions WHERE status = 'approved' AND receipt_type"
+               " IS NOT NULL AND decided_at >= ?", ago)), n))])
+    print("\n " + bold("Most traffic") + grey("  %d days" % n))
+    table(["CUSTOMER", "TRAFFIC"], [[name_of(r), size(r["b"])] for r in A.STORE.q(
+        "SELECT u.username, u.first_name, u.phone, sum(g.up + g.down) b FROM usage g JOIN users u"
+        " ON u.id = g.user_id WHERE g.grain = '1d' AND g.bucket >= ? GROUP BY u.id"
+        " ORDER BY b DESC LIMIT 10", (since,))], "no traffic")
+    print("\n " + bold("Services"))
+    table(["SERVICE", "TRAFFIC"], [[r["service"], size(r["b"])] for r in A.STORE.q(
+        "SELECT service, sum(bytes) b FROM usage_service WHERE day >= ? GROUP BY service"
+        " ORDER BY b DESC LIMIT 10", (since,))], "no traffic")
+
+
+# ------------------------------------------------------------ admins, settings
+def admins_list():
+    table(["ID", "NAME", "KIND", "CAN DO", "ENDS", "ON"], [
+        [a["id"], a["username"], "reseller" if a["own_only"] else "admin",
+         " ".join(json.loads(a["perms"] or "[]")) or "-",
+         day(a["expires_at"]) if a["expires_at"] else "never", "no" if a["disabled"] else "yes"]
+        for a in A.STORE.q("SELECT * FROM admins ORDER BY id")],
+        "only you, the owner")
+
+
+def admins_log(who=""):
+    table(["WHEN", "WHO", "WHAT", "", "DETAIL"], [
+        [r["at"][:16].replace("T", " "), r["who"], r["action"], r["result"] or "",
+         (r["detail"] or "")[:60]] for r in A.STORE.q(
+            "SELECT * FROM admin_audit WHERE (? = '' OR who = ?) ORDER BY id DESC LIMIT 40",
+            (who, who))], "nothing yet")
+
+
+SWITCH = {"telegram-required": ("telegram-required", "on", "require_telegram", "0",
+                                "buying needs a connected Telegram"),
+          "portal": ("portal-open", "on", "portal_open", "1",
+                     "the customer panel opens by itself for addresses not let in"),
+          "public-dns": ("public-dns", "to", "public_dns", "0", "the relays answer everybody")}
+
+
+def settings_show():
+    dns = A.setting("dns_upstream")
+    rows = [("dns", " ".join("own" if x == A.LOCAL_PICK else x for x in dns.split()) or "default")]
+    rows += [(k, "%-4s %s" % ("on" if (A.setting(s[2]) or s[3]) == "1" else "off", s[4]))
+             for k, s in SWITCH.items()]
+    rows += [("calendar", A.setting("calendar") or "gregorian"),
+             ("alert-after", "%d minutes without a report" % A.silent_minutes()),
+             ("backup-auto", "every %s days to the bot's admins" % A.setting("backup_every_days")
+              if A.setting("backup_every_days") else "off")]
+    facts(rows)
+    print("\n " + grey("change one:  d-dns settings set <name> <value>"))
+
+
+def settings_set(name, value):
+    on = value.strip().lower() in ("on", "yes", "1")
+    if name in SWITCH:
+        if value.strip().lower() not in ("on", "off", "yes", "no", "1", "0"):
+            raise Stop("on or off")
+        if name == "public-dns" and on and not sure(
+                "anyone who finds the relays could use them; go ahead?"):
+            return
+        act(SWITCH[name][0], **{SWITCH[name][1]: "1" if on else "0"})
+    elif name == "dns":
+        picks = [A.LOCAL_PICK if x == "own" else x for x in value.replace(",", " ").split()]
+        if not 1 <= len(picks) <= 2:
+            raise Stop("one or two addresses, or own")
+        act("dns-upstream", primary=picks[0], backup=(picks + [""])[1])
+    elif name == "calendar":
+        if value not in ("jalali", "gregorian"):
+            raise Stop("jalali or gregorian")
+        act("calendar-save", cal=value)
+    elif name == "alert-after":
+        act("alert-silent", minutes=number(value))
+    elif name == "backup-auto":
+        if value == "off":
+            act("backup-auto")
+        else:
+            password = "" if A.backup_password() else secret("a password for the backups")
+            act("backup-auto", on="1", days=number(value), password=password)
+    else:
+        raise Stop("one of: dns, %s, calendar, alert-after, backup-auto" % ", ".join(SWITCH))
+
+
+# ------------------------------------------------------------------- asking
+def sure(question):
+    if YES:
+        return True
+    if not asking():
+        raise Stop("that needs a yes: add --yes")
+    print(" %s [y/N]: " % question, end="", flush=True)
+    if sys.stdin.readline().strip().lower() in ("y", "yes"):
+        return True
+    print(" nothing was changed")
+    return False
+
+
+def asking():
+    return sys.stdin.isatty() or bool(os.environ.get("D_DNS_ASK"))
+
+
+def on_off(value):
+    value = value.strip().lower()
+    if value not in ("on", "off", "yes", "no", "1", "0"):
+        raise Stop("on or off")
+    return value in ("on", "yes", "1")
+
+
+def secret(what, twice=True, empty=False):
+    """Typed without being shown, and never taken from the command line."""
+    if not asking():
+        raise Stop("%s is asked for in a terminal" % what)
+    first = getpass.getpass(" %s: " % what).strip()
+    if not first and empty:
+        return ""
+    if twice and first != getpass.getpass(" once more: ").strip():
+        raise Stop("the two are not the same")
+    return first
+
+
+# --------------------------------------------------------------- the assistant
+AI_SERVICES = "claude, openai, gemini, grok, deepseek, openrouter, groq, mistral, qwen, kimi, " \
+    "ollama, custom"
+
+
+def ai_row():
+    row = A.STORE.one("SELECT * FROM assistant_ai WHERE active = 1")
+    if row is None:
+        raise Stop("no AI service is set up yet:  d-dns ai set")
+    return row
+
+
+def ai_show():
+    table(["", "SERVICE", "MODEL", "CUSTOMERS", "ADDRESS"],
+          [["*" if r["active"] else "", r["provider"], r["model"] or "(choose: d-dns ai model)",
+            "real names" if r["names"] else "numbers only", r["base"]]
+           for r in A.STORE.q("SELECT * FROM assistant_ai ORDER BY active DESC, provider")],
+          "no AI service is set up yet:  d-dns ai set")
+
+
+def ai_set(service):
+    """Its key is only ever asked for, as the bot's token is."""
+    a, service = A.assistant_mod(), service.strip().lower()
+    if service not in a.PROVIDERS:
+        raise Stop("one of: " + ", ".join(a.PROVIDERS))
+    if not asking():
+        raise Stop("this asks its questions in a terminal")
+    _, _, base, where = a.PROVIDERS[service]
+    row = A.STORE.one("SELECT * FROM assistant_ai WHERE provider = ?", (service,))
+    if service in a.OWN_ADDRESS:
+        base = row["base"] if row else base
+        print(" its address%s: " % (" [%s]" % base if base else ", such as https://example.com/v1"),
+              end="", flush=True)
+        base = sys.stdin.readline().strip() or base
+    if where:
+        print(" the key is made at %s" % where)
+    key = secret("its API key%s" % (" (empty: as it is)" if row else ""), twice=False,
+                 empty=bool(row) or service in a.OWN_ADDRESS)
+    act("ai-save", provider=service, base=base, ai_secret=key, model=row["model"] if row else "",
+        names="1" if row and row["names"] else "")
+    row = ai_row()
+    if row["model"]:
+        print(" it answers with %s;  another:  d-dns ai model" % plain(row["model"]))
+        return
+    ai_models()
+    print("\n which model: ", end="", flush=True)
+    model = sys.stdin.readline().strip()
+    if model:
+        ai_model(model)
+
+
+def ai_again(**new):
+    r = ai_row()
+    act("ai-save", **dict({"provider": r["provider"], "base": r["base"], "ai_secret": "",
+                           "model": r["model"], "names": "1" if r["names"] else ""}, **new))
+
+
+def ai_model(model):
+    known = json.loads(ai_row()["models"])
+    if known and model not in known and not sure("%s is not on its list; use it anyway?"
+                                                 % plain(model)):
+        return
+    ai_again(model=model)
+
+
+def ai_models():
+    row = ai_row()
+    known = json.loads(row["models"])
+    for m in known:
+        print(" %s%s" % ("* " if m == row["model"] else "  ", plain(m)))
+    if not known:
+        print(" " + grey("this service gives no list; its own pages name its models"))
+
+
+def ai_names(to):
+    ai_again(names="1" if on_off(to) else "")
+
+
+def ai_delete(service):
+    if sure("delete the key of %s?" % plain(service)):
+        act("ai-del", provider=service)
+
+
+def one_of(fn, do, asked=None, **more):
+    """A command about one row: found first, then asked about."""
+    def go(ident, *rest):
+        row = fn(ident)
+        name = plain(dict(row).get("username") or dict(row).get("name") or dict(row).get("code")
+                     or dict(row).get("subject") or "#%d" % row["id"])
+        if asked and not sure(asked % name):
+            return
+        do(row, *rest)
+    return go
+
+
+WHO = ("customer", "which customer", None)
+U = lambda do, asked=None: one_of(customer, do, asked)
+# group: {command: (what runs, [(argument, what to ask, default)...], about)};
+# a default of None is needed. The first command is what the group alone does.
+# An argument that ends in ... takes the rest of the line.
+COMMANDS = {
+    "ai": {
+        "show": (ai_show, [], "the AI services set up, and which one answers"),
+        "set": (ai_set, [("service", "which: " + AI_SERVICES, None)],
+                "add one, or change its key; asks for the key"),
+        "model": (ai_model, [("model", "which model", None)], "another model of the one in use"),
+        "models": (ai_models, [], "the models its key opens"),
+        "use": (lambda s: act("ai-use", provider=s), [("service", "which service", None)],
+                "answer with another one"),
+        "names": (ai_names, [("on|off", "send customers' real names and addresses: on or off",
+                              None)], "send real names, or only numbers"),
+        "delete": (ai_delete, [("service", "which service", None)], "delete one's key"),
+    },
+    "users": {
+        "list": (users_list, [("word", "", "")], "everyone, or whoever matches a word"),
+        "show": (users_show, [WHO], "one customer in full"),
+        "usage": (users_usage, [WHO, ("days", "", "14")], "their traffic by day and service"),
+        "online": (users_online, [], "who is online now"),
+        "waiting": (users_waiting, [], "who signed up and has no plan yet"),
+        "ending": (users_ending, [("days", "", "7")], "whose time ends soon"),
+        "new": (users_new, [("username", "username", None),
+                            ("plan", "plan (its number or name; empty for none yet)", "?")],
+                "make an account"),
+        "plan": (U(lambda u, p: act("user-plan", id=u["id"], plan_id=plan(p)["id"])),
+                 [WHO, ("plan", "plan (number or name)", None)], "give a plan"),
+        "extend": (U(lambda u, d: act("user-extend", id=u["id"], days=number(d), revive="1")),
+                   [WHO, ("days", "days to add", None)], "add days; brings an ended one back"),
+        "add-gb": (U(lambda u, g: act("user-quota", id=u["id"], gb=number(g))),
+                   [WHO, ("gb", "gigabytes to add", None)], "add traffic"),
+        "quota": (U(lambda u, g: keep(u, quota_gb=number(g))),
+                  [WHO, ("gb", "traffic in GB (0 for no limit)", None)], "set the whole allowance"),
+        "days": (U(lambda u, d: keep(u, days=number(d))),
+                 [WHO, ("days", "days from now (0 for no end)", None)], "set the end from today"),
+        "speed": (U(lambda u, m: keep(u, speed_mb=number(m))),
+                  [WHO, ("mbit", "speed in Mbit (0 for no limit)", None)], "set the speed limit"),
+        "devices": (U(lambda u, n: act("user-devices", id=u["id"], devices=number(n))),
+                    [WHO, ("count", "how many addresses at once", None)], "how many devices"),
+        "template": (U(lambda u, t: act("user-template", id=u["id"], template_id=template(t)["id"])),
+                     [WHO, ("template", "template (number or name)", None)], "change the template"),
+        "add-ip": (U(lambda u, ip: act("user-ip", id=u["id"], what="add", new=ip)),
+                   [WHO, ("address", "address", None)], "register an address"),
+        "del-ip": (U(lambda u, ip: act("user-ip", id=u["id"], what="del", ip=ip)),
+                   [WHO, ("address", "address", None)], "take an address off"),
+        "wallet": (U(lambda u, a, n: act("wallet-adjust", id=u["id"], amount=a, note=n)),
+                   [WHO, ("amount", "toman to add (or -amount to take)", None),
+                    ("note...", "a note (optional)", "?")], "add to the wallet, or take from it"),
+        "password": (users_password, [WHO], "a new temporary password"),
+        "reset": (U(lambda u: act("user-reset", id=u["id"]), "zero the usage of %s?"),
+                  [WHO], "zero the usage"),
+        "block": (U(lambda u: act("user-status", id=u["id"], to="suspended"), "block %s?"),
+                  [WHO], "stop the service"),
+        "unblock": (U(lambda u: act("user-status", id=u["id"], to="active")), [WHO], "let back in"),
+        "delete": (U(lambda u: act("user-delete", id=u["id"]),
+                     "delete %s for good, with their addresses, receipts and tickets?"),
+                   [WHO], "delete for good"),
+        "extend-all": (lambda d: sure("add %s days to every working account, and tell them?" % number(d))
+                       and act("users-extend-all", days=number(d)),
+                       [("days", "days for everyone", None)], "add days to every account"),
+        "add-gb-all": (lambda g: sure("add %s GB to every working account, and tell them?" % number(g))
+                       and act("users-quota-all", gb=number(g)),
+                       [("gb", "gigabytes for everyone", None)], "add traffic to every account"),
+        "purge": (users_purge, [("kind", "which: ended, unbought or inactive", None)],
+                  "delete the leftovers together"),
+    },
+    "plans": {
+        "list": (plans_list, [], "every plan"),
+        "new": (plans_new, [("name", "name", None), ("days", "days", "?30"),
+                            ("gb", "traffic in GB (0 for no limit)", None),
+                            ("price", "price in toman", None),
+                            ("speed", "speed in Mbit (0 for no limit)", "?0"),
+                            ("devices", "devices", "?1"),
+                            ("template", "template (empty for the default)", "?")], "make a plan"),
+        "set": (plans_set, [("plan", "which plan", None),
+                            ("field", "what: " + ", ".join(FIELDS), None),
+                            ("value...", "the new value", None)], "change one thing of a plan"),
+        "on": (one_of(plan, lambda p: act("plan-active", id=p["id"], to="1")),
+               [("plan", "which plan", None)], "sell it"),
+        "off": (one_of(plan, lambda p: act("plan-active", id=p["id"], to="0")),
+                [("plan", "which plan", None)], "stop selling it"),
+        "delete": (one_of(plan, lambda p: act("plan-delete", id=p["id"]), "delete the plan %s?"),
+                   [("plan", "which plan", None)], "delete it"),
+    },
+    "receipts": {
+        "list": (receipts_list, [("all", "", "pending")], "those waiting, or all"),
+        "approve": (lambda i: act("receipt-decide", id=number(i), to="approved"),
+                    [("receipt", "which receipt", None)], "approve it and give what was bought"),
+        "reject": (lambda i: sure("reject receipt %s?" % number(i)) and
+                   act("receipt-decide", id=number(i), to="rejected"),
+                   [("receipt", "which receipt", None)], "reject it"),
+    },
+    "codes": {
+        "list": (codes_list, [], "every discount code"),
+        "new": (codes_new, [("code", "the code", None),
+                            ("discount", "discount: 20% or an amount in toman", None),
+                            ("days", "days it lasts (empty for ever)", "?"),
+                            ("uses", "how many times (empty for no limit)", "?")], "make one"),
+        "on": (one_of(code, lambda c: act("discount-active", id=c["id"], to="1")),
+               [("code", "which code", None)], "turn it on"),
+        "off": (one_of(code, lambda c: act("discount-active", id=c["id"], to="0")),
+                [("code", "which code", None)], "turn it off"),
+        "delete": (one_of(code, lambda c: act("discount-delete", id=c["id"]), "delete the code %s?"),
+                   [("code", "which code", None)], "delete it"),
+    },
+    "tickets": {
+        "list": (tickets_list, [("all", "", "open")], "the open ones, or all"),
+        "show": (tickets_show, [("ticket", "which ticket", None)], "read one"),
+        "reply": (one_of(ticket, lambda t, b: act("ticket-reply", id=t["id"], body=b)),
+                  [("ticket", "which ticket", None), ("text...", "your answer", None)], "answer it"),
+        "close": (one_of(ticket, lambda t: act("ticket-status", id=t["id"], to="closed")),
+                  [("ticket", "which ticket", None)], "close it"),
+        "open": (one_of(ticket, lambda t: act("ticket-status", id=t["id"], to="open")),
+                 [("ticket", "which ticket", None)], "open it again"),
+    },
+    "routes": {
+        "list": (routes_list, [], "every rule of your own"),
+        "info": (routes_info, [("domain", "domain", None)], "what happens to a domain, and why"),
+        "test": (routes_test, [("domain", "domain", None)], "does it open from this exit"),
+        "add": (lambda d: act("domain-add", domain=d, note="terminal"),
+                [("domain", "domain", None)], "send a domain through the exit"),
+        "del": (lambda d: act("domain-del", domain=d), [("domain", "domain", None)],
+                "stop sending it"),
+        "dns": (lambda d, s: act("forward-add", domain=d, servers=s, note="terminal"),
+                [("domain", "domain", None), ("dns...", "its DNS, such as 9.9.9.9", None)],
+                "ask another DNS for it, and go direct"),
+        "undns": (lambda d: act("forward-del", domain=d), [("domain", "domain", None)],
+                  "take its separate DNS off"),
+        "block": (lambda d: act("blocked-add", domain=d, note="terminal"),
+                  [("domain", "domain", None)], "block a domain for everyone"),
+        "unblock": (lambda d: act("blocked-del", domain=d), [("domain", "domain", None)],
+                    "let it through again"),
+    },
+    "templates": {
+        "list": (templates_list, [], "every template"),
+        "services": (templates_services, [("template", "which template", None), ("word", "", "")],
+                     "what goes through the exit in it"),
+        "on": (lambda t, w: templates_switch(t, w, True),
+               [("template", "which template", None),
+                ("services...", "what: steam, steam.download, games, a domain, or all", None)],
+               "send services through the exit"),
+        "off": (lambda t, w: templates_switch(t, w, False),
+                [("template", "which template", None),
+                 ("services...", "what: steam, steam.download, games, a domain, or all", None)],
+                "leave services direct"),
+        "new": (lambda n: act("template-new", name=n), [("name...", "name", None)], "make one"),
+        "delete": (one_of(template, lambda t: act("template-delete", id=t["id"]),
+                          "delete the template %s?"),
+                   [("template", "which template", None)], "delete it"),
+    },
+    "servers": {
+        "list": (servers_list, [], "every server, and how it is"),
+        "logs": (servers_logs, [("server", "which server", None), ("lines", "", "60")],
+                 "a relay's or node's log, as last sent"),
+        "add": (servers_add, [("kind", "relay, node or single", None),
+                              ("address", "its public address", None)],
+                "add one; prints the line that installs it"),
+        "install": (servers_install, [("server", "which server", None)],
+                    "a fresh line to install it with"),
+        "name": (lambda i, n: act("server-name", ip=i if i == A.exit_address() else server(i),
+                                  name=n), [("server", "which server", None),
+                                            ("name...", "its name (empty for none)", "?")],
+                 "give it a name"),
+        "exit": (lambda r, e: act("relay-exit", ip=server(r, A.relay_list()),
+                                  exit=server(e, [A.exit_address()] + A.node_list())),
+                 [("relay", "which relay", None), ("exit", "through which exit", None)],
+                 "which exit a relay goes out of"),
+        "cap": (servers_cap, [("server", "which server, or exit", None),
+                              ("gb", "GB a month (0 for none)", None),
+                              ("day", "first day of its month", "?1")], "its monthly traffic cap"),
+        "remove": (lambda i: sure("take %s off the panel?" % server(i)) and servers_remove(i),
+                   [("server", "which server", None)], "take it off"),
+        "upgrade": (lambda: act("upgrade-start"), [], "bring the others to this one's version"),
+        "upgrade-stop": (lambda: act("upgrade-stop"), [], "stop that"),
+        "alerts": (servers_alerts, [], "the latest alerts"),
+    },
+    "vpn": {
+        "list": (vpn_list, [], "WireGuard, OpenVPN and L2TP"),
+        "on": (lambda n: vpn_power(n, True), [("vpn", "which: " + ", ".join(VPN), None)], "turn on"),
+        "off": (lambda n: sure("%s stops for everyone on it; go ahead?" % n) and vpn_power(n, False),
+                [("vpn", "which: " + ", ".join(VPN), None)], "turn off"),
+        "show": (vpn_show, [("vpn", "which: " + ", ".join(VPN), None)], "one, with all its settings"),
+        "set": (vpn_set, [("vpn", "which: " + ", ".join(VPN), None),
+                          ("setting", "what: a setting as `show` names it", None),
+                          ("value", "the new value (nothing for a key)", "?")],
+                "change a port or another setting"),
+        "allow": (lambda n, p: vpn_plan(n, p, True), [("vpn", "which: " + ", ".join(VPN), None),
+                                                      ("plan...", "which plan, or all", None)],
+                  "let a plan's customers have it"),
+        "deny": (lambda n, p: vpn_plan(n, p, False), [("vpn", "which: " + ", ".join(VPN), None),
+                                                      ("plan...", "which plan, or all", None)],
+                 "take it from a plan"),
+        "relay-on": (lambda n, r: vpn_relay(n, r, True),
+                     [("vpn", "which: " + ", ".join(VPN), None), ("relay", "which relay, or all", None)],
+                     "run it on a relay"),
+        "relay-off": (lambda n, r: vpn_relay(n, r, False),
+                      [("vpn", "which: " + ", ".join(VPN), None), ("relay", "which relay, or all", None)],
+                      "leave a relay out"),
+    },
+    "bot": {
+        "show": (bot_show, [], "is it running, and its settings"),
+        "setup": (bot_setup, [], "set it up, step by step; or change its token"),
+        "set": (bot_set, [("setting", "what: " + ", ".join(BOT_FIELDS), None),
+                          ("value...", "the new value", None)], "change one setting"),
+        "on": (lambda: act("bot-power", to="on"), [], "start it"),
+        "off": (lambda: sure("stop the bot?") and act("bot-power", to="off"), [], "stop it"),
+        "test": (lambda: act("bot-test"), [], "a test message to its admins"),
+        "send": (bot_send, [("to", "to whom: all, active, expiring3, expiring7, expired, noplan",
+                             None), ("text...", "the message", None)], "a message to customers"),
+    },
+    "stats": {"show": (stats_show, [("days", "", "7")], "customers, traffic, services and money")},
+    "admins": {
+        "list": (admins_list, [], "the other admins and resellers"),
+        "off": (one_of(seller, lambda a: act("admin-disable", id=a["id"], to="1"),
+                       "turn %s off? A reseller's customers lose the service."),
+                [("admin", "which admin", None)], "turn one off"),
+        "on": (one_of(seller, lambda a: act("admin-disable", id=a["id"], to="0")),
+               [("admin", "which admin", None)], "turn one on"),
+        "delete": (one_of(seller, lambda a: act("admin-delete", id=a["id"]),
+                          "delete %s? A reseller goes with all their customers."),
+                   [("admin", "which admin", None)], "delete one"),
+        "log": (admins_log, [("who", "", "")], "what the admins did"),
+    },
+    "settings": {
+        "show": (settings_show, [], "the main settings"),
+        "set": (settings_set, [("name", "which: dns, telegram-required, portal, public-dns, "
+                                "calendar, alert-after, backup-auto", None),
+                               ("value...", "the new value", None)], "change one"),
+        "backup-now": (lambda: act("backup-now"), [], "send a backup to the bot's admins"),
+    },
+}
+
+
+# --------------------------------------------------------- for d-dns's lists
+def picks(kind, of=""):
+    """What a list in the menu offers: a value to pass on, a label, a hint.
+    In a list of things to switch, the label starts with [x] or [ ]."""
+    q = A.STORE.q
+    mark = lambda on, s: "[%s] %s" % ("x" if on else " ", s)
+    if kind == "services":
+        return [("%s.%s" % (s["key"], g["key"]), mark(on, group_name(s, g)), "%s%s" % (
+                 "%d of %d domains" % (len(live), len(g["domains"])) if on else "direct",
+                 " - " + english(g["note"]) if g.get("note") else ""))
+                for s, g, on, live in groups_of(template(of)) if g["domains"] and not g.get("locked")]
+    if kind == "own_templates":
+        return [(t["id"], t["name"] + theirs(t), "")
+                for t in q("SELECT * FROM templates WHERE is_default = 0 ORDER BY id")]
+    if kind == "vpn_plans":
+        f = vpn_form(of) if vpn_named(of) else {}
+        return [(p["id"], mark(str(p["id"]) in f["plan"], p["name"] + theirs(p)), "") for p in vpn_plans()]
+    if kind == "vpn_relays":
+        f = vpn_form(of) if vpn_named(of) else {}
+        return [(r, mark(r in f["relay"], r), A.setting("server_name:" + r) or "")
+                for r in A.relay_list()]
+    if kind == "vpn_fields":
+        f = vpn_form(of) if vpn_named(of) else {}
+        return [(k, "%s: %s" % (k, vpn_value(of, k, f)), about)
+                for k, (_, about) in VPN_FIELDS[of].items()]
+    if kind == "bot_fields":
+        return [(k, "%s: %s" % (k, bot_value(k, bot_form())), about)
+                for k, (_, about) in BOT_FIELDS.items()]
+    if kind == "users":
+        return [("u%d" % u["id"], name_of(u) + ("  (online)" if A.is_online(u) else ""),
+                 "u%d, %s, %s used, %s" % (u["id"], u["status"], size(u["used_bytes"]),
+                                           left(u["expires_at"])))
+                for u in user_rows(limit=2000)]
+    if kind == "plans":
+        return [(p["id"], p["name"] + theirs(p), "%s days, %s, %s" % (p["days"], size(p["quota_bytes"])
+                 if p["quota_bytes"] else "no limit", toman(p["price"])))
+                for p in q("SELECT * FROM plans ORDER BY COALESCE(sort_order, 1000000), id")]
+    if kind == "receipts":
+        return [(r["id"], "#%d  %s" % (r["id"], name_of(r)), toman(r["amount"]))
+                for r in q("SELECT t.id, t.amount, u.username, u.first_name, u.phone FROM"
+                           " transactions t JOIN users u ON u.id = t.user_id"
+                           " WHERE t.status = 'pending' ORDER BY t.id")]
+    if kind == "tickets":
+        return [(t["id"], "#%d  %s" % (t["id"], t["subject"]), "%s, %s" % (name_of(t), t["status"]))
+                for t in q("SELECT t.*, u.username, u.first_name, u.phone FROM tickets t JOIN users u"
+                           " ON u.id = t.user_id ORDER BY t.status = 'closed', t.updated_at DESC"
+                           " LIMIT 200")]
+    if kind == "codes":
+        return [(c["id"], c["code"], "on" if c["active"] else "off")
+                for c in q("SELECT * FROM discount_codes ORDER BY id DESC")]
+    if kind == "templates":
+        return [(t["id"], t["name"] + theirs(t), "") for t in q("SELECT * FROM templates ORDER BY id")]
+    if kind == "ai":
+        return [(r["provider"], r["provider"], (r["model"] or "no model yet")
+                 + (", in use" if r["active"] else ""))
+                for r in q("SELECT * FROM assistant_ai ORDER BY active DESC, provider")]
+    if kind == "ai_services":
+        have = {r["provider"] for r in q("SELECT provider FROM assistant_ai")}
+        return [(k, v[0], "set up" if k in have else v[3])
+                for k, v in A.assistant_mod().PROVIDERS.items()]
+    if kind == "ai_models":
+        row = A.STORE.one("SELECT * FROM assistant_ai WHERE active = 1")
+        return [(m, m, "in use" if m == row["model"] else "")
+                for m in (json.loads(row["models"]) if row else [])]
+    if kind == "admins":
+        return [(a["id"], a["username"], "off" if a["disabled"] else "on")
+                for a in q("SELECT * FROM admins ORDER BY id")]
+    if kind in ("custom_domains", "dns_forwards", "blocked_domains"):
+        return [(r["domain"], r["domain"], "") for r in q("SELECT domain FROM %s ORDER BY domain"
+                                                         % kind)]
+    if kind in ("servers", "relays", "exits"):
+        hosts = {"servers": A.relay_list() + A.node_list(), "relays": A.relay_list(),
+                 "exits": [A.exit_address()] + A.node_list()}[kind]
+        return [(h, h, A.setting("server_name:" + h) or "") for h in hosts]
+    if kind == "vpn":
+        return [(n, n, "on" if A.setting(k + "_on") == "1" else "off") for n, k in VPN.items()]
+    raise Stop("no such list")
+
+
+def usage(group, out=None):
+    out = out or sys.stdout
+    print("usage: d-dns %s [command]\n" % group, file=out)
+    for name, (_, args, about) in COMMANDS[group].items():
+        words = " ".join([name] + [("<%s>" if d is None else "[%s]") % a for a, _, d in args])
+        print("  %-40s %s" % (words, about), file=out)
+
+
+def run(group, argv):
+    verbs = COMMANDS[group]
+    first = next(iter(verbs))
+    verb = argv[0] if argv else first
+    # `d-dns users ali` is a search, `d-dns stats 30` thirty days.
+    if verb not in verbs and verbs[first][1]:
+        verb, argv = first, [first] + argv
+    if verb not in verbs:
+        print("unknown command: %s\n" % verb, file=sys.stderr)
+        usage(group, sys.stderr)
+        return 2
+    fn, spec, _ = verbs[verb]
+    given = argv[1:]
+    if spec and spec[-1][0].endswith("...") and len(given) > len(spec):
+        given = given[:len(spec) - 1] + [" ".join(given[len(spec) - 1:])]
+    if len(given) > len(spec):
+        raise Stop("too much was given; try  d-dns %s -h" % group)
+    ask = asking()
+    for name, question, default in spec[len(given):]:
+        optional = default is not None and default.startswith("?")
+        if default is not None and not (optional and ask):
+            given.append(default.lstrip("?"))
+            continue
+        if not ask:
+            raise Stop("missing: %s" % name.rstrip("."))
+        fallback = default[1:] if optional else ""
+        print(" %s%s: " % (question, " [%s]" % fallback if fallback else ""), end="", flush=True)
+        line = sys.stdin.readline()
+        word = line.strip() or fallback
+        if not line or (not word and not optional):
+            print(" nothing was changed")
+            return 0
+        given.append(word)
+    got = fn(*given)
+    return got if isinstance(got, int) and not isinstance(got, bool) else 0
+
+
+def main(argv):
+    for s in (sys.stdout, sys.stderr, sys.stdin):
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except AttributeError:
+            pass
+    args = argv[1:]
+    if "--yes" in args:
+        YES.append(1)
+        args = [a for a in args if a != "--yes"]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    group, rest = args[0], args[1:]
+    if group in COMMANDS and rest and rest[0] in ("-h", "--help"):
+        usage(group)
+        return 0
+    if group not in COMMANDS and group != "pick":
+        print("unknown command: %s" % group, file=sys.stderr)
+        return 2
+    if not os.path.exists(DB):
+        print("there is no panel here: this belongs on the exit", file=sys.stderr)
+        return 1
+    try:
+        load()
+        if group == "pick":
+            for value, label, hint in picks(*(rest or [""])[:2]):
+                tidy = lambda s: plain(s).replace("|", "/")
+                print("%s\t%s\t%s" % (value, tidy(label) or "-", tidy(hint)))
+            return 0
+        return run(group, rest)
+    except Stop as e:
+        print(" %s" % e, file=sys.stderr)
+        return 1
+    except ValueError as e:
+        print(" not possible: %s" % english(e), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print()
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -108,8 +108,8 @@ calls = []
 
 
 class R:
-    def __init__(self, rc=0, out=""):
-        self.returncode, self.stdout, self.stderr = rc, out, ""
+    def __init__(self, rc=0):
+        self.returncode, self.stdout, self.stderr = rc, "", ""
 
 
 sync.sh = lambda *a: calls.append(a) or R()
@@ -138,10 +138,11 @@ check("the installer seeds the list before nginx reads it",
       inst.index("SNI_MAP=/etc/nginx/smartdns-sni-allow.map")
       < inst.index("install_payload RELAY_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1"))
 
-print("#35 / #38 the exit's port 80")
+print("#35 / #38 / #50 the exit's port 80")
 pat = re.compile(r"^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|"
-                 r"delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
-for host in ("cod-assets.cdn.callofduty.com", "dl.delivery.mp.microsoft.com", "level3.blizzard.com"):
+                 r"delivery\.mp\.microsoft\.com|blizzard\.com|nintendo\.(net|com)|nintendowifi\.net)|cdn\.callofduty\.com)$")
+for host in ("cod-assets.cdn.callofduty.com", "dl.delivery.mp.microsoft.com", "level3.blizzard.com",
+             "ctest.cdn.nintendo.net", "conntest.nintendowifi.net"):
     check("%s is forwarded, not redirected" % host, pat.match(host) and sync.CONSOLE_HTTP.match(host))
 check("an unrelated host still is not", not sync.CONSOLE_HTTP.match("www.example.com"))
 check("the exit's nginx has the same names", pat.pattern.replace("^", "~^", 1) in solo.replace("\\\\", "\\"))
@@ -151,6 +152,9 @@ listed = set(read("domains/domains.txt").split())
 services = json.loads(read("domains/services.json"))["services"]
 svc = {s["key"]: {g["key"]: g for g in s["groups"]} for s in services}
 bypass = read("common/bypass.conf").splitlines()
+check("#50 the older Nintendos' connection test is routed, like the Switch's",
+      {"nintendo.net", "nintendowifi.net"} <= listed
+      and {"nintendo.net", "nintendowifi.net"} <= set(svc["nintendo"]["main"]["domains"]))
 check("#21 THE FINALS' login names are routed",
       {"embark.net", "es-dis.net"} <= listed
       and {"embark.net", "es-dis.net"} <= set(svc["shooters"]["thefinals"]["domains"]))
@@ -165,16 +169,17 @@ for name in ("ros.rockstargames.com", "cloud.rockstargames.com", "prod-locator-c
 check("  and the two are locked groups an operator can see",
       svc["bypass"]["rockstar"].get("locked") and svc["bypass"]["enlisted"].get("locked"))
 
-print("BackPack v2.0.0")
-check("the installer pins v2.0.0, with the hashes its release published",
-      'BACKPACK_VERSION="v2.0.0"' in inst
-      and "6e38749a1d749cbf11eb293457ddc94142a96659350acf6047fc7ef44a6115d3" in inst
-      and "7f709943079b257856349ddbb370cdd1b386ea7059e11584d9ae1fcab40616fe" in inst)
-check("a machine whose tunnel v2.0.0 removed keeps v1.8.5, and is told the way out",
-      'BACKPACK_LEGACY_VERSION="v1.8.5"' in inst and "backpack_pick" in inst
-      and "grep -q '^\\[direct\\]'" in inst and 'carrier = "(udp|quic)"' in inst)
+print("BackPack v2.1.0")
+check("the installer pins v2.1.0, with the hashes its release published",
+      'BACKPACK_VERSION="v2.1.0"' in inst
+      and "40085b14211e496b8f54888d17414544af3ee45e5bf95bef5dcbb858af7c7a38" in inst
+      and "fb133132e818f73be0c9fbb93f8b51ad445232b843ff5cf47868e35410acc4cc" in inst
+      and "6e38749a1d749cbf11eb293457ddc94142a96659350acf6047fc7ef44a6115d3" not in inst)
+check("  and that one only - no older BackPack is fetched for any tunnel",
+      "BACKPACK_LEGACY" not in inst and "v1.8.5" not in inst
+      and re.findall(r'^BACKPACK_VERSION=.*$', inst, re.M) == ['BACKPACK_VERSION="v2.1.0"'])
 admin = load("templates/smartdns-admin", "admin")
-check("the admin panel offers no carrier v2.0.0 removed",
+check("the admin panel offers no carrier BackPack has dropped",
       admin.TUNNEL_TRANSPORTS["l3"] == ("xdi", "pck", "sni"))
 
 print("#29 the backup password without the bot")
@@ -216,7 +221,7 @@ relay = read("templates/relay-nginx.conf")
 check("on 443 a listed name goes to its own address from here, resolved by public resolvers",
       "include /etc/nginx/smartdns-local-names.map;" in relay
       and "1       $ssl_preread_server_name:443;" in relay and "resolver 1.1.1.1 9.9.9.9" in relay
-      and "default       $sni_out;" in relay and "proxy_pass $sni_out;" in relay)
+      and "default       $share_out;" in relay and "proxy_pass $share_out;" in relay)
 ssrc = read("templates/smartdns-sync")
 check("and the names are answered with the relay, as the operator's own",
       "clean_local_names(answer.get(\"local_names\"))" in ssrc)
@@ -224,48 +229,28 @@ check("the panel sends the admin's list; the admin panel edits it",
       '"local_names": [n for n in' in read("templates/smartdns-panel")
       and "local_names_card(p)" in read("templates/smartdns-admin"))
 
-print("#10 EA FC's QoS coordinator")
-nginx, dns = sync.qos_texts("198.51.100.9", "203.0.113.1")
-check("the relay forwards both ports from the given address to the exit",
-      "listen 198.51.100.9:10010;" in nginx and "listen 198.51.100.9:11000;" in nginx
-      and "proxy_pass 203.0.113.1:$server_port;" in nginx)
-check("  and answers that one name with it",
-      dns.endswith("address=/qoscoordinator.gameservices.ea.com/198.51.100.9\n"))
-check("  off: nothing listens", "listen" not in sync.qos_texts("", "203.0.113.1")[0])
-sync.QOS_NGINX = os.path.join(tmp, "qos.conf")
-sync.QOS_DNS = os.path.join(tmp, "qos-dns.conf")
-open(sync.QOS_NGINX, "w").write(sync.qos_texts("", "")[0])
-sync.current_exit_ip = lambda: "203.0.113.1"
-sync.sync_base_dir = lambda: False
-calls = []
-def sh_q(*a):
-    calls.append(a)
-    if a[:3] == ("ip", "-4", "-o"):
-        return R(0, "2: eth0    inet 198.51.100.9/32 scope global eth0\n")
-    return R()
-sync.sh = sh_q
-check("an address not on this machine is refused",
-      not sync.apply_qos_ip("192.0.2.77") and "listen" not in open(sync.QOS_NGINX).read())
-check("one of its own: forward written, nginx checked and reloaded, resolvers restarted",
-      sync.apply_qos_ip("198.51.100.9") and "listen 198.51.100.9:10010;" in open(sync.QOS_NGINX).read()
-      and ("nginx", "-t") in calls and ("systemctl", "restart", "dnsmasq") in calls
-      and "198.51.100.9" in open(sync.QOS_DNS).read())
-check("the same again changes nothing", not sync.apply_qos_ip("198.51.100.9"))
-check("empty: off again", sync.apply_qos_ip("") and "listen" not in open(sync.QOS_NGINX).read()
-      and "address=" not in open(sync.QOS_DNS).read())
-exitconf = read("templates/exit-nginx.conf")
-check("the exit sends 10010 and 11000 on to EA's own host, for relays only",
-      "listen 10010;" in exitconf and "listen 11000;" in exitconf
-      and "default qoscoordinator.gameservices.ea.com:$server_port;" in exitconf
-      and "proxy_pass $ea_qos;" in exitconf)
-check("customers only, on the relay's gate and counters",
-      "1119, 4070, 10010, 11000 } drop" in read("templates/smartdns-acl")
-      and read("templates/nftables-smartdns.conf").count("4070, 10010, 11000 }") == 2)
-check("the relay's nginx has a place for it, the installer makes it, the panels set it",
-      "include /etc/nginx/smartdns-ea-qos.conf;" in read("templates/relay-nginx.conf")
-      and "/etc/nginx/smartdns-ea-qos.conf" in read("tools/installer-logic.sh")
-      and '"qos_ip": self.store.setting("relay_qos_ip:" + who)' in read("templates/smartdns-panel")
-      and "qos_cell(p, ip)" in read("templates/smartdns-admin"))
+print("EA FC's QoS forward (#10), taken out again")
+import tempfile as _tf
+_d = _tf.mkdtemp()
+_files = (os.path.join(_d, "smartdns-ea-qos.conf"), os.path.join(_d, "dnsmasq-ea-qos.conf"))
+for _f in _files:
+    open(_f, "w").write("address=/qoscoordinator.gameservices.ea.com/198.51.100.1\n")
+_ran = []
+sync.OLD_QOS_FILES = _files
+sync.sh = lambda *a: (_ran.append(a), type("R", (), {"stdout": "", "returncode": 0})())[1]
+sync.sync_base_dir = lambda: _ran.append(("base",))
+check("a relay that had it drops both files and restarts dnsmasq",
+      sync.drop_ea_qos() and not any(os.path.exists(f) for f in _files)
+      and ("systemctl", "restart", "dnsmasq") in _ran and ("base",) in _ran, str(_ran))
+_ran.clear()
+check("  and one that never had it is left alone", not sync.drop_ea_qos() and not _ran)
+check("nothing serves it any more: no admin column, no nginx port, no gate port",
+      "qos_cell" not in read("templates/smartdns-admin")
+      and "10010" not in read("templates/exit-nginx.conf")
+      and "10010" not in read("templates/smartdns-acl"))
+check("the installer removes its files from a relay",
+      "rm -f /etc/nginx/smartdns-ea-qos.conf /etc/dnsmasq.d/smartdns-ea-qos.conf"
+      in read("tools/installer-logic.sh"))
 
 print()
 if fails:

@@ -154,7 +154,7 @@ at = mark()
 request(aport, "POST", "/%s/" % SECRET, urllib.parse.urlencode({"password": "wrong-pw"}), FORM)
 out = since(at)
 check("a failed login is a warning, with where it came from",
-      "<4>admin login failed from 127.0.0.1 (1 in a row)" in out, out)
+      "<4>admin login failed from 127.0.0.1 (1 lately)" in out, out)
 check("and never the password tried", "wrong-pw" not in out, out)
 
 at = mark()

@@ -311,9 +311,10 @@ os.utime(old, (time.time() - 60, time.time() - 60))
 server.checked = 0
 check("a watcher that died without saying goes stale", server.active() is False)
 dsrc = open(os.path.join(HERE, "..", "templates", "smartdns-doh"), encoding="utf-8").read()
-check("the DoH server passes on both kinds",
+check("the DoH server passes on every kind - DoH, and DoT and DoQ by address",
       'WATCH.note("doh", uid, query, reply, state)' in dsrc
-      and 'WATCH.note("dot", ip, query, reply, state)' in dsrc)
+      and 'WATCH.note(kind, ip, query, reply, state)' in dsrc
+      and 'answer_by_address("dot", ip,' in dsrc and 'answer_by_address("doq", ip,' in dsrc)
 wsrc = open(os.path.join(HERE, "..", "templates", "smartdns-watch"), encoding="utf-8").read()
 check("and --json, which keeps the support report, does not ask - the DoH server keeps that itself",
       "feed = None if as_json else EncryptedFeed()" in wsrc)

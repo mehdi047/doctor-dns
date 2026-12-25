@@ -52,6 +52,7 @@ from datetime import date, datetime, timedelta, timezone
 CONFIG = "/etc/smart-dns/sync.env"
 ACL = "/usr/local/bin/smartdns-acl"
 SHAPE = "/usr/local/bin/smartdns-shape"
+IPWAY = "/usr/local/bin/smartdns-ipway"
 INTERVAL = 30
 # The customer-facing panel, and the only port it is ever served on. Outside
 # the gated ports (53, 80, 443) on purpose: somebody whose address changed is
@@ -167,15 +168,26 @@ API_TUNNEL_PORT = 18843
 # and a tunnel that connected but carries nothing takes it and keeps it. Both
 # cut every customer of the relay until the tunnel came back.
 TUNNEL_DOWN = {"down": False}
+# The same, for the admin panel's relays card: when the tunnel was last
+# tried, how long a call through it took, and since when it has carried
+# nothing - whoever set the tunnel up, the installer or the panel.
+TUNNEL_HEALTH = {"checked_at": None, "ms": None, "down_since": None}
 
 
-def note_tunnel(down):
+def note_tunnel(down, ms=None):
     """What the last call found of the tunnel; said when it changes."""
     if down != TUNNEL_DOWN["down"]:
         log(WARN if down else INFO,
             "the tunnel carries nothing - customers go straight to the exit until it does"
             if down else "the tunnel carries again - customers go through it")
     TUNNEL_DOWN["down"] = down
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    TUNNEL_HEALTH["checked_at"] = stamp
+    if down:
+        TUNNEL_HEALTH["down_since"] = TUNNEL_HEALTH["down_since"] or stamp
+    else:
+        TUNNEL_HEALTH["down_since"] = None
+        TUNNEL_HEALTH["ms"] = ms
 
 
 def api_endpoints():
@@ -262,6 +274,7 @@ def post(path, payload):
     tunnel_failed = False
     for i, (host, port) in enumerate(ways):
         through_tunnel = (host, port) == ("127.0.0.1", API_TUNNEL_PORT)
+        began = time.monotonic()
         conn = NamedHTTPS(host, port, sync_sni(), timeout=25, context=ctx)
         try:
             try:
@@ -290,7 +303,7 @@ def post(path, payload):
             res = conn.getresponse()
             data = json.loads(res.read() or b"{}")
             if through_tunnel:
-                note_tunnel(False)
+                note_tunnel(False, int((time.monotonic() - began) * 1000))
             elif tunnel_failed:
                 # Straight to the exit answered where the tunnel did not.
                 note_tunnel(True)
@@ -458,8 +471,6 @@ BASE_DIR = "/etc/smartdns-base"
 DNSMASQ_D = "/etc/dnsmasq.d"
 
 
-EPIC_PINS = "/etc/dnsmasq.d/epic-pins.conf"
-
 # The templates' names, as the panel knows them. Only smartdns-rules reads this
 # - the resolvers go by number - but "test" means something to an operator
 # where "profile 2" does not.
@@ -514,28 +525,12 @@ def save_user_names(allowed):
     return True
 
 
-def epic_pin_lines():
-    """epic-pin's rules, to be written into the profiles that still want them.
-
-    Read rather than symlinked, because they are the one thing a profile may
-    need to be without: they name exact hosts, so they outrank any rule that
-    routes the parent domain, and a template that has chosen to route Epic's
-    backend has to be able to actually do it.
-    """
-    try:
-        with open(EPIC_PINS) as fh:
-            return [l.rstrip("\n") for l in fh
-                    if l.startswith("address=") or l.startswith("server=")]
-    except OSError:
-        return []
-
-
 def sync_base_dir():
-    """Keep BASE_DIR mirroring /etc/dnsmasq.d, minus two files.
+    """Keep BASE_DIR mirroring /etc/dnsmasq.d, minus three files.
 
     Symlinks rather than copies, so `smartdns add` still reaches every
     resolver on the machine without knowing this directory exists. Three files
-    are left out - the operator's own domains, epic-pin's pins, and the
+    are left out - the operator's own domains, the hijack list, and the
     bypass list - because each is decided per template, and absence is the
     only mechanism that works when the rules would otherwise name the same
     host. The panel sends every bypass this profile needs, so nothing is lost
@@ -545,7 +540,6 @@ def sync_base_dir():
     want = {f for f in os.listdir(DNSMASQ_D)
             if f.endswith(".conf")
             and f not in (os.path.basename(CUSTOM_CONF),
-                          os.path.basename(EPIC_PINS),
                           os.path.basename(BYPASS_CONF),
                           os.path.basename(HIJACK_CONF))}
     have = set(os.listdir(BASE_DIR))
@@ -693,7 +687,7 @@ def rule_lines(path):
 # The default template's own resolver, when it has blocks or forwards. Those
 # are per template, so they cannot go in /etc/dnsmasq.d, which every resolver
 # reads; and the main resolver on :53 reads the installer's own files - the
-# hijack list, the bypasses, Epic's pins - which are not this program's to
+# hijack list, the bypasses - which are not this program's to
 # edit, and whose rules for a name would beat a block or a forward of it. So
 # the default template's customers are moved to a resolver of their own with
 # the same rules less those names, and go back to :53 when it has none.
@@ -706,7 +700,7 @@ def default_profile(rules, custom):
     if not rules.get("blocked") and not rules.get("forwards") and not rules.get("lists"):
         return None
     return {"raw": rule_lines(HIJACK_CONF) + rule_lines(BYPASS_CONF), "custom": list(custom),
-            "pins": True, "blocked": rules.get("blocked") or [],
+            "blocked": rules.get("blocked") or [],
             "forwards": rules.get("forwards") or {}, "lists": rules.get("lists") or {}}
 
 
@@ -883,7 +877,7 @@ def write_atomic(path, text):
     os.replace(tmp, path)
 
 
-def apply_profile(key, spec, port, epic_pins, settings, names, restart):
+def apply_profile(key, spec, port, settings, names, restart):
     """One template's resolver: its config written whole or not at all, and the
     resolver restarted when that changed it."""
     body = ["# generated by smartdns-sync - do not edit",
@@ -926,12 +920,6 @@ def apply_profile(key, spec, port, epic_pins, settings, names, restart):
     # "#" is dnsmasq's "the usual resolvers": whatever upstream.conf says.
     body += ["server=/%s/#" % d for d in spec.get("bypass", [])
              if not is_overridden(d, taken)]
-    # Epic's pins, unless this template asked to route that backend. They
-    # come last and are address= rules, so where they appear they win -
-    # which is the point: a bypass sends the name to a public resolver,
-    # while a pin sends it to an address checked to answer from here.
-    if spec.get("pins", True):
-        body += drop_overridden(epic_pins, taken)
     conf = os.path.join(PROFILE_DIR, "%s.conf" % key)
     text = "\n".join(body) + "\n"
     old = None
@@ -984,8 +972,7 @@ def apply_profiles(profiles, assignment, restart=False, names=None):
         ports[key] = PROFILE_BASE_PORT + i
     profiles = {k: v for k, v in profiles.items() if k in ports}
 
-    # Read once: every profile that wants them gets the same lines.
-    epic_pins = epic_pin_lines()
+    # Read once: every profile gets the same lines.
     settings = base_settings()
 
     wanted_units = set()
@@ -995,7 +982,7 @@ def apply_profiles(profiles, assignment, restart=False, names=None):
         # below as one nobody is on.
         wanted_units.add("smartdns-dns@%s" % key)
         try:
-            apply_profile(key, spec, ports[key], epic_pins, settings, names, restart)
+            apply_profile(key, spec, ports[key], settings, names, restart)
         except Exception as e:
             log_exception("%s not rebuilt, its last good config stays: %s"
                           % (template_label(key, names), e))
@@ -1025,6 +1012,10 @@ def apply_profiles(profiles, assignment, restart=False, names=None):
 LAST_ASSIGNMENT = None
 
 
+# Customers' tunnels: WireGuard, OpenVPN, L2TP.
+TUNNEL_NETS = "{ 10.66.0.0/16, 10.67.0.0/16, 10.68.0.0/16 }"
+
+
 def apply_redirects(ports, assignment, names=None):
     """Point each address at its profile's resolver, with one nftables set per
     profile and a redirect rule per set."""
@@ -1046,6 +1037,16 @@ def apply_redirects(ports, assignment, names=None):
         if members:
             nft("add", "element", "ip", NAT_TABLE, setname,
                 "{ %s }" % ", ".join(members))
+            # From a tunnel, "redirect" would turn it to the tunnel's own
+            # address, where no resolver listens: only the port is changed,
+            # and only of what is for this relay.
+            for proto in ("udp", "tcp"):
+                nft("add", "rule", "ip", NAT_TABLE, "pre",
+                    "ip saddr %s ip saddr @%s fib daddr type local %s dport 53 dnat to :%d"
+                    % (TUNNEL_NETS, setname, proto, port))
+                nft("add", "rule", "ip", NAT_TABLE, "pre",
+                    "ip saddr %s ip saddr @%s %s dport 53 accept"
+                    % (TUNNEL_NETS, setname, proto))
             nft("add", "rule", "ip", NAT_TABLE, "pre",
                 "ip saddr @%s udp dport 53 redirect to :%d" % (setname, port))
             nft("add", "rule", "ip", NAT_TABLE, "pre",
@@ -1093,6 +1094,22 @@ HEALTH = Health()
 # a plan, and re-running tc every thirty seconds for no reason would be thirty
 # subprocesses a minute to arrive at the state already in the kernel.
 SHAPED = None
+SHAPED_ON = None
+
+
+def tunnel_devices():
+    """The customers' tunnels up now, each with the kernel's number for it: a
+    limit is on the interface, so one made anew has none until it is put back."""
+    out = []
+    try:
+        names = os.listdir("/sys/class/net")
+    except OSError:
+        return out
+    for n in sorted(names):
+        if n in ("wg0", "ovpn-udp", "ovpn-tcp") or (
+                n.startswith("ppp") and os.path.exists(os.path.join(L2TP_RUN, n))):
+            out.append((n, (read_text("/sys/class/net/%s/ifindex" % n) or "").strip()))
+    return out
 
 
 def apply_speeds(allowed):
@@ -1102,12 +1119,13 @@ def apply_speeds(allowed):
     the shaper's job is exactly "these are the limited ones" and an account
     going back to unlimited removes its class rather than setting it huge.
     """
-    global SHAPED
+    global SHAPED, SHAPED_ON
     wanted = sorted(
         ({"ip": a["ip"], "mark": int(a["uid"]), "kbps": int(a.get("kbps") or 0)}
          for a in allowed if a.get("uid") and int(a.get("kbps") or 0) > 0),
-        key=lambda w: w["mark"])
-    if wanted == SHAPED:
+        key=lambda w: (w["mark"], w["ip"]))
+    where = tunnel_devices() if wanted else []
+    if wanted == SHAPED and where == SHAPED_ON:
         return
     if not os.path.exists(SHAPE):
         # An older relay that has not been upgraded yet. Say so once rather
@@ -1125,7 +1143,7 @@ def apply_speeds(allowed):
         return
     if r.stdout.strip():
         print(r.stdout.strip(), flush=True)
-    SHAPED = wanted
+    SHAPED, SHAPED_ON = wanted, where
 
 
 AUTO_ENFORCE = "/etc/smart-dns/auto-enforce"
@@ -1205,7 +1223,7 @@ def follow_public(public, allowed_count):
 LOG_EVERY = 300
 LOG_LINES = 150
 LOG_MAX = 40000
-LOG_UNITS = ("smartdns-sync", "smartdns-doh", "dnsmasq", "nginx", "coturn", "epic-pin",
+LOG_UNITS = ("smartdns-sync", "smartdns-doh", "dnsmasq", "nginx", "coturn",
              "smartdns-acl-save", "smartdns-cert", "smartdns-dns@*")
 # The tunnel's own lines go separately: the operator looking for why the link
 # to the exit dropped should not have to find them among DNS and nginx.
@@ -1229,14 +1247,18 @@ RELAY_LOG_PARTS = (
     ("doh", "DNS امن — DoH و DoT", ("smartdns-doh",), 40),
     ("nginx", "nginx", ("nginx",), 40),
     ("coturn", "STUN — coturn", ("coturn",), 30),
-    ("epic", "epic-pin", ("epic-pin",), 20),
     ("acl", "ذخیرهٔ فهرست مشتری‌ها", ("smartdns-acl-save",), 20),
     ("cert", "تمدید گواهی HTTPS", ("smartdns-cert",), 20),
+    # Each only when it runs here - a part with nothing in it is left out.
+    ("unbound", "DNS خود سرورها — unbound", ("unbound",), 30),
+    ("ovpn", "OpenVPN", ("openvpn-server@smartdns-*",), 30),
+    ("l2tp", "L2TP/IPsec", ("strongswan", "xl2tpd"), 30),
     ("kernel", "هشدارهای هستهٔ لینوکس — کم آمدن حافظه، پر شدن جدول اتصال‌ها", "kernel", 40),
 )
 NODE_LOG_PARTS = (
     ("sync", "همگام‌سازی با پنل", ("smartdns-node",), 60),
     ("nginx", "nginx", ("nginx",), 40),
+    ("unbound", "DNS خود سرورها — unbound", ("unbound",), 30),
     ("cert", "تمدید گواهی HTTPS", ("smartdns-cert",), 20),
     ("kernel", "هشدارهای هستهٔ لینوکس — کم آمدن حافظه، پر شدن جدول اتصال‌ها", "kernel", 40),
 )
@@ -1405,7 +1427,7 @@ def http_probe(host, address=None, timeout=6.0):
 
 
 # The names the exit forwards on port 80: its server_name there, the same.
-CONSOLE_HTTP = re.compile(r"^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
+CONSOLE_HTTP = re.compile(r"^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com|nintendo\.(net|com)|nintendowifi\.net)|cdn\.callofduty\.com)$")
 
 
 def check_host(host, address=None):
@@ -1548,13 +1570,27 @@ PORTAL = {"url": "", "open": True}
 PANEL_URL_RE = re.compile(r"https://[a-z0-9.-]{3,253}(:\d{1,5})?/")
 
 
+def own_panel_url():
+    """This relay's customer panel, the way people are given it; "" with none.
+    Without the port when nginx answers the name on 443 - with a certificate
+    that has it, which is what the map lists - and sends them on; that takes
+    DoH, so a relay without it still says 8443."""
+    own = ((CFG or {}).get("PANEL_DOMAIN") or "").strip().lower().strip(".")
+    if not is_domain(own):
+        return ""
+    names = (read_text(DOH_NAMES_MAP) or "") if os.path.exists(DOH_FLAG) else ""
+    if own in {line.split()[0] for line in names.lower().splitlines() if line.split()}:
+        return "https://%s/" % own
+    return "https://%s:%d/" % (own, PANEL_TLS_PORT)
+
+
 def portal_target(named):
     """The customer panel to send the unregistered to, from this relay."""
     if PANEL_TO["url"]:
         return PANEL_TO["url"]
-    own = ((CFG or {}).get("PANEL_DOMAIN") or "").strip().lower().strip(".")
-    if is_domain(own):
-        return "https://%s:%d/" % (own, PANEL_TLS_PORT)
+    own = own_panel_url()
+    if own:
+        return own
     named = str(named or "")
     return named if PANEL_URL_RE.fullmatch(named) else ""
 
@@ -1594,6 +1630,11 @@ def gate_rules(portal=True):
     # the page only while the admin has it open by itself.
     return ['iifname != "lo" ip saddr != @allowed udp dport 53 meter gateflood '
             '{ ip saddr limit rate over 20/second burst 40 packets } drop',
+            # From a tunnel only the port changes, as in apply_redirects.
+            'ip saddr %s ip saddr != @allowed fib daddr type local udp dport 53 dnat to :%d'
+            % (TUNNEL_NETS, GATE_PORT),
+            'ip saddr %s ip saddr != @allowed fib daddr type local tcp dport 53 dnat to :%d'
+            % (TUNNEL_NETS, GATE_PORT),
             'iifname != "lo" ip saddr != @allowed udp dport 53 redirect to :%d' % GATE_PORT,
             'iifname != "lo" ip saddr != @allowed tcp dport 53 redirect to :%d' % GATE_PORT] + \
         (['iifname != "lo" ip saddr != @allowed tcp dport 80 redirect to :%d' % PORTAL_PORT]
@@ -1602,6 +1643,127 @@ def gate_rules(portal=True):
             # the gate's answers there too, and no way on to anywhere.
             'iifname != "lo" ip saddr != @allowed tcp dport 853 redirect to :%d' % GATE_DOT_PORT,
             'iifname != "lo" ip saddr != @allowed tcp dport 443 redirect to :%d' % GATE_DOH_PORT]
+
+
+# ------------------------------------------------------------ port sharing
+# The admin panel's "port sharing": the operator's own service on this relay
+# - a VPN, say - on the same 443 and 80 as the customers. nginx tells them
+# apart by name (relay-nginx.conf): on 443 the name a TLS client asks for,
+# for anybody; on 80 the Host, for addresses not let in - those the gate sends
+# to the door on 5294, while a customer's 80 still goes to the exit whole.
+SHARE_TLS_MAP = "/etc/nginx/smartdns-share-tls.map"
+SHARE_GATE_MAP = "/etc/nginx/smartdns-share-gate.map"
+SHARE_HTTP_CONF = "/etc/nginx/smartdns-share-http.conf"
+SHARE_HOP_PORT = 5293
+SHARE_HTTP_PORT = 5294
+SHARE_CHAIN = "sharedoor"
+SHARE_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+# This relay's own ports, which a shared name may not be sent to.
+SHARE_NEVER = {22, 53, 80, 443, 853, 1119, 4070, 3478, 5293, 5294, 5297, 5298, 5299,
+               5335, 8054, 8055, 8402, 8443, 8445, 8446, 8453, 8454, 8853, 15353,
+               18080, 18443, 18843, 14070, 11119}
+SHARE_STATE = {"shares": None}
+
+
+def wanted_shares(raw):
+    """The panel's list, held to what this side accepts: [(kind, name, port)]."""
+    out, seen = [], set()
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        kind, name = item.get("kind"), str(item.get("name") or "").strip().lower()
+        port = item.get("port")
+        if kind not in ("tls", "http") or not SHARE_NAME.fullmatch(name):
+            continue
+        if not isinstance(port, int) or not 1 <= port <= 65535 or port in SHARE_NEVER:
+            continue
+        if (kind, name) in seen:
+            continue
+        seen.add((kind, name))
+        out.append((kind, name, port))
+    return out
+
+
+def share_texts(shares):
+    head = "# Port sharing - kept by smartdns-sync from the admin panel.\n"
+    tls = [(n, p) for k, n, p in shares if k == "tls"]
+    web = [(n, p) for k, n, p in shares if k == "http"]
+    http = head
+    if web:
+        http += ("map $host $share_http_to {\n    hostnames;\n%s"
+                 "    default 127.0.0.1:%d;\n}\n"
+                 "map $http_upgrade $share_http_conn {\n    default upgrade;\n    \"\" close;\n}\n"
+                 "server {\n    listen %d;\n"
+                 "    location / {\n"
+                 "        proxy_pass http://$share_http_to;\n"
+                 "        proxy_http_version 1.1;\n"
+                 "        proxy_set_header Host $http_host;\n"
+                 "        proxy_set_header Upgrade $http_upgrade;\n"
+                 "        proxy_set_header Connection $share_http_conn;\n"
+                 "        proxy_set_header X-Real-IP $remote_addr;\n"
+                 "        proxy_buffering off;\n        proxy_request_buffering off;\n"
+                 "        proxy_connect_timeout 5s;\n"
+                 "        proxy_read_timeout 10m;\n        proxy_send_timeout 10m;\n"
+                 "        proxy_intercept_errors on;\n        error_page 502 504 = @closed;\n"
+                 "    }\n"
+                 "    location @closed {\n        return 444;\n    }\n}\n"
+                 % ("".join("    %s 127.0.0.1:%d;\n" % (n, p) for n, p in web),
+                    PORTAL_PORT, SHARE_HTTP_PORT))
+    return {SHARE_TLS_MAP: head + "".join("%s 127.0.0.1:%d;\n" % (n, p) for n, p in tls),
+            SHARE_GATE_MAP: head + "".join("%s 127.0.0.1:%d;\n" % (n, SHARE_HOP_PORT)
+                                           for n, _ in tls),
+            SHARE_HTTP_CONF: http}
+
+
+def share_rules(shares):
+    """Addresses not let in reach the shared names only through these: with
+    the lock on, their 443 and 80 are otherwise shut, or the gate's."""
+    rules = []
+    if any(k == "tls" for k, _, _ in shares):
+        rules.append('iifname != "lo" ip saddr != @allowed tcp dport 443 redirect to :%d'
+                     % GATE_DOH_PORT)
+    if any(k == "http" for k, _, _ in shares):
+        rules.append('iifname != "lo" ip saddr != @allowed tcp dport 80 redirect to :%d'
+                     % SHARE_HTTP_PORT)
+    return rules
+
+
+def apply_shares(raw):
+    shares = wanted_shares(raw)
+    texts = share_texts(shares)
+    old = {path: read_text(path) for path in texts}
+    if any(old[p] != t for p, t in texts.items()):
+        for path, text in texts.items():
+            write_if_changed(path, text)
+        if sh("nginx", "-t").returncode != 0:
+            for path, text in old.items():
+                if text is None:
+                    os.unlink(path)
+                else:
+                    write_if_changed(path, text)
+            log(ERROR, "nginx refused the shared names - the old ones are kept")
+            return False
+        sh("systemctl", "reload", "nginx")
+        log(INFO, "port sharing: %s" % (", ".join("%s %s->%d" % s for s in shares) or "none"))
+    rules = share_rules(shares) if os.path.exists(ENFORCE_FILE) else []
+    listed = nft("list", "chain", "inet", "smartdns", SHARE_CHAIN)
+    if listed.returncode != 0:
+        if not rules:
+            SHARE_STATE["shares"] = shares
+            return True
+        nft("add", "chain", "inet", "smartdns", SHARE_CHAIN,
+            "{ type nat hook prerouting priority -120 ; policy accept ; }")
+        listed = nft("list", "chain", "inet", "smartdns", SHARE_CHAIN)
+    have = listed.stdout or ""
+    if have.count("redirect to") != len(rules) or any(
+            ("redirect to :%s" % r.rsplit(":", 1)[1]) not in have for r in rules):
+        nft("flush", "chain", "inet", "smartdns", SHARE_CHAIN)
+        for rule in rules:
+            r = nft("add", "rule", "inet", "smartdns", SHARE_CHAIN, *rule.split())
+            if r.returncode != 0:
+                log(WARN, "sharing rule refused: %s: %s" % (rule, (r.stderr or "").strip()))
+    SHARE_STATE["shares"] = shares
+    return True
 
 
 def apply_gate_dns():
@@ -1645,7 +1807,8 @@ def apply_gate_dns():
     if portal != PORTAL["open"] or any(
             mark not in have for mark in ("redirect to :%d" % GATE_PORT,
                                           "redirect to :%d" % GATE_DOT_PORT,
-                                          "redirect to :%d" % GATE_DOH_PORT, "gateflood")):
+                                          "redirect to :%d" % GATE_DOH_PORT, "gateflood",
+                                          "dnat to :%d" % GATE_PORT)):
         nft("flush", "chain", "inet", "smartdns", GATE_CHAIN)
         for rule in gate_rules(PORTAL["open"]):
             r = nft("add", "rule", "inet", "smartdns", GATE_CHAIN, *rule.split())
@@ -1756,6 +1919,12 @@ def upstream_text(servers):
 def wanted_upstream(raw):
     out = []
     for s in raw if isinstance(raw, list) else []:
+        # The servers' own resolver - unbound on the exit, reached through the
+        # tunnel - may only be the first pick; the public one after it is
+        # where the relay turns while it does not answer.
+        if str(s) == LOCAL_PICK and not out:
+            out.append(LOCAL_PICK)
+            continue
         try:
             ip = ipaddress.IPv4Address(str(s))
         except ValueError:
@@ -1765,12 +1934,18 @@ def wanted_upstream(raw):
     return out[:2]
 
 
-def apply_upstream(raw):
+def apply_upstream(raw, tuning=None):
     """Point the resolvers at what the panel picked; True when that changed
     something and every resolver on this machine needs a restart."""
     want = wanted_upstream(raw)
     if not want:
         return False
+    if want[0] == LOCAL_PICK:
+        return apply_local_upstream(want[1:] or [LOCAL_FALLBACK], tuning)
+    if LOCAL["using"] or LOCAL["ok"] is not None:
+        LOCAL.update(ok=None, fails=0, ms=None, error="", using=False)
+        if not is_single():
+            unbound_down()
     if want == current_upstream():
         if UPSTREAM["want"] != want:
             UPSTREAM.update(want=want, error="", at=time.time())
@@ -1787,6 +1962,15 @@ def apply_upstream(raw):
     use = [s for s in want if tested[s] is not None]
     UPSTREAM["error"] = ("" if use == want else
                          "%s از این رله جواب نداد؛ بدون آن اعمال شد" % want[1])
+    if not write_upstream(use):
+        UPSTREAM["error"] = "dnsmasq نپذیرفت؛ همان قبلی ماند"
+        return False
+    return True
+
+
+def write_upstream(use):
+    """dnsmasq's upstream file as `use`, restarted on it; False, and the old
+    one back, when dnsmasq refuses it."""
     try:
         with open(UPSTREAM_CONF) as fh:
             old = fh.read()
@@ -1803,10 +1987,189 @@ def apply_upstream(raw):
         else:
             with open(UPSTREAM_CONF, "w") as fh:
                 fh.write(old)
-        UPSTREAM["error"] = "dnsmasq نپذیرفت؛ همان قبلی ماند"
         return False
     sh("systemctl", "restart", "dnsmasq")
     log(INFO, "resolvers now %s" % " ".join(use))
+    return True
+
+
+# ---------------------------------------------------------------- own resolver
+# The servers' own resolver, when the admin panel picks it: unbound on the
+# exit finds every answer itself, from the root down - no Google, no
+# Cloudflare - and the authoritative servers see the exit's address, not an
+# Iranian one, so nothing that turns Iran away in its DNS does so here.
+# Recursion from the relay itself was tried first and does not work from
+# Iran: lookups to the world's name servers time out or come back altered,
+# and Tencent's answer 0.0.0.1 to an Iranian asker.
+#
+# The relay's dnsmasq asks a small unbound here (cache only), which asks the
+# exit over TCP: through nginx on 127.0.0.1:15353, which wraps it in TLS
+# under a name only our servers use and sends it the way every other
+# connection to the exit goes - through the tunnel, straight when it is
+# down. The exit's nginx hands that name to its unbound. A single machine
+# is abroad already: its own unbound answers directly.
+#
+# Checked every sync with a name no cache has, so the whole way is tested;
+# twice in a row unanswered and the relay turns to the public resolver
+# picked after it, and back the moment its own answers again.
+LOCAL_PICK = "local"
+LOCAL_FALLBACK = "1.1.1.1"
+LOCAL_DNS = "127.0.0.1#5335"
+RESOLVER_DOOR_PORT = 15353
+UNBOUND_BIN = "/usr/sbin/unbound"
+UNBOUND_CONF = "/etc/unbound/unbound.conf.d/smartdns.conf"
+UNBOUND_TUNING = "/etc/unbound/smartdns-tuning.conf"
+LOCAL = {"ok": None, "fails": 0, "ms": None, "error": "", "using": False}
+# The admin panel's knobs, and what each may be: (lowest, highest, default).
+# The buffers stop at 32 MB, the kernel's own ceiling here (sysctl-tuning):
+# a bigger number is cut to it anyway, and a bigger ceiling would lengthen
+# every queue on the machine - more ping and jitter, not less.
+TUNING_LIMITS = {"min_ttl": (0, 3600, 0), "max_ttl": (60, 604800, 86400),
+                 "rcvbuf": (0, 32, 0), "sndbuf": (0, 32, 0)}
+
+
+def resolver_tuning(raw):
+    """The admin panel's TTLs (seconds) and buffers (MB, 0 = unbound's own),
+    each held to its range."""
+    raw = raw if isinstance(raw, dict) else {}
+    out = {}
+    for key, (low, high, default) in TUNING_LIMITS.items():
+        try:
+            value = int(raw.get(key, default))
+        except (TypeError, ValueError):
+            value = default
+        out[key] = min(high, max(low, value))
+    out["max_ttl"] = max(out["max_ttl"], out["min_ttl"], 60)
+    return out
+
+
+def unbound_tuning_text(raw):
+    t = resolver_tuning(raw)
+    lines = ["# written by doctor dns from the admin panel's settings - do not edit",
+             # A floor above a name's own TTL keeps an answer past the time
+             # its owner said it may change - kept short by default.
+             "cache-min-ttl: %d" % t["min_ttl"],
+             "cache-max-ttl: %d" % t["max_ttl"]]
+    if t["rcvbuf"]:
+        lines.append("so-rcvbuf: %dm" % t["rcvbuf"])
+    if t["sndbuf"]:
+        lines.append("so-sndbuf: %dm" % t["sndbuf"])
+    return "\n".join(lines) + "\n"
+
+
+def unbound_conf_text():
+    """The relay's unbound: a cache in front of the exit's, nothing more."""
+    return "\n".join([
+        "# written by doctor dns (smartdns-sync) - do not edit",
+        "# The relay's cache in front of the exit's unbound, which finds the answers.",
+        "server:",
+        "    interface: 127.0.0.1",
+        "    port: 5335",
+        "    access-control: 127.0.0.0/8 allow",
+        "    do-ip6: no",
+        "    do-not-query-localhost: no",
+        "    tcp-upstream: yes",
+        '    module-config: "iterator"',
+        "    prefetch: yes",
+        "    serve-expired: yes",
+        "    serve-expired-ttl: 3600",
+        "    serve-expired-client-timeout: 1800",
+        "    hide-identity: yes",
+        "    hide-version: yes",
+        "    msg-cache-size: 16m",
+        "    rrset-cache-size: 32m",
+        "    num-threads: 1",
+        '    include: "%s"' % UNBOUND_TUNING,
+        "forward-zone:",
+        '    name: "."',
+        "    forward-addr: 127.0.0.1@%d" % RESOLVER_DOOR_PORT,
+        ""])
+
+
+def unbound_active():
+    return sh("systemctl", "is-active", "unbound").stdout.strip() == "active"
+
+
+def apply_resolver_tuning(raw):
+    """The admin panel's TTLs and buffers, on an unbound this machine runs;
+    restarted when they changed. A node's or a single machine's, and the
+    relay's while it uses its own."""
+    if not os.path.exists(UNBOUND_CONF) or not os.path.exists(UNBOUND_BIN):
+        return False
+    if not write_if_changed(UNBOUND_TUNING, unbound_tuning_text(raw)):
+        return False
+    if unbound_active():
+        sh("systemctl", "restart", "unbound")
+        log(INFO, "unbound: the admin panel's TTLs and buffers applied")
+    return True
+
+
+def unbound_up(tuning):
+    """The relay's unbound running, as unbound_conf_text says; "" or why not."""
+    if not os.path.exists(UNBOUND_BIN):
+        return "unbound روی این رله نصب نیست؛ نصب‌کننده را دوباره اجرا کنید"
+    os.makedirs(os.path.dirname(UNBOUND_CONF), exist_ok=True)
+    old = read_text(UNBOUND_CONF)
+    changed = write_if_changed(UNBOUND_TUNING, unbound_tuning_text(tuning))
+    changed = write_if_changed(UNBOUND_CONF, unbound_conf_text()) or changed
+    active = unbound_active()
+    if not changed and active:
+        return ""
+    test = sh("unbound-checkconf")
+    if test.returncode != 0:
+        if old is not None:
+            write_if_changed(UNBOUND_CONF, old)
+        return "unbound نپذیرفت: %s" % (test.stdout + test.stderr).strip()[-200:]
+    sh("systemctl", "enable", "unbound")
+    sh("systemctl", "restart", "unbound")
+    log(INFO, "unbound: the relay's cache in front of the exit's resolver")
+    return ""
+
+
+def unbound_down():
+    """The relay's unbound off, when the admin panel picked public resolvers."""
+    if os.path.exists(UNBOUND_BIN) and os.path.exists(UNBOUND_CONF):
+        if unbound_active():
+            sh("systemctl", "stop", "unbound")
+            log(INFO, "unbound: off - the public resolvers again")
+        sh("systemctl", "disable", "unbound")
+
+
+def local_probe():
+    """How long the whole way takes to answer a name nobody has cached."""
+    return dns_probe(LOCAL_DNS, name="%s.example.com" % os.urandom(5).hex(),
+                     timeout=3.0, any_answer=True)
+
+
+def apply_local_upstream(public, tuning):
+    """dnsmasq on the servers' own resolver while it answers, on `public`
+    while it does not; True when dnsmasq was restarted on a change."""
+    if is_single():
+        # Abroad already: the installer runs unbound as a full resolver here.
+        why = "" if os.path.exists(UNBOUND_BIN) else "unbound روی این سرور نصب نیست"
+        apply_resolver_tuning(tuning)
+    else:
+        why = unbound_up(tuning)
+    ms = local_probe() if not why else None
+    if ms is not None:
+        LOCAL.update(ok=True, fails=0, ms=ms, error="")
+    else:
+        LOCAL.update(ok=False, fails=LOCAL["fails"] + 1, ms=None,
+                     error=why or "از سرور خارج جواب نیامد")
+    use_local = ms is not None or (LOCAL["using"] and LOCAL["fails"] < 2)
+    LOCAL["using"] = use_local
+    use = [LOCAL_DNS] if use_local else public
+    UPSTREAM.update(want=[LOCAL_PICK] + public, tested={LOCAL_PICK: ms}, at=time.time(),
+                    error="" if use_local else "DNS خود سرورها جواب نداد (%s)؛ تا برگردد %s"
+                    % (LOCAL["error"], "، ".join(public)))
+    if use == current_upstream():
+        return False
+    if not write_upstream(use):
+        UPSTREAM["error"] = "dnsmasq نپذیرفت؛ همان قبلی ماند"
+        return False
+    log(INFO if use_local else WARN, "resolver: %s" % (
+        "the servers' own, unbound on the exit" if use_local
+        else "public (%s) - the servers' own did not answer: %s" % (" ".join(public), LOCAL["error"])))
     return True
 
 
@@ -1858,7 +2221,11 @@ def maybe_bench(wanted):
 
 def upstream_report():
     return {"want": UPSTREAM["want"], "applied": current_upstream(),
-            "tested": UPSTREAM["tested"], "error": UPSTREAM["error"]}
+            "tested": UPSTREAM["tested"], "error": UPSTREAM["error"],
+            # The servers' own resolver: whether dnsmasq asks it now, and how
+            # long the last check took through the whole way.
+            "local": {"using": LOCAL["using"], "ms": LOCAL["ms"], "error": LOCAL["error"]}
+            if LOCAL["ok"] is not None else None}
 
 
 # ---------------------------------------------------------------- DNS seen
@@ -1881,7 +2248,7 @@ def dns_seen():
 # What smartdns-doh counted: how many queries each customer made, never
 # which names. Read, delivered, then gone, like the usage lines.
 DOH_STATS_DIR = "/run/smartdns-doh-stats"
-DOH_PENDING = {"doh": {}, "dot": {}}
+DOH_PENDING = {"doh": {}, "dot": {}, "doq": {}}
 
 
 # ---------------------------------------------------------------- DNS report
@@ -1957,7 +2324,7 @@ def take_doh_stats():
         try:
             with open(path, encoding="utf-8") as fh:
                 got = json.load(fh)
-            for kind in ("doh", "dot"):
+            for kind in ("doh", "dot", "doq"):
                 for key, count in (got.get(kind) or {}).items():
                     DOH_PENDING[kind][key] = DOH_PENDING[kind].get(key, 0) + int(count)
             for key, per in (got.get("qlog") or {}).items():
@@ -2134,11 +2501,15 @@ CTUNNEL_L4 = (
     "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
     "quic-datagram")
 CTUNNEL_IFACE = (
-    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
-    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
-    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4",
-    "6to4-gre", "xgre", "xgre-ip", "ecmp-lanes", "wireguard", "xfrm-ipsec", "fou-gre",
-    "gue-ipip", "bareudp", "eoip", "gretap", "vxlan", "geneve", "l2tpv3", "etherip")
+    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec",
+    "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4", "xgre",
+    "xgre-ip", "eoip", "vxlan")
+# Marked legacy by C-Tunnel (2.1 on): offered no more. A tunnel that already
+# runs one keeps it until it is changed.
+CTUNNEL_LEGACY = (
+    "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
+    "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "wireguard", "xfrm-ipsec",
+    "fou-gre", "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
 
 
 def ctunnel_index(relay):
@@ -2149,11 +2520,167 @@ def ctunnel_index(relay):
                    .hexdigest()[:4], 16) % 240
 
 
+# ---------------------------------------------------------- C-Tunnel AUTO
+# C-Tunnel's performance profiles: ECO, TURBO, HYPER - and AUTO, which in
+# C-Tunnel is its own manager's work: ECO while the tunnel is quiet, TURBO
+# under sustained load, HYPER under heavy load on a big enough machine, back
+# to ECO after a quiet minute, never two changes within 90 seconds. doctor dns
+# runs C-Tunnel's engine without that manager, so this is the same, here:
+# each end on its own, as C-Tunnel's do - both carry the same bytes. A change
+# of tier rewrites the engine's settings and restarts it, a second's break,
+# as C-Tunnel's own does. A kernel tunnel with no engine is ECO only.
+CT_PROFILES = ("auto", "eco", "turbo", "hyper")
+CT_TIERS = ("eco", "turbo", "hyper")
+CT_TIER_DIR = "/var/lib/smart-dns/ctunnel-tier"
+CT_TURBO_MBPS, CT_HYPER_MBPS, CT_QUIET_MBPS = 15, 120, 5
+CT_UP_AFTER, CT_DOWN_AFTER, CT_COOLDOWN = 15, 60, 90
+CT_AUTO_STATE = {}
+CT_AUTO_LOCK = threading.Lock()
+
+
+def ct_profile(spec):
+    p = (spec or {}).get("profile") or "eco"
+    return p if p in CT_PROFILES else "eco"
+
+
+def ct_engine_runs(spec):
+    """Whether C-Tunnel's engine carries this tunnel - the only kind the
+    profile changes."""
+    return (spec["transport"] in CTUNNEL_L4 or spec["transport"] in CTUNNEL_USERSPACE
+            or spec.get("direction") == "reverse")
+
+
+def ct_live(name):
+    """The tier AUTO picked for this tunnel - ECO until it has picked."""
+    try:
+        with open(os.path.join(CT_TIER_DIR, name), encoding="utf-8") as fh:
+            tier = fh.read().strip()
+    except OSError:
+        return "eco"
+    return tier if tier in CT_TIERS else "eco"
+
+
+def ct_set_live(name, tier):
+    os.makedirs(CT_TIER_DIR, exist_ok=True)
+    with open(os.path.join(CT_TIER_DIR, name), "w", encoding="utf-8") as fh:
+        fh.write(tier + "\n")
+
+
+def ct_big_host():
+    """HYPER's bar, C-Tunnel's: four CPUs and 3.5 GiB."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            kb = int(re.search(r"MemTotal:\s+(\d+)", fh.read()).group(1))
+    except (OSError, AttributeError, ValueError):
+        return False
+    return (os.cpu_count() or 1) >= 4 and kb >= 3.5 * 1024 * 1024
+
+
+def ct_bytes(unit, dev):
+    """What the tunnel has carried each way: its interface's counters, or
+    for a port-forwarding one its engine's (IPAccounting in its drop-in)."""
+    base = "/sys/class/net/%s/statistics/" % dev
+    if dev and os.path.isdir(base):
+        try:
+            with open(base + "rx_bytes") as a, open(base + "tx_bytes") as b:
+                return int(a.read()), int(b.read())
+        except (OSError, ValueError):
+            return None
+    try:
+        out = subprocess.run(["systemctl", "show", "-p", "IPIngressBytes", "-p",
+                              "IPEgressBytes", unit], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    got = dict(re.findall(r"^(IP\w+Bytes)=(\d+)$", out, re.M))
+    if len(got) != 2:
+        return None
+    return int(got["IPIngressBytes"]), int(got["IPEgressBytes"])
+
+
+def ct_auto_decide(st, now, mbps, big):
+    """The tier to move to now, or None. `st` keeps the timers."""
+    rank = {t: i for i, t in enumerate(CT_TIERS)}
+    tier = st.setdefault("tier", "eco")
+    want = "hyper" if big and mbps >= CT_HYPER_MBPS else "turbo" if mbps >= CT_TURBO_MBPS else None
+    cool = now - st.get("changed", -CT_COOLDOWN) >= CT_COOLDOWN
+    if want and rank[want] > rank[tier]:
+        st["down_since"] = None
+        st["up_since"] = st.get("up_since") or now
+        return want if now - st["up_since"] >= CT_UP_AFTER and cool else None
+    st["up_since"] = None
+    if tier != "eco" and mbps < CT_QUIET_MBPS:
+        st["down_since"] = st.get("down_since") or now
+        return "eco" if now - st["down_since"] >= CT_DOWN_AFTER and cool else None
+    st["down_since"] = None
+    return None
+
+
+def ct_auto_step(name, unit, dev, now=None):
+    """One look at a tunnel on AUTO: the tier it should move to, or None."""
+    now = time.monotonic() if now is None else now
+    st = CT_AUTO_STATE.setdefault(name, {"tier": ct_live(name)})
+    seen = ct_bytes(unit, dev)
+    if seen is None:
+        return None
+    last, st["last"] = st.get("last"), (now, seen)
+    if not last or now <= last[0]:
+        return None
+    dt = now - last[0]
+    # The busier way; a counter that went back (a restart) counts as nothing.
+    mbps = max(max(seen[0] - last[1][0], 0), max(seen[1] - last[1][1], 0)) * 8 / dt / 1e6
+    st["mbps"] = round(mbps, 1)
+    new = ct_auto_decide(st, now, mbps, ct_big_host())
+    if new:
+        st["tier"], st["changed"] = new, now
+        ct_set_live(name, new)
+    return new
+
+
+def ct_auto_forget(name):
+    CT_AUTO_STATE.pop(name, None)
+    try:
+        os.unlink(os.path.join(CT_TIER_DIR, name))
+    except OSError:
+        pass
+
+
+# The installer's own tunnel on AUTO: its settings carry the mark, and the
+# tier is changed in them directly - no panel spec to apply again.
+CT_INSTALLER_FILES = ("/etc/smart-dns/ctunnel/tunnels/ddns.env", "/etc/smart-dns/tunnel/tunnel.env")
+CT_AUTO_MARK = "# doctor dns: profile auto"
+
+
+def ct_auto_installer():
+    path = next((p for p in CT_INSTALLER_FILES if os.path.exists(p)), None)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except (OSError, TypeError):
+        text = ""
+    if CT_AUTO_MARK not in text.splitlines():
+        if "ddns" in CT_AUTO_STATE:
+            ct_auto_forget("ddns")
+        return None
+    new = ct_auto_step("ddns", "smartdns-tunnel.service",
+                       "ct-ddns" if path == CT_INSTALLER_FILES[0] else "")
+    if new:
+        log(INFO, "C-Tunnel AUTO (the installer's tunnel): %s (%.1f Mbps) - the engine restarts on it"
+            % (new.upper(), CT_AUTO_STATE["ddns"].get("mbps", 0)))
+        tmp = path + ".auto"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(re.sub(r'^PROFILE="[a-z]*"$', 'PROFILE="%s"' % new, text, flags=re.M))
+        os.replace(tmp, path)
+        subprocess.run(["systemctl", "restart", "smartdns-tunnel"], capture_output=True, timeout=60)
+    return new
+
 def ctunnel_helper(cmd, spec, exit_ip, *args):
     """Run the C-Tunnel helper for this relay's end of the tunnel."""
     env = dict(os.environ, ROLE="relay", RELAY_IP=CFG.get("SELF_IP") or "", EXIT_IP=exit_ip,
                TUNNEL_TRANSPORT=spec["transport"], TUNNEL_DIRECTION=spec["direction"],
                TUNNEL_PORT=str(spec["port"]), CTUNNEL_NAME="ddns",
+               CTUNNEL_PROFILE=ct_profile(spec), CTUNNEL_LIVE=ct_live("ddns"),
                CTUNNEL_INDEX=str(ctunnel_index(CFG.get("SELF_IP") or "")))
     return subprocess.run([CTUNNEL_HELPER, cmd] + list(args), capture_output=True, text=True,
                           timeout=60, env=env)
@@ -2166,8 +2693,10 @@ def ctunnel_dropin_text(spec):
     if spec["transport"] in CTUNNEL_L4:
         return ("# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\n"
                 "Description=doctor dns tunnel between the relay and the exit (C-Tunnel)\n"
-                "[Service]\nExecStart=\nExecStart=%s -config %s/tunnel.env\nLimitNOFILE=1048576\n"
-                % (CTUNNEL_BIN, TUNNEL_DIR))
+                "[Service]\nExecStart=\nExecStart=%s -config %s/tunnel.env\nLimitNOFILE=1048576\n%s"
+                % (CTUNNEL_BIN, TUNNEL_DIR,
+                   # AUTO's measure of a tunnel with no interface to count on.
+                   "IPAccounting=yes\n" if ct_profile(spec) == "auto" else ""))
     userspace = ctunnel_helper_userspace(spec["transport"]) or spec["direction"] == "reverse"
     run = ("%s -config %s/tunnels/ddns.env" % (CTUNNEL_BIN, CTUNNEL_DIR)) if userspace \
         else "/bin/sleep infinity"
@@ -2238,6 +2767,40 @@ def apply_ctunnel(spec, exit_ip):
     return changed, ""
 
 
+
+# The panel's last word on the tunnel, for AUTO to apply it again with a new tier.
+CT_LAST = {"raw": None}
+
+
+def ct_auto_tick():
+    raw = CT_LAST["raw"]
+    if raw is None:
+        if not is_single():
+            ct_auto_installer()
+        return
+    spec = clean_tunnel(raw) if isinstance(raw, dict) else None
+    if not spec or spec.get("engine") != "ctunnel" or ct_profile(spec) != "auto" \
+            or not ct_engine_runs(spec):
+        if "ddns" in CT_AUTO_STATE or os.path.exists(os.path.join(CT_TIER_DIR, "ddns")):
+            ct_auto_forget("ddns")
+        return
+    dev = "" if spec["transport"] in CTUNNEL_L4 else "ct-ddns"
+    new = ct_auto_step("ddns", "smartdns-tunnel.service", dev)
+    if new:
+        log(INFO, "C-Tunnel AUTO: %s (%.1f Mbps) - the engine restarts on it"
+            % (new.upper(), CT_AUTO_STATE["ddns"].get("mbps", 0)))
+        with CT_AUTO_LOCK:
+            apply_tunnel(CT_LAST["raw"])
+
+
+def ct_auto_loop():
+    while True:
+        time.sleep(5)
+        try:
+            ct_auto_tick()
+        except Exception as e:
+            log(WARN, "C-Tunnel AUTO: %r" % e)
+
 def tunnel_engine_on():
     """Whether this relay has a tunnel to its exit, on either engine."""
     return (CFG.get("TUNNEL") or "off") in ("backpack", "ctunnel", "custom")
@@ -2267,12 +2830,12 @@ TUNNEL_UNIT_FILE = "/etc/systemd/system/smartdns-tunnel.service"
 BACKPACK_BIN = "/usr/local/lib/smart-dns/backpack"
 EXIT_CONF = "/etc/nginx/smartdns-exit.conf"
 TUNNEL_TRANSPORTS = {
+    # The last four are BackPack v2.1.0's tcpmux with an encryption (BP21_TRANSPORTS).
     "reverse": ("stealth", "wss", "wssmux", "tcp", "tcpmux", "kcp", "pck", "quic", "ws",
-                "wsmux", "xdi", "udp"),
-    "direct": ("stealth", "wss", "tcp", "ws"),
+                "wsmux", "xdi", "udp", "sudoku", "ledger", "tide", "chameleon"),
     # BackPack's layer-3 direct tunnel: the relay dials, and the two machines
     # share a small network the ports ride on. Carriers, not transports.
-    "l3": ("xdi", "pck", "sni", "udp", "quic"),
+    "l3": ("xdi", "pck", "sni"),
 }
 
 
@@ -2381,6 +2944,76 @@ def tunnel_cert():
 # FEC has to be the same at both ends, and the two ends of a tunnel are
 # upgraded minutes apart, so it stays off, as it was. Everything here may
 # differ between the ends.
+# BackPack v2.1.0's wraps for the stream transports - both ends must have the
+# same, or the tunnel never comes up (docs/encryption.md, docs/speed.md):
+# an encryption, padding of the first records (splash), and Stripe, each
+# tunnel connection over several sockets. Sudoku, Ledger, Tide and Chameleon
+# are tcpmux with that encryption: transports to pick, written as tcpmux.
+BP21_VERSION = (2, 1, 0)
+BP21_TRANSPORTS = ("sudoku", "ledger", "tide", "chameleon")
+BP21_ENCRYPTIONS = {
+    "tcp": ("stealth", "stealth+", "scrap"), "tcpmux": ("stealth", "stealth+", "scrap"),
+    "ws": ("stealth", "stealth+"), "wss": ("stealth", "stealth+"),
+    "wsmux": ("stealth", "stealth+"), "wssmux": ("stealth", "stealth+")}
+BP21_STRIPE = (4, 8, 16, 32)
+
+
+def bp_transport(spec):
+    """What BackPack is told the transport is."""
+    return "tcpmux" if spec.get("transport") in BP21_TRANSPORTS else spec.get("transport")
+
+
+def bp21_problem(spec):
+    """Why this tunnel's v2.1.0 wraps do not go together - BackPack's own
+    rules - or "" when they do, or there are none."""
+    t, enc = spec.get("transport"), spec.get("encryption") or ""
+    if enc and (t not in BP21_ENCRYPTIONS or enc not in BP21_ENCRYPTIONS[t]):
+        return ("رمزگذاری %s روی %s نیست؛ stealth و stealth+ روی tcp، tcpmux و خانوادهٔ ws هستند "
+                "و scrap فقط روی tcp و tcpmux" % (enc, t))
+    if spec.get("splash") and not (t in ("wss", "wssmux") or enc or t in BP21_TRANSPORTS):
+        return "Splash فقط روی wss و wssmux است، یا همراه یک رمزگذاری"
+    if spec.get("stripe"):
+        if spec["stripe"] not in BP21_STRIPE:
+            return "تعداد سوکت‌های Stripe را از فهرست انتخاب کنید"
+        if t not in ("tcp", "tcpmux", "sudoku", "ledger", "chameleon"):
+            return "Stripe فقط روی tcp و tcpmux است (و Sudoku، Ledger و Chameleon)؛ Tide خودش چند سوکت دارد"
+    if (enc or spec.get("splash") or spec.get("stripe") or t in BP21_TRANSPORTS) \
+            and spec.get("direction") != "reverse":
+        return "گزینه‌های تازهٔ BackPack فقط در حالت معکوس‌اند"
+    return ""
+
+
+def bp21_used(spec):
+    return bool(spec.get("encryption") or spec.get("splash") or spec.get("stripe")
+                or spec.get("transport") in BP21_TRANSPORTS)
+
+
+def bp21_lines(spec):
+    """Its lines, under transport and token, the same at both ends."""
+    out = []
+    enc = spec["transport"] if spec.get("transport") in BP21_TRANSPORTS \
+        else spec.get("encryption") or ""
+    if enc:
+        out.append('encryption = "%s"\n' % enc)
+    if spec.get("splash"):
+        out.append("splash = true\n")
+    if spec.get("stripe"):
+        out.append('speed = "stripe"\nstripe_conns = %d\n' % spec["stripe"])
+    return "".join(out)
+
+
+def backpack_version(path):
+    """The BackPack the installer put here, as (2, 1, 0) - from the line it
+    writes beside the binary - or None."""
+    try:
+        with open(path + ".version", encoding="utf-8") as fh:
+            word = fh.read().split()[0]
+    except (OSError, IndexError):
+        return None
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", word)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
 KCP_TRANSPORTS = ("kcp", "xdi", "pck")
 KCP_TUNING = ("kcp_mtu = 1250\nkcp_interval = 10\nkcp_resend = 2\nkcp_nodelay = 1\n"
               "kcp_nocongestion = 1\nkcp_sndwnd = 1024\nkcp_rcvwnd = 1024\n"
@@ -2388,11 +3021,11 @@ KCP_TUNING = ("kcp_mtu = 1250\nkcp_interval = 10\nkcp_resend = 2\nkcp_nodelay = 
 
 
 # BackPack's performance presets, with its own numbers - tunnelspec/preset.go,
-# directpreset.go and l3preset.go in v1.8.5, the version installed - picked by
+# and l3preset.go, the same in v2.1.0, the version installed - picked by
 # the admin for a tunnel and written at both of its ends. None picked is the
 # tunnel as it always was. Which a kind of tunnel has is BackPack's too:
-# throughput on kcp alone, none of aggressive on the direct engine, none of
-# throughput on layer 3. The installer has the same table (tunnel_tuning).
+# throughput on kcp alone, and none of it on layer 3. The installer has the
+# same table (tunnel_tuning).
 TUNNEL_PRESETS = ("balance", "turbo", "aggressive", "throughput")
 # keepalive, heartbeat, channel size, pool, aggressive pool, socket buffers,
 # mux sessions, mux frame, mux receive and stream buffers, KCP window, parity
@@ -2402,10 +3035,6 @@ PRESET_REVERSE = {
     "aggressive": (60, 25, 8192, 16, True, 32 << 20, 16, 65535, 32 << 20, 16 << 20, 2048, 4),
     "throughput": (75, 40, 8192, 16, False, 32 << 20, 8, 65535, 64 << 20, 32 << 20, 4096, 1),
 }
-# mux frame, receive and stream buffers, sessions
-PRESET_DIRECT = {"balance": (32768, 4 << 20, 256 << 10, 1),
-                 "turbo": (32768, 16 << 20, 2 << 20, 1),
-                 "throughput": (65535, 32 << 20, 16 << 20, 4)}
 # interface queue, socket buffers
 PRESET_L3 = {"balance": (1024, 4 << 20), "turbo": (4096, 8 << 20), "aggressive": (16384, 32 << 20)}
 MUX_TRANSPORTS = ("tcpmux", "wsmux", "wssmux")
@@ -2415,8 +3044,6 @@ def preset_ok(direction, transport, preset):
     """Whether this kind of tunnel has this preset - none always."""
     if not preset:
         return True
-    if direction == "direct":
-        return preset in PRESET_DIRECT
     if direction == "l3":
         return preset in PRESET_L3
     return preset in PRESET_REVERSE and (preset != "throughput" or transport == "kcp")
@@ -2424,20 +3051,21 @@ def preset_ok(direction, transport, preset):
 
 def tunnel_tuning(spec, side):
     """The preset's lines for one end - server or client of a reverse tunnel,
-    either end of a direct or a layer-3 one. With none picked, a KCP
-    transport still gets its drive (KCP_TUNING) and nothing else changes.
+    either end of a layer-3 one. With none picked, a KCP
+    transport still gets its drive (KCP_TUNING), and every end TCP_NODELAY.
     Error correction comes with a preset only: it has to match at both ends,
     and a preset is written at both at once."""
     p, t = spec.get("preset") or "", spec["transport"]
     if not p:
-        return KCP_TUNING if side in ("server", "client") and t in KCP_TRANSPORTS else ""
+        # TCP_NODELAY at every end, preset or none: BackPack leaves it off by
+        # default, and Nagle then held a game's or a handshake's small packets
+        # back for the next ACK - a round trip of the long link, as jitter.
+        if side == "l3":
+            return ""
+        return "nodelay = true\n" + (KCP_TUNING if t in KCP_TRANSPORTS else "")
     if side == "l3":
         q, b = PRESET_L3[p]
         return 'preset = "%s"\ntxqueuelen = %d\nsockbuf = %d\nqdisc = "fq_codel"\n' % (p, q, b)
-    if side == "direct":
-        f, r, st, se = PRESET_DIRECT[p]
-        return ("sessions = %d\nnodelay = true\nkeepalive_period = 75\nmux_framesize = %d\n"
-                "mux_recievebuffer = %d\nmux_streambuffer = %d\n" % (se, f, r, st))
     ka, hb, ch, pool, aggr, buf, mc, mf, mr, ms, wnd, par = PRESET_REVERSE[p]
     out = ['preset = "%s"\n' % p]
     if side == "server":
@@ -2482,18 +3110,14 @@ def tunnel_toml_text(spec, exit_ip, secret, carried=None):
                       token))
         out.append(tunnel_tuning(spec, "l3"))
         return "".join(out)
-    if spec["direction"] == "reverse":
-        out.append('[server]\nbind_addr = "0.0.0.0:%d"\nports = [%s]\n%s'
-                   % (spec["port"], ports, udp))
-        if spec["transport"] in ("wss", "wssmux"):
-            out.append('tls_cert = "%s"\ntls_key = "%s"\n' % tunnel_cert())
-    else:
-        out.append('[direct]\nrole = "iran"\naddr = "%s:%d"\nports = [%s]\n%s'
-                   % (exit_ip, spec["port"], ports, udp))
-    out.append('transport = "%s"\ntoken = "%s"\n' % (spec["transport"], token))
-    out.append(tunnel_tuning(spec, "server" if spec["direction"] == "reverse" else "direct"))
-    if spec["direction"] == "reverse":
-        out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
+    out.append('[server]\nbind_addr = "0.0.0.0:%d"\nports = [%s]\n%s'
+               % (spec["port"], ports, udp))
+    if spec["transport"] in ("wss", "wssmux"):
+        out.append('tls_cert = "%s"\ntls_key = "%s"\n' % tunnel_cert())
+    out.append('transport = "%s"\ntoken = "%s"\n' % (bp_transport(spec), token))
+    out.append(bp21_lines(spec))
+    out.append(tunnel_tuning(dict(spec, transport=bp_transport(spec)), "server"))
+    out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
     return "".join(out)
 
 
@@ -2504,9 +3128,13 @@ def clean_tunnel(spec):
         return None
     if not spec.get("on"):
         return {}
+    if spec.get("engine") == "custom":
+        return {"engine": "custom"}
     if spec.get("engine") == "ctunnel":
         transport, direction = spec.get("transport"), spec.get("direction")
-        if transport not in CTUNNEL_L4 + CTUNNEL_IFACE or direction not in ("reverse", "direct"):
+        # A legacy method still runs: the panel only sends one a tunnel already had.
+        if transport not in CTUNNEL_L4 + CTUNNEL_IFACE + CTUNNEL_LEGACY \
+                or direction not in ("reverse", "direct"):
             return None
         if transport in CTUNNEL_L4 and direction != "reverse":
             return None
@@ -2519,8 +3147,11 @@ def clean_tunnel(spec):
                                                           "bareudp", "vxlan", "geneve"))
         if needs and not 1 <= port <= 65535:
             return None
-        return {"engine": "ctunnel", "direction": direction, "transport": transport,
-                "port": port if needs else 0}
+        out = {"engine": "ctunnel", "direction": direction, "transport": transport,
+               "port": port if needs else 0}
+        if spec.get("profile") in CT_PROFILES and spec.get("profile") != "eco":
+            out["profile"] = spec["profile"]
+        return out
     direction = spec.get("direction")
     transport = spec.get("transport")
     try:
@@ -2536,6 +3167,18 @@ def clean_tunnel(spec):
     out = {"direction": direction, "transport": transport, "port": port}
     if preset:
         out["preset"] = preset
+    # BackPack v2.1.0's wraps, as BackPack itself would take them.
+    enc = spec.get("encryption") or ""
+    try:
+        stripe = int(spec.get("stripe") or 0)
+    except (TypeError, ValueError):
+        return None
+    wraps = {k: v for k, v in (("encryption", enc if isinstance(enc, str) else "?"),
+                                ("splash", spec.get("splash") is True),
+                                ("stripe", stripe)) if v}
+    if bp21_problem(dict(out, **wraps)):
+        return None
+    out.update(wraps)
     # The admin's own ports, carried beside the service's (the admin panel's
     # custom tunnel): only entries of the one shape, and never the tunnel's
     # own port or one this relay serves on itself.
@@ -2554,7 +3197,7 @@ CUSTOM_PORT_RE = re.compile(
     r"^(\d{1,5})(?:-(\d{1,5}))?(?:=(?:((?:\d{1,3}\.){3}\d{1,3}):)?(\d{1,5}))?$")
 CUSTOM_PORTS_MAX = 20
 # The ports this relay serves on, or its tunnels' ends take.
-CUSTOM_NEVER = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 1119, 4070, 10010, 11000, 3478, 18119,
+CUSTOM_NEVER = {22, 53, 80, 443, 853, 8443, 8445, 8446, 8402, 1119, 4070, 3478, 18119,
                 18443, 18080, 18843, 14070, 11119}
 # The far end's own services, never a custom port's destination there (the
 # admin panel checks the same): a custom port is open on this relay.
@@ -2711,7 +3354,7 @@ def apply_answer_ip(raw):
         except OSError:
             continue
         for f in names:
-            if not f.endswith(".conf") or f == os.path.basename(QOS_DNS):
+            if not f.endswith(".conf"):
                 continue
             path = os.path.join(d, f)
             text = read_text(path) or ""
@@ -2735,65 +3378,34 @@ def apply_answer_ip(raw):
     return True
 
 
-QOS_NGINX = "/etc/nginx/smartdns-ea-qos.conf"
-QOS_DNS = "/etc/dnsmasq.d/smartdns-ea-qos.conf"
-QOS_NAME = "qoscoordinator.gameservices.ea.com"
-QOS_PORTS = (10010, 11000)
+LOCAL_MAP = "/etc/nginx/smartdns-local-names.map"
+LOCAL_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
 
-def qos_texts(ip, exit_ip):
-    """The relay's nginx forward and dnsmasq answer for EA's QoS coordinator."""
-    if not ip:
-        return ("# EA QoS coordinator forward - kept by smartdns-sync.\n",
-                "# EA QoS coordinator - kept by smartdns-sync; off.\n")
-    nginx = ["# EA QoS coordinator forward - kept by smartdns-sync (#10).", "server {"]
-    nginx += ["    listen %s:%d;" % (ip, p) for p in QOS_PORTS]
-    nginx += ["    proxy_connect_timeout 10s;", "    proxy_timeout 10m;",
-              "    proxy_pass %s:$server_port;" % exit_ip, "}", ""]
-    dns = ("# EA QoS coordinator - kept by smartdns-sync (#10): answered with the\n"
-           "# address that forwards its ports to the exit.\naddress=/%s/%s\n" % (QOS_NAME, ip))
-    return "\n".join(nginx), dns
+# EA FC's QoS coordinator forward, in 0.11.1 and 0.11.2 only: its files, if
+# this relay still has them.
+OLD_QOS_FILES = ("/etc/nginx/smartdns-ea-qos.conf", "/etc/dnsmasq.d/smartdns-ea-qos.conf")
 
 
-def apply_qos_ip(raw):
-    """Forward EA's QoS coordinator through the exit from the address the admin
-    panel gave it (#10), or stop. An address not on this machine is refused
-    and nothing changes; so is a relay whose nginx has no place for it."""
-    if raw is None or not os.path.exists(QOS_NGINX):
+def drop_ea_qos():
+    """Remove what the EA FC forward left: dnsmasq would go on answering
+    qoscoordinator.gameservices.ea.com with this relay, where nothing listens
+    any more. nginx no longer includes its file, so only the resolvers restart:
+    the main one, and the templates', whose link to the file goes with it."""
+    gone = [f for f in OLD_QOS_FILES if os.path.exists(f)]
+    if not gone:
         return False
-    want = str(raw or "").strip()
-    exit_ip = current_exit_ip()
-    if want and (not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", want) or want not in local_ipv4s()):
-        log(WARN, "EA QoS address %s is not on this machine - left as it was" % want)
-        return False
-    if want and not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", exit_ip or ""):
-        log(WARN, "EA QoS forward not set: the exit's address is not known")
-        return False
-    nginx, dns = qos_texts(want, exit_ip)
-    old_nginx = read_text(QOS_NGINX)
-    old_dns = read_text(QOS_DNS) or ""
-    if old_nginx == nginx and (old_dns == dns or (not want and not old_dns)):
-        return False
-    write_if_changed(QOS_NGINX, nginx)
-    if sh("nginx", "-t").returncode != 0:
-        write_if_changed(QOS_NGINX, old_nginx or "")
-        log(ERROR, "nginx refused the EA QoS forward - left as it was")
-        return False
-    sh("systemctl", "reload", "nginx")
-    if want or old_dns:
-        write_if_changed(QOS_DNS, dns)
+    for f in gone:
+        os.remove(f)
+    if OLD_QOS_FILES[1] in gone:
         sync_base_dir()
         sh("systemctl", "restart", "dnsmasq")
         for unit in (sh("systemctl", "list-units", "--plain", "--no-legend", "smartdns-dns@*")
                      .stdout or "").split("\n"):
             if unit.strip():
                 sh("systemctl", "restart", unit.split()[0])
-    log(INFO, "EA QoS coordinator %s" % ("forwarded from %s to %s" % (want, exit_ip) if want else "off"))
+    log(INFO, "EA QoS forward removed: %s" % ", ".join(gone))
     return True
-
-
-LOCAL_MAP = "/etc/nginx/smartdns-local-names.map"
-LOCAL_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
 
 def clean_local_names(raw):
@@ -2969,6 +3581,46 @@ def current_exit_ip():
 # The operator's own tunnel (TUNNEL=custom): whether it carries the sites, for
 # the admin panel - None until it has been looked at.
 CUSTOM_REPORT = {"state": None}
+# The exit nginx goes to, when it was the admin panel that put this relay on
+# the operator's own tunnel; None when it was the installer, or no such tunnel.
+PANEL_CUSTOM = {"exit": None}
+CUSTOM_LOCAL_PORTS = (18443, 18080, 18843, 14070, 11119)
+
+
+def custom_local_nft_text():
+    ports = ", ".join(str(p) for p in CUSTOM_LOCAL_PORTS)
+    return ("# written by doctor dns: a custom tunnel's local ports answer this machine only\n"
+            "table inet smartdns_tunnel\ndelete table inet smartdns_tunnel\n"
+            "table inet smartdns_tunnel {\n    chain input {\n"
+            "        type filter hook input priority -5 ; policy accept ;\n"
+            "        iif != \"lo\" tcp dport { %s } drop\n"
+            "        iif != \"lo\" udp dport { %s } drop\n    }\n}\n" % (ports, ports))
+
+
+def apply_custom_tunnel(exit_ip):
+    """The operator's own tunnel, picked in the admin panel: BackPack and
+    C-Tunnel stopped and their config gone, the five local ports kept to this
+    machine whatever address the operator's tool listens on. Whether it
+    carries - and so where nginx goes - is check_custom_tunnel's, right after."""
+    error = ""
+    if os.path.exists(TUNNEL_TOML) or os.path.exists(TUNNEL_DROPIN) \
+            or sh("systemctl", "is-active", "--quiet", "smartdns-tunnel").returncode == 0:
+        sh("systemctl", "disable", "--now", "smartdns-tunnel")
+        drop_ctunnel()
+        for path in (TUNNEL_TOML, TUNNEL_ENV):
+            if os.path.exists(path):
+                os.unlink(path)
+        log(INFO, "your own tunnel, as the admin panel says - BackPack/C-Tunnel stopped")
+    os.makedirs(os.path.dirname(TUNNEL_NFT), exist_ok=True)
+    if write_if_changed(TUNNEL_NFT, custom_local_nft_text()) \
+            or nft("list", "table", "inet", "smartdns_tunnel").returncode != 0:
+        if nft("-f", TUNNEL_NFT).returncode != 0:
+            error = "قاعده‌ای که درگاه‌های محلی تونل را به خود رله محدود می‌کند بار نشد"
+    set_sync_env({"TUNNEL": "custom", "TUNNEL_TRANSPORT": "", "TUNNEL_DIRECTION": "",
+                  "TUNNEL_PORT": "", "TUNNEL_PRESET": "", "CTUNNEL_INDEX": ""})
+    PANEL_CUSTOM["exit"] = exit_ip
+    seen = CUSTOM_REPORT["state"] or {}
+    TUNNEL_REPORT["state"] = {"on": True, "error": error, "running": bool(seen.get("carries"))}
 
 
 def custom_tunnel_carries():
@@ -3011,7 +3663,47 @@ def check_custom_tunnel():
             "your own tunnel carries the sites" if carries
             else "your own tunnel carries nothing yet - customers go straight to the exit")
     CUSTOM_REPORT["state"] = {"carries": carries}
+    exit_ip = PANEL_CUSTOM["exit"]
+    if exit_ip:
+        # Set from the admin panel: through the tunnel only while it carries.
+        # An open port that carries nothing would otherwise hold every
+        # customer's connection.
+        state = TUNNEL_REPORT["state"] or {}
+        error = state.get("error") or ""
+        if not point_exit_nginx(exit_ip, carries and not TUNNEL_DOWN["down"]):
+            error = error or "nginx راه تونل را نپذیرفت؛ رله مستقیم به سرور خارج می‌رود"
+        TUNNEL_REPORT["state"] = {"on": True, "error": error, "running": carries}
     return carries
+
+
+def process_cgroup(pid):
+    try:
+        with open("/proc/%s/cgroup" % pid, encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def foreign_port_holders(ports=CUSTOM_LOCAL_PORTS, unit="smartdns-tunnel.service"):
+    """The tunnel's local ports held by a program outside its own unit, as
+    {port: name}. Our engine then cannot listen on them, logs it, and
+    something else answers there: the panel said the tunnel was up while
+    another tool carried everything (seen on the test pair, a C-Tunnel
+    engine left running under another unit)."""
+    out = {}
+    try:
+        text = subprocess.run(["ss", "-lntpH"], capture_output=True, text=True,
+                              timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return out
+    for line in text.splitlines():
+        m = re.search(r":(\d+)\s+\S+:\*?\S*\s+users:\(\(\"([^\"]+)\",pid=(\d+)", line)
+        if not m or int(m.group(1)) not in ports:
+            continue
+        group = process_cgroup(m.group(3))
+        if group is not None and "/" + unit not in group:
+            out[int(m.group(1))] = m.group(2)
+    return out
 
 
 def apply_tunnel(raw):
@@ -3026,6 +3718,10 @@ def apply_tunnel(raw):
     if not re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", exit_ip):
         TUNNEL_REPORT["state"] = {"on": False, "error": "آدرس سرور خارج معلوم نیست"}
         return
+    PANEL_CUSTOM["exit"] = None
+    if spec.get("engine") == "custom":
+        apply_custom_tunnel(exit_ip)
+        return
     error = ""
     ctunnel = bool(spec) and spec.get("engine") == "ctunnel"
     if ctunnel:
@@ -3035,6 +3731,9 @@ def apply_tunnel(raw):
                            "اجرا کنید")
     elif spec and not os.path.exists(TUNNEL_UNIT_FILE):
         spec, error = {}, "سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید"
+    elif spec and bp21_used(spec) and (backpack_version(BACKPACK_BIN) or (0,)) < BP21_VERSION:
+        spec, error = {}, ("BackPack این رله قدیمی‌تر از 2.1.0 است و رمزگذاری و ترنسپورت‌های تازه "
+                           "را ندارد؛ نصب‌کنندهٔ تازه را یک بار روی رله اجرا کنید")
     if not spec:
         if tunnel_engine_on() or os.path.exists(TUNNEL_TOML) or os.path.exists(TUNNEL_DROPIN):
             sh("systemctl", "disable", "--now", "smartdns-tunnel")
@@ -3085,6 +3784,11 @@ def apply_tunnel(raw):
         error = error or "nginx راه تونل را نپذیرفت؛ رله مستقیم به سرور خارج می‌رود"
     if TUNNEL_DOWN["down"]:
         error = error or "تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به سرور خارج می‌رود"
+    held = foreign_port_holders() if running else {}
+    if held:
+        error = error or ("درگاه %s روی رله دست برنامهٔ دیگری است (%s)، نه تونل ما؛ آن برنامه را "
+                          "روی رله خاموش کنید" % ("، ".join(str(p) for p in sorted(held)),
+                                                 "، ".join(sorted(set(held.values())))))
     set_sync_env({"TUNNEL": "ctunnel" if ctunnel else "backpack",
                   "TUNNEL_TRANSPORT": spec["transport"],
                   "TUNNEL_DIRECTION": spec["direction"], "TUNNEL_PORT": str(spec["port"]),
@@ -3109,8 +3813,11 @@ NODE_STATE = {"resolvers": None, "tunnels": None, "standby": None}
 
 
 def is_ipv4(ip):
-    return isinstance(ip, str) and re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", ip) is not None \
-        and all(int(p) <= 255 for p in ip.split("."))
+    # Written the one way: no leading zeros, no digits but 0-9.
+    try:
+        return isinstance(ip, str) and str(ipaddress.IPv4Address(ip)) == ip
+    except ValueError:
+        return False
 
 
 def relays_conf_text(ips):
@@ -3135,6 +3842,103 @@ def nginx_swap(path, text):
         return False
     sh("systemctl", "reload", "nginx")
     return True
+
+
+# ------------------------------------------------------------ exit's doors
+# The exit's 443 and 80 can be moved (the admin panel's "port sharing") so the
+# operator's own service - a VPN, say - can have them. Nothing else changes:
+# the relays and the tunnel still knock on 443 and 80, and nftables sends
+# exactly those - the relays' addresses, and this machine's own connections,
+# which is how the tunnel's end hands them over - on to nginx's new port.
+# Everybody else reaching 443 and 80 reaches the operator's service.
+EXIT_DOOR_FILES = {"https": "/etc/nginx/smartdns-exit-https.conf",
+                   "http": "/etc/nginx/smartdns-exit-http.conf",
+                   "http_default": "/etc/nginx/smartdns-exit-http-default.conf"}
+EXIT_PORTS_TABLE = "smartdns_exitports"
+EXIT_PORTS_STATE = {"nft": None}
+
+
+def exit_door_texts(https, http):
+    return {"https": "listen %d backlog=4096;\n" % https,
+            "http": "listen %d;\nlisten [::]:%d;\n" % (http, http),
+            "http_default": "listen %d default_server backlog=4096;\n"
+                            "listen [::]:%d default_server backlog=4096;\n"
+                            % (http, http)}
+
+
+def exit_relay_ips():
+    """The addresses nginx lets in on the exit's doors - the relays, and
+    their ends of layer-3 tunnels - from the file it includes."""
+    try:
+        with open("/etc/nginx/smartdns-relays.conf", encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    return sorted(set(re.findall(r"^allow ((?:\d{1,3}\.){3}\d{1,3});", text, re.M)))
+
+
+def exit_ports_nft_text(https, http, relays):
+    """The table that sends the relays' 443 and 80 on to the moved doors -
+    None while they are where they always were."""
+    pre, out = [], []
+    for public, port in ((443, https), (80, http)):
+        if port != public:
+            pre.append("ip saddr @relays tcp dport %d redirect to :%d" % (public, port))
+            # The tunnel's end on this machine connects to itself.
+            out.append("fib daddr type local tcp dport %d redirect to :%d" % (public, port))
+    if not pre:
+        return None
+    return ("table ip %(t)s\ndelete table ip %(t)s\ntable ip %(t)s {\n"
+            "    set relays {\n        type ipv4_addr\n%(el)s    }\n"
+            "    chain pre {\n        type nat hook prerouting priority -105; policy accept;\n"
+            "%(pre)s    }\n"
+            "    chain out {\n        type nat hook output priority -105; policy accept;\n"
+            "%(out)s    }\n}\n"
+            % {"t": EXIT_PORTS_TABLE,
+               "el": ("        elements = { %s }\n" % ", ".join(relays)) if relays else "",
+               "pre": "".join("        %s\n" % r for r in pre),
+               "out": "".join("        %s\n" % r for r in out)})
+
+
+def apply_exit_ports(https, http):
+    """nginx on these ports, and the relays sent on to them. "" or why not."""
+    texts = exit_door_texts(https, http)
+    old = {}
+    for key, path in EXIT_DOOR_FILES.items():
+        try:
+            with open(path, encoding="utf-8") as fh:
+                old[key] = fh.read()
+        except OSError:
+            old[key] = None
+    if any(old[k] != texts[k] for k in texts):
+        for key, path in EXIT_DOOR_FILES.items():
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(texts[key])
+        test = subprocess.run(["nginx", "-t"], capture_output=True, text=True, timeout=30)
+        if test.returncode != 0:
+            for key, path in EXIT_DOOR_FILES.items():
+                if old[key] is None:
+                    os.unlink(path)
+                else:
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write(old[key])
+            return "nginx نپذیرفت: %s" % test.stderr.strip()[-200:]
+        subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, timeout=60)
+    want = exit_ports_nft_text(https, http, exit_relay_ips())
+    have = subprocess.run(["/usr/sbin/nft", "list", "table", "ip", EXIT_PORTS_TABLE],
+                          capture_output=True, text=True).returncode == 0
+    if want is None:
+        if have:
+            subprocess.run(["/usr/sbin/nft", "delete", "table", "ip", EXIT_PORTS_TABLE],
+                           capture_output=True)
+        EXIT_PORTS_STATE["nft"] = None
+        return ""
+    if want != EXIT_PORTS_STATE["nft"] or not have:
+        r = subprocess.run(["/usr/sbin/nft", "-f", "-"], input=want, capture_output=True, text=True)
+        if r.returncode != 0:
+            return "nftables نپذیرفت: %s" % r.stderr.strip()[-200:]
+        EXIT_PORTS_STATE["nft"] = want
+    return ""
 
 
 def apply_node_relays(raw, tunnels=None):
@@ -3198,6 +4002,8 @@ def node_once():
     if BENCH_STATE["ms"]:
         payload["resolver_bench"] = {"at": int(BENCH_STATE["at"]), "ms": BENCH_STATE["ms"]}
     payload["version"] = installed_version()
+    if IPWAY_STATE["report"] is not None:
+        payload["ipway_state"] = IPWAY_STATE["report"]
     finished_upgrade = upgrade_result()
     if finished_upgrade:
         payload["upgrade_result"] = finished_upgrade
@@ -3228,11 +4034,33 @@ def node_once():
     except Exception as e:
         log_exception("relays not applied: %s" % e)
     try:
+        # The doors the admin panel moved 443 and 80 to, as on the main exit.
+        ports = answer.get("exit_ports") or {}
+        https, http = ports.get("https", 443), ports.get("http", 80)
+        if isinstance(https, int) and isinstance(http, int) \
+                and 1 <= https <= 65535 and 1 <= http <= 65535 and https != http:
+            err = apply_exit_ports(https, http)
+            if err:
+                log(WARN, "the exit's doors not moved: %s" % err)
+    except Exception as e:
+        log_exception("the exit's doors not applied: %s" % e)
+    try:
         apply_node_resolvers(answer.get("upstream"))
     except Exception as e:
         log_exception("resolvers not applied: %s" % e)
+    try:
+        # The unbound relays reach through this node, with the panel's TTLs.
+        apply_resolver_tuning(answer.get("resolver"))
+    except Exception as e:
+        log_exception("unbound's settings not applied: %s" % e)
     # How fast each resolver answers this node, for the admin panel's card.
     maybe_bench(answer.get("bench"))
+    try:
+        # Its end of the way the templates' addresses take.
+        apply_ipway(answer.get("ip_way"))
+    except Exception as e:
+        IPWAY_STATE["report"] = {"on": False, "error": str(e)[:300]}
+        log_exception("the templates' addresses not applied: %s" % e)
     try:
         apply_relay_tunnels(answer.get("tunnels"))
     except Exception as e:
@@ -3392,6 +4220,10 @@ def instance_nft(ip):
             "smartdns_tunnel_" + ip.replace(".", "_"))
 
 
+# The tunnels whose port has no rule in front of it: loading it failed.
+UNGUARDED = set()
+
+
 def run_instance(peer, text, listen):
     """smartdns-tunnel@<peer> from this config, with this machine's port
     answering the peer only when it is the one listening. Whether it runs."""
@@ -3409,11 +4241,20 @@ def run_instance(peer, text, listen):
                  "        meta nfproto ipv6 udp dport %d drop\n    }\n}\n"
                  % (peer, table, table, table, listen, peer, listen, peer, listen, listen))
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        if write_if_changed(path, rules) or changed:
-            nft("-f", path)
+        # Loaded again whenever it is not there, not only when it changed: a
+        # load that failed once would otherwise leave the port open for good.
+        if write_if_changed(path, rules) or changed \
+                or nft("list", "table", "inet", table).returncode != 0:
+            if nft("-f", path).returncode != 0:
+                log(WARN, "the rule for the tunnel to %s did not load - port %d answers everybody"
+                    % (peer, listen))
+                UNGUARDED.add(peer)
+            else:
+                UNGUARDED.discard(peer)
     elif os.path.exists(path):
         os.unlink(path)
         nft("delete", "table", "inet", table)
+        UNGUARDED.discard(peer)
     unit = "smartdns-tunnel@%s" % peer
     if changed:
         sh("systemctl", "enable", unit)
@@ -3468,14 +4309,15 @@ def apply_node_tunnels(raw):
         text = tunnel_toml_text(spec, node, CFG["SYNC_SECRET"], carried)
         up = run_instance(node, text, spec["port"] if spec["direction"] == "reverse" else None)
         states[node] = {"running": up, "error": (
-            "تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به این سرور می‌رود"
+            "قاعدهٔ فایروال تونل بار نشد؛ درگاه %d به روی همه باز است" % spec["port"]
+            if node in UNGUARDED else "تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به این سرور می‌رود"
             if up and NODE_TUNNEL_HEALTH.get(node, {}).get("down") else "")}
     NODE_TUNNELS.clear()
     NODE_TUNNELS.update({n: base for n, (_, base) in want.items()})
     NODE_TUNNEL_REPORT["state"] = states
 
 
-def exit_side_toml(relay, spec, secret, where):
+def exit_side_toml(relay, spec, secret):
     """A node's end of a relay's tunnel - the exit's, word for word."""
     out = ["# written by doctor dns: the admin panel's relays card\n"]
     me = (CFG or {}).get("SELF_IP") or ""
@@ -3487,21 +4329,10 @@ def exit_side_toml(relay, spec, secret, where):
                    % (spec["port"], mine, theirs, spec["transport"], iface, token))
         out.append(tunnel_tuning(spec, "l3"))
         return "".join(out)
-    if spec["direction"] == "reverse":
-        out.append('[client]\nremote_addr = "%s:%d"\n' % (relay, spec["port"]))
-    else:
-        out.append('[direct]\nrole = "kharej"\naddr = "0.0.0.0:%d"\n' % spec["port"])
-        if spec["transport"] in ("wss", "wssmux"):
-            c, k = where + "/tls.crt", where + "/tls.key"
-            os.makedirs(where, mode=0o700, exist_ok=True)
-            if not os.path.exists(c):
-                sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
-                   "-subj", "/CN=localhost", "-keyout", k, "-out", c)
-            out.append('tls_cert = "%s"\ntls_key = "%s"\n' % (c, k))
+    out.append('[client]\nremote_addr = "%s:%d"\n' % (relay, spec["port"]))
     out.append('transport = "%s"\ntoken = "%s"\n' % (spec["transport"], token))
-    out.append(tunnel_tuning(spec, "client" if spec["direction"] == "reverse" else "direct"))
-    if spec["direction"] == "reverse":
-        out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
+    out.append(tunnel_tuning(spec, "client"))
+    out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
     return "".join(out)
 
 
@@ -3520,8 +4351,7 @@ def apply_relay_tunnels(raw):
     drop_instances(want)
     states = {}
     for relay, spec in want.items():
-        where = os.path.join(RELAY_TUNNEL_DIR, relay)
-        states[relay] = run_instance(relay, exit_side_toml(relay, spec, CFG["SYNC_SECRET"], where),
+        states[relay] = run_instance(relay, exit_side_toml(relay, spec, CFG["SYNC_SECRET"]),
                                      spec["port"] if spec["direction"] != "reverse" else None)
     NODE_STATE["tunnels"] = states
 
@@ -3763,13 +4593,75 @@ def upgrade_heard():
         pass
 
 
+# ------------------------------------------------- the templates' addresses
+# IP addresses a template lists, taken from customers' tunnels to an exit:
+# smartdns-ipway does it, told here what the panel says. It is told again
+# every pass, the panel answering or not: which exit is up is seen here, and
+# the panel lives on one of them.
+IPWAY_STATE = {"spec": None, "report": None}
+
+
+def run_ipway(spec):
+    r = subprocess.run([IPWAY, "apply"], input=json.dumps(spec), capture_output=True,
+                       text=True, timeout=120)
+    try:
+        res = json.loads(r.stdout)
+    except ValueError:
+        res = {"on": False, "error": (r.stderr or "no answer").strip()[:300]}
+    return res if isinstance(res, dict) else {"on": False}
+
+
+def apply_ipway(raw):
+    """Bring the addresses' way to what the panel says. None - a panel too
+    old, or one that failed to say - leaves it as it is."""
+    if raw is not None:
+        IPWAY_STATE["spec"] = raw if isinstance(raw, dict) else None
+    spec = IPWAY_STATE["spec"]
+    if spec is None or is_single():
+        return
+    if not os.path.exists(IPWAY):
+        IPWAY_STATE["report"] = {"on": False}
+        return
+    before = IPWAY_STATE["report"] or {}
+    now_ = run_ipway(spec)
+    if now_.get("error") and now_["error"] != before.get("error"):
+        log(ERROR, "the templates' addresses: %s" % now_["error"])
+    if now_.get("on") and now_.get("pick") != before.get("pick"):
+        log(INFO, "the templates' addresses go by exit %s" % next(
+            (l.get("exit") for l in spec.get("links") or []
+             if l.get("slot") == now_["pick"]), "-"))
+    IPWAY_STATE["report"] = now_
+
+
+def ipway_through():
+    """Whether it is up with L2TP carrying everything: only then may L2TP's
+    own lock open."""
+    rep = IPWAY_STATE["report"] or {}
+    return bool(rep.get("on") and rep.get("through"))
+
+
+def ip_ranges(raw):
+    """The networks in a list from the panel, valid ones only."""
+    out = []
+    for v in raw if isinstance(raw, list) else []:
+        try:
+            n = ipaddress.IPv4Network(str(v))
+        except ValueError:
+            continue
+        if n.prefixlen >= 8:
+            out.append(n)
+    return out
+
+
 # ------------------------------------------------------------- WireGuard
 # Split WireGuard: a customer's phone reaches this relay over WireGuard, from
 # inside Iran, and through it only this relay - its DNS, and the services its
 # DNS sends here, which go on through the tunnel to the exit as ever. Each
 # config has an address of its own that the panel registers like any other,
 # so the allowed list, the templates, the counters and the gate all treat it
-# the same. Nothing arriving on wg0 is forwarded anywhere: it is never a VPN.
+# the same. Nothing arriving on wg0 is forwarded anywhere but to an exit, and
+# there only to the addresses the customer's template lists (smartdns-ipway,
+# which checks each packet before this lock does): it is never a VPN.
 WG_BIN = "/usr/bin/wg"
 WG_IF = "wg0"
 WG_ADDR = "10.66.0.1/16"
@@ -3815,8 +4707,8 @@ def wg_nft_text(port, bind=False, ok=()):
             "table inet %s {\n%s"
             "    chain forward {\n"
             "        type filter hook forward priority -10 ; policy accept ;\n"
-            "        iifname \"%s\" drop\n"
-            "        oifname \"%s\" drop\n"
+            "        iifname \"%s\" oifname != \"ddip*\" drop\n"
+            "        oifname \"%s\" iifname != \"ddip*\" drop\n"
             "    }\n"
             "}\n" % (WG_TABLE, WG_TABLE, WG_TABLE, door, WG_IF, WG_IF))
 
@@ -3999,7 +4891,8 @@ def apply_wg(raw):
 # registers like any other (one per listener), so the allowed list, counters
 # and gate treat them the same. The panel holds the CA and makes every
 # certificate; a listener lets in only the profiles it is told of
-# (ccd-exclusive), and nothing arriving on its tun is forwarded anywhere.
+# (ccd-exclusive), and nothing arriving on its tun is forwarded anywhere but
+# to an exit, for the addresses the customer's template lists - as WireGuard.
 OVPN_BIN = "/usr/sbin/openvpn"
 OVPN_DIR = "/etc/openvpn/server"
 OVPN_KEYS = os.path.join(OVPN_DIR, "smartdns")
@@ -4040,8 +4933,8 @@ def ovpn_nft_text(ports=None, bind=False, ok=()):
             "table inet %s {\n%s"
             "    chain forward {\n"
             "        type filter hook forward priority -10 ; policy accept ;\n"
-            "        iifname \"ovpn-*\" drop\n"
-            "        oifname \"ovpn-*\" drop\n"
+            "        iifname \"ovpn-*\" oifname != \"ddip*\" drop\n"
+            "        oifname \"ovpn-*\" iifname != \"ddip*\" drop\n"
             "    }\n"
             "}\n" % (OVPN_TABLE, OVPN_TABLE, OVPN_TABLE, door))
 
@@ -4062,18 +4955,20 @@ def ovpn_peer_ips(raw):
     return out
 
 
-def ovpn_police(peer_ips, seen, stamp=None):
+def ovpn_police(peer_ips, seen, stamp=None, sides=None):
     """A bound profile connected from an address that is not its customer's:
     the session cut off and that address kept off OpenVPN for a while.
-    Returns the addresses newly kept off."""
+    Returns the addresses newly kept off. `sides`: the listeners running -
+    a listener that is off has no socket to cut anyone off through."""
     stamp = stamp or time.time()
+    sides = [p for p in OVPN_SIDES if sides is None or p in sides]
     for ip in [ip for ip, until in OVPN_DENY.items() if until <= stamp]:
         del OVPN_DENY[ip]
     caught = []
     for cn, st in seen.items():
         ep = st.get("ep") or ""
         if cn in peer_ips and ep and ep not in peer_ips[cn]:
-            for proto in OVPN_SIDES:
+            for proto in sides:
                 ovpn_kill(proto, [cn])
             if ep in OVPN_DENY:
                 continue
@@ -4108,8 +5003,9 @@ def clean_ovpn_clients(raw):
         if not isinstance(c, dict) or not OVPN_CN_RE.fullmatch(str(c.get("cn") or "")):
             continue
         pair = {p: str(c.get(p) or "") for p in ("udp", "tcp")}
+        pair["routes"] = ip_ranges(c.get("routes"))
         if all(ovpn_in_net(pair[p], p) and pair[p].split(".")[3] not in ("0", "255")
-               and pair[p] != ovpn_server_addr(p) for p in pair):
+               and pair[p] != ovpn_server_addr(p) for p in ("udp", "tcp")):
             out[str(c["cn"])] = pair
     return out
 
@@ -4175,13 +5071,16 @@ def ovpn_write_pki(pki):
 
 def ovpn_ccd(proto, clients):
     """One file for each profile this listener lets in, its fixed address in
-    it; the rest removed. Returns the common names removed."""
+    it and the addresses its customer's template lists - which the app is
+    given as it connects; the rest removed. Returns the common names removed."""
     d = os.path.join(OVPN_DIR, "smartdns-ccd-" + proto)
     os.makedirs(d, mode=0o755, exist_ok=True)
     os.chmod(d, 0o755)
     for cn, pair in clients.items():
-        write_if_changed(os.path.join(d, cn), "ifconfig-push %s %s\n" % (pair[proto], OVPN_MASK),
-                         0o644)
+        write_if_changed(os.path.join(d, cn), "ifconfig-push %s %s\n" % (
+            pair[proto], OVPN_MASK) + "".join(
+                "push \"route %s %s\"\n" % (n.network_address, n.netmask)
+                for n in pair.get("routes") or ()), 0o644)
     gone = [n for n in os.listdir(d) if n not in clients]
     for n in gone:
         os.unlink(os.path.join(d, n))
@@ -4289,6 +5188,15 @@ def apply_ovpn(raw):
                                     "error": "قفل فوروارد OpenVPN بار نشد: %s"
                                              % locked.stderr.strip()[:200]}
             return
+        # The table was made anew - each time a customer registers another
+        # address - so the addresses still kept off go back in, as
+        # WireGuard's do. Without this a profile caught on someone else's
+        # address could connect again the moment anybody's address changed.
+        stamp = time.time()
+        for ip, until in OVPN_DENY.items():
+            if bind and until > stamp:
+                nft("add", "element", "inet", OVPN_TABLE, "deny",
+                    "{ %s timeout %ds }" % (ip, int(until - stamp) + 1))
     errors, ports = [], {}
     for proto in OVPN_SIDES:
         port = wanted[proto]
@@ -4312,11 +5220,392 @@ def apply_ovpn(raw):
     seen = ovpn_seen()
     if bind:
         try:
-            ovpn_police(peer_ips, seen)
+            ovpn_police(peer_ips, seen, sides=ports)
         except Exception as e:
             log(WARN, "OpenVPN profiles not checked against their addresses: %s" % e)
     OVPN_REPORT["state"] = {"on": not errors, "pki": have, "ports": ports,
                             "error": "؛ ".join(errors), "clients": seen}
+
+
+# ------------------------------------------------------------- L2TP/IPsec
+# L2TP beside WireGuard and OpenVPN, but not a tunnel for the services: a
+# phone's own L2TP client always sends what is for the VPN server itself -
+# this relay, where the services are - outside the tunnel, so nothing worth
+# having would go through it. It is a sign-in instead: while a customer's
+# account is connected here, the internet address it came from is theirs -
+# the panel registers it (ips.wg = 3) and takes it off again when they hang
+# up - so a phone whose address keeps changing needs nothing typed. Nothing
+# arriving through the tunnel goes anywhere. One pre-shared key for the
+# service (IPsec), a name and password for each customer (PPP), and one
+# connection at a time for each name on this relay.
+#
+# Unless the admin ticks "through": then all of the customer's internet comes
+# down the tunnel - the addresses their template lists on to the exit, the
+# rest out of this relay (smartdns-ipway). Each account has an address of its
+# own for that, which the panel registers, so it is counted, limited and shut
+# like any other.
+L2TP_SWANCTL = "/etc/swanctl/conf.d/smartdns-l2tp.conf"
+L2TP_XL2TPD = "/etc/xl2tpd/xl2tpd.conf"
+L2TP_PPP_OPTIONS = "/etc/ppp/options.smartdns-l2tp"
+L2TP_SECRETS = "/etc/ppp/chap-secrets"
+L2TP_UP = "/usr/local/lib/smart-dns/l2tp-up"
+L2TP_DOWN = "/usr/local/lib/smart-dns/l2tp-down"
+L2TP_RUN = "/run/smartdns-l2tp"
+L2TP_NFT = "/etc/nftables.d/44-smartdns-l2tp.conf"
+L2TP_TABLE = "smartdns_l2tp"
+L2TP_NET = "10.68.0.0/16"
+L2TP_SERVER_NAME = "doctor-dns"
+L2TP_NAME_RE = re.compile(r"^dd\d{1,12}$")
+L2TP_PASS_RE = re.compile(r"^[A-Za-z0-9]{8,64}$")
+L2TP_PSK_RE = re.compile(r"^[A-Za-z0-9!@#%^&*_+=.,:/?~-]{6,64}$")
+L2TP_REPORT = {"state": None}
+L2TP_UNITS = ("strongswan", "xl2tpd")
+L2TP_MARK = "# written by smartdns-sync"
+
+
+# What a customer whose L2TP carries everything may ask of this relay: its
+# DNS and services, and the page that says why, when their plan has ended.
+L2TP_OPEN = "53, 80, 443, 853, 1119, 4070, 5297-5299, 8853"
+
+
+def l2tp_nft_text(ipsec=True, through=False):
+    """L2TP only inside IPsec - unless the admin turned IPsec off - and
+    nothing from the tunnel to anywhere, this relay included: the sign-in is
+    all it is for. `through`: smartdns-ipway says what may pass, and here
+    only the relay's own services are open."""
+    if through:
+        return ("%s: L2TP%s, carrying its customers' internet\n"
+                "table inet %s\n"
+                "delete table inet %s\n"
+                "table inet %s {\n"
+                "    chain input {\n"
+                "        type filter hook input priority -15 ; policy accept ;\n"
+                "%s"
+                "        ip saddr %s iifname != \"ppp*\" drop\n"
+                "        ip saddr %s meta l4proto { tcp, udp } th dport { %s } accept\n"
+                "        ip saddr %s icmp type echo-request accept\n"
+                "        ip saddr %s drop\n"
+                "    }\n"
+                "}\n" % (L2TP_MARK, " only inside IPsec" if ipsec else
+                         " without IPsec, as the admin set", L2TP_TABLE, L2TP_TABLE, L2TP_TABLE,
+                         "        udp dport 1701 meta ipsec missing drop\n" if ipsec else "",
+                         L2TP_NET, L2TP_NET, L2TP_OPEN, L2TP_NET, L2TP_NET))
+    return ("%s: L2TP%s, and nothing through it\n"
+            "table inet %s\n"
+            "delete table inet %s\n"
+            "table inet %s {\n"
+            "    chain input {\n"
+            "        type filter hook input priority -5 ; policy accept ;\n"
+            "%s"
+            "        ip saddr %s drop\n"
+            "    }\n"
+            "    chain forward {\n"
+            "        type filter hook forward priority -10 ; policy accept ;\n"
+            "        ip saddr %s drop\n"
+            "        ip daddr %s drop\n"
+            "    }\n"
+            "}\n" % (L2TP_MARK, " only inside IPsec" if ipsec else " without IPsec, as the admin set",
+                     L2TP_TABLE, L2TP_TABLE, L2TP_TABLE,
+                     "        udp dport 1701 meta ipsec missing drop\n" if ipsec else "",
+                     L2TP_NET, L2TP_NET, L2TP_NET))
+
+
+def l2tp_swanctl_text(psk):
+    """IPsec for L2TP, transport mode, the pre-shared key - with the old
+    proposals Windows and iOS still offer."""
+    return ("%s: IPsec for L2TP\n"
+            "connections {\n"
+            "    smartdns-l2tp {\n"
+            "        version = 1\n"
+            "        proposals = aes256-sha256-modp2048,aes128-sha256-modp2048,"
+            "aes256-sha1-modp2048,aes128-sha1-modp2048,aes256-sha1-modp1024,"
+            "aes128-sha1-modp1024,3des-sha1-modp1024,default\n"
+            "        dpd_delay = 30s\n"
+            "        rekey_time = 0s\n"
+            "        local {\n            auth = psk\n        }\n"
+            "        remote {\n            auth = psk\n        }\n"
+            "        children {\n"
+            "            l2tp {\n"
+            "                mode = transport\n"
+            "                local_ts = dynamic[udp/1701]\n"
+            "                remote_ts = dynamic[udp]\n"
+            "                esp_proposals = aes256-sha1,aes128-sha1,aes256-sha256,"
+            "aes128-sha256,3des-sha1,default\n"
+            "                rekey_time = 0s\n"
+            "                dpd_action = clear\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+            "secrets {\n"
+            "    ike-smartdns-l2tp {\n"
+            "        secret = \"%s\"\n"
+            "    }\n"
+            "}\n" % (L2TP_MARK, psk))
+
+
+def l2tp_xl2tpd_text(through=False):
+    """`through`: the address is the account's own, from chap-secrets."""
+    return ("; written by smartdns-sync: L2TP, the sign-in for the DNS service\n"
+            "[global]\n"
+            "port = 1701\n"
+            "\n"
+            "[lns default]\n"
+            "%s"
+            "local ip = 10.68.0.1\n"
+            "require chap = yes\n"
+            "refuse pap = yes\n"
+            "require authentication = yes\n"
+            "name = %s\n"
+            "pppoptfile = %s\n"
+            "length bit = yes\n" % ("assign ip = no\n" if through else
+                                    "ip range = 10.68.0.2-10.68.255.254\n",
+                                    L2TP_SERVER_NAME, L2TP_PPP_OPTIONS))
+
+
+def l2tp_ppp_text(relay):
+    return ("# written by smartdns-sync: PPP for L2TP\n"
+            "require-mschap-v2\n"
+            "refuse-pap\n"
+            "auth\n"
+            "noccp\n"
+            "nodefaultroute\n"
+            "noproxyarp\n"
+            "ms-dns %s\n"
+            "mtu 1280\n"
+            "mru 1280\n"
+            "lcp-echo-interval 30\n"
+            "lcp-echo-failure 4\n"
+            "ip-up-script %s\n"
+            "ip-down-script %s\n" % (relay, L2TP_UP, L2TP_DOWN))
+
+
+# pppd runs these with the interface, the peer's address and - from xl2tpd
+# as ipparam - the internet address the customer came from; PEERNAME is the
+# name they signed in with.
+L2TP_UP_TEXT = """#!/bin/sh
+# written by smartdns-sync: an L2TP account connected
+mkdir -p %(run)s
+printf '%%s %%s %%s\\n' "$PEERNAME" "$6" "$PPID" > "%(run)s/$1.tmp" && mv "%(run)s/$1.tmp" "%(run)s/$1"
+exit 0
+""" % {"run": L2TP_RUN}
+L2TP_DOWN_TEXT = """#!/bin/sh
+# written by smartdns-sync: an L2TP account hung up
+rm -f "%(run)s/$1"
+exit 0
+""" % {"run": L2TP_RUN}
+
+
+def clean_l2tp_accounts(raw):
+    """{name: password}, valid ones only."""
+    out = {}
+    for a in raw if isinstance(raw, list) else []:
+        if not isinstance(a, dict):
+            continue
+        name, pw = str(a.get("name") or ""), str(a.get("password") or "")
+        if L2TP_NAME_RE.fullmatch(name) and L2TP_PASS_RE.fullmatch(pw):
+            out[name] = pw
+    return out
+
+
+def clean_l2tp_addresses(raw):
+    """{name: its own address}, while L2TP carries everything."""
+    out, seen = {}, set()
+    for a in raw if isinstance(raw, list) else []:
+        name, addr = str((a or {}).get("name") or ""), str((a or {}).get("addr") or "")
+        if L2TP_NAME_RE.fullmatch(name) and is_ipv4(addr) and addr != "10.68.0.1" \
+                and addr not in seen \
+                and ipaddress.IPv4Address(addr) in ipaddress.ip_network(L2TP_NET):
+            seen.add(addr)
+            out[name] = addr
+    return out
+
+
+def l2tp_secrets_text(old, accounts, addresses=None):
+    """chap-secrets with our accounts in it, the lines of anything else kept.
+    `addresses`: each account only on its own; one without has no line."""
+    keep = [l for l in (old or "").splitlines()
+            if not l.endswith(" # smartdns-l2tp") and l != "# smartdns-l2tp accounts below"]
+    while keep and not keep[-1].strip():
+        keep.pop()
+    if not accounts:
+        return "\n".join(keep) + "\n" if keep else ""
+    lines = keep + ["", "# smartdns-l2tp accounts below"] if keep else \
+        ["# smartdns-l2tp accounts below"]
+    lines += ['"%s" %s "%s" %s # smartdns-l2tp' % (
+                  n, L2TP_SERVER_NAME, accounts[n],
+                  "*" if addresses is None else addresses[n])
+              for n in sorted(accounts) if addresses is None or n in addresses]
+    return "\n".join(lines) + "\n"
+
+
+def l2tp_alive(pid):
+    return os.path.exists("/proc/%s" % pid)
+
+
+def l2tp_sessions(run=None):
+    """[(name, address, pid, interface, since)] for every session up now -
+    those whose pppd is still there."""
+    out = []
+    run = run or L2TP_RUN
+    try:
+        names = os.listdir(run)
+    except OSError:
+        return out
+    for ifname in names:
+        if ifname.endswith(".tmp"):
+            continue
+        path = os.path.join(run, ifname)
+        try:
+            f = (read_text(path) or "").split()
+            since = os.path.getmtime(path)
+        except OSError:
+            continue
+        if len(f) != 3 or not L2TP_NAME_RE.fullmatch(f[0]) or not f[2].isdigit():
+            continue
+        try:
+            ip = str(ipaddress.IPv4Address(f[1]))
+        except ValueError:
+            continue
+        if not l2tp_alive(f[2]):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            continue
+        out.append((f[0], ip, int(f[2]), ifname, since))
+    return out
+
+
+def l2tp_hang_up(pid):
+    try:
+        os.kill(pid, 15)
+    except OSError:
+        pass
+
+
+def l2tp_police(accounts, sessions):
+    """Sessions of an account no longer given are hung up, and of two for the
+    same name the older. Returns {name: address} of the ones kept."""
+    kept = {}
+    for name, ip, pid, _ifname, since in sorted(sessions, key=lambda s: -s[4]):
+        if name not in accounts or name in kept:
+            l2tp_hang_up(pid)
+            log(INFO, "L2TP: %s hung up (%s)" % (name, "a newer connection of the same account"
+                                                 if name in kept else "account no longer given"))
+            continue
+        kept[name] = ip
+    return kept
+
+
+def l2tp_unit_off(unit):
+    if sh("systemctl", "is-active", unit).returncode == 0 or \
+            sh("systemctl", "is-enabled", unit).returncode == 0:
+        # Two steps: xl2tpd is an old init script, which disable --now
+        # disables without stopping.
+        sh("systemctl", "stop", unit)
+        sh("systemctl", "disable", unit)
+
+
+def l2tp_down():
+    for unit in L2TP_UNITS:
+        l2tp_unit_off(unit)
+    for path in (L2TP_SWANCTL, L2TP_NFT):
+        if os.path.exists(path):
+            os.unlink(path)
+            log(INFO, "L2TP off, as the admin panel says")
+    nft("delete", "table", "inet", L2TP_TABLE)
+    old = read_text(L2TP_SECRETS) or ""
+    if "# smartdns-l2tp" in old:
+        write_if_changed(L2TP_SECRETS, l2tp_secrets_text(old, {}), 0o600)
+
+
+def l2tp_installed():
+    return all(os.path.exists(p) for p in ("/usr/sbin/xl2tpd", "/usr/sbin/pppd")) and \
+        (os.path.exists("/usr/sbin/swanctl") or os.path.exists("/usr/bin/swanctl"))
+
+
+def apply_l2tp(raw):
+    """Bring L2TP here to what the panel says: on with this key and these
+    accounts, or off. A panel too old to say leaves it as it is."""
+    if raw is None:
+        return
+    if not isinstance(raw, dict) or not raw.get("on") or is_single():
+        l2tp_down()
+        L2TP_REPORT["state"] = {"on": False}
+        return
+    if not l2tp_installed():
+        L2TP_REPORT["state"] = {"on": False, "error": "strongSwan یا xl2tpd روی این رله نصب "
+                                                      "نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید"}
+        return
+    ipsec = raw.get("ipsec") is not False
+    psk = str(raw.get("psk") or "")
+    if ipsec and not L2TP_PSK_RE.fullmatch(psk):
+        L2TP_REPORT["state"] = {"on": False, "error": "کلید مشترک L2TP از پنل خوانا نبود"}
+        return
+    relay = CFG["SELF_IP"]
+    accounts = clean_l2tp_accounts(raw.get("accounts"))
+    # All of the customers' internet, once smartdns-ipway - run just before
+    # this - is there to police it.
+    through = raw.get("through") is True and ipway_through()
+    addresses = clean_l2tp_addresses(raw.get("accounts")) if through else None
+    # The lock first: without it, better no L2TP than one open to anything.
+    os.makedirs(os.path.dirname(L2TP_NFT), exist_ok=True)
+    if write_if_changed(L2TP_NFT, l2tp_nft_text(ipsec, through)) \
+            or nft("list", "table", "inet", L2TP_TABLE).returncode:
+        locked = nft("-f", L2TP_NFT)
+        if locked.returncode:
+            l2tp_down()
+            L2TP_REPORT["state"] = {"on": False, "error": "قفل L2TP بار نشد: %s"
+                                                          % locked.stderr.strip()[:200]}
+            return
+    for path, text, mode in ((L2TP_UP, L2TP_UP_TEXT, 0o755), (L2TP_DOWN, L2TP_DOWN_TEXT, 0o755)):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_if_changed(path, text, mode)
+    write_if_changed(L2TP_SECRETS, l2tp_secrets_text(read_text(L2TP_SECRETS), accounts,
+                                                     addresses), 0o600)
+    errors = []
+    if not ipsec:
+        # Plain L2TP: no IPsec under it, so none running here either.
+        l2tp_unit_off("strongswan")
+        if os.path.exists(L2TP_SWANCTL):
+            os.unlink(L2TP_SWANCTL)
+            log(INFO, "L2TP: IPsec off, as the admin panel says")
+    ipsec_new = False
+    if ipsec:
+        os.makedirs(os.path.dirname(L2TP_SWANCTL), exist_ok=True)
+        ipsec_new = write_if_changed(L2TP_SWANCTL, l2tp_swanctl_text(psk), 0o600)
+    if ipsec and (ipsec_new or sh("systemctl", "is-active", "strongswan").returncode):
+        sh("systemctl", "enable", "strongswan")
+        done = sh("systemctl", "restart", "strongswan")
+        loaded = sh("swanctl", "--load-all") if not done.returncode else done
+        if loaded.returncode:
+            errors.append("IPsec: %s" % (loaded.stderr or loaded.stdout).strip()[:150])
+        else:
+            log(INFO, "L2TP: IPsec ready")
+    l2tp_new = write_if_changed(L2TP_XL2TPD, l2tp_xl2tpd_text(through), 0o644)
+    l2tp_new |= write_if_changed(L2TP_PPP_OPTIONS, l2tp_ppp_text(relay), 0o644)
+    if l2tp_new or sh("systemctl", "is-active", "xl2tpd").returncode:
+        sh("systemctl", "enable", "xl2tpd")
+        done = sh("systemctl", "restart", "xl2tpd")
+        if done.returncode:
+            errors.append("xl2tpd: %s" % (done.stderr or done.stdout).strip()[:150])
+        else:
+            log(INFO, "L2TP on, %d account(s)" % len(accounts))
+    L2TP_REPORT["accounts"] = set(accounts)
+    if raw.get("through") is True and not through:
+        errors.append("همهٔ اینترنت هنوز از رله رد نمی‌شود: %s" % (
+            (IPWAY_STATE["report"] or {}).get("error")
+            or "نصب‌کننده را یک بار دیگر روی رله اجرا کنید"))
+    L2TP_REPORT["state"] = {"on": not errors, "error": "؛ ".join(errors),
+                            "sessions": l2tp_police(accounts, l2tp_sessions())}
+
+
+def l2tp_now():
+    """Who is connected now, for the report - the older of two hung up."""
+    known = L2TP_REPORT.get("accounts")
+    sessions = l2tp_sessions()
+    return l2tp_police(known if known is not None else {s[0] for s in sessions}, sessions)
 
 
 def sync_once():
@@ -4333,8 +5622,7 @@ def sync_once():
     # exit from its own loopback, and the address it came from would no longer
     # say which relay sent it - usage is counted per relay.
     # Where this relay's customer panel is, so the panel can send people to it.
-    url = ("https://%s:%d/" % (CFG["PANEL_DOMAIN"], PANEL_TLS_PORT)
-           if CFG.get("PANEL_DOMAIN") else "")
+    url = own_panel_url()
     payload = {"counters": counters, "host": host, "relay": CFG["SELF_IP"],
                # The address customers are given as their DNS now (#16).
                "dns_ip": answer_ip(),
@@ -4344,6 +5632,9 @@ def sync_once():
                # The name a bot should give out for DoH and DoT, once this
                # relay has the certificate for it; empty until then.
                "doh_host": doh_public_name(),
+               # Whether smartdns-doh serves DNS over QUIC here, with that
+               # name's certificate - the panel offers quic:// only then.
+               "doq": doq_on(),
                # How the admin panel's name for DoH is going here.
                "doh_name": doh_name_report(),
                # Upload and download apart, for the customer's charts. The
@@ -4374,7 +5665,7 @@ def sync_once():
     except Exception as e:
         log(WARN, "DNS counters not read: %s" % e)
     doh_stats = take_doh_stats()
-    if doh_stats["doh"] or doh_stats["dot"]:
+    if doh_stats["doh"] or doh_stats["dot"] or doh_stats["doq"]:
         payload["doh_stats"] = doh_stats
     qlog = take_qlog()
     if qlog:
@@ -4394,6 +5685,13 @@ def sync_once():
         payload["tunnel_state"] = TUNNEL_REPORT["state"]
     if CUSTOM_REPORT["state"] is not None:
         payload["custom_tunnel"] = CUSTOM_REPORT["state"]
+    # Which BackPack is here, for the admin panel to offer v2.1.0's options
+    # only when both ends have it.
+    have = backpack_version(BACKPACK_BIN)
+    if have:
+        payload["backpack"] = "%d.%d.%d" % have
+    if TUNNEL_HEALTH["checked_at"] and tunnel_engine_on():
+        payload["tunnel_health"] = dict(TUNNEL_HEALTH, down=TUNNEL_DOWN["down"])
     if WG_REPORT["state"] is not None:
         if WG_REPORT["state"].get("on"):
             try:
@@ -4401,6 +5699,8 @@ def sync_once():
             except Exception as e:
                 log(WARN, "WireGuard not read: %s" % e)
         payload["wg_state"] = WG_REPORT["state"]
+    if IPWAY_STATE["report"] is not None:
+        payload["ipway_state"] = IPWAY_STATE["report"]
     if OVPN_REPORT["state"] is not None:
         if OVPN_REPORT["state"].get("on"):
             try:
@@ -4408,6 +5708,13 @@ def sync_once():
             except Exception as e:
                 log(WARN, "OpenVPN not read: %s" % e)
         payload["ovpn_state"] = OVPN_REPORT["state"]
+    if L2TP_REPORT["state"] is not None:
+        if L2TP_REPORT["state"].get("on"):
+            try:
+                L2TP_REPORT["state"]["sessions"] = l2tp_now()
+            except Exception as e:
+                log(WARN, "L2TP not read: %s" % e)
+        payload["l2tp_state"] = L2TP_REPORT["state"]
     if NODE_TUNNEL_REPORT["state"] is not None:
         payload["node_tunnel_state"] = NODE_TUNNEL_REPORT["state"]
     try:
@@ -4464,6 +5771,7 @@ def sync_once():
     if "doh_stats" in payload:
         DOH_PENDING["doh"].clear()
         DOH_PENDING["dot"].clear()
+        DOH_PENDING["doq"].clear()
     if "qlog" in payload:
         with QLOG["lock"]:
             QLOG["unsent"] = {}
@@ -4544,11 +5852,13 @@ def sync_once():
     except Exception as e:
         log_exception("spare address not applied: %s" % e)
     try:
-        apply_qos_ip(answer.get("qos_ip"))
+        drop_ea_qos()
     except Exception as e:
-        log_exception("EA QoS forward not applied: %s" % e)
+        log_exception("EA QoS leftovers not removed: %s" % e)
     try:
-        apply_tunnel(answer.get("tunnel"))
+        with CT_AUTO_LOCK:
+            CT_LAST["raw"] = answer.get("tunnel")
+            apply_tunnel(answer.get("tunnel"))
     except Exception as e:
         TUNNEL_REPORT["state"] = {"on": False, "error": str(e)[:300]}
         log_exception("tunnel not applied: %s" % e)
@@ -4556,6 +5866,12 @@ def sync_once():
         check_custom_tunnel()
     except Exception as e:
         log_exception("your own tunnel not checked: %s" % e)
+    try:
+        # Before the tunnels: L2TP opens its lock only once this is up.
+        apply_ipway(answer.get("ip_way"))
+    except Exception as e:
+        IPWAY_STATE["report"] = {"on": False, "error": str(e)[:300]}
+        log_exception("the templates' addresses not applied: %s" % e)
     try:
         apply_wg(answer.get("wg"))
     except Exception as e:
@@ -4567,11 +5883,16 @@ def sync_once():
         OVPN_REPORT["state"] = {"on": False, "pki": "", "error": str(e)[:300]}
         log_exception("OpenVPN not applied: %s" % e)
     try:
+        apply_l2tp(answer.get("l2tp"))
+    except Exception as e:
+        L2TP_REPORT["state"] = {"on": False, "error": str(e)[:300]}
+        log_exception("L2TP not applied: %s" % e)
+    try:
         maybe_bench(answer.get("bench"))
     except Exception as e:
         log(WARN, "resolvers not timed: %s" % e)
     try:
-        new_upstream = apply_upstream(answer.get("upstream"))
+        new_upstream = apply_upstream(answer.get("upstream"), answer.get("resolver"))
         # A single machine joined to another panel is its own exit as well:
         # its nginx asks the same resolvers, as a node's does.
         if is_single() and not os.path.exists(PANEL_ENV_HERE):
@@ -4583,6 +5904,11 @@ def sync_once():
         apply_local_names(answer.get("local_names"))
     except Exception as e:
         log_exception("names that leave from here not applied: %s" % e)
+    if not is_single():
+        try:
+            apply_shares(answer.get("shares"))
+        except Exception as e:
+            log_exception("port sharing not applied: %s" % e)
     try:
         # The names that leave from here are answered with this relay, like
         # the operator's own: nginx then sends them on from here, not to the exit.
@@ -4675,6 +6001,12 @@ def sync_loop():
             fails = 0
         except Exception as e:
             fails += 1
+            try:
+                # The exit that is down may be the one the panel is on: its
+                # customers' addresses go by another meanwhile.
+                apply_ipway(None)
+            except Exception as why:
+                log(WARN, "the templates' addresses not looked after: %s" % why)
             # Noisy for the first few, then quiet: if the exit is down for an
             # hour the journal should not be mostly this message. The allowlist
             # already in the kernel keeps working throughout - a sync outage
@@ -4692,33 +6024,33 @@ def sync_loop():
 # be left dark in one of them. Until the customer picks, their browser's own
 # setting decides; the button in the corner overrides it for that browser.
 DARK = """color-scheme:dark;
- --bg:#040706;--card:#0a0f0d;--line:#16211c;--line2:#223129;--row:#101814;
- --track:#0c1310;--fg:#ecfbf3;--head:#ffffff;--muted:#7b9488;--dim:#a6bcb1;
- --faint:#53665d;--accent:#2ff5a8;--accent2:#8b5cf6;--btn:#14cf8c;
- --btn-hover:#2ee8a4;--on-btn:#03140c;--danger:#6e2c2c;--warn:#fbbf24;
- --bad:#ff5a5f;--good-bg:#07241a;--err-bg:#2a1013;--warn-bg:#271f08;
+ --bg:#0c0f0e;--card:#131816;--line:#1f2823;--line2:#2b3630;--row:#18201c;
+ --track:#1c2420;--fg:#e8f0ec;--head:#fbfffd;--muted:#859389;--dim:#b2beb7;
+ --faint:#5c6963;--accent:#3ee0a0;--accent2:#8b8bf5;--btn:#22c387;
+ --btn-hover:#34d398;--on-btn:#04150e;--on-bad:#ffffff;--knob:#ffffff;--danger:#6e2c2c;--warn:#e9b949;
+ --bad:#f0616d;--good-bg:#0f2a1f;--err-bg:#2c1517;--warn-bg:#2a2210;
  --warn-line:#6e5a2c;--sun:inline;--moon:none;
- --btn-grad:linear-gradient(180deg,#2bef9f,#0fb87d);
- --btn-grad-h:linear-gradient(180deg,#5dfbbb,#14cf8c);
- --glow:rgba(47,245,168,.42);--glow-bg:rgba(20,207,140,.16);
- --violet-bg:rgba(139,92,246,.13);--grid:rgba(255,255,255,.028);
- --sheen:rgba(255,255,255,.035);
- --shadow:inset 0 1px 0 rgba(255,255,255,.04),0 24px 48px -28px rgba(0,0,0,.9);
- --pop:0 24px 60px -12px rgba(0,0,0,.75)"""
+ --btn-grad:linear-gradient(180deg,#36dca0,#1fb67f);
+ --btn-grad-h:linear-gradient(180deg,#4fe9b0,#25c58b);
+ --glow:rgba(62,224,160,.28);--glow-bg:rgba(30,190,130,.07);
+ --violet-bg:rgba(139,139,245,.1);--grid:transparent;
+ --sheen:rgba(255,255,255,.022);
+ --shadow:inset 0 1px 0 rgba(255,255,255,.03),0 10px 30px -18px rgba(0,0,0,.85);
+ --pop:0 16px 40px -10px rgba(0,0,0,.7)"""
 LIGHT = """color-scheme:light;
- --bg:#f3faf6;--card:#ffffff;--line:#d6eadf;--line2:#b6d8c5;--row:#e8f5ee;
- --track:#e0efe7;--fg:#0d2219;--head:#06170f;--muted:#537062;--dim:#47604f;
- --faint:#7c9487;--accent:#059669;--accent2:#7c3aed;--btn:#10b981;
- --btn-hover:#059669;--on-btn:#ffffff;--danger:#cf222e;--warn:#b45309;
- --bad:#dc2626;--good-bg:#d1fae5;--err-bg:#fee2e2;--warn-bg:#fef3c7;
+ --bg:#f5f5f7;--card:#ffffff;--line:#e4e4e8;--line2:#d4d4da;--row:#f0f0f3;
+ --track:#e8e8ec;--fg:#18181b;--head:#09090b;--muted:#6b6b74;--dim:#4a4a52;
+ --faint:#9a9aa3;--accent:#0e7350;--accent2:#5b5bd6;--btn:#11744f;
+ --btn-hover:#0d6545;--on-btn:#ffffff;--on-bad:#ffffff;--knob:#ffffff;--danger:#cf222e;--warn:#a35d07;
+ --bad:#d42a2a;--good-bg:#e3f4ec;--err-bg:#fde8e8;--warn-bg:#fdf3dc;
  --warn-line:#d4a72c;--sun:none;--moon:inline;
- --btn-grad:linear-gradient(180deg,#14c98b,#059669);
- --btn-grad-h:linear-gradient(180deg,#27dc9c,#068a60);
- --glow:rgba(16,185,129,.30);--glow-bg:rgba(16,185,129,.12);
- --violet-bg:rgba(124,58,237,.07);--grid:rgba(6,95,70,.05);
+ --btn-grad:linear-gradient(180deg,#14875e,#0e7350);
+ --btn-grad-h:linear-gradient(180deg,#169468,#0d6545);
+ --glow:rgba(14,115,80,.22);--glow-bg:rgba(16,185,129,.06);
+ --violet-bg:rgba(91,91,214,.07);--grid:transparent;
  --sheen:rgba(255,255,255,0);
- --shadow:0 1px 2px rgba(10,60,40,.05),0 10px 28px -14px rgba(10,60,40,.18);
- --pop:0 20px 50px -12px rgba(10,60,40,.25)"""
+ --shadow:0 1px 2px rgba(10,40,30,.05),0 8px 24px -16px rgba(10,40,30,.18);
+ --pop:0 12px 32px -10px rgba(0,0,0,.18)"""
 THEME_CSS = (":root{%s}\n"
              "@media (prefers-color-scheme: light){:root:not([data-theme=dark]){%s}}\n"
              ":root[data-theme=light]{%s}\n" % (DARK, LIGHT, LIGHT))
@@ -4757,7 +6089,7 @@ body{background:radial-gradient(900px 520px at 85% -140px,var(--glow-bg),transpa
  border:3px solid transparent;background-clip:padding-box}
 ::-webkit-scrollbar-thumb:hover{background:var(--accent);background-clip:padding-box}
 a{transition:color .2s}
-button,a.btn,a.dl{position:relative;overflow:hidden;border-radius:12px;--spin:#fff;
+button,a.btn,a.dl{position:relative;overflow:hidden;border-radius:12px;--spin:var(--on-btn);
  -webkit-tap-highlight-color:transparent;
  transition:transform .2s cubic-bezier(.2,.8,.2,1),box-shadow .25s,background .25s,
  color .2s,border-color .2s}
@@ -4801,7 +6133,7 @@ header{position:sticky;top:10px;z-index:40;border-radius:18px;
  -webkit-backdrop-filter:blur(14px) saturate(140%);backdrop-filter:blur(14px) saturate(140%);
  animation:fx-rise .4s cubic-bezier(.2,.8,.2,1) both}
 nav a{border-radius:10px;transition:background .2s,color .2s,box-shadow .2s}
-nav a.on{background:var(--btn-grad);color:#fff;box-shadow:0 6px 16px -6px var(--glow)}
+nav a.on{background:var(--btn-grad);color:var(--on-btn);box-shadow:0 6px 16px -6px var(--glow)}
 .login .card,.shell>.card{box-shadow:var(--pop),
  0 0 0 1px color-mix(in srgb,var(--accent) 10%,transparent)}
 .stat,.tile,.receipt,a.tk,.ping{transition:transform .25s cubic-bezier(.2,.8,.2,1),
@@ -4850,10 +6182,10 @@ button.theme{min-height:0;padding:0}
 button.ghost,a.btn.ghost{background:color-mix(in srgb,var(--row) 75%,transparent);
  border:1px solid var(--line2);color:var(--fg);font-weight:500}
 button.ghost.go{border-color:color-mix(in srgb,var(--accent) 55%,transparent);color:var(--accent)}
-button.ghost.go:hover{background:var(--btn-grad);border-color:transparent;color:#fff}
+button.ghost.go:hover{background:var(--btn-grad);border-color:transparent;color:var(--on-btn)}
 button.danger,button.del{background:color-mix(in srgb,var(--bad) 12%,transparent);
  border:1px solid color-mix(in srgb,var(--bad) 40%,transparent);color:var(--bad);font-weight:500}
-button.danger:hover,button.del:hover{background:var(--bad);border-color:var(--bad);color:#fff}
+button.danger:hover,button.del:hover{background:var(--bad);border-color:var(--bad);color:var(--on-bad)}
 td input,td select,form.reserve input,.resetdays input{border-radius:10px;padding:6px 10px}
 input,select,textarea{border-radius:12px}
 select{cursor:pointer}
@@ -4862,7 +6194,7 @@ html body input[type=checkbox]{-webkit-appearance:none;appearance:none;width:38p
  position:relative;cursor:pointer;vertical-align:middle;flex:none;
  box-shadow:inset 0 1px 3px rgba(0,0,0,.35);transition:background .25s,box-shadow .25s}
 html body input[type=checkbox]::before{content:'';position:absolute;top:3px;right:3px;width:16px;
- height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.4);
+ height:16px;border-radius:50%;background:var(--knob);box-shadow:0 1px 4px rgba(0,0,0,.4);
  transition:transform .28s cubic-bezier(.3,1.4,.5,1)}
 html body input[type=checkbox]:checked{background:var(--btn-grad);
  box-shadow:0 0 12px -2px var(--glow),inset 0 1px 2px rgba(0,0,0,.2)}
@@ -5484,7 +6816,7 @@ EMOJI_ICONS = {
     "🎁": "gift", "🖼": "image", "🎬": "film", "📣": "megaphone", "📢": "megaphone",
     "👁": "eye", "💳": "card", "🔗": "link", "🔑": "key", "✉": "mail", "📍": "pin",
     "🔎": "search", "🔒": "lock", "📥": "download", "❔": "help", "📊": "chart",
-    "⏳": "hourglass",
+    "⏳": "hourglass", "🔐": "key", "📈": "chart",
 }
 
 
@@ -5693,7 +7025,64 @@ button.theme:hover{background:var(--row)}
 .theme .sun{display:var(--sun)}.theme .moon{display:var(--moon)}
 .theme.lang{left:auto;right:14px;font-size:12px;font-weight:700;letter-spacing:.5px}
 html[lang=en] .fa-only,html:not([lang=en]) .en-only{display:none}
-""" + FX_CSS
+""" + FX_CSS + """
+/* One measure for every part, the same as the admin panel's (its CSS ends
+   with these names too): a card, a box inside it, a control and a small
+   thing each have one corner; and the same quiet look - flat cards, no
+   grid behind them, no blur. */
+:root{--r-card:16px;--r-box:12px;--r-ctl:10px;--r-in:8px;--pad:20px;--gap:14px;--ctl:42px;
+ --box:color-mix(in srgb,var(--bg) 72%,var(--card))}
+body{background:radial-gradient(900px 460px at 100% -160px,var(--glow-bg),transparent 70%),
+ radial-gradient(700px 380px at 0% 110%,var(--glow-bg),transparent 70%),var(--bg);
+ background-attachment:fixed}
+html .shell::before,html .shell>.card:has(>form input[type=password])::before,
+html .shell>.card:has(>form input[type=password])::after{display:none}
+html .shell>.card,html .shell>.card:has(>form input[type=password]),html .uside{border-radius:var(--r-card);border:1px solid var(--line);
+ -webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:var(--shadow);
+ background:linear-gradient(180deg,var(--sheen),transparent 140px),var(--card)}
+html .shell>.card{padding:22px}
+/* Boxes inside the card. */
+html .shell>.card .dns,html .shell>.card .tile,html .shell>.card details.pw,html .shell>.card .ipbox,
+html .shell>.card .ping,html .hero,html .shell>.card .big,html a.tk,html label.plan,html .pay,
+html .thread>div,html .msg{border-radius:var(--r-box)}
+html .shell>.card .dns,html .shell>.card .tile,html .shell>.card details.pw,html .shell>.card .ipbox,
+html .shell>.card .ping,html .hero{background:var(--box)}
+html .ht,html .pg-hosts,html .pg-logo,html .thread img{border-radius:var(--r-in)}
+html .ht{background:var(--card)}
+html .uhead .av{border-radius:var(--r-box)}
+.tiles,.svcs,.tickets{gap:10px}
+.tile .v,.ht b{color:var(--head)}
+h1,h2.usec-h{font-weight:700}
+h2{font-size:14.5px;font-weight:700;color:var(--head)}
+h2.usec-h{font-size:16px}
+/* The menu, lit as the admin's is. */
+html .uside a{border-radius:var(--r-ctl);border:1px solid transparent}
+html .uside a.on{color:var(--head);border-color:color-mix(in srgb,var(--accent) 34%,transparent);
+ background:color-mix(in srgb,var(--accent) 14%,transparent);box-shadow:none}
+html .uside a.on .ic{color:var(--accent);filter:none}
+/* Buttons and fields. */
+button,a.btn{border-radius:var(--r-ctl);min-height:var(--ctl);font-size:14px;padding-block:9px}
+button.ghost,a.btn.ghost{font-weight:600}
+input:not([type=checkbox]):not([type=radio]),textarea{border-radius:var(--r-ctl);font-size:14px}
+input:not([type=checkbox]):not([type=radio]){min-height:var(--ctl);padding-block:8px}
+html .shell>.card input,html .shell>.card textarea{background:var(--bg)}
+.copy button,button.small,form.codebox button,html .ipbox-h button{border-radius:var(--r-in);min-height:34px;
+ font-size:12.5px;padding-block:5px}
+.copy input:not([type=checkbox]):not([type=radio]),form.codebox input:not([type=checkbox]):not([type=radio]){
+ min-height:34px;border-radius:var(--r-in);font-size:12.5px}
+.copy,form.codebox{align-items:center}
+html button.theme{width:38px;height:38px;min-height:0;padding:0;border-radius:var(--r-ctl);font-size:13px}
+.seg{border-radius:var(--r-ctl)}
+html .seg label,html .pg-filter button{border-radius:var(--r-in);min-height:0}
+input[type=file]{color:var(--muted)}
+input[type=file]::file-selector-button{font:inherit;font-weight:600;color:var(--fg);cursor:pointer;
+ padding:3px 14px;margin:0;margin-inline-end:10px;border:1px solid var(--line2);
+ border-radius:var(--r-in);background:var(--row)}
+@media (max-width:860px){
+ html .shell>.card{padding:16px}
+ html .uside{box-shadow:var(--pop)}
+}
+"""
 
 # Where the installer writes the version it installed. Read per page rather
 # than once, so it can never disagree with what is on disk.
@@ -6653,7 +8042,7 @@ def dns_box(info=None):
     diagnose. So with one address, it is to be typed twice.
     """
     ips = [ip for ip in (info or {}).get("dns") or []
-           if isinstance(ip, str) and re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", ip)]
+           if is_ipv4(ip)]
     notes = {str(s.get("ip")): str(s.get("note") or "")[:120]
              for s in (info or {}).get("servers") or [] if isinstance(s, dict)}
     if not ips and (CFG or {}).get("SELF_IP"):
@@ -6926,6 +8315,53 @@ def connected_ips_box(info, here):
                "".join(rows)))
 
 
+IP_ACTION = {"add": "➕ ثبت شد", "remove": "➖ حذف شد",
+             "replaced": "↺ جایش را به آی‌پی تازه داد"}
+
+
+def ip_by(by):
+    """Who did it, in the customer's words."""
+    if (by or "").startswith("admin"):
+        return "پشتیبانی"
+    # "api:<the key's name>": the name is the operator's own business.
+    return {"customer": "خودتان", "system": "خودکار"}.get(by, "ربات" if by else "")
+
+
+def ip_manage_box(info):
+    """The customer's own addresses, each with a way to take it off or swap
+    it for another, and what happened to them lately. Outside the part of
+    the page that refreshes itself, so a swap being typed is not wiped."""
+    items = connected_ips(info)
+    if not items and not info.get("ip_history"):
+        return ""
+    rows = []
+    for item in items:
+        ip = html.escape(item["ip"])
+        rows.append(
+            "<div class='iprow'><code>%s</code>"
+            "<form method='post' action='/remove-ip' style='margin:0'"
+            " onsubmit=\"return confirm('آی‌پی %s حذف شود؟ روی آن اینترنت سرویس قطع می‌شود.')\">"
+            "<input type='hidden' name='ip' value='%s'>"
+            "<button class='ghost' style='padding:4px 10px'>حذف</button></form>"
+            "<details style='width:100%%'><summary>عوض کردن</summary>"
+            "<form method='post' action='/change-ip'>"
+            "<input type='hidden' name='ip' value='%s'>"
+            "<input name='new' dir='ltr' placeholder='آی‌پی تازه' required>"
+            "<button>جایگزین کن</button></form></details></div>" % (ip, ip, ip, ip))
+    history = []
+    for h in (info.get("ip_history") or [])[:20]:
+        secs = seconds_since(h.get("at"))
+        history.append("<div class='iprow'><code>%s</code><span>%s · %s</span><small>%s</small></div>"
+                       % (html.escape(h.get("ip") or ""), IP_ACTION.get(h.get("action"), ""),
+                          ip_by(h.get("by")), ago(secs) if secs is not None else ""))
+    return ("<div class='ipbox'><div class='ipbox-h'><span>مدیریت آی‌پی‌ها</span></div>%s"
+            "<p class='note'>آی‌پی تازه هم مثل دکمهٔ ثبت، در سقف تغییر روزانه حساب می‌شود.</p>%s"
+            "</div>"
+            % ("".join(rows) or "<p class='note'>آی‌پی ثبت‌شده‌ای ندارید.</p>",
+               ("<details><summary>تاریخچهٔ آی‌پی‌ها</summary>%s</details>" % "".join(history))
+               if history else ""))
+
+
 # How the report says where a name went, and why.
 QLOG_VERDICT = {"via relay": "✅ از رله", "no such name": "چنین اسمی نیست",
                 "filtered in Iran": "⛔ فیلتر داخل ایران", "no answer": "جوابی نیامد",
@@ -7052,6 +8488,14 @@ def read_text(path):
 
 def active_doh_name():
     return (read_text(DOH_NAME_FILE) or "").strip()
+
+
+DOQ_FLAG = "/run/smartdns-doq"
+
+
+def doq_on():
+    """Whether smartdns-doh has DNS over QUIC up on UDP 853 here."""
+    return bool(doh_public_name()) and os.path.exists(DOQ_FLAG)
 
 
 def doh_public_name():
@@ -7211,9 +8655,11 @@ def servers_doh(info):
         if not isinstance(s, dict):
             continue
         ip, host, url = str(s.get("ip") or ""), str(s.get("dot") or ""), str(s.get("doh") or "")
-        if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", ip) and \
+        if is_ipv4(ip) and \
                 re.fullmatch(r"[a-z0-9.-]{3,253}", host) and url.startswith("https://%s/" % host):
+            doq = str(s.get("doq") or "")
             out.append({"ip": ip, "dot": host, "doh": url, "n": int(s.get("n") or 0),
+                        "doq": doq if doq == "quic://" + host else "",
                         "single": bool(s.get("single")),
                         "note": str(s.get("note") or "")[:120]})
     return out
@@ -7240,6 +8686,9 @@ def servers_doh_box(info, servers):
                    "کروم و فایرفاکس</p>" + copy_field(s["doh"], "DoH"))
         out.append("<p class='note' style='margin-bottom:2px'><b>DoT</b> — اندروید ← DNS "
                    "خصوصی</p>" + copy_field(s["dot"], "DoT (اندروید ← DNS خصوصی)"))
+        if s["doq"]:
+            out.append("<p class='note' style='margin-bottom:2px'><b>DoQ</b> — برنامه‌ها و "
+                       "مودم‌هایی که DNS over QUIC دارند</p>" + copy_field(s["doq"], "DoQ"))
         out.append("<a class='btn ghost' href='/doh.mobileconfig?h=%s'>پروفایل آیفون این سرور</a>"
                    % urllib.parse.quote(s["dot"]))
         out.append("<details><summary class='note'>دستور ویندوز ۱۱</summary>%s</details>"
@@ -7288,6 +8737,9 @@ def wg_box(info):
         out.append("<p class='note' style='margin:2px 16px'><b>%s</b>%s: %s</p>"
                    % (html.escape(d.get("server") or d["address"]),
                       " — %s" % html.escape(d["note"]) if d.get("note") else "", wg_state(d)))
+    if any(d.get("stale") for d in devices):
+        out.append("<p class='note'><b>⚠️ کانفیگ شما به‌روزرسانی شده است.</b> کانفیگ تازه را "
+                   "بگیرید و جای قبلی بگذارید تا همهٔ بازی‌ها و سرویس‌ها درست کار کنند.</p>")
     if wg.get("self") and wg.get("room"):
         # Every server still without one gets its config in the same go.
         out.append("<form method='post' action='/wg-new'><button>%s</button></form>"
@@ -7375,6 +8827,74 @@ def ovpn_box(info):
     return "".join(out)
 
 
+L2TP_HELP = ("<h3>تنظیم در گوشی</h3>"
+             "<p class='note'><b>آیفون:</b> Settings ← VPN ← Add VPN Configuration ← Type: "
+             "<b>L2TP</b>. Server، Account، Password و Secret را از بالا بگذارید و "
+             "<b>Send All Traffic را خاموش کنید</b>.<br>"
+             "<b>مک:</b> System Settings ← VPN ← Add VPN ← L2TP over IPSec؛ در Options "
+             "«Send all traffic over VPN connection» را خاموش کنید.<br>"
+             "<b>ویندوز:</b> Settings ← VPN ← Add؛ نوع «L2TP/IPsec with pre-shared key»، "
+             "Secret را در Pre-shared key بگذارید. بعد در Network Connections، Properties ← "
+             "Networking ← IPv4 ← Advanced، تیک «Use default gateway on remote network» را "
+             "بردارید.<br><b>اندروید:</b> اندروید ۱۲ به بعد L2TP ندارد؛ از وایرگارد یا ثبت "
+             "آی‌پی استفاده کنید.</p>"
+             "<p class='note'>اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود. "
+             "DNS گوشی را مثل همیشه روی آدرس‌های DNS سرویس بگذارید.</p>")
+
+# While L2TP carries everything, "send all traffic" is what makes it work.
+L2TP_FULL_HELP = ("<h3>تنظیم</h3>"
+                  "<p class='note'><b>آیفون:</b> Settings ← VPN ← Add VPN Configuration ← Type: "
+                  "<b>L2TP</b>. اطلاعات بالا را بگذارید و <b>Send All Traffic را روشن کنید</b>."
+                  "<br><b>مک:</b> System Settings ← VPN ← Add VPN ← L2TP over IPSec؛ در Options "
+                  "«Send all traffic over VPN connection» را روشن کنید.<br>"
+                  "<b>ویندوز:</b> Settings ← VPN ← Add؛ نوع L2TP/IPsec. تیک «Use default gateway "
+                  "on remote network» را نگه دارید (خودش روشن است).<br>"
+                  "<b>اندروید:</b> اندروید ۱۲ به بعد L2TP ندارد؛ از وایرگارد یا OpenVPN استفاده "
+                  "کنید.</p>"
+                  "<p class='note'>تا وقتی وصل هستید همهٔ اینترنت شما از این سرور رد می‌شود و "
+                  "<b>همهٔ آن از حجم شما کم می‌شود</b>، نه فقط سرویس‌ها. این اتصال فیلترشکن "
+                  "نیست. اگر قبلاً Send All Traffic را خاموش کرده بودید، الان روشنش کنید.</p>")
+
+L2TP_PLAIN_HELP = ("<h3>تنظیم</h3>"
+                   "<p class='note'>این سرویس L2TP را <b>بدون IPsec و بدون کلید مشترک</b> می‌دهد: "
+                   "نوع اتصال L2TP ساده است و Secret خالی می‌ماند. آیفون، مک و اندروید این حالت "
+                   "را ندارند؛ روی روتر، MikroTik یا ویندوز (با تنظیم رجیستری ProhibitIpSec) "
+                   "وصل شوید و مسیر پیش‌فرض را از اتصال بردارید، وگرنه بقیهٔ اینترنت شما قطع "
+                   "می‌شود.</p>")
+
+
+def l2tp_box(info):
+    """L2TP on the account page, when it is offered: the sign-in that keeps
+    the customer's address registered while they are connected."""
+    lt = info.get("l2tp") or {}
+    if not lt.get("on"):
+        return ""
+    full = bool(lt.get("through"))
+    out = ["<details class='pw' id='l2tp'><summary>🔐 L2TP</summary>",
+           "<p class='note'>با L2TP به سرور وصل شوید: بدون نصب برنامه، همهٔ اینترنت شما از این "
+           "سرور رد می‌شود و آی‌پی‌تان هم خودکار ثبت است. DNS را هم مثل همیشه تنظیم کنید.</p>"
+           ] if full else ["<details class='pw' id='l2tp'><summary>🔐 L2TP — ثبت خودکار آی‌پی</summary>",
+           "<p class='note'>آی‌پی اینترنتتان مدام عوض می‌شود؟ با L2TP به سرور وصل شوید: تا "
+           "وقتی وصل هستید، آی‌پی فعلی‌تان خودکار برایتان ثبت است — حدود یک دقیقه بعد از "
+           "وصل شدن. سرویس‌ها مثل همیشه از DNS می‌روند؛ L2TP فقط شما را می‌شناساند.</p>"]
+    if lt.get("online") and lt.get("endpoint"):
+        out.append("<p class='note'>✅ الان وصل هستید؛ آی‌پی ثبت‌شده: <code dir='ltr'>%s</code>"
+                   "</p>" % html.escape(lt["endpoint"]))
+    for s in lt.get("servers") or []:
+        out.append(copy_field(s["relay"], "Server — %s%s" % (
+            s.get("server") or s["relay"], " (%s)" % s["note"] if s.get("note") else "")))
+    out.append(copy_field(lt.get("name") or "", "Account — نام کاربری"))
+    out.append(copy_field(lt.get("password") or "", "Password — رمز"))
+    if lt.get("psk"):
+        out.append(copy_field(lt["psk"], "Secret — کلید مشترک (PSK)"))
+        out.append((L2TP_FULL_HELP if full else L2TP_HELP) + "</details>")
+    else:
+        out.append((L2TP_FULL_HELP + "<p class='note'>این سرویس L2TP را بدون IPsec می‌دهد؛ آیفون "
+                    "و مک وصل نمی‌شوند. از روتر، MikroTik یا ویندوز (با تنظیم رجیستری "
+                    "ProhibitIpSec) وصل شوید.</p>" if full else L2TP_PLAIN_HELP) + "</details>")
+    return "".join(out)
+
+
 def ovpn_all_page(res):
     """Every server's profile on one page, each with its UDP and TCP file."""
     configs = res.get("configs") or []
@@ -7427,6 +8947,11 @@ def doh_box(info, profile="/doh.mobileconfig", setup=False):
         "<p class='note'>پورت ۸۵۳. برای Private DNS اندروید، و برنامه‌ها و مودم‌هایی "
         "که DoT دارند؛ بعضی‌ها آن را به شکل <code>tls://%s</code> می‌خواهند.</p>"
         % html.escape(host) +
+        # DoQ, when this relay serves it: the same name, over QUIC.
+        (("<h3>DoQ — DNS over QUIC</h3>" + copy_field("quic://" + host, "DoQ") +
+          "<p class='note'>پورت ۸۵۳ روی UDP. سریع‌تر از DoT روی اینترنت ناپایدار؛ برای "
+          "برنامه‌ها و مودم‌هایی که DoQ دارند. مثل DoT، از روی آی‌پی ثبت‌شده کار "
+          "می‌کند.</p>") if doq_on() else "") +
         "<h3>آیفون و آیپد</h3>"
         "<a class='btn ghost' href='%s'>دریافت پروفایل</a>" % html.escape(profile) +
         "<p class='note'>بعد از دانلود: تنظیمات ← پروفایل دانلودشده ← نصب.</p>"
@@ -7872,7 +9397,36 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
 
     def parse_request(self):
         self._t0 = time.monotonic()
-        return super().parse_request()
+        self._unread = 0
+        ok = super().parse_request()
+        if ok:
+            try:
+                self._unread = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._unread = -1
+            if self.headers.get("Transfer-Encoding"):
+                self._unread = -1
+        return ok
+
+    def read_body(self, size):
+        """This much of the body, and count it as read."""
+        blob = self.rfile.read(size)
+        self._unread = getattr(self, "_unread", 0) - size
+        return blob
+
+    def end_headers(self):
+        # What is left of a body would be taken for the next request on this
+        # connection. A little - a photo that was too large - is read and
+        # dropped, so the browser still gets its answer; after more than
+        # that the connection ends.
+        left = getattr(self, "_unread", 0)
+        if 0 < left <= 16 * 1024 * 1024:
+            while self._unread > 0 and self.read_body(min(self._unread, 65536)):
+                pass
+        if getattr(self, "_unread", 0):
+            self.close_connection = True
+            self.send_header("Connection", "close")
+        super().end_headers()
 
     def log_request(self, code="-", size="-"):
         # The path only. The query carries nothing but the message shown after
@@ -7903,6 +9457,14 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(blob)
+
+    def shown_host(self):
+        """The name this page was opened by, as its address is given to
+        people: the panel's own without the port where that is enough."""
+        host = (self.headers.get("Host") or "").strip()
+        own = urllib.parse.urlparse(own_panel_url())
+        return own.netloc if own.hostname and host.lower() in (
+            own.hostname, "%s:%d" % (own.hostname, PANEL_TLS_PORT)) else host
 
     def session(self):
         cookie = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
@@ -7950,11 +9512,11 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
             if length > MAX_RECEIPT + 64 * 1024:      # the file plus its wrapper
                 self.raw_body = b""
                 return {"too_big": "1"}
-            self.raw_body = self.rfile.read(length)
+            self.raw_body = self.read_body(length)
             return {}
         if length > 8192:
             return {}
-        raw = self.rfile.read(length).decode("utf-8", "replace")
+        raw = self.read_body(length).decode("utf-8", "replace")
         return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
 
     def field(self, name):
@@ -8004,22 +9566,7 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
         to = PANEL_TO["url"]
         if not to or path == "/vazirmatn.woff2" or path.startswith("/doh-setup/"):
             return False
-        # A form's body is read off the wire first: a connection closed with
-        # it still unread is reset, and the browser loses this answer too.
-        try:
-            left = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            left = -1
         headers = {"Location": to.rstrip("/") + self.path, "Cache-Control": "no-store"}
-        if 0 <= left <= 16 * 1024 * 1024:
-            while left > 0:
-                chunk = self.rfile.read(min(left, 65536))
-                if not chunk:
-                    break
-                left -= len(chunk)
-        else:
-            self.close_connection = True
-            headers["Connection"] = "close"
         self.send("", 303 if self.command == "POST" else 302, headers)
         return True
 
@@ -8052,6 +9599,11 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
             return self.send_html(register_ip_page(self.client_ip(), self.banner()))
 
         if path == "/logout":
+            # Ended at the panel too: a copy of the cookie must not go on
+            # opening the account. Should the panel not answer, this browser
+            # is signed out all the same.
+            if self.session():
+                self.ask_panel("/user-logout", {})
             return self.send("", 303, {"Location": "/",
                                        "Set-Cookie": "sdu=; Path=/; Max-Age=0"})
 
@@ -8427,6 +9979,25 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
             return self.redirect("/", res.get("message", ""),
                                  bad=not res.get("ok"))
 
+        if path in ("/remove-ip", "/change-ip"):
+            form = self.form()
+            old, why = typed_ip((form.get("ip") or "").strip())
+            if not old:
+                return self.redirect("/", why, bad=True)
+            payload = {"session": self.session(), "ip": old}
+            if path == "/change-ip":
+                new, why = typed_ip((form.get("new") or "").strip())
+                if not new:
+                    return self.redirect("/", why, bad=True)
+                payload["new"] = new
+            try:
+                res = post("/user-ip-remove" if path == "/remove-ip" else "/user-ip-change", payload)
+            except Exception as e:
+                log(ERROR, "panel: %s failed: %s" % (path, e))
+                res = {"ok": False, "message": "الان نشد"}
+            log(INFO, "panel: %s %s %s" % (self.client_ip(), path[1:], old))
+            return self.redirect("/", res.get("message", ""), bad=not res.get("ok"))
+
         if path != "/register-ip":
             return self.send_html("<h1>404</h1>", 404)
         # Nothing typed is the button: the address this page is opened from.
@@ -8774,12 +10345,12 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
                 "<p class='note'>آی‌پی شما درست ثبت شده. اگر مودم را ریست کردید و "
                 "سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.</p>")
         home += body + ["<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>"]
-        sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"),
-                             doh_box(info), wg_box(info), ovpn_box(info)]
+        sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"), ip_manage_box(info),
+                             doh_box(info), wg_box(info), ovpn_box(info), l2tp_box(info)]
         sections["ping"] = [ping_box(info)]
         sections["buy"] = [trial_box(info), receipt_box(info), device_box(info)]
         sections["wallet"] = [wallet_box(info),
-                              ref_box(info, (self.headers.get("Host") or "").strip())]
+                              ref_box(info, self.shown_host())]
         sections["support"] = [support_box(info), "" if info.get("telegram_required")
                                else telegram_box(info)]
         body = []
@@ -8862,9 +10433,13 @@ class PortalPage(http.server.BaseHTTPRequestHandler):
         self.answer(body=False)
 
 
+class PortalServer(http.server.ThreadingHTTPServer):
+    request_queue_size = 512     # as PanelServer's
+
+
 def serve_portal():
     try:
-        httpd = http.server.ThreadingHTTPServer(("0.0.0.0", PORTAL_PORT), PortalPage)
+        httpd = PortalServer(("0.0.0.0", PORTAL_PORT), PortalPage)
     except OSError as e:
         log(WARN, "the page for addresses not let in could not start on %d: %s"
             % (PORTAL_PORT, e))
@@ -8886,6 +10461,7 @@ def main():
         sys.exit("%s is missing - run the installer first" % ACL)
     threading.Thread(target=sync_loop, daemon=True).start()
     threading.Thread(target=serve_portal, daemon=True).start()
+    threading.Thread(target=ct_auto_loop, daemon=True).start()
 
     # Over TLS or not at all. This panel asks for a password and hands back a
     # session cookie, and there is no version of that which is safe over plain
@@ -8925,6 +10501,9 @@ class PanelServer(http.server.ThreadingHTTPServer):
     connection's own thread, under a deadline, so a stalled visitor stalls
     only itself.
     """
+    # Waiting to be accepted: Python's own 5 is full the moment a page's
+    # pictures and a few customers arrive together, and the rest hang.
+    request_queue_size = 512
     daemon_threads = True
 
     def __init__(self, addr, handler, ctx):

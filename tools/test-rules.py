@@ -110,7 +110,7 @@ put(os.path.join(d_main, "smart-dns.conf"), [
 put(os.path.join(d_main, "bypass.conf"), [
     "server=/gosredirector.ea.com/1.1.1.1", "server=/gosredirector.ea.com/8.8.8.8",
     "server=/tie.example/1.1.1.1"])
-put(os.path.join(d_main, "epic-pins.conf"), ["address=/pin.epicgames.com/203.0.113.9"])
+put(os.path.join(d_main, "pins.conf"), ["address=/pin.epicgames.com/203.0.113.9"])
 put(os.path.join(d_main, "50-smartdns-custom.conf"), ["address=/kmplayer.com/%s" % ME])
 put(os.path.join(d_main, "no-aaaa.conf"), ["filter-AAAA"])
 put(os.path.join(d_main, "README"), ["Files in this directory are read by dnsmasq."])
@@ -313,7 +313,7 @@ at = logic.find("payload SMARTDNS_RULES > /usr/local/bin/smartdns-rules")
 check("it is written", at > 0)
 check("inside the relay-only part",
       logic.index('if is_relay; then\n\n    step "dnsmasq') < at
-      < logic.index('step "epic-pin'))
+      < logic.index('# A machine that already has a domain keeps it'))
 check("and uninstall knows it is ours", "note_file /usr/local/bin/smartdns-rules" in logic)
 build = open(os.path.join(HERE, "build-installer.py"), encoding="utf-8").read()
 check("the build carries it", '("SMARTDNS_RULES", "templates/smartdns-rules")' in build)

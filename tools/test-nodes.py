@@ -147,8 +147,10 @@ code, reply = api.do_node({"node": "93.184.216.20", "host": {"cpu": 12.5},
                            "resolvers": {"using": "8.8.8.8 1.1.1.1", "error": ""}})
 check("a node is told the relays to let in, the resolvers to ask and to time",
       code == 200 and reply == {"relays": list(relays), "upstream": ["8.8.8.8", "1.1.1.1"],
-                                "bench": panel.bench_wanted(store),
+                                "resolver": {}, "bench": panel.bench_wanted(store),
+                                "exit_ports": {"https": 443, "http": 80},
                                 "tunnels": {}, "upgrade": None, "upgrade_ack": False,
+                                "ip_way": {"role": "exit", "relays": [], "nets": []},
                                 "panel": {"host": panel.exit_self(), "standby": ""},
                                 "standby": None}, reply)
 check("  and its health, logs and resolvers are kept",
@@ -252,7 +254,7 @@ conf = read("templates/relay-nginx.conf")
 check("  by the customer's address, this relay's own exit for everybody else",
       "map $remote_addr $to_exit {\n        include /etc/nginx/smartdns-customer-exits.map;\n"
       "        default to_exit;" in conf and "1       ${to_exit}_https;" in conf
-      and "default       $sni_out;" in conf)
+      and "default       $share_out;" in conf)
 check("  the installer leaves the list empty, never naming upstreams it did not write",
       'CUSTOMER_EXITS=/etc/nginx/smartdns-customer-exits.map' in logic
       and '> "$CUSTOMER_EXITS"' in logic)
@@ -698,10 +700,41 @@ check("  and one when it is back", len(events) == 2 and events[1][0] == "server.
 store.run("INSERT INTO metrics (host, at) VALUES ('198.51.100.2', ?)",
           ((panel.datetime.now(panel.timezone.utc) - panel.timedelta(minutes=10))
            .isoformat(timespec="seconds"),))
+panel.server_answers = lambda ip, port=443, timeout=4: False
 panel.check_servers(store, ("198.51.100.2", "198.51.100.77"), ())
 check("a relay quiet for minutes is an alert; one never installed is not",
       any("198.51.100.2" in t and "گزارش نداده" in t for _, t in events)
       and not any("198.51.100.77" in t for _, t in events))
+print("a quiet server, and whether it is really down (#28)")
+panel.server_answers = lambda ip, port=443, timeout=4: True
+store.run("INSERT INTO metrics (host, at) VALUES ('198.51.100.3', ?)",
+          ((panel.datetime.now(panel.timezone.utc) - panel.timedelta(minutes=4))
+           .isoformat(timespec="seconds"),))
+events.clear()
+panel.check_servers(store, ("198.51.100.3",), ())
+check("  four minutes quiet is no alert any more - six by default", not events, events)
+store.set_setting("alert_silent_minutes", "3")
+panel.check_servers(store, ("198.51.100.3",), ())
+check("  the admin's own wait: then it is",
+      events and "198.51.100.3" in events[-1][1], events)
+check("  and one that still answers here is said to be up, its reports lost on the way",
+      events and "روشن است" in events[-1][1] and "گزارشش به پنل نرسیده" in events[-1][1], events)
+knocks = []
+panel.server_answers = lambda ip, port=443, timeout=4: knocks.append(ip) or True
+panel.check_servers(store, ("198.51.100.3",), ())
+check("  said once, not knocked on again every pass", not knocks and len(events) == 1)
+store.set_setting("alert_silent_minutes", "")
+panel.server_answers = lambda ip, port=443, timeout=4: False
+store.set_setting("alert_state:silent:198.51.100.3", "ok")
+store.set_setting("alert_silent_minutes", "3")
+panel.check_servers(store, ("198.51.100.3",), ())
+check("  one that answers nobody: has not reported, and does not answer either",
+      "گزارش نداده" in events[-1][1] and "جواب نمی‌دهد" in events[-1][1], events)
+store.set_setting("alert_silent_minutes", "")
+store.run("DELETE FROM settings WHERE key = 'alert_state:silent:198.51.100.3'")
+store.run("DELETE FROM metrics WHERE host = '198.51.100.3'")
+store.run("DELETE FROM alerts WHERE key = 'silent:198.51.100.3'")
+events.clear()
 card = admin.alerts_card()
 check("the admin panel shows what is wrong now, and what changed",
       "هشدارها" in card and "198.51.100.2" in card and "رویدادهای اخیر" in card)
@@ -714,7 +747,7 @@ store.set_setting("relay_tunnel:198.51.100.1:93.184.216.20", json.dumps(
     {"transport": "stealth", "direction": "reverse", "port": 9555, "exit": "93.184.216.20",
      "slot": 1}))
 store.set_setting("relay_tunnel:198.51.100.2:93.184.216.30", json.dumps(
-    {"transport": "tcp", "direction": "direct", "port": 9666, "exit": "93.184.216.30", "slot": 2}))
+    {"transport": "pck", "direction": "l3", "port": 9666, "exit": "93.184.216.30", "slot": 2}))
 check("the panel knows each relay's tunnels to the nodes, and each node's",
       set(panel.node_tunnel_specs(store)) == {("198.51.100.1", "93.184.216.20"),
                                               ("198.51.100.2", "93.184.216.30")}
@@ -749,7 +782,7 @@ ran.clear()
 sync.apply_node_tunnels({"93.184.216.20": {"on": True, "transport": "stealth",
                                            "direction": "reverse", "port": 9555, "slot": 1},
                          "93.184.216.30": {"on": True, "transport": "kcp",
-                                           "direction": "direct", "port": 9666, "slot": 2}})
+                                           "direction": "l3", "port": 9666, "slot": 2}})
 toml = open(os.path.join(sync.RELAY_TUNNEL_DIR, "93.184.216.20", "tunnel.toml")).read()
 check("the relay runs one BackPack per node, on that node's own ports",
       '"127.0.0.1:20010=443", "127.0.0.1:20011=80", "127.0.0.1:20012=4070", "127.0.0.1:20013=1119"'
@@ -769,7 +802,7 @@ check("  and a tunnel taken off here goes", not os.listdir(sync.RELAY_TUNNEL_DIR
       and sync.NODE_TUNNELS == {})
 sync.apply_relay_tunnels({"198.51.100.1": {"transport": "stealth", "direction": "reverse",
                                            "port": 9555},
-                          "198.51.100.2": {"transport": "tcp", "direction": "direct", "port": 9666}})
+                          "198.51.100.2": {"transport": "pck", "direction": "l3", "port": 9666}})
 node_toml = open(os.path.join(sync.RELAY_TUNNEL_DIR, "198.51.100.1", "tunnel.toml")).read()
 check("a node dials a reverse relay, on the shared token",
       '[client]\nremote_addr = "198.51.100.1:9555"' in node_toml
@@ -882,11 +915,11 @@ sync.kernel_log = lambda lines: "kernel: Out of memory: Killed process 123 (ngin
 parts = sync.log_parts(sync.RELAY_LOG_PARTS)
 keys = [k for k, _, _ in parts]
 check("a relay sends each part of itself apart, the kernel's warnings among them",
-      keys == ["sync", "dnsmasq", "templates", "doh", "nginx", "coturn", "epic", "acl", "cert",
-               "kernel"] and "smartdns-sync: 80 lines" in parts[0][2]
+      keys == ["sync", "dnsmasq", "templates", "doh", "nginx", "coturn", "acl", "cert",
+               "unbound", "ovpn", "l2tp", "kernel"] and "smartdns-sync: 80 lines" in parts[0][2]
       and "Out of memory" in parts[-1][2])
 check("  a node its own parts", [k for k, _, _ in sync.log_parts(sync.NODE_LOG_PARTS)]
-      == ["sync", "nginx", "cert", "kernel"])
+      == ["sync", "nginx", "unbound", "cert", "kernel"])
 ssrc = read("templates/smartdns-sync")
 check("  both with their tunnels and nginx's errors",
       ssrc.count('payload["log_parts"] = log_parts(') == 2

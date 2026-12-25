@@ -56,7 +56,7 @@ def tool(name, body):
 
 tool("id", 'echo "${FAKE_UID:-0}"')
 tool("sleep", "exit 0")
-tool("systemctl", 'echo "systemctl $*" >> "$CALLS"; [ "$1" = is-active ] && echo "${FAKE_STATE:-active}"; exit 0')
+tool("systemctl", 'echo "systemctl $*" >> "$CALLS"; [ "$1" = is-active ] && echo "${FAKE_STATE:-active}"; [ "$1" = list-units ] && printf "$FAKE_UNITS"; exit 0')
 tool("curl", 'echo "curl $*" >> "$CALLS"; printf "%s" "${FAKE_CODE:-200}"')
 tool("ss", 'for i in $(seq 1 ${FAKE_CONNS:-0}); do echo conn; done')
 
@@ -118,6 +118,12 @@ netc, _ = machine("relay", configured=False)
 r, _ = run(netc)
 check("no tunnel set up: it says so, and how to set one up",
       r.returncode == 0 and "no tunnel is set up" in r.stdout and "--tunnel" in r.stdout, r.stdout)
+xnetc, _ = machine("exit", configured=False)
+r, _ = run(xnetc, FAKE_UNITS="smartdns-tunnel@203.0.113.7.service loaded active running x\\n")
+check("an exit whose tunnels the panel keeps names them, not 'no tunnel'",
+      r.returncode == 0 and "with the relay 203.0.113.7: active" in r.stdout and "no tunnel" not in r.stdout, r.stdout)
+r, _ = run(xnetc)
+check("  and one with none says so", "no tunnel is set up on this exit" in r.stdout, r.stdout)
 
 print("off - back to plain TCP in one command")
 etc, env_file = machine("relay")

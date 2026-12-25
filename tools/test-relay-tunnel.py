@@ -68,8 +68,8 @@ check("reaches the exit through the upstreams in their own file",
       and not re.search(r"^\s*upstream ", conf, re.M))
 check("  on every port it passes on",
       all(("proxy_pass ${to_exit}_%s;" % n) in conf for n in ("http", "spotify", "blizzard"))
-      and "1       ${to_exit}_https;" in conf and "default       $sni_out;" in conf
-      and "proxy_pass $sni_out;" in conf)
+      and "1       ${to_exit}_https;" in conf and "default       $share_out;" in conf
+      and "proxy_pass $share_out;" in conf)
 check("the installer writes that file on a relay, before its nginx",
       logic.index('if [ "$ROLE" = relay ]; then exit_upstreams; ctunnel_bridge; fi')
       < logic.index("install_payload RELAY_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1"))
@@ -105,7 +105,7 @@ if bash:
               got == sync.exit_conf_text("203.0.113.9", tunnel), got)
     toml = func(logic, "tunnel_toml") + func(logic, "tunnel_tuning")
     tok = func(logic, "tunnel_token") + func(logic, "tunnel_pair_token")
-    for direction, transport in (("reverse", "stealth"), ("direct", "tcp"), ("reverse", "kcp")):
+    for direction, transport in (("reverse", "stealth"), ("reverse", "tcp"), ("reverse", "kcp")):
         got = installer(consts + "\n" + tok + toml + "\nROLE=relay\nEXIT_IP=203.0.113.9\n"
                         "TUNNEL_DIRECTION=%s\nTUNNEL_TRANSPORT=%s\nTUNNEL_PORT=8444\n"
                         "tunnel_toml s3cret\n" % (direction, transport))
@@ -159,7 +159,7 @@ check("and what the admin set", panel.relay_tunnel(store, "198.51.100.2", relays
           "exit": "203.0.113.9"})
 src = read("templates/smartdns-panel")
 check("  sent with every sync, and the relay's report kept",
-      '"tunnel": relay_tunnel(self.store, who, self.relays,' in src
+      '"tunnel": tunnel_sent(self.store, who, relay_tunnel(' in src
       and '"relay_tunnel_state:" + who' in src)
 
 print("the relay's sync")
@@ -167,7 +167,8 @@ check("None leaves it alone; off; a good one; nonsense refused",
       sync.clean_tunnel(None) is None and sync.clean_tunnel({"on": False}) == {}
       and sync.clean_tunnel({"on": True, "direction": "reverse", "transport": "kcp", "port": "9000"})
       == {"direction": "reverse", "transport": "kcp", "port": 9000}
-      and sync.clean_tunnel({"on": True, "direction": "direct", "transport": "kcp", "port": 9000}) is None
+      and all(sync.clean_tunnel({"on": True, "direction": d, "transport": t, "port": 9000}) is None
+              for d, t in (("l3", "kcp"), ("direct", "tcp"), ("l3", "udp"), ("l3", "quic")))
       and sync.clean_tunnel({"on": True, "direction": "reverse", "transport": "tcp", "port": 70000}) is None)
 
 etc = os.path.join(tmp, "relay")
@@ -235,7 +236,7 @@ ran.clear()
 sync.apply_tunnel(spec)
 check("the same again changes nothing and restarts nothing",
       ("systemctl", "restart", "smartdns-tunnel") not in ran and ("nginx", "-t") not in ran, repr(ran))
-spec2 = dict(spec, direction="direct", transport="tcp", port=9100)
+spec2 = dict(spec, direction="l3", transport="pck", port=9100)
 sync.apply_tunnel(spec2)
 check("direct: the relay dials the exit, and nothing listens here to guard",
       'addr = "203.0.113.9:9100"' in open(sync.TUNNEL_TOML).read()
@@ -270,7 +271,7 @@ admin.tunnel_nft_path = lambda ip: os.path.join(tmp, "41-%s.conf" % ip)
 admin.CFG = {"ADMIN_PORT": "2053"}
 with open(admin.PANEL_ENV, "w") as fh:
     fh.write("SYNC_SECRET=s3cret\nRELAY_IP=198.51.100.1,198.51.100.2,198.51.100.3\n"
-             "TUNNEL=backpack\nTUNNEL_TRANSPORT=stealth\nTUNNEL_DIRECTION=direct\nTUNNEL_PORT=8444\n")
+             "TUNNEL=backpack\nTUNNEL_TRANSPORT=pck\nTUNNEL_DIRECTION=l3\nTUNNEL_PORT=8444\n")
 with open(admin.INSTALL_STATE, "w") as fh:
     fh.write("exit-ip 203.0.113.9\n")
 admin.STORE = admin.Store(db)
@@ -288,7 +289,7 @@ check("ports: not a port, one of ours, this panel's, the installer's own direct 
       and admin.tunnel_port_problem(8443, "198.51.100.2", "reverse")
       and admin.tunnel_port_problem(2053, "198.51.100.2", "reverse")
       and admin.tunnel_port_problem(5301, "198.51.100.2", "reverse")
-      and admin.tunnel_port_problem(8444, "198.51.100.2", "direct")
+      and admin.tunnel_port_problem(8444, "198.51.100.2", "l3")
       and not admin.tunnel_port_problem(8444, "198.51.100.2", "reverse"))
 
 
@@ -300,21 +301,42 @@ class Rec:
 Rec.one = admin.Admin.__dict__["one"]
 
 
+def delivered(ip, ago=60):
+    """The relay has fetched what it is sent now, `ago` seconds back."""
+    admin.STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+                    " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    ("relay_tunnel_sent:" + ip,
+                     json.dumps({"spec": admin.tunnel_wire(ip), "at": int(admin.time.time()) - ago})))
+
+
 def act(**form):
+    """Saved in the form, then fetched by the relay - this end follows it."""
     r = Rec()
     admin.Admin.action(r, "relay-tunnel", {k: [v] for k, v in form.items()})
+    if form.get("ip") and admin.handover_pending(form["ip"]):
+        delivered(form["ip"])
+        admin.handover_tick()
     return r.to
 
 
-check("the first relay's tunnel is the installer's, not set here",
+_handed = []
+_release = admin.release_installer_tunnel
+admin.release_installer_tunnel = lambda: _handed.append(1)
+check("a bad form for the installer's relay leaves its tunnel the installer's",
       act(ip="198.51.100.1", on="1", direction="reverse", transport="stealth",
-          port="9000").startswith("nodes?m=!"))
+          port="x").startswith("nodes?m=!") and not _handed)
+check("a good one hands the installer's tunnel to the panel, then saves it",
+      not act(ip="198.51.100.1", on="1", direction="reverse", transport="stealth",
+              port="9000").startswith("nodes?m=!") and _handed == [1]
+      and admin.relay_tunnel("198.51.100.1").get("port") == 9000)
+admin.STORE.run("DELETE FROM settings WHERE key = 'relay_tunnel:198.51.100.1'")
+admin.release_installer_tunnel = _release
 check("a direct transport there is none of is refused",
-      act(ip="198.51.100.2", on="1", direction="direct", transport="kcp",
+      act(ip="198.51.100.2", on="1", direction="l3", transport="kcp",
           port="9000").startswith("nodes?m=!"))
-check("the old direct engine is not taken for a new tunnel",
-      "مستقیم قدیمی دیگر انتخاب نمی‌شود" in act(ip="198.51.100.2", on="1", direction="direct",
-                                                transport="stealth", port="9000"))
+check("a kind BackPack no longer has is not taken",
+      all(act(ip="198.51.100.2", on="1", direction=d, transport=t, port="9000").startswith("nodes?m=!")
+          for d, t in (("direct", "stealth"), ("l3", "udp"), ("l3", "quic"))))
 got = act(ip="198.51.100.2", on="1", direction="l3", transport="xdi", port="9000")
 saved = admin.relay_tunnel("198.51.100.2")
 where = os.path.join(admin.RELAY_TUNNELS, "198.51.100.2")
@@ -339,21 +361,25 @@ check("  but a reverse one may - that port is on the relay",
 cell = admin.tunnel_cell("p", "198.51.100.2")
 check("the card shows it, with the relay's word on it",
       "xdi، مستقیم، درگاه 9000" in cell and "رله هنوز نگرفته است" in cell
-      and "action='/p/relay-tunnel'" in cell and "مستقیم قدیمی — دیگر انتخاب نمی‌شود" not in cell)
+      and "action='/p/relay-tunnel'" in cell and "<option value='direct'" not in cell.split("ct_direction")[0]
+      and admin.TUNNEL_KIND_GONE not in cell)
 admin.STORE.run("UPDATE settings SET value = ? WHERE key = 'relay_tunnel:198.51.100.2'",
                 (json.dumps({"transport": "stealth", "direction": "direct", "port": 9000,
                              "exit": "203.0.113.9"}),))
-check("a tunnel that has the old direct keeps it, shown as such, and may be saved as it is",
-      "<option value='direct' selected>مستقیم قدیمی" in admin.tunnel_cell("p", "198.51.100.2")
-      and not act(ip="198.51.100.2", on="1", direction="direct", transport="stealth",
-                  port="9000").startswith("nodes?m=!"))
+before_toml = open(os.path.join(where, "tunnel.toml")).read()
+check("one kept from before BackPack dropped it: said on its card, and never written or started",
+      admin.TUNNEL_KIND_GONE in admin.tunnel_cell("p", "198.51.100.2")
+      and admin.exit_tunnel_problem("198.51.100.2") == admin.TUNNEL_KIND_GONE
+      and admin.apply_exit_tunnel("198.51.100.2") == admin.TUNNEL_KIND_GONE
+      and open(os.path.join(where, "tunnel.toml")).read() == before_toml)
 act(ip="198.51.100.2", on="1", direction="l3", transport="xdi", port="9000")
 admin.STORE.run("INSERT INTO settings (key, value) VALUES ('relay_tunnel_state:198.51.100.2', ?)",
                 (json.dumps({"on": True, "running": True, "error": ""}),))
 check("  and both ends up once they are",
       "روشن در هر دو سر" in admin.tunnel_cell("p", "198.51.100.2"))
-check("  the installer's own shown as the installer's",
-      "--tunnel" in admin.tunnel_cell("p", "198.51.100.1"))
+check("  the installer's own shown as it runs, with the form to change it here",
+      "--tunnel" not in admin.tunnel_cell("p", "198.51.100.1")
+      and "relay-tunnel" in admin.tunnel_cell("p", "198.51.100.1"))
 exits.clear()
 act(ip="198.51.100.2", on="0")
 check("off: its BackPack stopped and its files gone",
@@ -365,6 +391,126 @@ admin.apply_exit_tunnels()
 check("a relay no longer served loses its tunnel when the panel starts",
       not os.path.exists(os.path.join(admin.RELAY_TUNNELS, "198.51.100.3"))
       and admin.relay_tunnel("198.51.100.3") == {})
+
+print("a changed tunnel: this exit's end follows the relay's")
+exits.clear()
+r = Rec()
+admin.Admin.action(r, "relay-tunnel", {k: [v] for k, v in dict(
+    ip="198.51.100.2", on="1", direction="reverse", transport="tcp", port="9200").items()})
+check("saved, but this end is left as it runs until the relay has the new setting",
+      admin.handover_pending("198.51.100.2") and not [c for c in exits if "restart" in c]
+      and "منتظر رله" in admin.tunnel_cell("p", "198.51.100.2"), exits)
+admin.apply_exit_tunnels()
+check("  a restart of the panel leaves it so too",
+      admin.handover_pending("198.51.100.2") and not [c for c in exits if "restart" in c])
+delivered("198.51.100.2", ago=2)
+admin.handover_tick()
+check("  the relay just fetched it: a few seconds more, for its end to come up",
+      admin.handover_pending("198.51.100.2"))
+delivered("198.51.100.2", ago=60)
+admin.handover_tick()
+check("  then this end follows, and nothing is waiting any more",
+      not admin.handover_pending("198.51.100.2")
+      and ("systemctl", "restart", "smartdns-tunnel@198.51.100.2.service") in exits
+      and 'transport = "tcp"' in open(os.path.join(admin.RELAY_TUNNELS, "198.51.100.2",
+                                                    "tunnel.toml")).read(), exits)
+psrc = open(os.path.join(ROOT, "templates", "smartdns-panel"), encoding="utf-8").read()
+panel_mod = load("panel2", "templates/smartdns-panel")
+pstore = panel_mod.Store(os.path.join(tmp, "p2.db"))
+panel_mod.tunnel_sent(pstore, "198.51.100.2", {"on": True, "transport": "tcp"})
+first = json.loads(pstore.setting("relay_tunnel_sent:198.51.100.2"))
+panel_mod.tunnel_sent(pstore, "198.51.100.2", {"on": True, "transport": "tcp"})
+check("the panel notes when a relay was first sent a setting, not every sync",
+      json.loads(pstore.setting("relay_tunnel_sent:198.51.100.2")) == first
+      and json.loads(first["spec"]) == {"on": True, "transport": "tcp"})
+
+print("another program on the tunnel's ports")
+_real_run = sync.subprocess.run
+sync.subprocess.run = lambda *a, **k: type("R", (), {"returncode": 0, "stdout": (
+    'LISTEN 0 8192 127.0.0.1:18443 0.0.0.0:* users:(("ctunnel-engine",pid=11,fd=9))\n'
+    'LISTEN 0 8192 127.0.0.1:18843 0.0.0.0:* users:(("backpack",pid=22,fd=9))\n'
+    'LISTEN 0 8192 *:8444 *:* users:(("backpack",pid=22,fd=6))\n')})()
+sync.process_cgroup = lambda pid: {"11": "0::/system.slice/my-own-tunnel.service\n",
+                                   "22": "0::/system.slice/smartdns-tunnel.service\n"}[pid]
+check("a port held outside our tunnel's unit is named, with what holds it; ours are not",
+      sync.foreign_port_holders() == {18443: "ctunnel-engine"})
+sync.subprocess.run = _real_run
+ssrc = open(os.path.join(ROOT, "templates", "smartdns-sync"), encoding="utf-8").read()
+check("  and the relay tells the panel, in the tunnel's state",
+      "held = foreign_port_holders() if running else {}" in ssrc
+      and "دست برنامهٔ دیگری است" in ssrc)
+
+print("BackPack v2.1.0: encryption, splash, Stripe and the experimental transports")
+spec21 = {"transport": "tcpmux", "direction": "reverse", "port": 9100, "encryption": "stealth+",
+          "splash": True, "stripe": 8}
+relay_toml = sync.tunnel_toml_text(spec21, "203.0.113.9", "s3cret")
+exit_toml = admin.exit_tunnel_toml("198.51.100.2", dict(spec21), "s3cret")
+want = 'encryption = "stealth+"\nsplash = true\nspeed = "stripe"\nstripe_conns = 8\n'
+check("both ends write the same encryption, splash and Stripe, in their own table",
+      want in relay_toml and want in exit_toml and relay_toml.index("[server]") < relay_toml.index(want)
+      and exit_toml.index("[client]") < exit_toml.index(want), relay_toml + exit_toml)
+led = sync.tunnel_toml_text(dict(spec21, transport="ledger", encryption="", stripe=0,
+                                 splash=False), "203.0.113.9", "s3cret")
+check("Ledger is tcpmux with encryption = ledger, and tcpmux's mux tuning",
+      'transport = "tcpmux"' in led and 'encryption = "ledger"' in led and "ledger\"\n" in led
+      and 'transport = "ledger"' not in led)
+plain = sync.tunnel_toml_text({"transport": "tcp", "direction": "reverse", "port": 9100},
+                              "203.0.113.9", "s3cret")
+check("a tunnel without them writes none of their keys - v2.0.0 reads it as before",
+      "encryption" not in plain and "splash" not in plain and "speed" not in plain)
+bad = [("ws", {"encryption": "scrap"}), ("tcp", {"splash": True}), ("tide", {"stripe": 8}),
+       ("ws", {"stripe": 8}), ("kcp", {"encryption": "stealth"}), ("tcp", {"stripe": 5})]
+check("BackPack's own rules: scrap off ws, splash needs wss or an encryption, no Stripe on Tide or ws",
+      all(sync.bp21_problem(dict({"transport": tr, "direction": "reverse"}, **w))
+          and admin.bp21_problem(dict({"transport": tr, "direction": "reverse"}, **w))
+          for tr, w in bad)
+      and not sync.bp21_problem({"transport": "wss", "direction": "reverse", "splash": True})
+      and not sync.bp21_problem({"transport": "tcp", "direction": "reverse", "encryption": "scrap",
+                                 "stripe": 16}))
+check("the relay takes them from the panel, and refuses a mix BackPack would",
+      sync.clean_tunnel(dict(spec21, on=True)) == spec21
+      and sync.clean_tunnel({"on": True, "transport": "ws", "direction": "reverse", "port": 9100,
+                             "encryption": "scrap"}) is None)
+with open(sync.BACKPACK_BIN + ".version", "w") as fh:
+    fh.write("v2.0.0 abc\n")
+if os.path.exists(sync.PANEL_ENV_HERE):
+    os.unlink(sync.PANEL_ENV_HERE)          # a relay again, not a single machine
+sync.apply_tunnel(dict(spec21, on=True, exit="203.0.113.9"))
+check("a relay still on v2.0.0 does not start a tunnel it cannot run, and says why",
+      "2.1.0" in (sync.TUNNEL_REPORT["state"] or {}).get("error", ""), sync.TUNNEL_REPORT["state"])
+with open(sync.BACKPACK_BIN + ".version", "w") as fh:
+    fh.write("v2.1.0 40085b14\n")
+check("  and reports which BackPack it has",
+      sync.backpack_version(sync.BACKPACK_BIN) == (2, 1, 0)
+      and 'payload["backpack"] = "%d.%d.%d" % have' in open(os.path.join(ROOT, "templates", "smartdns-sync"), encoding="utf-8").read())
+psrc = open(os.path.join(ROOT, "templates", "smartdns-panel"), encoding="utf-8").read()
+check("the panel keeps it per relay", '"relay_backpack:" + who' in psrc)
+admin.STORE.run("DELETE FROM settings WHERE key = 'relay_backpack:198.51.100.2'")
+to = act(ip="198.51.100.2", on="1", direction="reverse", transport="tcpmux", port="9100",
+         encryption="stealth", stripe="8")
+check("the admin panel refuses them until the relay says it has v2.1.0",
+      to.startswith("nodes?m=!") and "2.1.0" in to, to)
+admin.STORE.run("INSERT INTO settings (key, value) VALUES ('relay_backpack:198.51.100.2', '2.1.0')")
+to = act(ip="198.51.100.2", on="1", direction="reverse", transport="tcpmux", port="9100",
+         encryption="stealth", stripe="8", splash="1")
+got = admin.relay_tunnel("198.51.100.2")
+check("  then saves them, and the exit's end has them",
+      not to.startswith("nodes?m=!") and got.get("encryption") == "stealth"
+      and got.get("stripe") == 8 and got.get("splash") is True
+      and 'encryption = "stealth"' in open(os.path.join(admin.RELAY_TUNNELS, "198.51.100.2",
+                                                         "tunnel.toml")).read(), to)
+check("  a mix BackPack refuses is refused here too",
+      act(ip="198.51.100.2", on="1", direction="reverse", transport="tide", port="9100",
+          stripe="8").startswith("nodes?m=!"))
+cell = admin.tunnel_cell("p", "198.51.100.2")
+check("the form offers them, with the four experimental transports, and shows them in the summary",
+      "name='encryption'" in cell and "name='stripe'" in cell and "value='chameleon'" in cell
+      and "Stripe ×8" in cell and "fieldset class='bp21'>" in cell)
+admin.STORE.run("DELETE FROM settings WHERE key = 'relay_backpack:198.51.100.2'")
+check("  greyed out, saying why, while one end is older",
+      "fieldset class='bp21' disabled" in admin.tunnel_cell("p", "198.51.100.2"))
+check("the quick setup offers none of the experimental transports",
+      "value='ledger'" not in admin.quick_tunnel_fields())
 
 shutil.rmtree(tmp, ignore_errors=True)
 print()

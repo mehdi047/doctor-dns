@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""smartdns-ipway - carries a template's IP addresses from customers' tunnels.
+
+usage: smartdns-ipway apply    read the wanted state as JSON on stdin
+       smartdns-ipway status   what is in force, and whether it is connected
+       smartdns-ipway off      take all of it away
+
+DNS can only send names through the relay. A game that connects straight to
+an address never asks a name, so the admin lists addresses in a template, the
+customer's WireGuard or OpenVPN sends just those here, and this carries them:
+
+    customer -> relay (wg0, ovpn-*, ppp*) -> ddipN -> exit (ddip) -> internet
+
+The way between the servers is a WireGuard of its own. The exit dials the
+relay, because a cloud exit usually has its inbound ports closed. A relay has
+one interface for each exit (ddip0, ddip1, ...); an exit has one, ddip, with
+every relay on it. A relay shows itself to every exit as one address of
+10.69.0.0/16, so an exit never has to know the customers behind it.
+
+It must never become a VPN for anybody. On the relay only a customer whose
+service is active, to an address their own template lists, is marked, and only
+what is marked leaves through ddipN. The exit checks the address again
+against everything listed. All else that would be forwarded is dropped, at
+both ends, before the interfaces are even up.
+
+The one exception is the admin's own choice, "through": every packet of an
+L2TP customer, the listed addresses to the exit and the rest out of the
+relay itself - never to a private network, and never to port 25.
+"""
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+DIR = os.environ.get("SMARTDNS_IPWAY_DIR", "/etc/smart-dns/ipway")
+NFT_D = os.environ.get("SMARTDNS_NFT_D", "/etc/nftables.d")
+SYSCTL = os.environ.get("SMARTDNS_IPWAY_SYSCTL", "/etc/sysctl.d/62-smartdns-ipway.conf")
+NFT_NAME = "45-smartdns-ipway.conf"
+TABLE = "smartdns_ipway"
+EXIT_IF = "ddip"
+IF_RE = re.compile(r"^ddip\d?$")
+SLOTS = 8                     # exits a relay can have a way to
+MARK = 0xDD0000               # + slot + 1; above every shaping mark
+RT_BASE = 770                 # routing table and rule priority, + slot
+LINK_NET = ipaddress.ip_network("10.69.0.0/16")
+CLIENT_NETS = "10.66.0.0/16, 10.67.0.0/16, 10.68.0.0/16"
+L2TP_NET = "10.68.0.0/16"
+FRESH = 180                   # a live link shakes hands every two minutes
+KEEPALIVE = 20
+KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
+# Where no customer's packet may go, whatever a list says.
+PRIVATE = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+           "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15",
+           "224.0.0.0/3")
+
+
+def run(*args, data=None):
+    return subprocess.run(list(args), input=data, capture_output=True, text=True, timeout=60)
+
+
+def must(*args, data=None):
+    r = run(*args, data=data)
+    if r.returncode:
+        raise RuntimeError("%s: %s" % (" ".join(args[:4]), (r.stderr or r.stdout).strip()[:200]))
+    return r.stdout
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def write(path, text, mode):
+    """Write it if it is not so already; True when it changed."""
+    if read(path) == text:
+        return False
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    return True
+
+
+# ------------------------------------------------------------------ the spec
+def ip4(v):
+    try:
+        return str(ipaddress.IPv4Address(str(v)))
+    except ValueError:
+        return None
+
+
+def nets(raw):
+    """The ranges of a list: IPv4, none of them private - collapsed, so two
+    that overlap are one."""
+    out = []
+    private = [ipaddress.ip_network(p) for p in PRIVATE]
+    for v in raw if isinstance(raw, list) else []:
+        try:
+            n = ipaddress.IPv4Network(str(v))
+        except ValueError:
+            continue
+        if n.prefixlen >= 8 and not any(n.overlaps(p) for p in private):
+            out.append(n)
+    return [str(n) for n in ipaddress.collapse_addresses(out)]
+
+
+def slot_of(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < SLOTS else None
+
+
+def port_of(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 65535 else None
+
+
+def in_net(ip, net):
+    return ipaddress.IPv4Address(ip) in ipaddress.ip_network(net)
+
+
+def clean_relay(raw):
+    lists = {}
+    for tid, v in (raw.get("lists") or {}).items():
+        got = nets(v)
+        if re.fullmatch(r"\d{1,9}", str(tid)) and got:
+            lists[str(tid)] = got
+    clients = {}
+    for ip, tid in (raw.get("clients") or {}).items():
+        ip = ip4(ip)
+        if ip and str(tid) in lists and any(
+                in_net(ip, n) for n in CLIENT_NETS.split(", ")):
+            clients[ip] = str(tid)
+    links, seen = [], set()
+    for l in raw.get("links") or []:
+        slot, port = slot_of(l.get("slot")), port_of(l.get("port"))
+        if slot is None or port is None or slot in seen \
+                or not KEY_RE.fullmatch(str(l.get("peer") or "")):
+            continue
+        seen.add(slot)
+        links.append({"slot": slot, "port": port, "peer": l["peer"]})
+    order = [s for s in raw.get("order") or [] if slot_of(s) is not None and s in seen]
+    order += [l["slot"] for l in links if l["slot"] not in order]
+    custom = {}
+    for ip, slot in (raw.get("custom") or {}).items():
+        if ip4(ip) in clients and slot_of(slot) is not None and slot in seen:
+            custom[ip4(ip)] = slot
+    full = raw.get("through")
+    through = sorted({ip4(v) for v in full if ip4(v) and in_net(ip4(v), L2TP_NET)}) \
+        if isinstance(full, list) else None
+    addr, priv = ip4(raw.get("addr")), str(raw.get("priv") or "")
+    if links and (not addr or not in_net(addr, str(LINK_NET)) or not KEY_RE.fullmatch(priv)):
+        raise ValueError("the relay's own address or key is not valid")
+    if not lists:
+        links, order, custom = [], [], {}
+    return {"lists": lists, "clients": clients, "links": links, "order": order,
+            "custom": custom, "through": through, "addr": addr, "priv": priv}
+
+
+def clean_exit(raw):
+    relays = []
+    for r in raw.get("relays") or []:
+        ip, addr, port = ip4(r.get("ip")), ip4(r.get("addr")), port_of(r.get("port"))
+        if ip and addr and port and in_net(addr, str(LINK_NET)) \
+                and KEY_RE.fullmatch(str(r.get("pub") or "")):
+            relays.append({"ip": ip, "addr": addr, "port": port, "pub": r["pub"]})
+    addr, priv = ip4(raw.get("addr")), str(raw.get("priv") or "")
+    if relays and (not addr or not in_net(addr, str(LINK_NET)) or not KEY_RE.fullmatch(priv)):
+        raise ValueError("the exit's own address or key is not valid")
+    return {"relays": relays, "nets": nets(raw.get("nets")), "addr": addr, "priv": priv}
+
+
+# -------------------------------------------------------------- the firewall
+def wan():
+    r = run("ip", "-o", "route", "get", "1.1.1.1")
+    f = r.stdout.split()
+    if r.returncode or "dev" not in f:
+        raise RuntimeError("no way to the internet: %s" % r.stderr.strip()[:200])
+    dev = f[f.index("dev") + 1]
+    if not re.fullmatch(r"[A-Za-z0-9_.@:-]{1,15}", dev):
+        raise RuntimeError("cannot use the interface %r" % dev)
+    return dev
+
+
+def a_set(name, elements, interval=False):
+    return ("    set %s {\n        type ipv4_addr\n%s%s    }\n"
+            % (name, "        flags interval\n" if interval else "",
+               "        elements = { %s }\n" % ", ".join(elements) if elements else ""))
+
+
+def head(what):
+    return ("# written by smartdns-ipway: %s\n"
+            "table inet %s\ndelete table inet %s\ntable inet %s {\n"
+            % (what, TABLE, TABLE, TABLE))
+
+
+# A tunnel inside a tunnel carries less in each packet; TCP is told so.
+CLAMP = "tcp flags syn tcp option maxseg size set rt mtu"
+
+
+def relay_nft(spec, out, pick, ours):
+    """`pick`: the slot the lists go through now. `ours`: forwarding is on
+    here because of this program, so nothing else may use it."""
+    text = [head("listed addresses to the exit, and nothing else")]
+    for tid, ranges in sorted(spec["lists"].items()):
+        text.append(a_set("n" + tid, ranges, True))
+        text.append(a_set("c" + tid, sorted(ip for ip, t in spec["clients"].items()
+                                            if t == tid)))
+    for slot in sorted(set(spec["custom"].values())):
+        text.append(a_set("x%d" % slot, sorted(ip for ip, s in spec["custom"].items()
+                                               if s == slot)))
+    if spec["through"] is not None:
+        text.append(a_set("through", spec["through"]))
+        text.append(a_set("private", PRIVATE, True))
+    text.append("    chain choose {\n")
+    if pick is not None:
+        for tid in sorted(spec["lists"]):
+            text.append("        ip saddr @c%s ip daddr @n%s meta mark set 0x%x\n"
+                        % (tid, tid, MARK + pick + 1))
+        for slot in sorted(set(spec["custom"].values())):
+            text.append("        meta mark 0x%x ip saddr @x%d meta mark set 0x%x\n"
+                        % (MARK + pick + 1, slot, MARK + slot + 1))
+    text.append("    }\n"
+                "    chain prerouting {\n"
+                "        type filter hook prerouting priority -150 ; policy accept ;\n"
+                "        iifname \"wg0\" jump choose\n"
+                "        iifname \"ovpn-*\" jump choose\n")
+    if spec["through"] is not None:
+        # What an L2TP customer sends must be from the address it was given;
+        # WireGuard and OpenVPN see to that themselves.
+        text.append("        iifname \"ppp*\" ip saddr %s fib saddr . iif oif missing drop\n"
+                    "        iifname \"ppp*\" ip saddr %s jump choose\n" % (L2TP_NET, L2TP_NET))
+    text.append("    }\n")
+    text.append("    chain forward {\n"
+                "        type filter hook forward priority -20 ; policy accept ;\n"
+                "        oifname \"ddip*\" ip saddr { %s } meta mark & 0xffff00 == 0x%x"
+                " jump carry\n"
+                "        oifname \"ddip*\" drop\n"
+                "        iifname \"ddip*\" ct state established,related jump carry\n"
+                "        iifname \"ddip*\" drop\n" % (CLIENT_NETS, MARK))
+    if spec["through"] is not None:
+        text.append("        iifname \"ppp*\" ip saddr %s jump through\n"
+                    "        iifname \"%s\" oifname \"ppp*\" ip daddr %s"
+                    " ct state established,related jump carry\n"
+                    "        oifname \"ppp*\" ip daddr %s drop\n"
+                    % (L2TP_NET, out, L2TP_NET, L2TP_NET))
+    if ours:
+        text.append("        iifname \"%s\" oifname \"%s\" drop\n" % (out, out))
+    text.append("    }\n"
+                "    chain carry {\n        %s\n        accept\n    }\n" % CLAMP)
+    if spec["through"] is not None:
+        text.append("    chain through {\n"
+                    "        ip saddr != @through drop\n"
+                    "        ip daddr @private drop\n"
+                    "        tcp dport 25 drop\n"
+                    "        oifname \"%s\" jump carry\n"
+                    "        drop\n"
+                    "    }\n" % out)
+    text.append("    chain input {\n"
+                "        type filter hook input priority -5 ; policy accept ;\n"
+                "        iifname \"ddip*\" icmp type echo-request accept\n"
+                "        iifname \"ddip*\" ct state established,related accept\n"
+                "        iifname \"ddip*\" drop\n"
+                "    }\n"
+                "    chain postrouting {\n"
+                "        type nat hook postrouting priority 100 ; policy accept ;\n")
+    if spec["links"]:
+        text.append("        oifname \"ddip*\" ip saddr { %s } snat ip to %s\n"
+                    % (CLIENT_NETS, spec["addr"]))
+    if spec["through"] is not None:
+        text.append("        oifname \"%s\" ip saddr %s masquerade\n" % (out, L2TP_NET))
+    text.append("    }\n}\n")
+    return "".join(text)
+
+
+def exit_nft(spec, out, ours):
+    return "".join([
+        head("the relays' listed addresses, and nothing else"),
+        a_set("nets", spec["nets"], True),
+        a_set("relays", sorted(r["addr"] for r in spec["relays"])),
+        "    chain forward {\n"
+        "        type filter hook forward priority -20 ; policy accept ;\n"
+        "        iifname \"ddip*\" ip saddr @relays ip daddr @nets oifname \"%s\" jump carry\n"
+        "        iifname \"ddip*\" drop\n"
+        "        iifname \"%s\" oifname \"ddip*\" ct state established,related jump carry\n"
+        "        oifname \"ddip*\" drop\n" % (out, out),
+        "        iifname \"%s\" oifname \"%s\" drop\n" % (out, out) if ours else "",
+        "    }\n"
+        "    chain carry {\n        %s\n        accept\n    }\n"
+        "    chain input {\n"
+        "        type filter hook input priority -5 ; policy accept ;\n"
+        "        iifname \"ddip*\" icmp type echo-request accept\n"
+        "        iifname \"ddip*\" ct state established,related accept\n"
+        "        iifname \"ddip*\" drop\n"
+        "    }\n"
+        "    chain postrouting {\n"
+        "        type nat hook postrouting priority 100 ; policy accept ;\n"
+        "        oifname \"%s\" ip saddr %s masquerade\n"
+        "    }\n}\n" % (CLAMP, out, LINK_NET)])
+
+
+def nft_path():
+    # A relay loads nftables.d at boot; an exit has none, and there this is
+    # put back when the panel starts.
+    return os.path.join(NFT_D if os.path.isdir(NFT_D) else DIR, NFT_NAME)
+
+
+def lock(text):
+    """The firewall loaded, or RuntimeError: without it nothing goes up. The
+    file is kept only once the kernel has taken it."""
+    path = nft_path()
+    if read(path) == text and run("nft", "list", "table", "inet", TABLE).returncode == 0:
+        return
+    must("nft", "-f", "-", data=text)
+    write(path, text, 0o600)
+
+
+def forwarding():
+    """Turn forwarding on. True when it is on because of us."""
+    if read(SYSCTL) is not None:
+        ours = True
+    elif (read("/proc/sys/net/ipv4/ip_forward") or "").strip() == "1":
+        return False
+    else:
+        ours = write(SYSCTL, "# written by smartdns-ipway: customers' listed addresses are"
+                             " forwarded to the exit\nnet.ipv4.ip_forward = 1\n", 0o644)
+    return ours
+
+
+def turn_on_forwarding():
+    must("sysctl", "-qw", "net.ipv4.ip_forward=1")
+
+
+def iptables_let(on, through=False):
+    """ufw and Docker leave the FORWARD chain closed; what the lock above has
+    already let through is let through there too."""
+    rules = [("-i", "ddip+"), ("-o", "ddip+")]
+    both = rules + [("-s", L2TP_NET), ("-d", L2TP_NET)]
+    try:
+        shut = "-P FORWARD DROP" in run("iptables", "-S", "FORWARD").stdout
+    except OSError:
+        return
+    want = (both if through else rules) if on and shut else []
+    for rule in both:
+        have = run("iptables", "-C", "FORWARD", *rule, "-j", "ACCEPT").returncode == 0
+        if rule in want and not have:
+            run("iptables", "-I", "FORWARD", *rule, "-j", "ACCEPT")
+        elif have and rule not in want:
+            run("iptables", "-D", "FORWARD", *rule, "-j", "ACCEPT")
+
+
+# ------------------------------------------------------------ the interfaces
+def ours_up():
+    try:
+        return sorted(n for n in os.listdir("/sys/class/net") if IF_RE.fullmatch(n))
+    except OSError:
+        return []
+
+
+def link_up(name, conf, addr, routes=()):
+    fresh = name not in ours_up()
+    if fresh:
+        must("ip", "link", "add", name, "type", "wireguard")
+    path = os.path.join(DIR, name + ".conf")
+    if write(path, conf, 0o600) or fresh:
+        must("wg", "syncconf", name, path)
+    must("ip", "addr", "replace", addr + "/32", "dev", name)
+    must("ip", "link", "set", name, "up")
+    # Replies come back on this interface from addresses routed elsewhere.
+    run("sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=2" % name)
+    for r in routes:
+        must("ip", "route", "replace", *r, "dev", name)
+
+
+def link_down(name):
+    run("ip", "link", "del", name)
+    try:
+        os.unlink(os.path.join(DIR, name + ".conf"))
+    except OSError:
+        pass
+
+
+def handshakes(name):
+    """{public key: seconds since its last handshake, None for never}."""
+    out = {}
+    for line in run("wg", "show", name, "latest-handshakes").stdout.splitlines():
+        f = line.split()
+        if len(f) == 2 and f[1].isdigit():
+            out[f[0]] = max(0, int(time.time()) - int(f[1])) if f[1] != "0" else None
+    return out
+
+
+def alive(age):
+    return age is not None and age < FRESH
+
+
+def rules_now():
+    """{slot} of the rules of ours that are there."""
+    out = set()
+    for line in run("ip", "-4", "rule", "show").stdout.splitlines():
+        m = re.search(r"fwmark 0x(dd00[0-9a-f]{2})\b", line)
+        if m:
+            out.add(int(m.group(1), 16) - MARK - 1)
+    return out
+
+
+def rule(verb, slot):
+    return run("ip", "-4", "rule", verb, "fwmark", "0x%x" % (MARK + slot + 1),
+               "lookup", str(RT_BASE + slot), "priority", str(RT_BASE + slot))
+
+
+def relay_conf(spec, l):
+    return ("[Interface]\nPrivateKey = %s\nListenPort = %d\n\n"
+            "[Peer]\nPublicKey = %s\nAllowedIPs = 0.0.0.0/0\n"
+            % (spec["priv"], l["port"], l["peer"]))
+
+
+def exit_conf(spec):
+    return "[Interface]\nPrivateKey = %s\n" % spec["priv"] + "".join(
+        "\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/32\nEndpoint = %s:%d\n"
+        "PersistentKeepalive = %d\n" % (r["pub"], r["addr"], r["ip"], r["port"], KEEPALIVE)
+        for r in sorted(spec["relays"], key=lambda r: r["addr"]))
+
+
+def pick_slot(order, up):
+    """The first exit that answers; none does, the first."""
+    return next((s for s in order if s in up), order[0] if order else None)
+
+
+def apply_relay(spec):
+    want = {"ddip%d" % l["slot"]: l for l in spec["links"]}
+    ages = {}
+    for name, l in want.items():
+        ages[l["slot"]] = handshakes(name).get(l["peer"]) if name in ours_up() else None
+    up = {s for s, age in ages.items() if alive(age)}
+    pick = pick_slot(spec["order"], up)
+    # A customer's own exit that is down: the others, as with names.
+    spec = dict(spec, custom={ip: s for ip, s in spec["custom"].items()
+                              if s in up and s != pick})
+    lock(relay_nft(spec, wan(), pick, forwarding()))
+    for name in ours_up():
+        if name not in want:
+            link_down(name)
+    for name, l in sorted(want.items()):
+        link_up(name, relay_conf(spec, l), spec["addr"])
+        must("ip", "route", "replace", "default", "dev", name, "table",
+             str(RT_BASE + l["slot"]))
+    slots, have = {l["slot"] for l in spec["links"]}, rules_now()
+    for slot in have - slots:
+        rule("del", slot)
+    for slot in slots - have:
+        if rule("add", slot).returncode:
+            raise RuntimeError("ip rule for exit %d not added" % slot)
+    turn_on_forwarding()
+    iptables_let(True, spec["through"] is not None)
+    return {"on": True, "links": {str(s): a for s, a in ages.items()}, "pick": pick,
+            "through": spec["through"] is not None}
+
+
+def apply_exit(spec):
+    lock(exit_nft(spec, wan(), forwarding()))
+    for name in ours_up():
+        if name != EXIT_IF:
+            link_down(name)
+    link_up(EXIT_IF, exit_conf(spec), spec["addr"], [(str(LINK_NET),)])
+    turn_on_forwarding()
+    iptables_let(True)
+    seen = handshakes(EXIT_IF)
+    return {"on": True, "relays": {r["ip"]: seen.get(r["pub"]) for r in spec["relays"]}}
+
+
+def interfaces_off():
+    for name in ours_up():
+        link_down(name)
+    for slot in rules_now():
+        rule("del", slot)
+
+
+def off():
+    """All of it away, quietly when there is none. The lock goes last."""
+    interfaces_off()
+    iptables_let(False)
+    if read(SYSCTL) is not None:
+        # Forwarding was off before us, so off again.
+        os.unlink(SYSCTL)
+        run("sysctl", "-qw", "net.ipv4.ip_forward=0")
+    for path in (os.path.join(NFT_D, NFT_NAME), os.path.join(DIR, NFT_NAME)):
+        if os.path.exists(path):
+            os.unlink(path)
+    run("nft", "delete", "table", "inet", TABLE)
+    try:
+        os.rmdir(DIR)
+    except OSError:
+        pass
+    return {"on": False}
+
+
+def there_is_any():
+    return bool(ours_up() or read(SYSCTL) is not None
+                or any(os.path.exists(os.path.join(d, NFT_NAME)) for d in (NFT_D, DIR))
+                or run("nft", "list", "table", "inet", TABLE).returncode == 0)
+
+
+def apply(raw):
+    try:
+        if raw.get("role") == "relay":
+            spec = clean_relay(raw)
+            idle = not spec["links"] and spec["through"] is None
+        elif raw.get("role") == "exit":
+            spec = clean_exit(raw)
+            idle = not spec["relays"] or not spec["nets"]
+        else:
+            raise ValueError("no role")
+        if idle:
+            return off() if there_is_any() else {"on": False}
+        if (spec.get("links") or spec.get("relays")) and run("which", "wg").returncode:
+            raise RuntimeError("wireguard-tools is not installed - run the installer again")
+        return (apply_relay if raw["role"] == "relay" else apply_exit)(spec)
+    except (RuntimeError, ValueError, TypeError, AttributeError, OSError,
+            subprocess.SubprocessError) as e:
+        # Without its lock nothing of it is left standing.
+        try:
+            if run("nft", "list", "table", "inet", TABLE).returncode:
+                off()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return {"on": False, "error": str(e)[:300]}
+
+
+def status():
+    names = ours_up()
+    locked = run("nft", "list", "table", "inet", TABLE).returncode == 0
+    return {"on": bool(names or locked), "locked": locked,
+            "links": {n: handshakes(n) for n in names},
+            "forwarding": (read("/proc/sys/net/ipv4/ip_forward") or "").strip() == "1"}
+
+
+def main():
+    verb = sys.argv[1] if len(sys.argv) > 1 else ""
+    if verb == "apply":
+        try:
+            raw = json.loads(sys.stdin.read())
+        except ValueError as e:
+            sys.exit("stdin is not valid json: %s" % e)
+        res = apply(raw if isinstance(raw, dict) else {})
+        print(json.dumps(res))
+        return 1 if res.get("error") else 0
+    if verb == "status":
+        if "--json" in sys.argv:
+            print(json.dumps(status()))
+            return 0
+        s = status()
+        if not s["on"]:
+            print("off - no IP address is listed")
+            return 0
+        print("firewall: %s" % ("loaded" if s["locked"] else "NOT LOADED"))
+        print("forwarding: %s" % ("on" if s["forwarding"] else "OFF"))
+        for name, peers in s["links"].items():
+            for key, age in peers.items():
+                print("%-6s %s...  %s" % (name, key[:8], "connected, %ds ago" % age
+                                          if alive(age) else "NOT CONNECTED"))
+        return 0
+    if verb == "off":
+        print(json.dumps(off()))
+        return 0
+    sys.stderr.write(__doc__.split("\n\n")[1] + "\n")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

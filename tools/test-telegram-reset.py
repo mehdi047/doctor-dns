@@ -185,7 +185,7 @@ check("the right code sets the password and signs in", res["ok"] and res.get("se
 check("the new password works", panel.check_password(user(ali["id"]), "brand-new-pass"))
 check("the old one does not", not panel.check_password(user(ali["id"]), "old-password-1"))
 check("everybody else signed in is out", not store.one(
-    "SELECT 1 FROM panel_sessions WHERE token IN (?, ?)", (ali_session, ali_other)))
+    "SELECT 1 FROM panel_sessions WHERE token IN (?, ?)", (panel.token_key(ali_session), panel.token_key(ali_other))))
 res2 = panel.reset_confirm(store, "ali", six, "another-pass-1", "1.2.3.4")
 check("the code does not work twice", res2["error"] == "bad_code")
 

@@ -65,7 +65,7 @@ check("the hop is on loopback only", "listen 127.0.0.1:8446;" in stream
       and not re.search(r"listen\s+8446", stream))
 check("and asks its resolver for AAAA records only", "resolver __RESOLVERS__ ipv4=off;" in stream)
 check("the public server still resolves over IPv4 only",
-      stream.index("resolver __RESOLVERS__ ipv6=off;") < stream.index("listen 443;"))
+      stream.index("resolver __RESOLVERS__ ipv6=off;") < stream.index("include /etc/nginx/smartdns-exit-https.conf;"))
 # The relay, and loopback - where the tunnel's end on this machine hands its
 # connections in. Nobody else.
 check("only the relays, and the tunnel's end on this machine, may use the public server",
@@ -98,7 +98,7 @@ check("sed accepts the expression either way", rc1 == 0 and rc2 == 0)
 check("no IPv6 hop is left", "8446" not in gone and "ipv4=off" not in gone, gs)
 check("no Google rule is left", r"google\.com" not in gs, gs)
 check("what remains sends everything to $target:443 - the old behaviour",
-      re.search(r"map \$target \$upstream \{\s*default  \$target:443;\s*\}", gs) is not None, gs)
+      re.search(r"map \$target \$upstream \{\s*default  \$target:443;\s*(#[^\n]*\s*)*resolver\.doctor-dns\.invalid  127\.0\.0\.1:8653;\s*\}", gs) is not None, gs)
 check("the braces still balance", gone.count("{") == gone.count("}"),
       "%d/%d" % (gone.count("{"), gone.count("}")))
 check("and so do they with the block in", conf.count("{") == conf.count("}"))

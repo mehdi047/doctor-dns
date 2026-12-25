@@ -15,7 +15,8 @@
 #   smartdns-ctunnel bridge                  the relay's nginx bridge
 #
 # Read from the environment: ROLE (relay or exit), RELAY_IP, EXIT_IP,
-# TUNNEL_TRANSPORT, TUNNEL_DIRECTION, TUNNEL_PORT, CTUNNEL_NAME, CTUNNEL_INDEX.
+# TUNNEL_TRANSPORT, TUNNEL_DIRECTION, TUNNEL_PORT, CTUNNEL_NAME, CTUNNEL_INDEX,
+# CTUNNEL_PROFILE and CTUNNEL_LIVE (the profile, and AUTO's tier now).
 set -euo pipefail
 CTUNNEL_NAME="${CTUNNEL_NAME:-ddns}"
 TUNNEL=ctunnel
@@ -26,8 +27,9 @@ TUNNEL_LOCAL_API=18843
 TUNNEL_LOCAL_SPOTIFY=14070
 TUNNEL_LOCAL_BLIZZARD=11119
 CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws pck udpmux udp game-kcp quic-datagram"
-CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls gre ipip 6to4 6to4-gre xgre xgre-ip ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp eoip gretap vxlan geneve l2tpv3 etherip"
-CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE"
+CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec game-udp game-fec game-dup game-dtls gre ipip 6to4 xgre xgre-ip eoip vxlan"
+CTUNNEL_LEGACY="quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco 6to4-gre ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp gretap geneve l2tpv3 etherip"
+CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE $CTUNNEL_LEGACY"
 CTUNNEL_USERSPACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
 CTUNNEL_KERNEL_PORT="wireguard fou-gre gue-ipip bareudp vxlan geneve"
 
@@ -54,6 +56,24 @@ ctunnel_needs_port() {
     ctunnel_userspace "$1" || ctunnel_kernel_port "$1"
 }
 
+ctunnel_profile_lines() {
+    local want="${CTUNNEL_PROFILE:-eco}" tier
+    case "$want" in eco|turbo|hyper|auto) ;; *) want=eco ;; esac
+    if [ "${1:-}" != l4 ] && ! ctunnel_userspace "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; then
+        want=eco
+    fi
+    tier="$want"
+    if [ "$want" = auto ]; then
+        tier="${CTUNNEL_LIVE:-eco}"
+        case "$tier" in eco|turbo|hyper) ;; *) tier=eco ;; esac
+    fi
+    # A port-forwarding tunnel on ECO as it always was: no line, the engine's default.
+    if [ "${1:-}" = l4 ] && [ "$want" = eco ]; then return 0; fi
+    printf 'PROFILE="%s"\n' "$tier"
+    if [ "$want" = auto ]; then printf '# doctor dns: profile auto\n'; fi
+    return 0
+}
+
 ctunnel_env() {
     local role peer
     if [ "$ROLE" = relay ]; then role=iran; peer="$EXIT_IP"; else role=kharej; peer="$RELAY_IP"; fi
@@ -65,6 +85,7 @@ ctunnel_env() {
     fi
     printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
            "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
+    ctunnel_profile_lines l4
 }
 
 ctunnel_iface_env() {
@@ -92,7 +113,7 @@ ctunnel_iface_env() {
             printf 'PADDING="16"\n' ;;
     esac
     if [ "$TUNNEL_DIRECTION" = reverse ]; then printf 'REVERSE="1"\n'; else printf 'REVERSE="0"\n'; fi
-    printf 'PROFILE="eco"\n'
+    ctunnel_profile_lines
     if [ "$TUNNEL_TRANSPORT" = wireguard ]; then
         read -r wg _ <<<"$(ctunnel_wg_keys "$secret|$role")"
         printf 'WG_PRIVATE="%s"\nWG_PEER_PUBLIC="%s"\n' "$wg" "$(ctunnel_wg_keys "$secret|$peerrole" | cut -d' ' -f2)"
@@ -171,8 +192,14 @@ ctunnel_bridge_text() {
         for line in "$TUNNEL_LOCAL_HTTPS 443" "$TUNNEL_LOCAL_HTTP 80" "$TUNNEL_LOCAL_API 8443" \
                     "$TUNNEL_LOCAL_SPOTIFY 4070" "$TUNNEL_LOCAL_BLIZZARD 1119"; do
             set -- $line
-            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 10s;\n    proxy_timeout 10m;\n    proxy_pass %s:%s;\n}\n' \
-                   "$1" "$L3_EXIT" "$2"
+            # Across the tunnel first, the exit's own address when that does
+            # not connect: nginx listens on the local port itself, so the
+            # backup in smartdns-exit.conf never sees the tunnel down - this
+            # one does. A failed try keeps the tunnel's side off for 15s.
+            printf 'upstream ct_bridge_%s {\n    server %s:%s max_fails=1 fail_timeout=15s;\n    server %s:%s backup;\n}\n' \
+                   "$2" "$L3_EXIT" "$2" "$EXIT_IP" "$2"
+            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 4s;\n    proxy_timeout 10m;\n    proxy_pass ct_bridge_%s;\n}\n' \
+                   "$1" "$2"
         done
     fi
 }

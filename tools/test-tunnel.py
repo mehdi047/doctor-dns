@@ -58,11 +58,11 @@ def function(name):
 tmp = tempfile.mkdtemp()
 variables = "\n".join(re.findall(
     r"^(?:BACKPACK_\w+|TUNNEL_(?:DIR|NFT|LOCAL_HTTPS|LOCAL_HTTP|LOCAL_API|LOCAL_SPOTIFY|LOCAL_BLIZZARD"
-    r"|REVERSE_TRANSPORTS|DIRECT_TRANSPORTS|L3_TRANSPORTS|L3_REMOVED))=.*$",
+    r"|REVERSE_TRANSPORTS|L3_TRANSPORTS))=.*$",
     LOGIC, re.M))
 names = ["tunnel_transport_ok", "tunnel_preset_ok", "tunnel_tuning", "tunnel_port_problem",
          "parse_tunnel_spec",
-         "tunnel_token", "tunnel_pair_token", "tunnel_toml", "ask_tunnel"]
+         "tunnel_token", "tunnel_pair_token", "tunnel_toml", "ask_tunnel", "backpack_removed"]
 bodies = [function(n) for n in names]
 check("the tunnel's functions are all in the installer", all(bodies),
       str([n for n, b in zip(names, bodies) if not b]))
@@ -144,6 +144,8 @@ check("turning it off takes BackPack's metrics away too, not only the config",
 check("the installer puts smartdns-tunnel and smartdns-menu on both machines",
       "payload SMARTDNS_TUNNEL > /usr/local/bin/smartdns-tunnel" in LOGIC
       and "payload SMARTDNS_MENU > /usr/local/bin/smartdns-menu" in LOGIC
+      and "payload D_DNS > /usr/local/bin/d-dns" in LOGIC
+      and "payload SMARTDNS_DOCTOR > /usr/local/bin/smartdns-doctor" in LOGIC
       and LOGIC.index("payload SMARTDNS_MENU") < LOGIC.index('if [ -n "${PANEL_DOMAIN:-}" ]; then\n    step "HTTPS'))
 
 
@@ -162,12 +164,14 @@ for p, why in (("22", "ssh"), ("53", "dns"), ("80", "proxy"), ("443", "proxy"),
 
 print("the spec the pairing token carries")
 for spec, want in (("bp-stealth-8444-r", "backpack stealth 8444 reverse"),
-                   ("bp-wss-9443-d", "backpack wss 9443 direct"),
+                   ("bp-pck-9443-l", "backpack pck 9443 l3"),
                    ("bp-wssmux-2083-r", "backpack wssmux 2083 reverse"),
                    ("bp-xdi-7443-r", "backpack xdi 7443 reverse")):
     got = sh('parse_tunnel_spec %s && echo "$TUNNEL $TUNNEL_TRANSPORT $TUNNEL_PORT $TUNNEL_DIRECTION"' % spec)
     check("%s is read back" % spec, got == want, got)
-for spec, why in (("bp-kcp-8444-d", "kcp is reverse-only"),
+for spec, why in (("bp-kcp-8444-l", "kcp is reverse-only"),
+                  ("bp-stealth-8444-d", "BackPack's first direct engine is gone"),
+                  ("bp-quic-8444-l", "so is the direct tunnel's quic"), ("bp-udp-8444-l", "and its udp"),
                   ("bp-stealth-443-r", "443 is the proxy"),
                   ("bp-nosuch-8444-r", "no such transport"),
                   ("bp-stealth-8444-x", "no such direction"),
@@ -185,9 +189,8 @@ print("the config each end writes")
 common = 'TUNNEL_TRANSPORT=%s TUNNEL_PORT=8444 RELAY_IP=198.51.100.1 EXIT_IP=203.0.113.2 PANEL_DOMAIN="" '
 confs = {}
 for role in ("relay", "exit"):
-    for d in ("reverse", "direct"):
-        confs[role, d] = sh(common % "stealth" + 'ROLE=%s TUNNEL_DIRECTION=%s tunnel_toml s3cret' % (role, d))
-rr, xr, rd, xd = confs["relay", "reverse"], confs["exit", "reverse"], confs["relay", "direct"], confs["exit", "direct"]
+    confs[role] = sh(common % "stealth" + 'ROLE=%s TUNNEL_DIRECTION=reverse tunnel_toml s3cret' % role)
+rr, xr = confs["relay"], confs["exit"]
 check("reverse: the relay listens on the tunnel port",
       "[server]" in rr and 'bind_addr = "0.0.0.0:8444"' in rr, rr)
 check("  and hands the exit's 443, 80, sync API, Spotify's 4070 and Battle.net's 1119 to loopback only",
@@ -195,11 +198,6 @@ check("  and hands the exit's 443, 80, sync API, Spotify's 4070 and Battle.net's
       ' "127.0.0.1:18843=8443", "127.0.0.1:14070=4070", "127.0.0.1:11119=1119"]' in rr, rr)
 check("reverse: the exit dials the relay",
       "[client]" in xr and 'remote_addr = "198.51.100.1:8444"' in xr, xr)
-check("direct: the relay dials the exit, with the same local ports",
-      'role = "iran"' in rd and 'addr = "203.0.113.2:8444"' in rd
-      and "127.0.0.1:18443=443" in rd and "127.0.0.1:18843=8443" in rd
-      and "127.0.0.1:14070=4070" in rd and "127.0.0.1:11119=1119" in rd, rd)
-check("direct: the exit listens", 'role = "kharej"' in xd and 'addr = "0.0.0.0:8444"' in xd, xd)
 tokens = {re.search(r'token = "(\w+)"', c).group(1) for c in confs.values()}
 check("every end carries the same token", len(tokens) == 1, str(tokens))
 check("and not the secret it came from", "s3cret" not in "".join(confs.values()))
@@ -209,6 +207,36 @@ wss = sh(common % "wss" + "ROLE=relay TUNNEL_DIRECTION=reverse tunnel_toml s3cre
 check("wss on the listening end names a certificate, self-signed without a domain",
       "tls_cert" in wss and "tls_key" in wss, wss)
 check("the dialling end needs none", "tls_cert" not in sh(common % "wss" + "ROLE=exit TUNNEL_DIRECTION=reverse tunnel_toml s3cret"))
+
+print("a tunnel of a kind BackPack no longer has")
+gone_dir = os.path.join(tmp, "relay-tunnels")
+
+
+def removed(env="", text=None):
+    shutil.rmtree(gone_dir, ignore_errors=True)
+    if text is not None:
+        os.makedirs(os.path.join(gone_dir, "198.51.100.9"))
+        with open(os.path.join(gone_dir, "198.51.100.9", "tunnel.toml"), "w", newline="\n") as fh:
+            fh.write(text)
+    return sh('RELAY_TUNNELS_DIR="%s"; %s backpack_removed' % (posix(gone_dir), env))
+
+
+check("this run's: the first direct engine, and the direct tunnel's udp and quic",
+      "first direct engine" in removed("TUNNEL=backpack; TUNNEL_DIRECTION=direct; TUNNEL_TRANSPORT=stealth;")
+      and "quic" in removed("TUNNEL=backpack; TUNNEL_DIRECTION=l3; TUNNEL_TRANSPORT=quic;")
+      and "udp" in removed("TUNNEL=backpack; TUNNEL_DIRECTION=l3; TUNNEL_TRANSPORT=udp;"))
+check("  one the admin panel set, by its file",
+      "198.51.100.9" in removed("TUNNEL=off;", '[direct]\nrole = "kharej"\n')
+      and "198.51.100.9" in removed("TUNNEL=off;", '[l3]\nmode = "listen"\ncarrier = "quic"\n'))
+check("  and nothing said of those it has: reverse udp and quic, l3, C-Tunnel's own direct",
+      [removed("TUNNEL=backpack; TUNNEL_DIRECTION=%s; TUNNEL_TRANSPORT=%s;" % c)
+       for c in (("reverse", "udp"), ("reverse", "quic"), ("l3", "xdi"), ("l3", "pck"))] == [""] * 4
+      and removed("TUNNEL=ctunnel; TUNNEL_DIRECTION=direct; TUNNEL_TRANSPORT=gre;") == ""
+      and removed("TUNNEL=off;", '[l3]\nmode = "listen"\ncarrier = "xdi"\n') == ""
+      and removed("TUNNEL=off;", '[client]\ntransport = "quic"\n') == "")
+check("  the installer stops there, before it asks to go on or touches anything",
+      LOGIC.index('gone="$(backpack_removed)"') < LOGIC.index("About to configure:")
+      < LOGIC.index("! install_backpack") and '[ -z "$gone" ] || die' in LOGIC)
 
 print("the relay's nginx, both ways")
 nginx = read("templates", "relay-nginx.conf")
@@ -258,7 +286,7 @@ check("  and the tunnel's end first", on.index("127.0.0.1:18443") < on.index("20
 check("without one, straight to the exit as before",
       "server 203.0.113.2:443;" in off and "server 203.0.113.2:80;" in off
       and "server 203.0.113.2:4070;" in off and "server 203.0.113.2:1119;" in off
-      and "proxy_pass $sni_out;" in off)
+      and "proxy_pass $share_out;" in off)
 check("  and no trace of the tunnel", "backup;" not in off and "18443" not in off)
 print("the relay's nginx with DNS over HTTPS")
 don, doff = render(True, doh=True), render(False, doh=True)
@@ -267,12 +295,12 @@ check("443 reads the name and nothing more",
 check("  the DoH names go to the DoH server - the file the installer and smartdns-sync keep",
       "include /etc/nginx/smartdns-doh-names.map;" in don)
 check("  every routed name goes where it always went, through the tunnel",
-      "default       $sni_out;" in don and "1       ${to_exit}_https;" in don)
+      "default       $share_out;" in don and "1       ${to_exit}_https;" in don)
 check("  or straight to the exit without one",
-      "default       $sni_out;" in doff and "server 203.0.113.2:443;" in doff
+      "default       $share_out;" in doff and "server 203.0.113.2:443;" in doff
       and "backup;" not in doff)
 check("  and the plain 443 block is gone, so 443 is not listened on twice",
-      don.count("listen 443;") == 1 and doff.count("listen 443;") == 1)
+      don.count("listen 443 backlog=4096;") == 1 and doff.count("listen 443 backlog=4096;") == 1)
 check("853 ends TLS and says who connected",
       "listen 853 ssl;" in don and "proxy_protocol on;" in don
       and "proxy_pass 127.0.0.1:8054;" in don)
@@ -281,7 +309,8 @@ check("the DoH server speaks HTTP/2, on loopback only - the gate is the way in",
       and "proxy_pass http://127.0.0.1:8055;" in don)
 check("without a certificate there is no trace of DoH",
       "8453" not in on and "853" not in on and "https_target" not in on
-      and "\nhttp {" not in on and on.count("listen 443;") == 1)
+      and "8454" not in on and on.count("listen 443 backlog=4096;") == 1
+      and "include /etc/nginx/smartdns-share-http.conf;" in on)
 for name, text in (("with DoH", don), ("with DoH, no tunnel", doff)):
     check("%s: no placeholder left, braces balanced" % name,
           "__" not in text.replace("__MODULE_PATH__", "") and text.count("{") == text.count("}"))
@@ -299,7 +328,7 @@ check("the way to the exit is the file the installer and smartdns-sync keep",
 print("the exit lets the tunnel's own end in")
 exitng = read("templates", "exit-nginx.conf")
 check("the relays are allowed into every block that listens outward",
-      exitng.count("allow 127.0.0.1;") == 5 and exitng.count("include /etc/nginx/smartdns-relays.conf;") == 5)
+      exitng.count("allow 127.0.0.1;") == 4 and exitng.count("include /etc/nginx/smartdns-relays.conf;") == 4)
 check("and Spotify's access point is where 4070 goes",
       "listen 4070;" in exitng and "proxy_pass ap.spotify.com:4070;" in exitng)
 check("and Battle.net's 1119: the sign-in by its TLS name, Blizzard's names only",
@@ -338,7 +367,7 @@ def after_failed_download(have_old):
                 f.write("#!/bin/sh\n")
             os.chmod(binary, 0o755)
             with open(binary + ".version", "w") as f:
-                f.write("v1.8.0 abc\n")
+                f.write("v2.0.0 abc\n")
         script = os.path.join(d, "t.sh")
         with open(script, "w", newline="\n") as f:
             f.write('warn() { echo "warn: $*"; }\ninstall_backpack() { return 1; }\n'
@@ -351,7 +380,7 @@ def after_failed_download(have_old):
 
 out = after_failed_download(True)
 check("an update BackPack cannot download keeps the one already here, and the tunnel",
-      "TUNNEL=backpack SPEC=bp-stealth-8444-r" in out and "keeping BackPack v1.8.0" in out, out)
+      "TUNNEL=backpack SPEC=bp-stealth-8444-r" in out and "keeping BackPack v2.0.0" in out, out)
 out = after_failed_download(False)
 check("  with none here, the direct path", "TUNNEL=off SPEC=" in out, out)
 check("that happens before nginx is written",

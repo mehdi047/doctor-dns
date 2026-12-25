@@ -6,11 +6,10 @@ matchmaking, so it belongs in the catalogue where an operator can see it and
 decide - but a group that arrives already switched on has decided for them, in
 the direction that breaks something.
 
-Two things have to hold and neither is obvious. The default template means
-"everything, now and later", so it has to be taught this one exception. And
-epic-pin writes rules naming those exact hosts, which outrank any rule that
-routes the parent domain - so a template that ticks the group has to have
-those pins left out of it, or the tick does nothing at all.
+The default template means "everything, now and later", so it has to be taught
+this one exception. And the group has to be the very zones the main resolver
+sends direct, whole: a name missing from it is routed for every template, and
+Fortnite then never finds a server.
 """
 import importlib.machinery
 import importlib.util
@@ -85,13 +84,49 @@ absent = [d for d in sorted(set(loose[0]))
           and not any(x.endswith("." + d) for x in catalogued)]
 check("every name in bypass.conf is reachable from the catalogue",
       not absent, str(absent))
+# The other way round for the locked groups: the relay's main resolver -
+# every customer on the default template - knows only bypass.conf, so a
+# locked name missing there was routed after all (stun.playstation.net,
+# which broke the PS5's NAT test, #27).
+listed = set(loose[0])
+unlisted = [d for g in byp["groups"] if g.get("locked") for d in g["domains"]
+            if d not in listed]
+check("every locked name is in bypass.conf, for the main resolver",
+      not unlisted, str(unlisted))
 
-check("Epic's group still holds the hosts epic-pin pins",
-      len(groups["epic"]["domains"]) >= 15, str(len(groups["epic"]["domains"])))
-pinned = open(os.path.join(HERE, "..", "templates", "epic-pin"),
-              encoding="utf-8").read()
-missing = [d for d in groups["epic"]["domains"] if d not in pinned]
-check("and they are the same hosts", not missing, str(missing[:3]))
+zones = groups["epic"]["domains"]
+check("Epic's group is the same zones the main resolver sends direct",
+      sorted(zones) == sorted(d for d in listed if re.search(r"(^|\.)epicgames\.(com|dev)$", d)),
+      str(zones))
+# What a PS5 asked for on its way into a match. Any of these routed, or pinned
+# to an address of our choosing, and it stays on "Finding server".
+asked = ["account-public-service-prod.ol.epicgames.com", "party-service-prod.ol.epicgames.com",
+         "account-public-service-prod.ak.epicgames.com",
+         "fn-service-discovery-live-public.ogs.live.on.epicgames.com",
+         "content-service.bfda.live.use1a.on.epicgames.com",
+         "publickey-service-live.ecosec.on.epicgames.com",
+         "followers-service-prod.social.live.on.epicgames.com",
+         "global-profile-service.game-social.epicgames.com",
+         "api.epicgames.dev", "connect.epicgames.dev"]
+out_of = [a for a in asked if not any(a == z or a.endswith("." + z) for z in zones)]
+check("and they cover every name the game asks for", not out_of, str(out_of))
+check("whole, the site and the store too, as on the servers it was seen to work on",
+      sorted(zones) == ["epicgames.com", "epicgames.dev"], str(zones))
+routed = [d for s in cat if s["key"] != "bypass" for g in s["groups"] if not g.get("opt_in")
+          for d in g["domains"]]
+check("nothing under them is routed by default",
+      not [d for d in routed if any(d == z or d.endswith("." + z) for z in zones)])
+check("while Fortnite's and Unreal's own sites still are",
+      {"fortnite.com", "unrealengine.com"} <= set(routed))
+here = os.path.join(HERE, "..")
+check("nothing pins an address any more",
+      not os.path.exists(os.path.join(here, "templates", "epic-pin"))
+      and "epic_pin" not in open(os.path.join(here, "templates", "smartdns-sync"),
+                                 encoding="utf-8").read())
+logic = open(os.path.join(HERE, "installer-logic.sh"), encoding="utf-8").read()
+check("and an upgrade takes the old pins off, timer first",
+      0 < logic.find("disable --now epic-pin.timer")
+      < logic.find("/etc/dnsmasq.d/epic-pins.conf\n        systemctl daemon-reload"))
 
 print("no template routes it by accident")
 tmp = tempfile.mkdtemp()
@@ -103,7 +138,7 @@ bypass = set(store.bypass_for(default, cat))
 check("the default template does not route it",
       backend <= bypass, str(sorted(backend - bypass)[:2]))
 check("but the default still routes everything else",
-      "epicgames.com" not in bypass and "spotify.com" not in bypass,
+      "fortnite.com" not in bypass and "spotify.com" not in bypass,
       str(sorted(bypass - backend)[:3]))
 
 cur = store.run("INSERT INTO templates (name, is_default, created_at)"
@@ -124,7 +159,7 @@ store.run("INSERT INTO template_services (template_id, service_key, group_key)"
 check("it is no longer bypassed",
       not (backend & set(store.bypass_for(fresh, cat))))
 
-print("and the relay is told to drop the pins for exactly that template")
+print("and the relay is told so, for exactly that template")
 # A template only becomes a profile once somebody is actually on it - an
 # unused template costs a resolver on every relay for nobody.
 store.run("INSERT INTO users (phone, first_name, created_at, template_id)"
@@ -133,14 +168,14 @@ store.run("INSERT INTO ips (user_id, ip, added_at)"
           " VALUES ((SELECT id FROM users WHERE phone='09120000001'),"
           " '198.51.100.5', ?)", (panel.now(),))
 by_ip, profiles = store.profiles(cat, default)
-check("the ticking template asks for no pins",
-      profiles[str(fresh)]["pins"] is False, str(profiles.get(str(fresh), {}).get("pins")))
+check("the ticking template bypasses none of it",
+      not (backend & set(profiles[str(fresh)]["bypass"])))
 
 store.run("DELETE FROM template_services WHERE template_id = ? AND"
           " service_key = 'bypass' AND group_key = 'epic'", (fresh,))
 _, profiles = store.profiles(cat, default)
-check("a template that has not ticked it keeps them",
-      profiles[str(fresh)]["pins"] is True)
+check("a template that has not ticked it bypasses all of it",
+      backend <= set(profiles[str(fresh)]["bypass"]))
 
 print("a template made in the panel does not tick it either")
 adm_spec = importlib.util.spec_from_loader(
@@ -210,7 +245,7 @@ def drawer(page, first_domain):
     return page[start:page.index("</details>", i)]
 
 
-back = drawer(html_out, sorted(backend)[0])
+back = drawer(html_out, "name='d' value='%s'" % sorted(backend)[0])
 check("the opt-in group's own box is not ticked",
       "name='g' value='bypass.epic' checked" not in back and
       "value='bypass.epic'" in back)
@@ -236,26 +271,11 @@ check("and every one of its domains is",
 check("the rest of the catalogue went off with it",
       "epicgames.com" in left)
 
-print("the relay writes them accordingly")
-pins_file = os.path.join(tmp, "epic-pins.conf")
-open(pins_file, "w", newline="\n").write(
-    "# generated by epic-pin\n"
-    "address=/fortnite-public-service-prod11.ol.epicgames.com/104.18.12.27\n"
-    "address=/ds.svc.live.fngw.ol.epicgames.com/104.18.7.216\n")
-sync.EPIC_PINS = pins_file
-lines = sync.epic_pin_lines()
-check("it reads the pins", len(lines) == 2, str(lines))
-check("and skips the comment", all(l.startswith("address=") for l in lines))
-
-sync.EPIC_PINS = os.path.join(tmp, "not-there.conf")
-check("a relay with no pins file copes", sync.epic_pin_lines() == [])
-
-print("the pins are kept out of the shared mirror")
+print("what each template decides is kept out of the shared mirror")
 src = open(os.path.join(HERE, "..", "templates", "smartdns-sync"),
            encoding="utf-8").read()
 mirror = src[src.index("def sync_base_dir"):]
 mirror = mirror[:mirror.index("return changed")]
-check("sync_base_dir excludes them", "EPIC_PINS" in mirror, mirror[:200])
 check("as it already does the custom domains", "CUSTOM_CONF" in mirror)
 # The one that decides whether a tick on the new groups does anything at all.
 # bypass.conf names those hosts exactly, and an exact name beats the rule that

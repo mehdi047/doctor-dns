@@ -71,13 +71,10 @@ put(os.path.join(d_main, "smart-dns.conf"),
      "address=/google.com/%s" % ME, "address=/spotify.com/%s" % ME,
      "address=/tiktok.com/tiktokv.com/%s" % ME])
 put(os.path.join(d_main, "bypass.conf"), ["server=/gosredirector.ea.com/#"])
-pins = os.path.join(d_main, "epic-pins.conf")
-put(pins, ["address=/pin.epicgames.com/203.0.113.9"])
 sync.DNSMASQ_D, sync.BASE_DIR, sync.PROFILE_DIR = d_main, d_base, d_prof
 sync.HIJACK_CONF = os.path.join(d_main, "smart-dns.conf")
 sync.BYPASS_CONF = os.path.join(d_main, "bypass.conf")
 sync.CUSTOM_CONF = os.path.join(d_main, "50-smartdns-custom.conf")
-sync.EPIC_PINS = pins
 sync.CFG = {"SELF_IP": ME}
 sync.sync_base_dir = lambda: False
 
@@ -130,22 +127,22 @@ with quiet:
     sync.apply_profiles({
         "2": {"routed": ["spotify.com", "tiktok.com", "x.tiktok.com", "example.com"],
               "custom": ["m.ads.example", "kmplayer.com"],
-              "bypass": ["gosredirector.ea.com", "cdn.tiktok.com"], "pins": True,
+              "bypass": ["gosredirector.ea.com", "cdn.tiktok.com"],
               "blocked": ["tiktok.com", "ads.example", "epicgames.com"],
               "forwards": {"example.com": ["1.1.1.1", "10.0.0.2#5353"]}},
-        "3": {"routed": ["spotify.com", "tiktok.com"], "pins": True}}, {})
+        "3": {"routed": ["spotify.com", "tiktok.com"]}}, {})
 two, three = conf(2), conf(3)
 check("its blocks answered \"no such name\", its forwards asked of the operator's resolvers",
       "address=/tiktok.com/\n" in two and "address=/ads.example/\n" in two
       and "server=/example.com/1.1.1.1\n" in two and "server=/example.com/10.0.0.2#5353\n" in two)
-check("and no other rule for those names: routes, custom domains, bypasses, pins",
+check("and no other rule for those names: routes, custom domains, bypasses",
       "address=/spotify.com/%s" % ME in two and "tiktok.com/%s" % ME not in two
       and "example.com/%s" % ME not in two and "m.ads.example" not in two
       and "kmplayer.com" in two and "cdn.tiktok.com" not in two
-      and "gosredirector.ea.com" in two and "pin.epicgames.com" not in two, two)
+      and "gosredirector.ea.com" in two, two)
 check("a template they are not for is left as it was",
       "address=/tiktok.com/%s" % ME in three and "address=/tiktok.com/\n" not in three
-      and "example.com" not in three and "pin.epicgames.com" in three)
+      and "example.com" not in three)
 
 print("the default template")
 check("with no rules of its own it stays on the main resolver",
@@ -159,7 +156,7 @@ body = conf("default")
 check("with some, a stand-in with the main resolver's settings and rules",
       "cache-size=10000" in body and "address=/google.com/%s" % ME in body
       and "address=/tiktokv.com/%s" % ME in body and "server=/gosredirector.ea.com/#" in body
-      and "kmplayer.com" in body and "pin.epicgames.com" in body, body)
+      and "kmplayer.com" in body, body)
 check("less the names its rules cover, which it answers its own way",
       "/tiktok.com/%s" % ME not in body and "spotify.com/%s" % ME not in body
       and "address=/tiktok.com/\n" in body and "server=/spotify.com/9.9.9.9\n" in body)

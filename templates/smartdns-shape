@@ -8,6 +8,14 @@ usage: smartdns-shape apply      read the wanted state as JSON on stdin
 The wanted state is a list of {"ip", "mark", "kbps"}. kbps is kilobits per
 second; a customer with no limit is simply absent from it.
 
+The interfaces shaped are the one to the internet and every tunnel customers
+reach this relay by - wg0, ovpn-*, L2TP's ppp*. A tunnel wraps a packet
+before it leaves, and the mark is on the one inside, so out there it is only
+one more unmarked packet: the limit has to be put on the tunnel itself.
+
+A customer may have several addresses - a home line, a WireGuard config. They
+all carry the one mark, and share its class on each interface.
+
 Why this shape and not another
 ------------------------------
 Only the download direction is shaped - what the relay sends to the customer.
@@ -30,6 +38,7 @@ fixed set of rules that changes only when somebody's speed changes - and the
 question "which addresses does this box know about" keeps exactly one answer.
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -98,6 +107,19 @@ def wan():
     if "dev" not in fields:
         die("no device in: %s" % r.stdout.strip())
     return fields[fields.index("dev") + 1]
+
+
+L2TP_RUN = "/run/smartdns-l2tp"
+
+
+def tunnels():
+    """The customers' tunnels that are up now."""
+    try:
+        names = os.listdir("/sys/class/net")
+    except OSError:
+        return []
+    return sorted(n for n in names if n in ("wg0", "ovpn-udp", "ovpn-tcp")
+                  or (n.startswith("ppp") and os.path.exists(os.path.join(L2TP_RUN, n))))
 
 
 # ------------------------------------------------------------------- state
@@ -219,7 +241,7 @@ def set_map(wanted):
 # ------------------------------------------------------------------ verbs
 def apply_wanted(wanted):
     dev = wan()
-    seen = set()
+    seen = {}
     clean = []
     for w in wanted:
         try:
@@ -228,23 +250,37 @@ def apply_wanted(wanted):
             die("bad entry: %r" % (w,))
         if not 1 <= mark <= MAX_MARK:
             die("mark %d is outside 1..%d" % (mark, MAX_MARK))
-        if mark in seen:
-            die("mark %d appears twice" % mark)
         if kbps <= 0:
             continue                     # no limit means no class
-        seen.add(mark)
+        # Several addresses of one customer share a mark, and so a limit.
+        if seen.setdefault(mark, kbps) != kbps:
+            die("mark %d has two speeds" % mark)
         clean.append({"ip": w["ip"], "mark": mark, "kbps": kbps})
 
     if not clean:
         # Nobody is limited, so leave the interface as the kernel set it up.
         # htb replaces the multi-queue root, which costs a little throughput on
         # a busy relay - not much, but not worth paying to shape nobody.
+        for t in tunnels():
+            teardown(t, "no speed limits set")
         return teardown(dev, "no speed limits set")
 
+    want = {w["mark"]: w["kbps"] for w in clean}
+    set_map(clean)
+    shape_dev(dev, want)
+    for t in tunnels():
+        # One that went down a moment ago must not stop the others.
+        try:
+            shape_dev(t, want)
+        except SystemExit:
+            continue
+    return 0
+
+
+def shape_dev(dev, want):
+    """The wanted classes on this interface: {mark: kbps}."""
     built = ensure_root(dev)
     have = current_classes(dev)
-    want = {w["mark"]: w["kbps"] for w in clean}
-
     added = changed = removed = 0
     for mark, kbps in sorted(want.items()):
         if mark not in have:
@@ -258,12 +294,10 @@ def apply_wanted(wanted):
         drop_class(dev, mark)
         removed += 1
 
-    set_map(clean)
     if built or added or changed or removed:
         print("shaping on %s: %d limited (+%d ~%d -%d)%s"
-              % (dev, len(clean), added, changed, removed,
+              % (dev, len(want), added, changed, removed,
                  " [root created]" if built else ""))
-    return 0
 
 
 def show():
@@ -275,7 +309,7 @@ def show():
         for item in json.loads(r.stdout).get("nftables", []):
             for e in (item.get("map", {}).get("elem") or []):
                 if isinstance(e, list) and len(e) == 2:
-                    by_mark[int(e[1])] = e[0]
+                    by_mark.setdefault(int(e[1]), []).append(str(e[0]))
     if not have:
         print("no speed limits in force on %s" % dev)
         return 0
@@ -284,7 +318,8 @@ def show():
         kbps = have[mark]
         speed = ("%.1f Mbit/s" % (kbps / 1000.0)) if kbps >= 1000 \
             else "%d kbit/s" % kbps
-        print("%-16s %-8d %s" % (by_mark.get(mark, "?"), mark, speed))
+        for ip in sorted(by_mark.get(mark, ["?"])):
+            print("%-16s %-8d %s" % (ip, mark, speed))
     return 0
 
 
@@ -307,6 +342,9 @@ def teardown(dev, why):
 
 def off():
     dev = wan()
+    for t in tunnels():
+        teardown(t, "shaping removed")
+        tc("qdisc", "del", "dev", t, "root", check=False)
     teardown(dev, "shaping removed")
     # Unconditionally here, unlike the reconciling path: `off` is a person
     # asking for the root to go, whether or not any class is left.

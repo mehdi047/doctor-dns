@@ -8,8 +8,7 @@ the pick to the relays; a relay takes it only if the first one answers from
 there, drops a second that does not, and does not try a failed pick again
 every half minute. Every place that asked 1.1.1.1 by name - the bypasses, a
 template's resolver, `smartdns bypass`, the exit's nginx - now asks whatever
-was picked, and an upgrade does not put the defaults back. epic-pin is the
-exception, as it was before: it asks Google on purpose.
+was picked, and an upgrade does not put the defaults back. 
 """
 import importlib.machinery
 import importlib.util
@@ -193,9 +192,6 @@ check("the shipped bypasses ask the usual resolvers",
 cmd = read("templates/smartdns")
 check("so does `smartdns bypass`, and it knows a bypass of either form",
       "server=/%s/#" in cmd and 'grep -q "^server=/$d/"' in cmd and "1.1.1.1" not in cmd)
-# epic-pin is left alone: it asks Google on purpose (test-no-google-dns.py),
-# for the subnet, and it answers no customer.
-check("epic-pin keeps its own resolvers", "upstream.conf" not in read("templates/epic-pin"))
 logic = read("tools/installer-logic.sh")
 check("the installer keeps the upstream out of the file it rewrites",
       "server=1.1.1.1\\nserver=9.9.9.9\\n'\n        printf 'cache-size" not in logic
@@ -204,7 +200,7 @@ check("and writes upstream.conf only when it is missing",
       'if [ -f /etc/dnsmasq.d/upstream.conf ]; then' in logic)
 nginx = read("templates/exit-nginx.conf")
 check("the exit's nginx has no resolver by name",
-      "resolver 1.1.1.1" not in nginx and nginx.count("resolver __RESOLVERS__ ") == 6)
+      "resolver 1.1.1.1" not in nginx and nginx.count("resolver __RESOLVERS__ ") == 5)
 check("the installer fills it from the pick, or the defaults",
       "s#__RESOLVERS__#${RESOLVERS:-1.1.1.1 9.9.9.9}#g" in logic
       and "/etc/smart-dns/upstream" in logic)
@@ -238,7 +234,7 @@ def run(args, **kw):
 admin.subprocess.run = run
 check("the exit's nginx gets the pick in every place, flags kept",
       admin.set_exit_resolvers(["9.9.9.9", "149.112.112.112"]) == ""
-      and open(admin.NGINX_CONF).read().count("resolver 9.9.9.9 149.112.112.112 ipv6=off;") == 5
+      and open(admin.NGINX_CONF).read().count("resolver 9.9.9.9 149.112.112.112 ipv6=off;") == 4
       and "resolver 9.9.9.9 149.112.112.112 ipv4=off;" in open(admin.NGINX_CONF).read()
       and "resolver_timeout 5s;" in open(admin.NGINX_CONF).read()
       and ("nginx", "-t") in calls and ("systemctl", "reload", "nginx") in calls)

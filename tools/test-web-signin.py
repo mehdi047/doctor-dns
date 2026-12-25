@@ -95,7 +95,7 @@ check("opening it only shows a page that posts it back",
       and store.one("SELECT 1 FROM user_codes WHERE kind = 'login'"))
 res = panel.use_login_link(store, token)
 check("posting it signs this customer in", res["ok"] and store.one(
-    "SELECT user_id FROM panel_sessions WHERE token = ?", (res["session"],))["user_id"] == u["id"])
+    "SELECT user_id FROM panel_sessions WHERE token = ?", (panel.token_key(res["session"]),))["user_id"] == u["id"])
 check("once", panel.use_login_link(store, token)["error"] == "bad_link")
 token = panel.login_link(store, bot_user())["url"].rsplit("/", 1)[1]
 store.run("UPDATE user_codes SET expires_at = ? WHERE kind = 'login'",

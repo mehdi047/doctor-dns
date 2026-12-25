@@ -1,0 +1,630 @@
+#!/usr/bin/env python3
+"""smartdns-doctor - check this machine, say what is wrong and how to fix it.
+
+usage: d-dns doctor            check everything, then offer to fix what it can
+       d-dns doctor --no-fix   only check
+       d-dns doctor --json     the same as data (the admin panel reads this)
+
+It changes nothing by itself: each fix is asked about first. Exits with 1 when
+something is wrong, 0 when at most a warning was found.
+"""
+import concurrent.futures
+import glob
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import ssl
+import struct
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+# Where this machine's config lives. Variables only so a test can point them
+# somewhere else; nothing else sets them.
+ETC = os.environ.get("SMARTDNS_ETC", "/etc/smart-dns")
+PROFILES = os.environ.get("SMARTDNS_PROFILES", "/etc/smartdns-profiles")
+DB = os.environ.get("SMARTDNS_DB", "/var/lib/smart-dns/panel.db")
+VERSION_FILE = os.environ.get("SMARTDNS_VERSION_FILE", "/var/lib/smart-dns/version")
+
+RANK = {"ok": 0, "warn": 1, "bad": 2}
+# A server that has not reported for this long has a problem of its own.
+SILENT = 360
+TUNNEL_STALE = 900
+
+# Every sentence, in both languages: the terminal shows the first, the admin
+# panel whichever its reader picked.
+TEXT = {
+    "services": ("Services", "سرویس‌ها"),
+    "services.ok": ("all %(n)d are running", "هر %(n)d سرویس روشن است"),
+    "services.bad": ("not running: %(units)s", "روشن نیست: %(units)s"),
+    "dns": ("DNS", "DNS مشتری‌ها"),
+    "dns.ok": ("answers in %(ms)d ms", "در %(ms)d میلی‌ثانیه جواب می‌دهد"),
+    "dns.bad": ("does not answer: %(names)s", "جواب نمی‌دهد: %(names)s"),
+    "resolve": ("Name lookups", "پیدا کردن آدرس‌ها"),
+    "resolve.ok": ("this server finds addresses", "این سرور آدرس سایت‌ها را پیدا می‌کند"),
+    "resolve.bad": ("this server cannot look names up", "این سرور آدرس سایت‌ها را پیدا نمی‌کند"),
+    "internet": ("Internet", "اینترنت سرور"),
+    "internet.ok": ("sites open from this server", "سایت‌ها از این سرور باز می‌شوند"),
+    "internet.bad": ("no site opens from this server", "هیچ سایتی از این سرور باز نمی‌شود"),
+    "path": ("Way to the exit", "راه تا سرور خارج"),
+    "path.ok": ("a site opens the customers' way, in %(ms)d ms",
+                "یک سایت از راه مشتری‌ها در %(ms)d میلی‌ثانیه باز شد"),
+    "path.bad": ("nothing opens the customers' way", "از راه مشتری‌ها هیچ سایتی باز نمی‌شود"),
+    "tunnel": ("Tunnel", "تونل"),
+    "tunnel.ok": ("carrying traffic", "ترافیک را رد می‌کند"),
+    "tunnel.bad": ("on, but carrying nothing - traffic goes straight to the exit",
+                   "روشن است ولی چیزی رد نمی‌کند؛ ترافیک مستقیم به سرور خارج می‌رود"),
+    "tunnel.off": ("set up, but switched off", "ساخته شده ولی خاموش است"),
+    "ipway": ("IP addresses", "آی‌پی‌ها"),
+    "ipway.ok": ("the way between the servers is up", "راه بین سرورها وصل است"),
+    "ipway.full": ("L2TP customers' internet passes through", "اینترنت مشتری‌های L2TP رد می‌شود"),
+    "ipway.bad": ("not connected - the relay's UDP ports 51830-51837 must be open",
+                  "وصل نیست؛ پورت‌های UDP ۵۱۸۳۰ تا ۵۱۸۳۷ رله باید باز باشد"),
+    "ipway.lock": ("its firewall is not loaded", "فایروالش بار نشده است"),
+    "ipway.fwd": ("forwarding is off in the kernel", "عبور ترافیک در هستهٔ سرور خاموش است"),
+    "cert": ("Certificate", "گواهی HTTPS"),
+    "cert.ok": ("good for %(days)d more days", "تا %(days)d روز دیگر معتبر است"),
+    "cert.warn": ("runs out in %(days)d days", "تا %(days)d روز دیگر تمام می‌شود"),
+    "cert.bad": ("has run out", "تمام شده است"),
+    "cert.missing": ("not found, or not readable", "پیدا نشد یا خوانده نمی‌شود"),
+    "disk": ("Disk", "دیسک"),
+    "used": ("%(pct)d%% used", "%(pct)d٪ پر است"),
+    "memory": ("Memory", "رم"),
+    "clock": ("Clock", "ساعت سرور"),
+    "clock.ok": ("in step", "تنظیم است"),
+    "clock.warn": ("not synchronised - connections between the servers can fail",
+                   "تنظیم نیست؛ ممکن است اتصال سرورها به هم خراب شود"),
+    "conntrack": ("Connection table", "جدول اتصال‌ها"),
+    "db": ("Database", "دیتابیس"),
+    "db.ok": ("opens and reads", "باز و خوانده می‌شود"),
+    "db.bad": ("cannot be read: %(why)s", "خوانده نمی‌شود: %(why)s"),
+    "server": ("Server %(ip)s", "سرور %(ip)s"),
+    "server.ok": ("reporting%(ms)s", "گزارش می‌دهد%(ms)s"),
+    "server.silent": ("no report for %(min)d minutes", "%(min)d دقیقه است گزارشی نداده"),
+    "server.never": ("has never reported", "هنوز هیچ گزارشی نداده"),
+    "server.tunnel": ("its tunnel is on, but carries nothing",
+                      "تونلش روشن است ولی چیزی رد نمی‌کند"),
+    "server.disk": ("its disk is %(pct)d%% used", "دیسکش %(pct)d٪ پر است"),
+    "server.cert": ("its certificate runs out in %(days)d days",
+                    "گواهی HTTPSش تا %(days)d روز دیگر تمام می‌شود"),
+    "forwards": ("Separate DNS", "DNS جداگانهٔ دامنه‌ها"),
+    "forwards.ok": ("every one answers", "همه جواب می‌دهند"),
+    "forwards.warn": ("no answer for: %(names)s", "برای این‌ها جواب نمی‌دهد: %(names)s"),
+    "broken": ("could not be checked: %(why)s", "بررسی نشد: %(why)s"),
+    "fix.restart": ("restart %(arg)s", "راه‌اندازی دوبارهٔ %(arg)s"),
+    "fix.renew": ("renew the certificate", "تمدید گواهی"),
+    "fix.tunnel-on": ("switch the tunnel on", "روشن کردن تونل"),
+    "tip.relay": ("on that server, run: sudo d-dns doctor",
+                  "روی همان سرور اجرا کنید: sudo d-dns doctor"),
+    "tip.disk": ("free some space: journalctl --vacuum-size=200M",
+                 "جا باز کنید: journalctl --vacuum-size=200M"),
+    "tip.clock": ("timedatectl set-ntp true", "timedatectl set-ntp true"),
+}
+
+
+def say(key, lang=0, **values):
+    return TEXT[key][lang] % values if values else TEXT[key][lang].replace("%%", "%")
+
+
+def finding(state, name, said, fix=None, tip=None, name_values=None, **values):
+    """One line of the report. fix: (action, argument) from FIXES."""
+    out = {"state": state, "id": name,
+           "name": [say(name, i, **(name_values or {})) for i in (0, 1)],
+           "said": [say(said, i, **values) for i in (0, 1)]}
+    if name_values and "ip" in name_values:
+        out["server"] = name_values["ip"]
+    if fix:
+        out["fix"] = {"action": fix[0], "arg": fix[1],
+                      "text": [say("fix." + fix[0], i, arg=fix[1]) for i in (0, 1)]}
+    if tip:
+        out["tip"] = [say(tip, i) for i in (0, 1)]
+    return out
+
+
+def run(*cmd, timeout=15):
+    try:
+        r = subprocess.run(list(cmd), capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+
+
+def env_file(name):
+    out = {}
+    try:
+        with open(os.path.join(ETC, name), encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                k, sep, v = line.strip().partition("=")
+                if sep and not k.startswith("#"):
+                    out[k.strip()] = v.strip().strip("\"'")
+    except OSError:
+        pass
+    return out
+
+
+def role():
+    has = lambda f: os.path.exists(os.path.join(ETC, f))
+    if has("sync.env"):
+        return "single" if has("panel.env") else "relay"
+    if has("panel.env"):
+        return "exit"
+    return "node" if has("node.env") else ""
+
+
+# ------------------------------------------------------------- this machine
+def service_names(kind):
+    """The parts that should be running here - only those installed are held
+    to it, which unit_states decides."""
+    names = []
+    if kind in ("exit", "single"):
+        names += ["smartdns-panel", "smartdns-admin"]
+    if kind == "node":
+        names += ["smartdns-node"]
+    if kind in ("relay", "single"):
+        names += ["smartdns-sync", "smartdns-doh", "smartdns-dns-gate"]
+        names += ["smartdns-dns@" + os.path.basename(f)[:-5]
+                  for f in sorted(glob.glob(os.path.join(PROFILES, "*.conf")))
+                  if os.path.basename(f) != "gate.conf"]
+        names += ["dnsmasq", "coturn"]
+    names += ["smartdns-tunnel", "unbound", "doctor-dns-bot"]
+    names += ["smartdns-tunnel@" + os.path.basename(f)
+              for f in sorted(glob.glob(os.path.join(ETC, "relay-tunnels", "*")))
+              if re.fullmatch(r"[0-9.]+", os.path.basename(f))]
+    return names + ["nginx"]
+
+
+def unit_states(names):
+    """{unit: (loaded, active, enabled)}"""
+    code, text = run("systemctl", "show", "-p", "Id,LoadState,ActiveState,UnitFileState",
+                     *[n + ".service" for n in names])
+    out = {}
+    for name, block in zip(names, text.strip().split("\n\n")):
+        got = dict(l.split("=", 1) for l in block.splitlines() if "=" in l)
+        out[name] = (got.get("LoadState") == "loaded", got.get("ActiveState", ""),
+                     got.get("UnitFileState", ""))
+    return out
+
+
+def check_services(kind):
+    states = unit_states(service_names(kind))
+    held = {n: s for n, s in states.items() if s[0]}
+    # Running, or meant to be: switched on at boot, or failed. One that is off
+    # on purpose - the bot, a tunnel - is not a fault.
+    down = [n for n, (_, active, enabled) in held.items()
+            if active == "failed" or (active not in ("active", "activating", "reloading")
+                                      and enabled in ("enabled", "enabled-runtime"))]
+    if not down:
+        up = sum(1 for s in held.values() if s[1] == "active")
+        return [finding("ok", "services", "services.ok", n=up)]
+    return [finding("bad", "services", "services.bad", units=n, fix=("restart", n)) for n in down]
+
+
+def ask_dns(port, name="cloudflare.com", server="127.0.0.1", timeout=3.0):
+    """Milliseconds until a DNS server answers, or None."""
+    q = struct.pack(">HHHHHH", 0x4444, 0x0100, 1, 0, 0, 0) + b"".join(
+        bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack(">HH", 1, 1)
+    t0 = time.monotonic()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(timeout)
+        try:
+            s.sendto(q, (server, port))
+            data = s.recv(4096)
+        except OSError:
+            return None
+    # An answer with an address in it: refused or empty is no answer.
+    if len(data) < 12 or data[:2] != q[:2] or data[3] & 15 or not struct.unpack(">H", data[6:8])[0]:
+        return None
+    return int((time.monotonic() - t0) * 1000)
+
+
+def check_dns(kind):
+    if kind not in ("relay", "single"):
+        return []
+    bad, times = [], []
+    for f in sorted(glob.glob(os.path.join(PROFILES, "*.conf"))):
+        name = os.path.basename(f)[:-5]
+        if name == "gate":
+            continue            # answers only the service's own names
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            m = re.search(r"^port=(\d+)", fh.read(), re.M)
+        if not m:
+            continue
+        ms = ask_dns(int(m.group(1)))
+        ms = ask_dns(int(m.group(1))) if ms is None else ms
+        if ms is None:
+            bad.append(name)
+        else:
+            times.append(ms)
+    if bad:
+        return [finding("bad", "dns", "dns.bad", names=n, fix=("restart", "smartdns-dns@" + n))
+                for n in bad]
+    return [finding("ok", "dns", "dns.ok", ms=max(times))] if times else []
+
+
+SITES = ("github.com", "www.cloudflare.com", "www.microsoft.com")
+
+
+def opens(site, address=None, port=443, timeout=6.0):
+    """Milliseconds until `site` proves itself with its own certificate - at
+    `address` when given, the way a customer's connection goes - or None."""
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((address or site, port), timeout=timeout) as raw:
+            with ssl.create_default_context().wrap_socket(raw, server_hostname=site):
+                return int((time.monotonic() - t0) * 1000)
+    except (OSError, ValueError):
+        return None
+
+
+def first_open(address=None, port=443):
+    with concurrent.futures.ThreadPoolExecutor(len(SITES)) as pool:
+        times = [t for t in pool.map(lambda s: opens(s, address, port), SITES) if t is not None]
+    return min(times) if times else None
+
+
+def check_internet(kind):
+    if kind == "relay":
+        return []               # a relay's own internet is Iran's; its way out is below
+    try:
+        socket.getaddrinfo("cloudflare.com", 443, socket.AF_INET)
+    except OSError:
+        fix = ("restart", "unbound") if os.path.exists(
+            "/etc/unbound/unbound.conf.d/smartdns.conf") else None
+        return [finding("bad", "resolve", "resolve.bad", fix=fix)]
+    out = [finding("ok", "resolve", "resolve.ok")]
+    ok = first_open() is not None
+    return out + [finding("ok" if ok else "bad", "internet", "internet.ok" if ok
+                          else "internet.bad")]
+
+
+def check_path(kind):
+    if kind != "relay":
+        return []
+    ms = first_open("127.0.0.1")
+    if ms is None:
+        return [finding("bad", "path", "path.bad", fix=("restart", "nginx"))]
+    return [finding("ok", "path", "path.ok", ms=ms)]
+
+
+def check_tunnel(kind):
+    if kind not in ("relay", "exit"):
+        return []
+    env = env_file("sync.env" if kind == "relay" else "panel.env")
+    if not env.get("TUNNEL_TRANSPORT") and env.get("TUNNEL") != "custom":
+        return []
+    if env.get("TUNNEL", "off") == "off":
+        return [finding("warn", "tunnel", "tunnel.off", fix=("tunnel-on", ""))]
+    if kind == "exit":
+        return []               # the relay says whether it carries; see the servers
+    if first_open("127.0.0.1", 18443) is not None:
+        return [finding("ok", "tunnel", "tunnel.ok")]
+    return [finding("bad", "tunnel", "tunnel.bad",
+                    fix=None if env.get("TUNNEL") == "custom" else ("restart", "smartdns-tunnel"))]
+
+
+IPWAY = os.environ.get("SMARTDNS_IPWAY", "/usr/local/bin/smartdns-ipway")
+
+
+def check_ipway(kind):
+    """The way the templates' IP addresses take, on a server that has one."""
+    if kind not in ("relay", "exit", "node") or not os.path.exists(IPWAY):
+        return []
+    try:
+        state = json.loads(run(IPWAY, "status", "--json")[1])
+    except ValueError:
+        return []
+    if not state.get("on"):
+        return []
+    restart = ("restart", {"relay": "smartdns-sync", "exit": "smartdns-admin",
+                           "node": "smartdns-node"}[kind])
+    if not state.get("locked"):
+        return [finding("bad", "ipway", "ipway.lock", fix=restart)]
+    if not state.get("forwarding"):
+        return [finding("bad", "ipway", "ipway.fwd", fix=restart)]
+    ages = [a for peers in (state.get("links") or {}).values() for a in peers.values()]
+    if not ages:
+        return [finding("ok", "ipway", "ipway.full")]
+    if any(a is not None and a < 180 for a in ages):
+        return [finding("ok", "ipway", "ipway.ok")]
+    return [finding("bad", "ipway", "ipway.bad")]
+
+
+def cert_file():
+    """(certificate, the name to renew it by) of this machine's panel."""
+    path = env_file("admin.env").get("ADMIN_CERT", "")
+    domain = env_file("sync.env").get("PANEL_DOMAIN", "")
+    if not path and domain:
+        path = "/etc/letsencrypt/live/%s/fullchain.pem" % domain
+    m = re.fullmatch(r"/etc/letsencrypt/live/([A-Za-z0-9.-]+)/fullchain\.pem", path)
+    return path, (m.group(1) if m else "")
+
+
+def check_cert(kind):
+    path, domain = cert_file()
+    if not path:
+        return []
+    code, text = run("openssl", "x509", "-enddate", "-noout", "-in", path)
+    m = re.search(r"notAfter=(.+)", text)
+    if code or not m:
+        return [finding("bad", "cert", "cert.missing")]
+    end = datetime.strptime(m.group(1).strip(), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+    days = (end - datetime.now(timezone.utc)).total_seconds() / 86400
+    fix = ("renew", domain) if domain else None
+    if days <= 0:
+        return [finding("bad", "cert", "cert.bad", fix=fix)]
+    if days < 14:
+        return [finding("warn", "cert", "cert.warn", fix=fix, days=int(days))]
+    return [finding("ok", "cert", "cert.ok", days=int(days))]
+
+
+def level(pct, warn, bad):
+    return "bad" if pct >= bad else "warn" if pct >= warn else "ok"
+
+
+def check_room(kind):
+    use = shutil.disk_usage("/")
+    pct = int(100 * use.used / use.total)
+    state = level(pct, 85, 95)
+    out = [finding(state, "disk", "used", pct=pct, tip="tip.disk" if state != "ok" else None)]
+    mem = {}
+    with open("/proc/meminfo") as fh:
+        for line in fh:
+            k, _, v = line.partition(":")
+            mem[k] = int(v.split()[0])
+    pct = int(100 * (1 - mem.get("MemAvailable", 0) / max(1, mem.get("MemTotal", 1))))
+    out.append(finding(level(pct, 90, 97), "memory", "used", pct=pct))
+    try:
+        with open("/proc/sys/net/netfilter/nf_conntrack_count") as a, \
+                open("/proc/sys/net/netfilter/nf_conntrack_max") as b:
+            pct = int(100 * int(a.read()) / max(1, int(b.read())))
+        if pct >= 80:
+            out.append(finding(level(pct, 80, 95), "conntrack", "used", pct=pct))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def check_clock(kind):
+    code, text = run("timedatectl", "show", "-p", "NTPSynchronized", "--value")
+    if code or not text.strip():
+        return []
+    ok = text.strip() == "yes"
+    return [finding("ok" if ok else "warn", "clock", "clock.ok" if ok else "clock.warn",
+                    tip=None if ok else "tip.clock")]
+
+
+# --------------------------------------------- the other servers, from the exit
+def stamp(text):
+    try:
+        t = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def check_servers(kind):
+    """What the relays and nodes last told this exit about themselves."""
+    if kind not in ("exit", "single"):
+        return []
+    try:
+        db = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=10)
+        db.row_factory = sqlite3.Row
+        settings = {r["key"]: r["value"] for r in db.execute("SELECT key, value FROM settings")}
+    except sqlite3.Error as e:
+        return [finding("bad", "db", "db.bad", why=str(e))]
+    out = [finding("ok", "db", "db.ok")]
+    try:
+        now = datetime.now(timezone.utc)
+        env = env_file("panel.env")
+        hosts = []
+        for key in ("RELAY_IP", "NODE_IP"):
+            hosts += [h for h in re.split(r"[\s,]+", env.get(key, "")) if h and h not in hosts]
+        for ip in hosts if kind == "exit" else []:
+            name = {"ip": ip}
+            m = db.execute("SELECT * FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1",
+                           (ip,)).fetchone()
+            at = stamp(m["at"]) if m else None
+            if not at:
+                out.append(finding("warn", "server", "server.never", name_values=name,
+                                   tip="tip.relay"))
+                continue
+            age = (now - at).total_seconds()
+            if age > SILENT:
+                out.append(finding("bad", "server", "server.silent", name_values=name,
+                                   tip="tip.relay", min=int(age // 60)))
+                continue
+            wrong = []
+            try:
+                h = json.loads(settings.get("relay_tunnel_health:" + ip) or "{}")
+            except ValueError:
+                h = {}
+            seen = stamp(h.get("at") or "")
+            fresh = seen and (now - seen).total_seconds() < TUNNEL_STALE
+            if fresh and h.get("down"):
+                unit = "smartdns-tunnel@" + ip
+                here = unit_states([unit]).get(unit, (False,))[0]
+                wrong.append(finding("bad", "server", "server.tunnel", name_values=name,
+                                     fix=("restart", unit) if here else None, tip="tip.relay"))
+            if m["disk_total"]:
+                pct = int(100 * (m["disk_used"] or 0) / m["disk_total"])
+                if pct >= 90:
+                    wrong.append(finding("warn", "server", "server.disk", name_values=name,
+                                         tip="tip.relay", pct=pct))
+            days = m["cert_days"] if "cert_days" in m.keys() else None
+            if days is not None and days < 14:
+                wrong.append(finding("warn", "server", "server.cert", name_values=name,
+                                     tip="tip.relay", days=days))
+            ms = h.get("ms") if fresh else None
+            out += wrong or [finding("ok", "server", "server.ok", name_values=name,
+                                     ms=", %d ms" % ms if isinstance(ms, int) else "")]
+        asked, dead = 0, set()
+        kept = {r["domain"] for r in db.execute("SELECT domain FROM dns_forwards")}
+        for key, value in settings.items():
+            if not key.startswith("forward_check:"):
+                continue
+            try:
+                got = json.loads(value).get("ms") or {}
+            except (ValueError, AttributeError):
+                continue
+            for domain, servers in got.items():
+                if domain not in kept or not isinstance(servers, dict) or not servers:
+                    continue
+                asked += 1
+                if not any(isinstance(v, int) for v in servers.values()):
+                    dead.add(domain)
+        if dead:
+            out.append(finding("warn", "forwards", "forwards.warn",
+                               names=", ".join(sorted(dead)[:5])))
+        elif asked:
+            out.append(finding("ok", "forwards", "forwards.ok"))
+    except sqlite3.Error as e:
+        out.append(finding("bad", "db", "db.bad", why=str(e)))
+    finally:
+        db.close()
+    return out
+
+
+CHECKS = (check_services, check_dns, check_internet, check_path, check_tunnel, check_ipway,
+          check_cert, check_servers, check_room, check_clock)
+CHECK_NAMES = {check_services: "services", check_dns: "dns", check_internet: "internet",
+               check_path: "path", check_tunnel: "tunnel", check_ipway: "ipway",
+               check_cert: "cert",
+               check_servers: "db", check_room: "disk", check_clock: "clock"}
+
+
+def examine(kind):
+    """Every check at once; one that breaks is a line, not a traceback."""
+    def one(fn):
+        try:
+            return fn(kind)
+        except Exception as e:
+            return [finding("warn", CHECK_NAMES.get(fn, "services"), "broken", why=repr(e)[:120])]
+    with concurrent.futures.ThreadPoolExecutor(len(CHECKS)) as pool:
+        return [f for part in pool.map(one, CHECKS) for f in part]
+
+
+# -------------------------------------------------------------------- fixing
+def fix_command(action, arg, kind):
+    """The command behind a fix, or None for anything not on the list. The
+    argument is held to this machine's own services and certificate, so
+    nothing handed in from outside is ever run."""
+    if action == "restart" and arg in service_names(kind):
+        return ["systemctl", "restart", arg + ".service"]
+    if action == "renew" and arg and arg == cert_file()[1]:
+        return ["/usr/local/bin/smartdns-cert", arg]
+    if action == "tunnel-on" and not arg:
+        return ["/usr/local/bin/smartdns-tunnel", "on"]
+    return None
+
+
+def fix(action, arg, kind):
+    """(whether it worked, what it said)"""
+    cmd = fix_command(action, arg, kind)
+    if cmd is None:
+        return False, "not something this can fix"
+    if action == "restart":
+        run("systemctl", "reset-failed", arg + ".service")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)[:300]
+    said = (r.stdout + r.stderr).strip()
+    if r.returncode == 0 and action == "restart":
+        time.sleep(2)
+        if unit_states([arg]).get(arg, (0, ""))[1] != "active":
+            return False, "%s did not come back up: journalctl -u %s -n 30" % (arg, arg)
+    return r.returncode == 0, said[-300:]
+
+
+# ------------------------------------------------------------------- showing
+def show(found, kind, version):
+    tty = sys.stdout.isatty()
+    c = (lambda code, t: "\033[%sm%s\033[0m" % (code, t)) if tty else (lambda code, t: t)
+    print("\n %s %s\n" % (c("38;5;42", "▌"), c("1", "Check & fix") + "   " +
+                          c("2", "%s %s" % (kind, version))))
+    mark = {"ok": c("32", "✓"), "warn": c("33", "!"), "bad": c("31", "✗")}
+    wide = max(len(f["name"][0]) for f in found) + 3
+    for f in found:
+        print("   %s %s%s" % (mark[f["state"]], f["name"][0].ljust(wide), f["said"][0]))
+        if f.get("fix"):
+            print("       %s" % c("2", "fix: " + f["fix"]["text"][0]))
+        elif f.get("tip"):
+            print("       %s" % c("2", f["tip"][0]))
+    bad = sum(f["state"] == "bad" for f in found)
+    warn = sum(f["state"] == "warn" for f in found)
+    count = lambda n, word: "%d %s%s" % (n, word, "" if n == 1 else "s")
+    print("\n   %s\n" % (c("32", "everything is fine") if not bad and not warn else
+                         ", ".join(x for x in (bad and count(bad, "problem"),
+                                               warn and count(warn, "warning")) if x)))
+
+
+def main(argv):
+    args = argv[1:]
+    if "-h" in args or "--help" in args:
+        print(__doc__.strip())
+        return 0
+    known = {"--json", "--no-fix"}
+    if [a for a in args if a not in known]:
+        print("unknown option: %s  (try -h)" % " ".join(a for a in args if a not in known),
+              file=sys.stderr)
+        return 2
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        print("run as root:  sudo d-dns doctor", file=sys.stderr)
+        return 2
+    kind = role()
+    if not kind:
+        print("doctor dns is not installed on this machine", file=sys.stderr)
+        return 2
+    try:
+        with open(VERSION_FILE) as fh:
+            version = fh.read().strip()
+    except OSError:
+        version = "?"
+    if "--json" in args:
+        found = examine(kind)
+        print(json.dumps({"role": kind, "version": version, "findings": found},
+                         ensure_ascii=False))
+        return 0
+    if sys.stdout.isatty():
+        print("\n   checking...", end="\r", flush=True)
+    found = examine(kind)
+    show(found, kind, version)
+    todo, seen = [], set()
+    for f in found:
+        key = (f["fix"]["action"], f["fix"]["arg"]) if f.get("fix") else None
+        if key and key not in seen:
+            seen.add(key)
+            todo.append(f)
+    if todo and "--no-fix" not in args and sys.stdin.isatty():
+        fixed = 0
+        for f in todo:
+            try:
+                yes = input(" › %s now? [y/N]: " % f["fix"]["text"][0].capitalize())
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if yes.strip().lower() not in ("y", "yes"):
+                continue
+            ok, said = fix(f["fix"]["action"], f["fix"]["arg"], kind)
+            print("   %s%s" % ("done" if ok else "that did not work", ": " + said
+                               if said and not ok else ""))
+            fixed += ok
+        if fixed:
+            print("\n   checking again...")
+            found = examine(kind)
+            show(found, kind, version)
+    return 1 if any(f["state"] == "bad" for f in found) else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except AttributeError:
+        pass
+    sys.exit(main(sys.argv))

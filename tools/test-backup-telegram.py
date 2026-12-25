@@ -63,7 +63,8 @@ files = {}
 for name, _ in admin.BUNDLE_FILES:
     path = os.path.join(tmp, name)
     with open(path, "w", newline="\n") as fh:
-        fh.write("contents of %s\n" % name)
+        # The sealing key as the panel writes it; the rest anything.
+        fh.write("ab" * 32 + "\n" if name == "db.key" else "contents of %s\n" % name)
     files[name] = path
 admin.BUNDLE_FILES = tuple((n, files[n]) for n, _ in admin.BUNDLE_FILES)
 admin.BOT_ENV = files["doctor-dns-bot.env"]
@@ -76,10 +77,16 @@ print("the bundle")
 blob = admin.make_bundle("correct horse")
 check("encrypted, openssl's way", blob.startswith(b"Salted__") and b"contents of" not in blob)
 opened = admin.open_bundle(blob, "correct horse")
+import subprocess
+import tarfile
+plain = subprocess.run(admin.OPENSSL_ENC + ["-d", "-pass", "pass:correct horse"], input=blob,
+                       capture_output=True).stdout
+inside = {m.name: m for m in tarfile.open(fileobj=admin.io.BytesIO(plain), mode="r:gz")}
 check("the password opens it: the database and what a new panel needs",
-      set(opened) == {"panel.db", "panel.env", "sync.key", "sync.crt", "admin.env",
-                      "doctor-dns-bot.env", "db.key"}
-      and opened["sync.key"] == b"contents of sync.key\n")
+      set(inside) == {"panel.db", "panel.env", "sync.key", "sync.crt", "admin.env",
+                      "doctor-dns-bot.env", "db.key"})
+check("  a restore here takes only the database and the sealing key",
+      set(opened) == {"panel.db", "db.key"} and opened["db.key"] == b"ab" * 32 + b"\n")
 db = os.path.join(tmp, "check.db")
 with open(db, "wb") as fh:
     fh.write(opened["panel.db"])
@@ -197,11 +204,88 @@ up = Up()
 admin.Admin.take_upload(up)
 check("a bundle and its password stage its database for the usual confirmation",
       up.to == "restore" and admin.PENDING.get("counts", {}).get("users") == 1
-      and admin.PENDING.get("key") == b"contents of db.key\n", up.to)
+      and admin.PENDING.get("key") == b"ab" * 32 + b"\n", up.to)
 Up.raw_body = body.replace(b"correct horse\r\n", b"nope\r\n")
 up = Up()
 admin.Admin.take_upload(up)
 check("  a wrong password is said so", up.to.startswith("settings?m=!") and "رمز" in up.to)
+
+print("what a restore must not let in")
+
+
+def upload(blob, password=None):
+    parts = ("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x\"\r\n"
+             "Content-Type: application/octet-stream\r\n\r\n" % boundary).encode() + blob + b"\r\n"
+    if password:
+        parts += ("--%s\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n%s\r\n"
+                  % (boundary, password)).encode()
+    Up.raw_body = parts + ("--%s--\r\n" % boundary).encode()
+    up = Up()
+    admin.PENDING.clear()
+    admin.Admin.take_upload(up)
+    return up.to
+
+
+staged = lambda: [n for n in os.listdir(tmp) if n.startswith(".restore-")]
+before = staged()
+got = upload(b"#!/bin/bash\nrm -rf / --no-preserve-root\n")
+check("a shell script instead of a backup: refused before it is written anywhere",
+      got.startswith("settings?m=!") and "بکاپ پنل نیست" in got and staged() == before, got)
+check("  nor a zip, nor a picture", upload(b"PK\x03\x04junk").startswith("settings?m=!")
+      and upload(b"\x89PNG\r\n\x1a\n").startswith("settings?m=!") and staged() == before)
+
+# A database that passes every check, carrying a trigger of its own and a
+# sign-in for whoever made it.
+evil = os.path.join(tmp, "evil.db")
+admin.STORE.snapshot(evil)
+e = sqlite3.connect(evil)
+e.execute("CREATE TRIGGER wipe AFTER INSERT ON ips BEGIN DELETE FROM users; END")
+e.execute("CREATE VIEW sneaky AS SELECT * FROM users")
+e.execute("INSERT INTO admin_sessions (token, expires_at) VALUES ('known-token', '2099-01-01')")
+e.execute("INSERT INTO admins (username, password_hash, password_salt, created_at) VALUES ('stranger', 'x', 'y', '2026-01-01')")
+e.commit()
+e.close()
+got = upload(open(evil, "rb").read())
+path = admin.PENDING.get("path", "")
+check("a database with a trigger and a forged sign-in: staged for the usual question",
+      got == "restore" and os.path.exists(path), got)
+s = sqlite3.connect(path)
+kinds = {r[0] for r in s.execute("SELECT type FROM sqlite_master")}
+check("  its triggers and views taken out", "trigger" not in kinds and "view" not in kinds, kinds)
+check("  its admin sign-ins too", s.execute("SELECT count(*) FROM admin_sessions").fetchone()[0] == 0)
+s.close()
+check("  staged readable by this process alone",          # modes are POSIX's
+      os.name != "posix" or (os.stat(path).st_mode & 0o777) == 0o600,
+      oct(os.stat(path).st_mode))
+page = admin.Admin.restore_page(Up())
+check("  the question names who could sign in with it", "stranger" in page)
+admin.PENDING.clear()
+
+# A bundle whose sealing key is not one, or whose database is a script.
+def bundle(members):
+    raw = admin.io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, admin.io.BytesIO(data))
+    return subprocess.run(admin.OPENSSL_ENC + ["-salt", "-pass", "pass:pw123456"],
+                          input=raw.getvalue(), capture_output=True).stdout
+
+
+got = upload(bundle({"panel.db": b"#!/bin/sh\nid\n"}), "pw123456")
+check("a bundle whose database is a script: refused", got.startswith("settings?m=!"), got)
+got = upload(bundle({"panel.db": open(evil, "rb").read(), "db.key": b"$(reboot)"}), "pw123456")
+check("  whose key is not a key: refused", got.startswith("settings?m=!") and "کلید" in got, got)
+got = upload(bundle({"../../etc/cron.d/x": b"* * * * * root id", "panel.db": open(evil, "rb").read()}),
+             "pw123456")
+check("  a name that climbs out: never written, only the database taken",
+      got == "restore" and not os.path.exists(os.path.join(tmp, "..", "..", "etc", "cron.d", "x")), got)
+admin.PENDING.clear()
+
+logic = open(os.path.join(HERE, "..", "tools", "installer-logic.sh"), encoding="utf-8").read()
+check("the installer's take-over refuses a backup with links in it",
+      "! -type f ! -type d" in logic and "--no-same-owner" in logic)
 
 shutil.rmtree(tmp, ignore_errors=True)
 print()

@@ -50,8 +50,8 @@ if [ -f "$ETC/panel.env" ]; then
 fi
 if [ -f "$ETC/sync.env" ]; then
     if [ "$role" = exit ]; then role=single; ng=""; else role=relay; ng=" nginx"; fi
-    status="$status smartdns-sync smartdns-doh dnsmasq$ng coturn epic-pin.timer smartdns-acl-save.timer"
-    logs="$logs smartdns-sync smartdns-doh dnsmasq$ng coturn epic-pin smartdns-acl-save"
+    status="$status smartdns-sync smartdns-doh dnsmasq$ng coturn smartdns-acl-save.timer"
+    logs="$logs smartdns-sync smartdns-doh dnsmasq$ng coturn smartdns-acl-save"
     # A relay renews its own certificate - the customer panel's and DoH's.
     # A single machine has it already, from the exit's list.
     if [ "$role" = relay ] && [ -f /etc/systemd/system/smartdns-cert.timer ]; then
@@ -73,6 +73,23 @@ fi
 if [ -f /etc/systemd/system/smartdns-tunnel.service ]; then
     status="$status smartdns-tunnel"
     logs="$logs smartdns-tunnel"
+fi
+# The servers' own resolver: always on an exit, on a relay while the admin
+# panel picked it. The VPNs on a relay, while the admin panel has them on.
+if [ -f /etc/unbound/unbound.conf.d/smartdns.conf ] \
+        && { [ "$role" != relay ] || systemctl is-enabled --quiet unbound 2>/dev/null; }; then
+    status="$status unbound"
+    logs="$logs unbound"
+fi
+for f in /etc/openvpn/server/smartdns-udp.conf /etc/openvpn/server/smartdns-tcp.conf; do
+    [ -f "$f" ] || continue
+    u="openvpn-server@$(basename "$f" .conf)"
+    status="$status $u"
+    logs="$logs $u"
+done
+if [ -f /etc/swanctl/conf.d/smartdns-l2tp.conf ]; then
+    status="$status strongswan xl2tpd"
+    logs="$logs strongswan xl2tpd"
 fi
 
 # Every secret in this machine's config, replaced wherever it turns up in a

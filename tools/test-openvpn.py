@@ -20,6 +20,7 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -181,6 +182,20 @@ store.set_setting("ovpn_relays", '["%s"]' % OTHER)
 check("a relay the admin left off is told off", panel.ovpn_spec(store, RELAY) == {"on": False})
 store.set_setting("ovpn_relays", "")
 
+print("the plans that have it")
+store.set_setting("ovpn_plans", '["9"]')
+check("a plan the admin did not tick: not offered, no profile, none on the relay",
+      not panel.ovpn_offered(store, ali, relays) and not panel.ovpn_view(store, ali, relays)["on"]
+      and panel.ovpn_handout_all(store, ali, relays).get("error") == "ovpn_plan"
+      and panel.ovpn_spec(store, RELAY)["clients"] == [])
+store.set_setting("ovpn_plans", "")
+check("  all plans again: back as it was", panel.ovpn_offered(store, ali, relays)
+      and len(panel.ovpn_spec(store, RELAY)["clients"]) == 1)
+asrc_plans = open(os.path.join(ROOT, "templates", "smartdns-admin"), encoding="utf-8").read()
+check("the admin's OpenVPN tab has the plans, saved as WireGuard's and L2TP's are",
+      "<h3>پلن‌هایی که OpenVPN دارند</h3>" in asrc_plans and '"ovpn_plans": "" if one("plans_mode")'
+      in asrc_plans and 'only = wg_list("ovpn_plans")' in asrc_plans)
+
 print("on the relay")
 work = tempfile.mkdtemp()
 sync.OVPN_BIN = sys.executable          # something that exists, for os.access
@@ -241,7 +256,8 @@ check("  only the relay through the tunnel: its route and its DNS, no gateway",
       and 'push "dhcp-option DNS %s"' % RELAY in udp_conf and "redirect-gateway" not in udp_conf)
 nft_text = open(sync.OVPN_NFT, encoding="utf-8").read()
 check("  and the lock: nothing forwarded into or out of its tuns",
-      'iifname "ovpn-*" drop' in nft_text and 'oifname "ovpn-*" drop' in nft_text
+      'iifname "ovpn-*" oifname != "ddip*" drop' in nft_text
+      and 'oifname "ovpn-*" iifname != "ddip*" drop' in nft_text
       and "hook forward" in nft_text and any(c.endswith("-f " + sync.OVPN_NFT) for c in ran))
 check("  the certificates kept as the panel sent them, the hash the panel's",
       sync.OVPN_REPORT["state"]["pki"] == spec["pki_hash"] and sync.OVPN_REPORT["state"]["on"],
@@ -261,7 +277,7 @@ check("bad entries from the panel are left out", sync.clean_ovpn_clients([
     {"cn": "dd-1-0123456789ab", "udp": "10.67.128.9", "tcp": "10.67.0.9"},
     {"cn": "dd-1-0123456789ab", "udp": "10.67.0.1", "tcp": "10.67.128.9"}, "junk",
     {"cn": "dd-1-0123456789ab", "udp": "10.67.1.1", "tcp": "10.67.129.1"}])
-    == {"dd-1-0123456789ab": {"udp": "10.67.1.1", "tcp": "10.67.129.1"}})
+    == {"dd-1-0123456789ab": {"udp": "10.67.1.1", "tcp": "10.67.129.1", "routes": []}})
 calls.clear()
 with q:
     sync.apply_ovpn(dict(spec, pki=None, tcp=0))
@@ -301,6 +317,31 @@ status = ("TITLE,OpenVPN\nHEADER,CLIENT_LIST,Common Name,Real Address,Virtual Ad
 sync.read_text = lambda path: status if path.endswith("status-smartdns-udp.log") else None
 check("who is connected read from the status file",
       sync.ovpn_status("udp") == {devs[0]["cn"]: {"ep": "5.209.9.9"}})
+# Bound: a profile used from somebody else's address is cut off on the
+# listeners that run, and that address stays off when the lock is made anew.
+killed.clear()
+added = []
+real_nft = sync.nft
+sync.nft = lambda *a: added.append(a) or R()
+sync.OVPN_DENY.clear()
+sync.ovpn_police({devs[0]["cn"]: {"203.0.113.9"}}, {devs[0]["cn"]: {"ep": "5.209.9.9"}},
+                 sides={"udp": 1194})
+check("a profile used from another address: cut off on the running listener only",
+      killed == [("udp", [devs[0]["cn"]])] and "5.209.9.9" in sync.OVPN_DENY, killed)
+added.clear()
+os.path.exists(sync.OVPN_NFT) and os.unlink(sync.OVPN_NFT)
+status_read = sync.read_text
+sync.read_text = lambda path: (open(path, encoding="utf-8").read()
+                               if os.path.exists(path) else None)
+with q:
+    sync.apply_ovpn(dict(spec, bind=True, clients=[dict(c, ips=["203.0.113.10"])
+                                                   for c in spec["clients"]]))
+check("  and still kept off when the lock is made anew",
+      any(a[:5] == ("add", "element", "inet", sync.OVPN_TABLE, "deny") and "5.209.9.9" in a[5]
+          for a in added), added)
+sync.nft = real_nft
+sync.read_text = status_read
+sync.OVPN_DENY.clear()
 ssrc = open(os.path.join(ROOT, "templates", "smartdns-sync"), encoding="utf-8").read()
 check("every sync applies it and reports it",
       'apply_ovpn(answer.get("ovpn"))' in ssrc
@@ -395,10 +436,17 @@ print("the installer")
 inst = open(os.path.join(ROOT, "tools", "installer-logic.sh"), encoding="utf-8").read()
 check("openvpn on relays, and among what uninstall can remove",
       'WANT="$WANT openvpn"' in inst
-      and "openvpn python3-certbot-dns-cloudflare wireguard-tools" in inst)
+      and "certbot \\\n               openvpn " in inst)
 check("  uninstall takes its listeners, certificates and lock away",
       "openvpn-server@smartdns-$side" in inst and "smartdns_ovpn" in inst
       and "/etc/openvpn/server/smartdns" in inst)
+
+asrc = open(os.path.join(ROOT, "templates", "smartdns-admin"), encoding="utf-8").read()
+reserved = re.search(r"TUNNEL_RESERVED = \{(.*?)\}", asrc, re.S).group(1)
+check("a TCP listener may not take a port the relay itself listens on",
+      all(re.search(r"\b%d:" % port, reserved) for port in
+          (5297, 5298, 8054, 8055, 8453, 8454, 8853, 15353, 5335)))
+check("  nor UDP unbound's", re.search(r"RELAY_UDP_RESERVED = \{[^}]*5335:", asrc) is not None)
 
 print()
 print("%d failed" % len(fails) if fails else "all passed")

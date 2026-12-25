@@ -78,7 +78,7 @@ check("  nor to a private address, the cloud's metadata service among them",
       "169.254.0.0/16" in out and "10.0.0.0/8" in out and "192.168.0.0/16" in out
       and "0.0.0.0/8" in out)
 check("  on the ports it proxies only - its own upstreams, DoH and the rest, are elsewhere",
-      "tcp dport { 80, 443, 1119, 4070, 10010, 11000 }" in out and "8453" not in out and "18119" not in out)
+      "tcp dport { 80, 443, 1119, 4070 }" in out and "8453" not in out and "18119" not in out)
 r = run("198.51.100.1, 1.2.3,abc,300.1.1.1", "--print")
 check("a mistake in RELAY_IP is left out, and said",
       "{ 127.0.0.1, 198.51.100.1, 10.10.58.65 }" in r.stdout and "ignoring '1.2.3'" in r.stderr

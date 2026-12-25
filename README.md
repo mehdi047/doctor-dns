@@ -9,10 +9,10 @@
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/mehdi047/doctor-dns?label=license&color=555"></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white">
   <img alt="Debian / Ubuntu" src="https://img.shields.io/badge/Debian%20%2F%20Ubuntu-22.04%2B-E95420?logo=ubuntu&logoColor=white">
-  <a href="https://t.me/BlackProtocolsGroup"><img alt="Telegram: @BlackProtocolsGroup" src="https://img.shields.io/badge/Telegram-@BlackProtocolsGroup-26A5E4?logo=telegram&logoColor=white"></a>
+  <a href="https://t.me/doctor_dns"><img alt="Telegram: @doctor_dns" src="https://img.shields.io/badge/Telegram-@doctor__dns-26A5E4?logo=telegram&logoColor=white"></a>
 </p>
 
-<p align="center"><a href="#install">Install</a> · <a href="#what-it-looks-like">Screenshots</a> · <a href="README.fa.md">فارسی</a> · <a href="https://github.com/mehdi047/doctor-dns/issues">Issues</a> · <a href="https://github.com/mehdi047/doctor-dns/releases">Releases</a></p>
+<p align="center"><a href="#install">Install</a> · <a href="#what-it-looks-like">Screenshots</a> · <a href="README.fa.md">فارسی</a> · <a href="https://github.com/mehdi047/doctor-dns/issues">Issues</a> · <a href="https://github.com/mehdi047/doctor-dns/releases">Releases</a> · <a href="https://t.me/doctor_dns">Telegram</a></p>
 
 # doctor dns
 
@@ -43,7 +43,7 @@ from where you are, the same file is at
 [More on installing](#install-in-detail) - single servers, nodes, upgrades,
 ports.
 
-**Alpha.** Help us carry this project forward with your bug reports.
+Help us carry this project forward with your bug reports.
 
 They are worth more than anything else right now. If something breaks, or a
 service you expected to work does not,
@@ -93,8 +93,8 @@ certificate naming no console host at all.
 | **Wallet and invitations** | customers top up a wallet by receipt and buy from it at once, with no slip; each has an invitation link, and a share of what the people they bring pay goes into their wallet - the percent, and whether every purchase or only the first, the operator's to set |
 | **Sellers** | an admin who buys the service from you and sells it on: only the customers who came by their own link or bot, their own plans, prices and card number, their own Telegram bot, the templates you allow; a cap on customers, traffic and days - past it, all their customers stop; disabled or deleted with everything of theirs in one button; a page of their own stats |
 | **Admins** | the owner signs in with a username chosen at install; other admins see only the parts ticked for them, and the owner can see the panel as any of them sees it |
-| **Customer panel** | sign up, register an address, see usage and the days left, buy a plan and send the slip, the wallet and the invitation link, each server's DNS, DoT and DoH with the operator's note, tickets, link Telegram and reset a forgotten password with a Telegram code |
-| **Encrypted DNS** | each relay and single server has its own DNS over HTTPS on 443 and DNS over TLS on 853 - its domain given at install, or later from the admin panel, which gets the certificate by itself - a personal address for each customer on each server, an iPhone profile and a Windows 11 command for each; like plain DNS it answers only a registered address |
+| **Customer panel** | sign up, register an address, see usage and the days left, buy a plan and send the slip, the wallet and the invitation link, each server's DNS, DoT, DoH and DoQ with the operator's note, tickets, link Telegram and reset a forgotten password with a Telegram code |
+| **Encrypted DNS** | each relay and single server has its own DNS over HTTPS on 443, DNS over TLS on 853 and DNS over QUIC on UDP 853 - its domain given at install, or later from the admin panel, which gets the certificate by itself - a personal address for each customer on each server, an iPhone profile and a Windows 11 command for each; like plain DNS it answers only a registered address |
 | **Servers for customers** | the order customers see the servers in, a note beside each ("for Irancell"), and hiding one from everybody while it is repaired; which servers each customer is shown, ticked per customer; and which servers each plan works on, ticked per plan - its customers get no service on the others |
 | **The panel comes up by itself** | an address not registered, or out of volume or days, that uses our DNS: its phone or console shows "sign in to network" and the customer panel opens - over plain DNS, DoT and DoH; any `http://` site shows it too |
 | **Usage dashboard** | the customer's speed now, 7 and 30 days against the period before, when the allowance runs out, daily download and upload, 24 hours of speed, busy hours, a connection check, and usage by service — kept as service, day and bytes for 30 days, never as a list of sites; the operator sees the same charts without the services |
@@ -108,6 +108,10 @@ certificate naming no console host at all.
 | **Usage resets** | a customer's or a seller's usage back to zero every so many days, whatever the plan |
 | **Telegram bot** | a ready bot for customers (buy, send the slip, register an address in one tap, the wallet, the invitation link, every server's DNS, DoT and DoH, tickets) and for the operator (approve a receipt with one button, answer tickets, a daily report, a message to many customers at once, with photos and videos); a channel customers must join first; set up from the admin panel; a seller sets up their own |
 | **WireGuard** | beside the DNS, for where DNS does not work: one config per relay, as a QR in the bot and on the customer's page; only the service's own sites go through it, the rest of the phone's internet goes direct, so it is not a VPN; by default a config works only from the customer's registered addresses; off until the admin turns it on |
+| **IP addresses beside the domains** | for a game that connects straight to an address and never asks a name: add addresses or ranges on the domains page, in a group if you like, and tick them in each template as you do a domain; the customers' WireGuard and OpenVPN send just those through the relay to the exit; counted, speed-limited, and closed to every other address, so it is never a VPN. L2TP can carry all of a customer's internet, if you tick it |
+| **The servers' own DNS** | instead of a public resolver: unbound on the exit finds every answer from the root, and the relays ask it, falling back to the public pick if it stops |
+| **Port sharing** | for operators who also sell a VPN: free the exit's 443 and 80 for it, and share the relays' by name |
+| **Assistant** | say what is wrong in your own words and it looks: read-only, on the AI service and key you give it; what it proposes is applied only when you press the button |
 | **English** | the admin panel, the customer's page and the bot, in Persian or English |
 | **API** | to plug in a sales bot of your own: [docs/bot-api.md](docs/bot-api.md) (in Persian) |
 | **TLS** | certificates obtained and renewed automatically, asking for nothing but a domain name |
@@ -196,7 +200,7 @@ Open these in the firewall (on a cloud provider, in its own firewall as well):
 | | |
 |---|---|
 | **tcp** | 22, 53, 80, 443, 853, 1119, 4070, 8443, and the admin panel's port (9443 by default) |
-| **udp** | 53, 3478 |
+| **udp** | 53, 853, 3478 |
 
 The sync API, which a two-server exit answers on 8443, is on **8449** here and
 on loopback only: its only relay is itself. Do not open it. On a cloud machine
@@ -351,6 +355,7 @@ can see, but a firewall rule you wrote yourself it cannot.
 | **80** tcp | forwarded abroad; also how certificates are proved | the same |
 | **443** tcp | the SNI proxy, and DNS over HTTPS on the relay's own name | the same |
 | **853** tcp | DNS over TLS, once the relay has a certificate | — |
+| **853** udp | DNS over QUIC, the same way (needs python3-aioquic, which the installer adds) | — |
 | **1119** tcp | Battle.net's launcher, carried to the exit | the same |
 | **4070** tcp | Spotify's access point, carried to the exit | the same |
 | **3478** udp | STUN, so a console can work out its own NAT | — |
@@ -360,6 +365,7 @@ can see, but a firewall rule you wrote yourself it cannot.
 | **18119** tcp | — | loopback only: the exit's route to Battle.net's version check |
 | **8444** tcp + udp | only with a tunnel: its port, answering the exit alone — a *reverse* tunnel listens here | the same, for a *direct* tunnel |
 | **51820** udp | only with WireGuard on: its port, changeable in the admin panel's WireGuard tab | — |
+| **51830-51837** udp | only with IP addresses on the domains page: the exits connect to the relay here, one port for each exit | — |
 | **22** tcp | ssh — never gated, so a wrong allowlist cannot lock you out | the same |
 
 The admin panel is the one port you choose. It defaults to **9443** and can be
@@ -418,11 +424,11 @@ connect at all.
 
 A *direct* tunnel, where the relay dials the exit, is BackPack's own Direct as
 its menu makes it now: the two machines get a small network of their own, and
-it rides inside ping (**xdi**), hand-made TCP (**pck**, **sni**), **udp** or
-**quic**. xdi needs no port opened, only ping both ways - on a route where
-everything else was filtered it was the one that got through. BackPack's older
-direct engine is not offered any more; a tunnel that has it keeps it. A
-relay's tunnel to a node can be direct too, beside its tunnel to the exit, and
+it rides inside ping (**xdi**) or hand-made TCP (**pck**, **sni**). xdi needs no port opened, only ping both ways - on a route where
+everything else was filtered it was the one that got through. A tunnel of a
+kind BackPack has since dropped - its first direct engine, or a direct tunnel
+over udp or quic - has to be changed to another before upgrading: the installer
+says so and stops before it changes anything. A relay's tunnel to a node can be direct too, beside its tunnel to the exit, and
 while it carries nothing the relay goes straight to the node.
 
 Each tunnel can take one of BackPack's performance presets - **balance**,
@@ -667,6 +673,24 @@ feels irreversible from the far end of a broken connection. Add
 `--allow-empty` if you mean it. `--json` on `list` or `usage` gives output
 meant for a program.
 
+**`smartdns-ipway`** — the way your IP addresses take from the relay to the
+exit. The panel runs it; this is to look at it.
+
+```sh
+smartdns-ipway status            # whether it is up, and connected
+```
+
+**`d-dns optimize`** — tunes this server's kernel for many customers and long
+links: BBR with fq_codel, longer queues, buffers and a connection table by the
+machine's memory, and our ports kept from being lent to outgoing connections.
+Run it on each server. It lasts through reboots and upgrades.
+
+```sh
+sudo d-dns optimize              # do it, and see what changed
+sudo d-dns optimize status       # each setting, and what it is now
+sudo d-dns optimize undo         # put back what was there before
+```
+
 **`smartdns-shape`** — per-customer download limits, htb + fq_codel.
 
 ```sh
@@ -741,13 +765,68 @@ asks the tunnel's questions again on a machine that is already set up: on the
 exit with what it has now as the answers enter gives, on the relay for the new
 pairing token the exit printed.
 
-**`smartdns-menu`** — every command on this page in one menu, for when you do
-not remember the one you want. Each choice shows the command before running it,
-so the next time you can type it yourself.
+**`d-dns`** — everything on this page behind one command. On its own it opens a
+menu, with how the server is doing on top; move with the arrows and Enter, or
+type a number. Each choice shows the command before running it, so the next time
+you can type it yourself. (`smartdns-menu` still opens it.)
 
 ```sh
-sudo smartdns-menu
+sudo d-dns                       # the menu
+sudo d-dns help                  # every command
+sudo d-dns doctor                # check everything, and offer to fix it
+sudo d-dns backup                # on the exit: save the database
+sudo d-dns restore <file>        # put one back; shows what is in it first
 ```
+
+On the exit it does the admin panel's jobs too, through the panel's own checks
+and into the same log of what the admins did. Whatever a command needs and was
+not given, it asks for; `-h` after any of them lists what it can do:
+
+```sh
+sudo d-dns users                 # everyone; `d-dns users ali` finds one
+sudo d-dns users new ali         # an account, with a temporary password
+sudo d-dns users plan ali Gold   # give a plan
+sudo d-dns users extend ali 5    # five more days; add-gb for traffic
+sudo d-dns receipts approve 12   # also: plans, codes, tickets
+sudo d-dns servers               # every relay and node: health, version, traffic
+sudo d-dns routes info x.com     # what happens to a domain, and why
+sudo d-dns stats 30              # customers, traffic, services, money
+sudo d-dns templates on Games steam netflix    # what a template opens; off to leave direct
+sudo d-dns vpn set wireguard port 51820        # also: vpn show, allow, deny, relay-on
+sudo d-dns bot setup             # the Telegram bot, step by step
+sudo d-dns settings              # also: admins
+```
+
+The bot's token and L2TP's shared key are only ever asked for, never taken from
+the command line, where the shell would remember them. Receipts' pictures stay
+in the panel.
+
+**The assistant** — ask, in your own words, why something does not work. Give it an
+API key of any AI service: Claude, ChatGPT, Gemini, Grok, DeepSeek, OpenRouter,
+Groq, Mistral, Qwen, Kimi, a model of your own with Ollama, or anything else with
+an OpenAI-style API. Then talk to it in the admin panel, under **System →
+Assistant**, or here:
+
+```sh
+sudo d-dns ai set                # which service, and its key
+sudo d-dns ai model              # which of its models
+sudo d-dns ask                   # talk; or: sudo d-dns ask "is everything all right?"
+sudo d-dns proposals             # what it proposed; apply, reject or undo
+sudo d-dns assistant             # or connect a program on your own computer, with no key
+```
+
+It only reads. A change it wants is a proposal, from a short list of actions -
+a domain's route, a separate DNS, a block, restarting a service - and nothing
+happens until you press Apply, in the panel or here. Your question, and what it
+reads to answer it, goes to the AI service: the server's passwords and keys
+never, and customers as numbers with their addresses cut short, unless you
+choose to send real names. The service charges your account there for each
+question. The API key is kept encrypted, and only the owner can use any of this.
+
+The last command is for a program on your own computer that speaks MCP (Claude,
+Codex, Gemini CLI, Cursor, VS Code...); it connects over SSH, with no new port. If
+it may also run commands on your computer it could use your SSH key like you do;
+`d-dns assistant` shows how to give it a key that opens this and nothing else.
 
 ```sh
 smartdns-cert panel.example.com  # get or renew a certificate for that name
@@ -890,7 +969,10 @@ Long live free internet🌐
 <a href="https://coffeebede.com/agentmehdi47"><img class="img-fluid" src="https://coffeebede.ir/DashboardTemplateV2/app-assets/images/banner/default-yellow.svg" /></a>
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+From version 1.0.0: [GNU AGPL-3.0](LICENSE). You are free to use it, sell a
+service with it and change it; if you pass a changed version on, or run one that
+others use over the network, its source has to be open to them too. Versions
+before 1.0.0 were under the [MIT License](LICENSE-MIT), and stay so.
 
 The domain list is assembled from public sources and from testing; it is not
 exhaustive and will drift as services change.

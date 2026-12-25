@@ -46,6 +46,18 @@ configured() { { [ -f "$ETC/tunnel/tunnel.toml" ] || [ -f "$ETC/tunnel/tunnel.en
 engine() { if [ -f "$ETC/tunnel/tunnel.env" ] || [ -f "$ETC/ctunnel/tunnels/ddns.env" ]; then echo ctunnel; else echo backpack; fi; }
 engine_name() { if [ "$(engine)" = ctunnel ]; then echo C-Tunnel; else echo BackPack; fi; }
 
+# The tunnels the admin panel keeps, one unit for each relay. False with none.
+panel_tunnels() {
+    local units unit state
+    units="$(systemctl list-units 'smartdns-tunnel@*' --all --plain --no-legend 2>/dev/null | awk '{print $1}')"
+    [ -n "$units" ] || return 1
+    for unit in $units; do
+        state="${unit#*@}"
+        printf 'tunnel     with the relay %s: %s\n' "${state%.service}" "$(systemctl is-active "$unit" 2>/dev/null || true)"
+    done
+    echo "these are the admin panel's: change, stop or start them there, in the relay's Tunnel column."
+}
+
 show() {
     if [ "$(get TUNNEL)" = custom ]; then
         # The operator's own tunnel: nothing of ours runs - say what it must
@@ -63,6 +75,7 @@ show() {
         fi
         return 0
     fi
+    if ! configured && [ "$role" = exit ] && panel_tunnels; then return 0; fi
     if ! configured; then
         echo "no tunnel is set up on this $role - the relay reaches the exit directly."
         echo "to set one up:  sudo bash doctor-dns.sh --tunnel   (on the exit first, then the relay)"

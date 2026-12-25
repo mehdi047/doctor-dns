@@ -19,6 +19,8 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+# What it writes - the database, its copies - is for root alone.
+UMask=0077
 ReadWritePaths=/var/lib/smart-dns
 
 [Install]

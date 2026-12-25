@@ -190,6 +190,7 @@ check("a config on the relay chosen", not admin.wg_create(2, B).startswith("!")
       and store.one("SELECT count(*) c FROM wg_devices WHERE relay = ?", (B,))["c"] == 2)
 check("  not a second on it", admin.wg_create(2, B).startswith("!"))
 check("  a relay without it ready: refused", admin.wg_create(2, "203.0.113.9").startswith("!"))
+admin.panel_mod = lambda: panel
 page = admin.wg_page("/p/wg?u=2")
 check("  the customer's page in the admin panel lets the admin pick",
       "<select name='relay'>" in page and "value='%s'" % B in page)
@@ -213,7 +214,7 @@ check("  nothing about it where there are none",
       "وایرگارد" not in panel.daily_report_text(dict(stats, wg_configs=0, wg_online=0)))
 asrc = open(os.path.join(ROOT, "templates", "smartdns-admin"), encoding="utf-8").read()
 check("the home page: WireGuard online beside online, configs not counted as addresses",
-      '"🛡 وایرگارد آنلاین"' in asrc and '" WHERE i.wg = 0" + extra, args)' in asrc)
+      'dash_card("shield", "وایرگارد آنلاین", str(wg))' in asrc and '" WHERE i.wg = 0" + extra, args)' in asrc)
 
 store.db.close()
 admin.STORE.db.close()

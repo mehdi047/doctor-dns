@@ -66,10 +66,11 @@ admin, admin_src = load("smartdns-admin", "admin")
 sync, sync_src = load("smartdns-sync", "sync")
 
 print("the two panels are one product")
-# The admin panel has a quieter palette of its own; the customer's page and
-# its subscription link keep theirs. Same names, same switch.
-check("the same names on both", set(palette(admin.DARK)) == set(palette(sync.DARK))
-      and set(palette(admin.LIGHT)) == set(palette(sync.LIGHT)))
+check("the same colours on both", admin.DARK == sync.DARK and admin.LIGHT == sync.LIGHT)
+# One corner per kind of part and one inner space, so the panels match.
+sizes = [dict(re.findall(r"--(r-\w+|pad|gap):([^;}]+)", css.split(":root{--r-card", 1)[1].join(
+    ["--r-card", ""]).split("}")[0])) for css in (admin.CSS, sync.USER_CSS)]
+check("and the same corners and spacing", len(sizes[0]) == 6 and sizes[0] == sizes[1], str(sizes))
 check("and the same switch", admin.THEME_BUTTON == sync.THEME_BUTTON and
       admin.THEME_HEAD == sync.THEME_HEAD)
 
@@ -107,11 +108,18 @@ for label, mod, css, src in (("admin", admin, admin.CSS, admin_src),
                              ("users", sync, sync.USER_CSS, sync_src)):
     print("the %s panel" % label)
     rest = src.replace(mod.DARK, "").replace(mod.LIGHT, "")
+    # The sample sales site the admin panel hands out is the operator's own
+    # page, with its own colours - not part of the panel.
+    rest = rest.replace(getattr(mod, "SITE_SAMPLE_CSS", ""), "")
     loose = re.findall(r"(?:color|background|border)[^;\"'{}\n]*#[0-9a-fA-F]{3,6}\b", rest)
     check("no colour outside the palettes", not loose, str(loose[:3]))
     used = set(re.findall(r"var\(--([\w-]+)\)", src))
-    check("every name it uses is defined", used <= set(dark),
-          str(sorted(used - set(dark))))
+    # Names the stylesheet sets for itself (--spin on a button) or a page
+    # sets inline (style='--p:40') are defined too.
+    local = set(re.findall(r"--([\w-]+)\s*:", src.replace(mod.DARK, "").replace(mod.LIGHT, "")))
+    local |= set(re.findall(r"""['"(;]--([\w-]+):""", src))
+    check("every name it uses is defined", used <= set(dark) | local,
+          str(sorted(used - set(dark) - local)))
     check("the stylesheet starts with the themes", css.startswith(mod.THEME_CSS))
     ctrl = re.findall(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", src)
     check("no control characters in the source", not ctrl, repr(ctrl[:3]))

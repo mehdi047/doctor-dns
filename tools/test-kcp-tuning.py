@@ -63,14 +63,14 @@ def kcp_keys(text, table):
 print("the four writers")
 for t in ("xdi", "kcp", "pck"):
     relay = sync.tunnel_toml_text(spec(t), "198.51.100.9", "s3cret")
-    exit_end = admin.exit_tunnel_toml("198.51.100.1", spec(t), "s3cret", "/tmp/x")
-    node_end = sync.exit_side_toml("198.51.100.1", spec(t), "s3cret", "/tmp/x")
+    exit_end = admin.exit_tunnel_toml("198.51.100.1", spec(t), "s3cret")
+    node_end = sync.exit_side_toml("198.51.100.1", spec(t), "s3cret")
     check("%s: the relay, the exit and a node all drive it at Turbo" % t,
           kcp_keys(relay, "server") == WANT and kcp_keys(exit_end, "client") == WANT
           and kcp_keys(node_end, "client") == WANT)
 for t in ("tcp", "stealth", "wss", "ws", "quic", "udp"):
     relay = sync.tunnel_toml_text(spec(t), "198.51.100.9", "s3cret")
-    exit_end = admin.exit_tunnel_toml("198.51.100.1", spec(t), "s3cret", "/tmp/x")
+    exit_end = admin.exit_tunnel_toml("198.51.100.1", spec(t), "s3cret")
     check("%s: none of it" % t, "kcp_" not in relay and "kcp_" not in exit_end)
 check("no error correction at either end: it must match, and the ends upgrade apart",
       "datashards" not in sync.KCP_TUNING and "parityshards" not in sync.KCP_TUNING

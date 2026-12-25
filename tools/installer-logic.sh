@@ -29,6 +29,36 @@
 # SSH and the customer panel's port are never gated. `smartdns-acl enforce off`
 # opens it, and a re-run of this installer leaves a relay opened that way open.
 
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# doctor dns is free software under the GNU Affero General Public License,
+# version 3, and comes with no warranty at all. The licence and the source:
+# https://github.com/mehdi047/doctor-dns
+#
+# Parts from before 1.0.0 were released under the MIT License:
+#
+#   MIT License
+#
+#   Copyright (c) 2026 smart-dns contributors
+#
+#   Permission is hereby granted, free of charge, to any person obtaining a copy
+#   of this software and associated documentation files (the "Software"), to deal
+#   in the Software without restriction, including without limitation the rights
+#   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+#   copies of the Software, and to permit persons to whom the Software is
+#   furnished to do so, subject to the following conditions:
+#
+#   The above copyright notice and this permission notice shall be included in all
+#   copies or substantial portions of the Software.
+#
+#   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+#   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+#   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+#   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+#   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+#   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+#   SOFTWARE.
+
 set -euo pipefail
 
 SELF="${BASH_SOURCE[0]}"
@@ -37,7 +67,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # What this file is. Written to the machine once an install finishes, so the
 # next run can tell whether it is an upgrade, a re-run, or somebody about to
 # put an older version over a newer one by accident.
-VERSION="0.11.4"
+VERSION="1.0.0"
 
 # What this install did, so uninstall can undo exactly that and nothing more.
 # Without it, removal would be guesswork: whether dnsmasq was ours or already
@@ -266,6 +296,39 @@ relay_allows() {
     chmod 644 "$RELAYS_CONF"
 }
 
+# The doors nginx.conf includes for the admin panel's port settings: the
+# exit's own 443 and 80, which it can move so the operator's own service has
+# them, and the relay's shared names. The admin panel's and smartdns-sync's
+# once written - an upgrade only puts back one that is missing. A single
+# machine's are always 443 and 80: its 443 is its customers'.
+door_includes() {
+    local f
+    if [ "$ROLE" = single ] || [ ! -s /etc/nginx/smartdns-exit-https.conf ]; then
+        note_file /etc/nginx/smartdns-exit-https.conf
+        printf 'listen 443 backlog=4096;
+' > /etc/nginx/smartdns-exit-https.conf
+    fi
+    if [ "$ROLE" = single ] || [ ! -s /etc/nginx/smartdns-exit-http.conf ] \
+            || [ ! -s /etc/nginx/smartdns-exit-http-default.conf ]; then
+        note_file /etc/nginx/smartdns-exit-http.conf
+        note_file /etc/nginx/smartdns-exit-http-default.conf
+        printf 'listen 80;
+listen [::]:80;
+' > /etc/nginx/smartdns-exit-http.conf
+        printf 'listen 80 default_server backlog=4096;
+listen [::]:80 default_server backlog=4096;
+' \
+            > /etc/nginx/smartdns-exit-http-default.conf
+    fi
+    [ "$ROLE" = single ] && nft delete table ip smartdns_exitports >/dev/null 2>&1
+    for f in smartdns-share-tls.map smartdns-share-gate.map smartdns-share-http.conf; do
+        [ -f "/etc/nginx/$f" ] && continue
+        note_file "/etc/nginx/$f"
+        printf '# Port sharing - kept by smartdns-sync from the admin panel.\n' > "/etc/nginx/$f"
+    done
+    chmod 644 /etc/nginx/smartdns-exit-*.conf /etc/nginx/smartdns-share-* 2>/dev/null || true
+}
+
 # What nginx's DoH blocks include: the certificate, and the names that reach
 # the DoH server. Written here with the machine's own name; once the admin
 # panel has given DoH a name of its own and smartdns-sync has a certificate
@@ -297,6 +360,7 @@ relay_doh() {
         return 0
     fi
     doh_includes
+    door_includes
     if [ -z "$was" ]; then
         if [ "$ROLE" = single ]; then
             install_payload EXIT_NGINX /etc/nginx/nginx.conf || true
@@ -307,7 +371,7 @@ relay_doh() {
         systemctl reload nginx 2>/dev/null || systemctl restart nginx
     fi
     touch /etc/smart-dns/doh
-    info "DNS over HTTPS on https://$DOH_HOST/dns-query, over TLS on $DOH_HOST:853"
+    info "DNS over HTTPS on https://$DOH_HOST/dns-query, over TLS on $DOH_HOST:853, over QUIC on quic://$DOH_HOST"
 }
 
 install_payload() {
@@ -319,7 +383,7 @@ install_payload() {
     # MODULE_PATH is filled in here, not with a sed -i afterwards, so that what
     # we compare against the installed file is the finished article. Doing it
     # after the comparison meant every run saw a difference and rewrote
-    # nginx.conf - the same needless-restart trap epic-pin fell into. MOD is
+    # nginx.conf - the same needless-restart trap an old timer fell into. MOD is
     # empty for the payloads written before it is discovered, and none of those
     # contain the placeholder.
     payload "$name" \
@@ -436,17 +500,13 @@ enable_service() {
 # fetched from his own releases when asked for and checked against the hashes
 # pinned here - never copied into this project, and never a version nobody here
 # has tried.
-BACKPACK_VERSION="v2.0.0"
-BACKPACK_SHA_amd64="6e38749a1d749cbf11eb293457ddc94142a96659350acf6047fc7ef44a6115d3"
-BACKPACK_SHA_arm64="7f709943079b257856349ddbb370cdd1b386ea7059e11584d9ae1fcab40616fe"
-# v2.0.0 removed the old [direct] stream tunnel and the udp and quic carriers
-# of the direct (l3) one - a file that still names one is refused at start, by
-# both ends. A machine with such a tunnel stays on v1.8.5 until it is asked
-# again with --tunnel; see backpack_pick.
-BACKPACK_LEGACY_VERSION="v1.8.5"
-BACKPACK_LEGACY_SHA_amd64="e80c4da9bdcece9e7a82305e572fdfde9a395a68a985fdd835c1af8ff248b395"
-BACKPACK_LEGACY_SHA_arm64="9d9eaa951f8bd3f7b786be94916517c4ec900af0eeaac893b89d03d9867643f4"
-TUNNEL_L3_REMOVED="udp quic"
+# v2.1.0 reads the same config as v2.0.0 - every key and transport written
+# here - and an updated end still pairs with a v2.0.0 one (it runs v2.0.0's
+# engine for that tunnel until the other end is updated too), so the two ends
+# may be upgraded minutes apart, as the installer does.
+BACKPACK_VERSION="v2.1.0"
+BACKPACK_SHA_amd64="40085b14211e496b8f54888d17414544af3ee45e5bf95bef5dcbb858af7c7a38"
+BACKPACK_SHA_arm64="fb133132e818f73be0c9fbb93f8b51ad445232b843ff5cf47868e35410acc4cc"
 # C-Tunnel (CIAUB, AGPL-3.0) - a second engine for the same tunnel: its own
 # engine binary alone, none of its menu or panel, checked against the hashes
 # its release published. Layer-4 reverse only: the exit dials the relay, which
@@ -465,8 +525,14 @@ CTUNNEL_BIN=/usr/local/lib/smart-dns/ctunnel-engine
 # the machines. quic-datagram pins the listener's TLS key, which both ends
 # derive from the shared secret.
 CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws pck udpmux udp game-kcp quic-datagram"
-CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls gre ipip 6to4 6to4-gre xgre xgre-ip ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp eoip gretap vxlan geneve l2tpv3 etherip"
-CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE"
+CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec game-udp game-fec game-dup game-dtls gre ipip 6to4 xgre xgre-ip eoip vxlan"
+# Marked legacy in C-Tunnel 2.1 (Legacy: true in its catalog, still so in
+# 2.2.0): weak or deprecated, and C-Tunnel itself no longer makes new tunnels
+# on them. Not offered here either. A tunnel that already runs one keeps
+# running - the engine still does - until it is asked again with --tunnel.
+CTUNNEL_LEGACY="quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco 6to4-gre ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp gretap geneve l2tpv3 etherip"
+CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE $CTUNNEL_LEGACY"
+CTUNNEL_OFFERED="$CTUNNEL_L4 $CTUNNEL_IFACE"
 # Run by C-Tunnel's engine whichever way they go; the rest are the kernel's
 # own tunnels, which need the engine only in reverse.
 CTUNNEL_USERSPACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
@@ -509,6 +575,7 @@ ctunnel_transport_ok() { case " $CTUNNEL_TRANSPORTS " in *" $1 "*) return 0 ;; e
 ctunnel_l4() { case " $CTUNNEL_L4 " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_userspace() { case " $CTUNNEL_USERSPACE " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_kernel_port() { case " $CTUNNEL_KERNEL_PORT " in *" $1 "*) return 0 ;; esac; return 1; }
+ctunnel_legacy() { case " $CTUNNEL_LEGACY " in *" $1 "*) return 0 ;; esac; return 1; }
 
 # Whether this method, this way, takes a port: every one in reverse but icmp,
 # which rides ping; direct, the engine's and the few kernel ones above.
@@ -536,44 +603,43 @@ TUNNEL_LOCAL_API=18843
 TUNNEL_LOCAL_SPOTIFY=14070
 # Battle.net's launcher, on 1119 - the same story as Spotify's port.
 TUNNEL_LOCAL_BLIZZARD=11119
-# Which transports each direction has. A direct tunnel has four. l3 is
-# BackPack's layer-3 direct tunnel - the relay dials, as in direct, but the two
-# machines get a small network of their own and the ports ride on it - and
-# what it has are carriers rather than transports. Its spoofing carrier wants
-# addresses forged on purpose and is not offered.
+# Which transports each direction has. l3 is BackPack's direct tunnel - the
+# relay dials, the two machines get a small network of their own and the
+# ports ride on it - and what it has are carriers rather than transports. Its
+# spoofing carrier wants addresses forged on purpose and is not offered.
 TUNNEL_REVERSE_TRANSPORTS="stealth wss wssmux tcp tcpmux kcp pck quic ws wsmux xdi udp"
-TUNNEL_DIRECT_TRANSPORTS="stealth wss tcp ws"
-TUNNEL_L3_TRANSPORTS="xdi pck sni udp quic"
+TUNNEL_L3_TRANSPORTS="xdi pck sni"
 
 tunnel_transport_ok() {
     local list="$TUNNEL_REVERSE_TRANSPORTS"
-    [ "$1" = direct ] && list="$TUNNEL_DIRECT_TRANSPORTS"
     [ "$1" = l3 ] && list="$TUNNEL_L3_TRANSPORTS"
     case " $list " in *" $2 "*) return 0 ;; esac
     return 1
 }
 
 # BackPack's performance presets - the admin panel's and smartdns-sync's
-# TUNNEL_PRESETS and tunnel_tuning: the same numbers, BackPack v1.8.5's own,
+# TUNNEL_PRESETS and tunnel_tuning: the same numbers, BackPack's own,
 # and the very same lines. None picked is the tunnel as it always was.
 tunnel_preset_ok() {
     case "$3" in "") return 0 ;; esac
     case "$1:$3" in
         reverse:balance|reverse:turbo|reverse:aggressive) return 0 ;;
         reverse:throughput) [ "$2" = kcp ] ;;
-        direct:balance|direct:turbo|direct:throughput) return 0 ;;
         l3:balance|l3:turbo|l3:aggressive) return 0 ;;
         *) return 1 ;;
     esac
 }
 
 # The preset's lines for one end: server or client of a reverse tunnel, or
-# either end of a direct or a layer-3 one. With none, a KCP transport still
+# either end of a layer-3 one. With none, a KCP transport still
 # gets its drive - Turbo's, less the error correction, which has to match at
 # both ends and comes with a preset only, written at both at once.
 tunnel_tuning() {
     local side="$1" p="${TUNNEL_PRESET:-}" t="$TUNNEL_TRANSPORT" v iv ack
     if [ -z "$p" ]; then
+        # TCP_NODELAY at every end, preset or none: BackPack leaves it off by
+        # default, and Nagle then held small packets back for the next ACK.
+        [ "$side" != l3 ] && printf 'nodelay = true\n'
         case "$side:$t" in server:kcp|server:xdi|server:pck|client:kcp|client:xdi|client:pck)
             printf 'kcp_mtu = 1250\nkcp_interval = 10\nkcp_resend = 2\nkcp_nodelay = 1\n'
             printf 'kcp_nocongestion = 1\nkcp_sndwnd = 1024\nkcp_rcvwnd = 1024\nkcp_acknodelay = true\n' ;;
@@ -586,17 +652,6 @@ tunnel_tuning() {
         # shellcheck disable=SC2086
         set -- $v
         printf 'preset = "%s"\ntxqueuelen = %s\nsockbuf = %s\nqdisc = "fq_codel"\n' "$p" "$1" "$2"
-        return 0 ;;
-    direct)
-        case "$p" in
-            balance) v="32768 4194304 262144 1" ;;
-            turbo) v="32768 16777216 2097152 1" ;;
-            *) v="65535 33554432 16777216 4" ;;
-        esac
-        # shellcheck disable=SC2086
-        set -- $v
-        printf 'sessions = %s\nnodelay = true\nkeepalive_period = 75\nmux_framesize = %s\n' "$4" "$1"
-        printf 'mux_recievebuffer = %s\nmux_streambuffer = %s\n' "$2" "$3"
         return 0 ;;
     esac
     # keepalive, heartbeat, channel size, pool, aggressive pool, socket buffers,
@@ -678,7 +733,12 @@ parse_tunnel_spec() {
         TUNNEL=custom; TUNNEL_TRANSPORT=""; TUNNEL_DIRECTION=""; TUNNEL_PORT=""; TUNNEL_PRESET=""
         return 0
     fi
-    # ct-tcpmux-8444-r: C-Tunnel, reverse, on that method and port.
+    # ct-tcpmux-8444-r: C-Tunnel, reverse, on that method and port - and
+    # ct-tcpmux-8444-r-auto with a profile other than ECO, when the exit picked one.
+    case "$s" in ct-*-*-[rd]-auto|ct-*-*-[rd]-turbo|ct-*-*-[rd]-hyper)
+        CTUNNEL_PROFILE="${s##*-}"; s="${s%-*}" ;;
+        ct-*) CTUNNEL_PROFILE=eco ;;
+    esac
     case "$s" in ct-*-*-r|ct-*-*-d)
         d="${s##*-}"; s="${s#ct-}"; s="${s%-*}"
         TUNNEL_PORT="${s##*-}"; TUNNEL_TRANSPORT="${s%-*}"; TUNNEL_PRESET=""
@@ -694,10 +754,10 @@ parse_tunnel_spec() {
     # bp-xdi-8477-l-turbo: a preset, when the exit picked one.
     TUNNEL_PRESET=""
     case "$s" in *-balance|*-turbo|*-aggressive|*-throughput) TUNNEL_PRESET="${s##*-}"; s="${s%-*}" ;; esac
-    case "$s" in bp-*-*-[rdl]) ;; *) return 1 ;; esac
+    case "$s" in bp-*-*-[rl]) ;; *) return 1 ;; esac
     s="${s#bp-}"; d="${s##*-}"; s="${s%-*}"
     TUNNEL_PORT="${s##*-}"; TUNNEL_TRANSPORT="${s%-*}"
-    case "$d" in r) TUNNEL_DIRECTION=reverse ;; d) TUNNEL_DIRECTION=direct ;; *) TUNNEL_DIRECTION=l3 ;; esac
+    if [ "$d" = r ]; then TUNNEL_DIRECTION=reverse; else TUNNEL_DIRECTION=l3; fi
     tunnel_transport_ok "$TUNNEL_DIRECTION" "$TUNNEL_TRANSPORT" || return 1
     tunnel_preset_ok "$TUNNEL_DIRECTION" "$TUNNEL_TRANSPORT" "$TUNNEL_PRESET" || return 1
     [ -z "$(tunnel_port_problem "$TUNNEL_PORT")" ] || return 1
@@ -722,6 +782,10 @@ ask_ctunnel() {
     local a list="" i=0 t note d3=1 d2=1
     TUNNEL_PRESET=""
     printf '\n  C-Tunnel method:\n\n'
+    if ctunnel_legacy "${CUR_TRANSPORT:-}"; then
+        printf '  This tunnel runs %s, which C-Tunnel marks legacy and no longer\n' "$CUR_TRANSPORT"
+        printf '  offers. It keeps running until you pick another here.\n\n'
+    fi
     while IFS='|' read -r t note; do
         i=$((i + 1)); list="$list $t"
         [ "$t" = "${CUR_TRANSPORT:-}" ] && d3=$i
@@ -744,14 +808,6 @@ stealth-tcp|a network over encrypted TCP streams that look like TLS
 stealth-ws|a network over encrypted websockets
 wg-stealth|a network over encrypted UDP with a random look
 rudp-fec|a network over encrypted UDP with error correction - lossy routes
-quic-v1|a network over encrypted UDP that looks like QUIC
-stun-turn|a network over encrypted UDP that looks like a video call relay
-gtp-u|a network over encrypted UDP that looks like mobile-core traffic
-esp-udp|a network over encrypted UDP that looks like an IPsec VPN
-srtp-direct|a network over encrypted UDP that looks like RTP media
-dnscrypt-udp|a network over encrypted UDP that looks like DNS answers
-ntp-direct|a network over encrypted UDP that looks like NTP
-openvpn-dco|a network over encrypted UDP that looks like OpenVPN
 game-udp|a network over light UDP - lowest ping
 game-fec|a network over UDP with error correction - lossy routes
 game-dup|a network over UDP sent twice - bursty loss
@@ -759,21 +815,10 @@ game-dtls|a network over encrypted DTLS
 gre|a kernel GRE network - fast, not encrypted
 ipip|a kernel IP-in-IP network - fast, not encrypted
 6to4|a kernel 6to4 network - not encrypted
-6to4-gre|a kernel 6to4 network with GRE inside - not encrypted
 xgre|kernel GRE over several keyed lanes - not encrypted
 xgre-ip|IP-in-IP over several keyed GRE lanes - not encrypted
-ecmp-lanes|kernel GRE over parallel lanes - not encrypted
-wireguard|a kernel WireGuard network - encrypted
-xfrm-ipsec|kernel GRE inside IPsec ESP - encrypted
-fou-gre|kernel GRE inside UDP - not encrypted
-gue-ipip|kernel IP-in-IP inside GUE/UDP - not encrypted
-bareudp|kernel IP straight inside UDP - not encrypted
 eoip|MikroTik's Ethernet over GRE - not encrypted
-gretap|Ethernet over GRE - not encrypted
 vxlan|Ethernet over UDP (VXLAN) - not encrypted
-geneve|Ethernet over UDP (GENEVE) - not encrypted
-l2tpv3|an L2TPv3 pseudowire - not encrypted
-etherip|Ethernet over IP (EtherIP) - not encrypted
 NOTES
     printf '\n'
     read -r -p "  choice [$d3]: " a
@@ -811,6 +856,28 @@ NOTES
     else
         info "$TUNNEL_TRANSPORT is the kernel's own tunnel - its IP protocol has to pass both ways"
     fi
+    ask_ctunnel_profile
+}
+
+# C-Tunnel's performance profile, as its own menu offers it. Not for a kernel
+# tunnel with no engine: that one is ECO (ctunnel_profile_lines).
+ask_ctunnel_profile() {
+    local a d=1 cur="${CUR_PROFILE:-${CTUNNEL_PROFILE:-auto}}"
+    CTUNNEL_PROFILE=eco
+    if ! ctunnel_l4 "$TUNNEL_TRANSPORT" && ! ctunnel_userspace "$TUNNEL_TRANSPORT" \
+            && [ "$TUNNEL_DIRECTION" != reverse ]; then
+        return 0
+    fi
+    case "$cur" in eco) d=2 ;; turbo) d=3 ;; hyper) d=4 ;; esac
+    printf '\n  Performance profile (both ends):\n\n'
+    printf '  1) AUTO    ECO when idle, TURBO or HYPER under load - recommended\n'
+    printf '             (each change restarts the tunnel for a moment)\n'
+    printf '  2) ECO     lowest CPU and RAM, standard speed\n'
+    printf '  3) TURBO   more resources, high speed - steady for games\n'
+    printf '  4) HYPER   most CPU and RAM, top speed\n\n'
+    read -r -p "  choice [$d]: " a
+    case "${a:-$d}" in 1) CTUNNEL_PROFILE=auto ;; 2) CTUNNEL_PROFILE=eco ;;
+        3) CTUNNEL_PROFILE=turbo ;; 4) CTUNNEL_PROFILE=hyper ;; *) die "answer 1 to 4" ;; esac
 }
 
 ask_tunnel() {
@@ -829,7 +896,7 @@ ask_tunnel() {
     elif [ "${CUR_TUNNEL:-}" = ctunnel ]; then
         printf '  now: C-Tunnel, %s, reverse, port %s\n\n' "${CUR_TRANSPORT:-?}" "${CUR_PORT:-?}"
     elif [ "${CUR_TUNNEL:-}" = backpack ]; then
-        case "${CUR_DIRECTION:-}" in l3) t=direct ;; direct) t="the old direct" ;; *) t="${CUR_DIRECTION:-?}" ;; esac
+        t="${CUR_DIRECTION:-?}"; [ "$t" = l3 ] && t=direct
         printf '  now: BackPack, %s, %s, port %s\n\n' "${CUR_TRANSPORT:-?}" "$t" "${CUR_PORT:-?}"
     elif [ -n "${CUR_TUNNEL:-}" ]; then
         printf '  now: direct TCP\n\n'
@@ -844,9 +911,8 @@ ask_tunnel() {
            custom_tunnel_ports; return 0 ;;
         *) die "answer 1, 2, 3 or 4" ;; esac
     if [ "$TUNNEL" = ctunnel ]; then ask_ctunnel; return 0; fi
-    # Direct is BackPack's direct as its own menu makes it now - the layer-3
-    # one, l3 here. The older direct engine is not offered any more; a
-    # machine that has it keeps it until it is asked again.
+    # Direct is BackPack's direct as its own menu makes it - the layer-3 one,
+    # l3 here.
     printf '\n  Which end dials the other?\n\n'
     printf '  1) reverse   this exit dials the relay - BackPack'"'"'s usual way\n'
     printf '  2) direct    the relay dials this exit, over a network of the two machines'"'"' own -\n'
@@ -860,11 +926,6 @@ ask_tunnel() {
     printf '\n  Transport:\n\n'
     while IFS='|' read -r t note; do
         tunnel_transport_ok "$TUNNEL_DIRECTION" "$t" || continue
-        # Gone from BackPack v2.0.0's direct tunnel: still read from a token
-        # or a machine that has them, never offered for a new one.
-        if [ "$TUNNEL_DIRECTION" = l3 ]; then
-            case " $TUNNEL_L3_REMOVED " in *" $t "*) continue ;; esac
-        fi
         i=$((i + 1)); list="$list $t"
         [ "$t" = "${CUR_TRANSPORT:-}" ] && d3=$i
         printf '  %2d) %-8s %s\n' "$i" "$t" "$note"
@@ -929,42 +990,34 @@ PRESETS
     fi
 }
 
+# What a tunnel here still uses that BackPack no longer has, or nothing: its
+# first direct engine, and the direct tunnel's udp and quic carriers. The
+# pinned version refuses to start such a tunnel, so the installer stops before
+# it changes anything. This run's tunnel, then the files of the tunnels the
+# admin panel set: on the exit one per relay, on a relay one per node.
+backpack_removed() {
+    local f
+    if [ "${TUNNEL:-}" = backpack ]; then
+        case "${TUNNEL_DIRECTION:-}:${TUNNEL_TRANSPORT:-}" in
+            direct:*) echo "the first direct engine"; return 0 ;;
+            l3:udp|l3:quic) echo "the direct tunnel's $TUNNEL_TRANSPORT carrier"; return 0 ;;
+        esac
+    fi
+    for f in "${RELAY_TUNNELS_DIR:-/etc/smart-dns/relay-tunnels}"/*/tunnel.toml; do
+        [ -f "$f" ] || continue
+        if grep -q '^\[direct\]' "$f"; then
+            echo "the first direct engine, in $f"; return 0
+        elif grep -q '^\[l3\]' "$f" && grep -Eq '^carrier = "(udp|quic)"' "$f"; then
+            echo "the direct tunnel's udp or quic carrier, in $f"; return 0
+        fi
+    done
+    return 0
+}
+
 # Fetch the pinned BackPack, or take it from BACKPACK_TARBALL. Refuses anything
 # whose hash does not match. Returns non-zero, having said why, on failure.
-backpack_legacy_needed() {
-    # This run's tunnel, then every tunnel file already on this machine: the
-    # installer's, each relay's to a node, the exit's to each relay.
-    local f
-    [ "${TUNNEL:-}" = backpack ] && [ "${TUNNEL_DIRECTION:-}" = direct ] && return 0
-    if [ "${TUNNEL:-}" = backpack ] && [ "${TUNNEL_DIRECTION:-}" = l3 ]; then
-        case " $TUNNEL_L3_REMOVED " in *" ${TUNNEL_TRANSPORT:-} "*) return 0 ;; esac
-    fi
-    for f in "$TUNNEL_DIR/tunnel.toml" /etc/smart-dns/relay-tunnels/*/tunnel.toml; do
-        [ -f "$f" ] || continue
-        grep -q '^\[direct\]' "$f" && return 0
-        if grep -q '^\[l3\]' "$f" && grep -Eq '^carrier = "(udp|quic)"' "$f"; then return 0; fi
-    done
-    return 1
-}
-
-# Which BackPack this machine gets: v2.0.0, unless a tunnel here still uses
-# what v2.0.0 removed - then v1.8.5, which runs it, and the way out is said.
-backpack_pick() {
-    if backpack_legacy_needed; then
-        BACKPACK_VERSION="$BACKPACK_LEGACY_VERSION"
-        BACKPACK_SHA_amd64="$BACKPACK_LEGACY_SHA_amd64"
-        BACKPACK_SHA_arm64="$BACKPACK_LEGACY_SHA_arm64"
-        warn "a tunnel here uses the old direct engine or the udp/quic direct carrier,"
-        warn "which BackPack v2.0.0 removed - this machine stays on $BACKPACK_LEGACY_VERSION."
-        warn "To move to v2.0.0, pick another transport on both ends: on the exit"
-        warn "    sudo bash doctor-dns.sh --tunnel"
-        warn "then on the relay, or on the relay's tunnel card in the admin panel."
-    fi
-}
-
 install_backpack() {
     local arch sha tmp
-    backpack_pick
     case "$(uname -m)" in
         x86_64|amd64) arch=amd64 ;;
         aarch64|arm64) arch=arm64 ;;
@@ -1005,8 +1058,8 @@ install_backpack() {
     rm -rf "$tmp"
     info "BackPack $BACKPACK_VERSION installed, its hash checked"
     # A tunnel already running goes on running the old binary - the file
-    # replaced under it - until it is restarted: a relay upgraded to v1.8.5
-    # was still on v1.8.0 four days later, stuck the way v1.8.1 had fixed.
+    # replaced under it - until it is restarted: an upgraded relay was
+    # still on the old one four days later, stuck the way the new one had fixed.
     local unit
     for unit in $(systemctl list-units --plain --no-legend --state=active 'smartdns-tunnel*' \
                   2>/dev/null | awk '{print $1}'); do
@@ -1138,7 +1191,7 @@ ctunnel_iface_env() {
             printf 'PADDING="16"\n' ;;
     esac
     if [ "$TUNNEL_DIRECTION" = reverse ]; then printf 'REVERSE="1"\n'; else printf 'REVERSE="0"\n'; fi
-    printf 'PROFILE="eco"\n'
+    ctunnel_profile_lines
     if [ "$TUNNEL_TRANSPORT" = wireguard ]; then
         read -r wg _ <<<"$(ctunnel_wg_keys "$secret|$role")"
         printf 'WG_PRIVATE="%s"\nWG_PEER_PUBLIC="%s"\n' "$wg" "$(ctunnel_wg_keys "$secret|$peerrole" | cut -d' ' -f2)"
@@ -1162,8 +1215,14 @@ ctunnel_bridge_text() {
         for line in "$TUNNEL_LOCAL_HTTPS 443" "$TUNNEL_LOCAL_HTTP 80" "$TUNNEL_LOCAL_API 8443" \
                     "$TUNNEL_LOCAL_SPOTIFY 4070" "$TUNNEL_LOCAL_BLIZZARD 1119"; do
             set -- $line
-            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 10s;\n    proxy_timeout 10m;\n    proxy_pass %s:%s;\n}\n' \
-                   "$1" "$L3_EXIT" "$2"
+            # Across the tunnel first, the exit's own address when that does
+            # not connect: nginx listens on the local port itself, so the
+            # backup in smartdns-exit.conf never sees the tunnel down - this
+            # one does. A failed try keeps the tunnel's side off for 15s.
+            printf 'upstream ct_bridge_%s {\n    server %s:%s max_fails=1 fail_timeout=15s;\n    server %s:%s backup;\n}\n' \
+                   "$2" "$L3_EXIT" "$2" "$EXIT_IP" "$2"
+            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 4s;\n    proxy_timeout 10m;\n    proxy_pass ct_bridge_%s;\n}\n' \
+                   "$1" "$2"
         done
     fi
 }
@@ -1225,6 +1284,31 @@ PY
 # C-Tunnel's settings for this end, on stdout: the relay listens (iran), the
 # exit dials it (kharej), and each forwarded port on the relay reaches the
 # exit's own port on its loopback - the same five as BackPack's.
+# C-Tunnel's performance profile, CTUNNEL_PROFILE: eco (its default), turbo,
+# hyper, or auto. AUTO is the work of C-Tunnel's own manager, which doctor dns
+# does not run: our agent at each end (smartdns-sync on the relay, the admin
+# panel on the exit) measures the tunnel and passes the tier it picked as
+# CTUNNEL_LIVE - each end on its own, as C-Tunnel's does, since both carry the
+# same bytes. A kernel tunnel with no engine stays on ECO: TURBO and HYPER
+# carry it differently, and both ends would have to change at once.
+ctunnel_profile_lines() {
+    local want="${CTUNNEL_PROFILE:-eco}" tier
+    case "$want" in eco|turbo|hyper|auto) ;; *) want=eco ;; esac
+    if [ "${1:-}" != l4 ] && ! ctunnel_userspace "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; then
+        want=eco
+    fi
+    tier="$want"
+    if [ "$want" = auto ]; then
+        tier="${CTUNNEL_LIVE:-eco}"
+        case "$tier" in eco|turbo|hyper) ;; *) tier=eco ;; esac
+    fi
+    # A port-forwarding tunnel on ECO as it always was: no line, the engine's default.
+    if [ "${1:-}" = l4 ] && [ "$want" = eco ]; then return 0; fi
+    printf 'PROFILE="%s"\n' "$tier"
+    if [ "$want" = auto ]; then printf '# doctor dns: profile auto\n'; fi
+    return 0
+}
+
 ctunnel_env() {
     local role peer
     if [ "$ROLE" = relay ]; then role=iran; peer="$EXIT_IP"; else role=kharej; peer="$RELAY_IP"; fi
@@ -1236,6 +1320,7 @@ ctunnel_env() {
     fi
     printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
            "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
+    ctunnel_profile_lines l4
 }
 
 # The relay's way to the exit, which its nginx.conf includes: through the
@@ -1309,30 +1394,19 @@ tunnel_toml() {
         tunnel_tuning l3
         return 0
     fi
-    if [ "$TUNNEL_DIRECTION" = reverse ] && [ "$ROLE" = relay ]; then
+    if [ "$ROLE" = relay ]; then
         printf '[server]\nbind_addr = "0.0.0.0:%s"\n' "$TUNNEL_PORT"
         printf 'ports = ["127.0.0.1:%s=443", "127.0.0.1:%s=80", "127.0.0.1:%s=8443", "127.0.0.1:%s=4070", "127.0.0.1:%s=1119"]\n' \
                "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
         [ -n "$c" ] && printf 'tls_cert = "%s"\ntls_key = "%s"\n' "$c" "$k"
-    elif [ "$TUNNEL_DIRECTION" = reverse ]; then
-        printf '[client]\nremote_addr = "%s:%s"\n' "$RELAY_IP" "$TUNNEL_PORT"
-    elif [ "$ROLE" = relay ]; then
-        printf '[direct]\nrole = "iran"\naddr = "%s:%s"\n' "$EXIT_IP" "$TUNNEL_PORT"
-        printf 'ports = ["127.0.0.1:%s=443", "127.0.0.1:%s=80", "127.0.0.1:%s=8443", "127.0.0.1:%s=4070", "127.0.0.1:%s=1119"]\n' \
-               "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
     else
-        printf '[direct]\nrole = "kharej"\naddr = "0.0.0.0:%s"\n' "$TUNNEL_PORT"
-        [ -n "$c" ] && printf 'tls_cert = "%s"\ntls_key = "%s"\n' "$c" "$k"
+        printf '[client]\nremote_addr = "%s:%s"\n' "$RELAY_IP" "$TUNNEL_PORT"
     fi
     printf 'transport = "%s"\ntoken = "%s"\n' "$TUNNEL_TRANSPORT" "$token"
-    if [ "$TUNNEL_DIRECTION" = reverse ] && [ "$ROLE" = relay ]; then tunnel_tuning server
-    elif [ "$TUNNEL_DIRECTION" = reverse ]; then tunnel_tuning client
-    else tunnel_tuning direct; fi
+    if [ "$ROLE" = relay ]; then tunnel_tuning server; else tunnel_tuning client; fi
     # The reverse engine's own extras: no web panel, no kernel tuning of its
     # own, and a log at the level journald is read at.
-    if [ "$TUNNEL_DIRECTION" = reverse ]; then
-        printf 'web_port = 0\nskip_optz = true\nlog_level = "info"\n'
-    fi
+    printf 'web_port = 0\nskip_optz = true\nlog_level = "info"\n'
 }
 
 # Bring this end of the tunnel to what TUNNEL says, or take it down.
@@ -1396,7 +1470,8 @@ apply_tunnel() {
         # and for a kernel tunnel run direct, no engine at all.
         mkdir -p "$CTUNNEL_DIR/tunnels"; chmod 700 "$CTUNNEL_DIR"
         note_file "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
-        ctunnel_iface_env "$secret" > "$tmp"
+        CTUNNEL_LIVE="$(cat "/var/lib/smart-dns/ctunnel-tier/$CTUNNEL_NAME" 2>/dev/null || true)" \
+            ctunnel_iface_env "$secret" > "$tmp"
         cmp -s "$tmp" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env" || changed=1
         install -m 600 "$tmp" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.toml" "$TUNNEL_DIR/tunnel.env"
         local run
@@ -1415,7 +1490,8 @@ apply_tunnel() {
     elif [ "$TUNNEL" = ctunnel ]; then
         # The same service, running C-Tunnel's engine from its own file.
         note_file "$TUNNEL_DIR/tunnel.env"
-        ctunnel_env "$secret" > "$tmp"
+        CTUNNEL_LIVE="$(cat "/var/lib/smart-dns/ctunnel-tier/$CTUNNEL_NAME" 2>/dev/null || true)" \
+            ctunnel_env "$secret" > "$tmp"
         cmp -s "$tmp" "$TUNNEL_DIR/tunnel.env" || changed=1
         install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.env"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.toml" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
         if [ "$TUNNEL_TRANSPORT" = quic-datagram ] && [ "$ROLE" = relay ]; then
@@ -1434,8 +1510,8 @@ apply_tunnel() {
         mkdir -p "$(dirname "$TUNNEL_DROPIN")"
         note_file "$TUNNEL_DROPIN"
         tmp="$(mktemp)"
-        printf '# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\nDescription=doctor dns tunnel between the relay and the exit (C-Tunnel)\n[Service]\nExecStart=\nExecStart=%s -config %s/tunnel.env\nLimitNOFILE=1048576\n' \
-               "$CTUNNEL_BIN" "$TUNNEL_DIR" > "$tmp"
+        printf '# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Unit]\nDescription=doctor dns tunnel between the relay and the exit (C-Tunnel)\n[Service]\nExecStart=\nExecStart=%s -config %s/tunnel.env\nLimitNOFILE=1048576\n%s' \
+               "$CTUNNEL_BIN" "$TUNNEL_DIR" "$([ "$CTUNNEL_PROFILE" = auto ] && printf 'IPAccounting=yes\n')" > "$tmp"
         cmp -s "$tmp" "$TUNNEL_DROPIN" || changed=1
         install -m 644 "$tmp" "$TUNNEL_DROPIN"; rm -f "$tmp"
     else
@@ -1540,6 +1616,7 @@ case "${1:-}" in
         printf '                 (l3 is BackPack'"'"'s direct, as its menu makes it now)\n'
         printf '  TUNNEL_PORT=8444     the tunnel between relay and exit, asked on the exit\n'
         printf '  TUNNEL_PRESET=turbo  balance|turbo|aggressive|throughput - BackPack'"'"'s, or none\n'
+        printf '  CTUNNEL_PROFILE=auto   auto|eco|turbo|hyper - C-Tunnel'"'"'s, asked on the exit\n'
         printf '  ROLE=node PANEL_IP=<main exit> SYNC_TOKEN=<token>   another exit, joined to\n'
         printf '                 that panel - the token is on its admin panel'"'"'s Node page\n'
         printf '  ROLE=single PANEL_IP=<main exit> SYNC_TOKEN=<token>   a single server in\n'
@@ -1557,7 +1634,7 @@ esac
 banner() {
     local cols="${COLUMNS:-}" c="" n=""
     case "$cols" in ""|*[!0-9]*) cols="$(tput cols 2>/dev/null || echo 80)" ;; esac
-    if [ -t 1 ]; then c=$'\033[1;36m'; n=$'\033[0m'; fi
+    if [ -t 1 ]; then c=$'\033[1;94m'; n=$'\033[0m'; fi
     printf '\n%s' "$c"
     if [ "$cols" -ge 90 ] 2>/dev/null; then
         printf '%s\n' \
@@ -1653,7 +1730,8 @@ uninstall() {
     # machine's own python3, curl, openssl or nftables.
     local purge="" purge_list="" pkg
     for pkg in nginx nginx-common nginx-core libnginx-mod-stream dnsmasq coturn certbot \
-               openvpn python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
+               openvpn charon-systemd strongswan-swanctl xl2tpd python3-aioquic unbound \
+               python3-certbot-dns-cloudflare wireguard-tools qrencode $packages; do
         case " python3 curl openssl nftables $purge_list " in *" $pkg "*) continue ;; esac
         dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
             && purge_list="$purge_list $pkg"
@@ -1695,6 +1773,17 @@ uninstall() {
         info "stopped reseller $sb's Telegram bot and removed its settings"
     done
     rm -f /etc/systemd/system/doctor-dns-bot@.service
+
+    # The way the templates' IP addresses take, while its program is still
+    # here to take it away: interfaces, routes, firewall, forwarding.
+    if [ -x /usr/local/bin/smartdns-ipway ]; then
+        /usr/local/bin/smartdns-ipway off >/dev/null 2>&1 || true
+    fi
+
+    # d-dns optimize: the kernel's settings from before it.
+    if [ -x /usr/local/bin/smartdns-optimize ] && [ -f /etc/smart-dns/optimize.json ]; then
+        /usr/local/bin/smartdns-optimize undo || true
+    fi
 
     step "Removing files this install created"
     local f
@@ -1754,6 +1843,30 @@ uninstall() {
     rm -rf /etc/openvpn/server/smartdns
     nft delete table inet smartdns_ovpn >/dev/null 2>&1 || true
     rm -f /etc/nftables.d/43-smartdns-ovpn.conf
+    # L2TP/IPsec: its config, its accounts in chap-secrets, its lock.
+    if [ -f /etc/swanctl/conf.d/smartdns-l2tp.conf ]; then
+        systemctl stop xl2tpd strongswan >/dev/null 2>&1 || true
+        systemctl disable xl2tpd strongswan >/dev/null 2>&1 || true
+        info "removed L2TP/IPsec"
+    fi
+    rm -f /etc/swanctl/conf.d/smartdns-l2tp.conf /etc/ppp/options.smartdns-l2tp \
+          /usr/local/lib/smart-dns/l2tp-up /usr/local/lib/smart-dns/l2tp-down
+    if [ -f /etc/ppp/chap-secrets ]; then
+        sed -i '/# smartdns-l2tp/d' /etc/ppp/chap-secrets
+    fi
+    if grep -q "written by smartdns-sync" /etc/xl2tpd/xl2tpd.conf 2>/dev/null; then
+        : > /etc/xl2tpd/xl2tpd.conf
+    fi
+    nft delete table inet smartdns_l2tp >/dev/null 2>&1 || true
+    rm -f /etc/nftables.d/44-smartdns-l2tp.conf
+    # The servers' own resolver: our unbound config; unbound itself goes
+    # with the packages, if the admin wants.
+    if [ -f /etc/unbound/unbound.conf.d/smartdns.conf ]; then
+        systemctl stop unbound >/dev/null 2>&1 || true
+        systemctl disable unbound >/dev/null 2>&1 || true
+        rm -f /etc/unbound/unbound.conf.d/smartdns.conf /etc/unbound/smartdns-tuning.conf
+        info "removed the servers' own resolver (unbound)"
+    fi
     rm -rf /etc/smart-dns/wg
     # The tunnels the admin panel set: one per relay on an exit, or a relay's
     # own when this installer did not make it. Not on the list of services.
@@ -1765,6 +1878,8 @@ uninstall() {
     systemctl disable --now smartdns-tunnel.service >/dev/null 2>&1 || true
     systemctl disable --now smartdns-dns-gate.service >/dev/null 2>&1 || true
     nft delete chain inet smartdns gatedns >/dev/null 2>&1 || true
+    nft delete chain inet smartdns sharedoor >/dev/null 2>&1 || true
+    nft delete table ip smartdns_exitports >/dev/null 2>&1 || true
     for t in $(nft list tables 2>/dev/null | awk '$3 ~ /^smartdns_tunnel_/ {print $3}'); do
         nft delete table inet "$t" && info "removed the firewall table $t"
     done
@@ -1990,7 +2105,13 @@ if [ -n "${TAKE_OVER:-}" ]; then
     DDNS_BACKUP_PASS="$RESTORE_PASS" openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
         -in "$RESTORE" -pass env:DDNS_BACKUP_PASS -out "$tmpr/b.tgz" 2>/dev/null \
         || { rm -rf "$tmpr"; die "that password does not open the backup"; }
-    tar -xzf "$tmpr/b.tgz" -C "$tmpr" 2>/dev/null || { rm -rf "$tmpr"; die "the backup is damaged"; }
+    tar -xzf "$tmpr/b.tgz" -C "$tmpr" --no-same-owner --no-same-permissions 2>/dev/null \
+        || { rm -rf "$tmpr"; die "the backup is damaged"; }
+    # Plain files only: a link in it would make what is copied below some
+    # other file on this machine.
+    if [ -n "$(find "$tmpr" -mindepth 1 ! -type f ! -type d -print -quit)" ]; then
+        rm -rf "$tmpr"; die "the backup holds something that is not a plain file - not ours"
+    fi
     for f in panel.db panel.env sync.key sync.crt; do
         [ -f "$tmpr/$f" ] || { rm -rf "$tmpr"; die "the backup has no $f - not a whole panel"; }
     done
@@ -2291,6 +2412,7 @@ if [ -n "${ASK_TUNNEL:-}" ] && [ -z "$TUNNEL" ]; then
         CUR_DIRECTION="$(env_get /etc/smart-dns/panel.env TUNNEL_DIRECTION)"
         CUR_PORT="$(env_get /etc/smart-dns/panel.env TUNNEL_PORT)"
         CUR_PRESET="$(env_get /etc/smart-dns/panel.env TUNNEL_PRESET)"
+        CUR_PROFILE="$(env_get /etc/smart-dns/panel.env CTUNNEL_PROFILE)"
         ask_tunnel
     elif [ -z "${SYNC_TOKEN:-}" ]; then
         printf '\n%sTunnel%s\n\n' "$B" "$N"
@@ -2310,6 +2432,7 @@ if [ -z "$TUNNEL" ]; then
         TUNNEL_PORT="${TUNNEL_PORT:-$(env_get /etc/smart-dns/panel.env TUNNEL_PORT)}"
         CTUNNEL_INDEX="${CTUNNEL_INDEX:-$(env_get /etc/smart-dns/panel.env CTUNNEL_INDEX)}"
         TUNNEL_PRESET="${TUNNEL_PRESET-$(env_get /etc/smart-dns/panel.env TUNNEL_PRESET)}"
+        CTUNNEL_PROFILE="${CTUNNEL_PROFILE-$(env_get /etc/smart-dns/panel.env CTUNNEL_PROFILE)}"
     elif [ "$ROLE" = relay ]; then
         spec="$(printf '%s' "${SYNC_TOKEN:-}" | cut -s -d. -f3)"
         if [ -n "$spec" ]; then
@@ -2325,6 +2448,7 @@ if [ -z "$TUNNEL" ]; then
         CTUNNEL_INDEX="${CTUNNEL_INDEX:-$(env_get /etc/smart-dns/sync.env CTUNNEL_INDEX)}"
             TUNNEL_PRESET="${TUNNEL_PRESET-$(env_get /etc/smart-dns/sync.env TUNNEL_PRESET)}"
         fi
+        CTUNNEL_PROFILE="${CTUNNEL_PROFILE-$(env_get /etc/smart-dns/sync.env CTUNNEL_PROFILE)}"
     fi
 fi
 if [ "$ROLE" = exit ] && [ -z "$TUNNEL" ] && [ -z "${ASSUME_YES:-}" ] && [ -z "$UPGRADE" ]; then
@@ -2342,7 +2466,10 @@ if [ "$TUNNEL" = ctunnel ]; then
     TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-wssmux}"
     TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-reverse}"
     ctunnel_transport_ok "$TUNNEL_TRANSPORT" \
-        || die "C-Tunnel has no method called '$TUNNEL_TRANSPORT' here - one of: $CTUNNEL_TRANSPORTS"
+        || die "C-Tunnel has no method called '$TUNNEL_TRANSPORT' here - one of: $CTUNNEL_OFFERED"
+    if ctunnel_legacy "$TUNNEL_TRANSPORT"; then
+        warn "C-Tunnel marks $TUNNEL_TRANSPORT legacy - it still runs, but pick another with --tunnel"
+    fi
     case "$TUNNEL_DIRECTION" in reverse|direct) ;; *) die "C-Tunnel's TUNNEL_DIRECTION is reverse or direct" ;; esac
     if ctunnel_l4 "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; then
         die "C-Tunnel's $TUNNEL_TRANSPORT forwards ports, which here is reverse only"
@@ -2360,11 +2487,21 @@ if [ "$TUNNEL" = ctunnel ]; then
         TUNNEL=off
     fi
 fi
+# Before anything is changed: a tunnel of a kind BackPack no longer has would
+# not start again after this, and its customers' traffic would lose it.
+gone="$(backpack_removed)"
+[ -z "$gone" ] || die "a BackPack tunnel here is of a kind BackPack $BACKPACK_VERSION no longer has:
+    $gone.
+    Nothing was changed. Pick another kind first, then run this again: for a
+    tunnel set in the admin panel, on the relay's tunnel card there; for the
+    installer's own, on the exit with
+        sudo bash doctor-dns.sh --tunnel
+    and then on the relay, with the pairing token it prints."
 if [ "$TUNNEL" = backpack ]; then
     TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-reverse}"
     TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-stealth}"
     TUNNEL_PORT="${TUNNEL_PORT:-8444}"
-    case "$TUNNEL_DIRECTION" in reverse|direct|l3) ;; *) die "TUNNEL_DIRECTION must be reverse, direct or l3" ;; esac
+    case "$TUNNEL_DIRECTION" in reverse|l3) ;; *) die "TUNNEL_DIRECTION must be reverse or l3" ;; esac
     tunnel_transport_ok "$TUNNEL_DIRECTION" "$TUNNEL_TRANSPORT" \
         || die "BackPack's $TUNNEL_DIRECTION tunnel has no transport called '$TUNNEL_TRANSPORT'"
     tunnel_preset_ok "$TUNNEL_DIRECTION" "$TUNNEL_TRANSPORT" "${TUNNEL_PRESET:-}" \
@@ -2379,7 +2516,16 @@ if [ "$TUNNEL" = backpack ]; then
     fi
 fi
 [ "$TUNNEL" = backpack ] && TUNNEL_SPEC="bp-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")${TUNNEL_PRESET:+-$TUNNEL_PRESET}"
-[ "$TUNNEL" = ctunnel ] && TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")"
+# C-Tunnel's profile for the installer's tunnel: AUTO, ECO, TURBO or HYPER -
+# asked on the exit, carried to the relay in the pairing token. AUTO is done
+# at each end by smartdns-sync and the admin panel (ct_auto_tick there).
+case "${CTUNNEL_PROFILE:-}" in auto|turbo|hyper) ;; *) CTUNNEL_PROFILE=eco ;; esac
+if [ "$TUNNEL" != ctunnel ] || { ! ctunnel_l4 "$TUNNEL_TRANSPORT" \
+        && ! ctunnel_userspace "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; }; then
+    CTUNNEL_PROFILE=eco
+fi
+export CTUNNEL_PROFILE
+[ "$TUNNEL" = ctunnel ] && TUNNEL_SPEC="ct-$TUNNEL_TRANSPORT-$TUNNEL_PORT-$(printf '%.1s' "$TUNNEL_DIRECTION")$([ "$CTUNNEL_PROFILE" = eco ] || printf -- '-%s' "$CTUNNEL_PROFILE")"
 [ "$TUNNEL" = custom ] && TUNNEL_SPEC="custom"
 [ "$TUNNEL" = backpack ] || TUNNEL_PRESET=""
 if [ "$TUNNEL" = custom ]; then
@@ -2388,7 +2534,7 @@ elif [ "$TUNNEL" = ctunnel ]; then
     if [ "$TUNNEL_PORT" = 0 ]; then TUNNEL_OUT="C-Tunnel, $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, no port"
     else TUNNEL_OUT="C-Tunnel, $TUNNEL_TRANSPORT, $TUNNEL_DIRECTION, port $TUNNEL_PORT"; fi
 elif [ "$TUNNEL" = backpack ]; then
-    case "$TUNNEL_DIRECTION" in l3) d=direct ;; direct) d="the old direct" ;; *) d="$TUNNEL_DIRECTION" ;; esac
+    d="$TUNNEL_DIRECTION"; [ "$d" = l3 ] && d=direct
     TUNNEL_OUT="BackPack, $TUNNEL_TRANSPORT, $d, port $TUNNEL_PORT${TUNNEL_PRESET:+, $TUNNEL_PRESET}"
 else
     TUNNEL_OUT="none - the relay reaches the exit directly"
@@ -2451,10 +2597,16 @@ elif [ "$ROLE" = relay ]; then
     WANT="nginx libnginx-mod-stream dnsmasq coturn nftables dnsutils python3 curl wireguard-tools"
     # openvpn for OpenVPN beside it, the same way; smartdns-sync starts it.
     WANT="$WANT openvpn"
+    # strongSwan, xl2tpd and pppd for L2TP/IPsec, the sign-in that registers a
+    # customer's address while they are connected; smartdns-sync starts them
+    # when the admin panel turns L2TP on, and stops them otherwise.
+    WANT="$WANT charon-systemd strongswan-swanctl xl2tpd ppp"
 else
     # nftables for the rule that keeps strangers off the sync API.
     # qrencode for the WireGuard config's QR code the panel hands customers.
-    WANT="nginx libnginx-mod-stream dnsutils curl python3 openssl nftables qrencode"
+    # wireguard-tools for the way the templates' IP addresses come by from the
+    # relays (smartdns-ipway); nothing is up until a template lists one.
+    WANT="nginx libnginx-mod-stream dnsutils curl python3 openssl nftables qrencode wireguard-tools"
 fi
 # Note what was missing beforehand, so uninstall can name exactly what this
 # script added rather than offering to purge nginx from a web server.
@@ -2485,29 +2637,26 @@ if [ -n "$missing" ]; then
 else
     info "all present"
 fi
+# DNS over QUIC, beside DoH and DoT: smartdns-doh serves it with aioquic,
+# from the distribution like everything above. Apart from the list, and
+# never a reason to stop: where the package is missing, DoQ stays off and
+# DoH and DoT go on exactly as before.
+if is_relay && ! dpkg-query -W -f='${Status}' python3-aioquic 2>/dev/null | grep -q "install ok installed"; then
+    if apt-get install -y -qq python3-aioquic >/dev/null 2>&1 \
+            || { apt-get update -qq && apt-get install -y -qq python3-aioquic >/dev/null 2>&1; }; then
+        info "installed: python3-aioquic (DNS over QUIC)"
+    else
+        warn "python3-aioquic is not available here - DNS over QUIC stays off; DoH and DoT work as before"
+    fi
+fi
 
 # ---------------------------------------------------------------- kernel
 # ------------------------------------------------------------------- swap
-# Off unless asked for: SWAP_GB=2 on the command line, or answer the prompt.
-# Worth having on a small box - nginx under a console download opens a lot of
-# connections at once, and being killed for it is worse than being slow - but
-# it is the operator's disk, so it is never created behind their back.
-HAVE_SWAP="$(free -m | awk '/Swap/{print $2}')"
-if [ -z "${SWAP_GB:-}" ] && [ -z "${ASSUME_YES:-}" ] && [ -z "$UPGRADE" ]; then
-    if [ "${HAVE_SWAP:-0}" = 0 ]; then
-        loud
-        printf '\n%sThis machine has no swap.%s\n\n' "$B" "$N"
-        prompt_ready; read -r -p "  create a swap file? size in GB, or enter to skip: " SWAP_GB 2>&3
-        quiet
-    else
-        # Say so rather than skipping in silence. An operator who expected a
-        # question and got nothing cannot tell "already handled" from "the
-        # installer forgot", and will go looking - which is exactly what
-        # happened the first time somebody ran this on a machine that had swap.
-        step "Swap"
-        info "already has ${HAVE_SWAP} MB - leaving it alone"
-    fi
-fi
+# Off, and not asked about: SWAP_GB=2 on the command line, or the admin panel's
+# quick setup, makes one. Worth having on a small box - nginx under a console
+# download opens a lot of connections at once, and being killed for it is worse
+# than being slow - but it is the operator's disk, so it is never created
+# behind their back.
 if [ -n "${SWAP_GB:-}" ] && [ "${SWAP_GB}" != 0 ]; then
     step "Swap file"
     case "$SWAP_GB" in
@@ -2538,32 +2687,23 @@ install_payload SYSCTL /etc/sysctl.d/99-smartdns-tuning.conf || true
 sysctl -p /etc/sysctl.d/99-smartdns-tuning.conf >/dev/null 2>&1 || true
 
 BBR_FILE=/etc/sysctl.d/99-smartdns-bbr.conf
-# Congestion control is machine-wide: it changes every connection on the box,
-# including services that have nothing to do with this one. So it is asked for
-# rather than assumed. On a non-interactive run the existing choice stands,
-# which means an upgrade never silently changes how a working server behaves.
+# Congestion control is machine-wide: it changes every connection on the box.
+# A new install turns BBR on, without asking - it paces by measured bandwidth
+# instead of backing off on loss, which is worth a great deal on this link.
+# ENABLE_BBR=no leaves it off. An upgrade, or a run that asks nothing, keeps
+# what the machine has, so a working server never silently changes.
 if [ -z "${ENABLE_BBR:-}" ]; then
+    ENABLE_BBR=yes
     if [ -n "${ASSUME_YES:-}" ] || [ -n "$UPGRADE" ]; then
-        # Keep whatever the machine is already doing. The running value matters
-        # as much as the file: earlier versions set bbr from the main tuning
-        # file, so on those machines there is no bbr file to find, and deciding
-        # by the file alone would leave the kernel on bbr now and drop it at
-        # the next reboot - a change nobody asked for, appearing days later.
-        if [ -f "$BBR_FILE" ] || \
-           [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = bbr ]; then
-            ENABLE_BBR=yes
-        else
+        # The running value matters as much as the file: earlier versions set
+        # bbr from the main tuning file, so on those machines there is no bbr
+        # file to find, and deciding by the file alone would leave the kernel
+        # on bbr now and drop it at the next reboot - a change nobody asked
+        # for, appearing days later.
+        if [ ! -f "$BBR_FILE" ] && \
+           [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" != bbr ]; then
             ENABLE_BBR=no
         fi
-    else
-        loud
-        printf '\n    %sBBR congestion control%s\n' "$B" "$N"
-        printf '    Paces by measured bandwidth instead of backing off on loss.\n'
-        printf '    On a %s ms link it is worth a great deal, but it affects every\n' "90"
-        printf '    connection on this machine, not only this service.\n\n'
-        prompt_ready; read -r -p "    enable BBR? [Y/n]: " answer 2>&3
-        case "$answer" in n|N|no) ENABLE_BBR=no ;; *) ENABLE_BBR=yes ;; esac
-        quiet
     fi
 fi
 case "$ENABLE_BBR" in
@@ -2587,6 +2727,30 @@ case "$ENABLE_BBR" in
         fi
         ;;
 esac
+# A server the operator optimized (d-dns optimize) stays so: the files above
+# have just put their own values back, by this version's list this time.
+if [ -f /etc/smart-dns/optimize.json ]; then
+    payload SMARTDNS_OPTIMIZE | python3 - apply --quiet || true
+    info "optimized before - kept (d-dns optimize status)"
+fi
+# The queue the kernel was told to use, put on the main network card now:
+# net.core.default_qdisc reaches only an interface made after it is set, so
+# a running server kept its old one - pfifo_fast on the test relay, a plain
+# FIFO with no pacing or fair queueing, where a download filling the link
+# made everyone else's packets wait behind it (jitter). Taking the root
+# queue away makes the kernel put its default back, with the new choice;
+# at boot the setting comes first anyway.
+QDISC_DEV="$(ip route show default 2>/dev/null | awk '{print $5; exit}')"
+QDISC_WANT="$(sysctl -n net.core.default_qdisc 2>/dev/null)"
+if [ -n "$QDISC_DEV" ] && [ -n "$QDISC_WANT" ] && command -v tc >/dev/null 2>&1 \
+        && ! tc qdisc show dev "$QDISC_DEV" | grep -q "^qdisc $QDISC_WANT "; then
+    tc qdisc del dev "$QDISC_DEV" root >/dev/null 2>&1 || true
+    tc qdisc show dev "$QDISC_DEV" | grep -q "^qdisc $QDISC_WANT " \
+        || tc qdisc replace dev "$QDISC_DEV" root "$QDISC_WANT" >/dev/null 2>&1 || true
+    if tc qdisc show dev "$QDISC_DEV" | grep -q "^qdisc $QDISC_WANT "; then
+        info "$QDISC_DEV now queues with $QDISC_WANT"
+    fi
+fi
 info "congestion=$(sysctl -n net.ipv4.tcp_congestion_control) qdisc=$(sysctl -n net.core.default_qdisc)"
 
 # ---------------------------------------------------------------- nginx
@@ -2655,11 +2819,10 @@ if [ "$ROLE" = relay ] && [ ! -f /etc/nginx/smartdns-local-names.map ]; then
     printf '# The names that leave from this relay itself - kept by smartdns-sync.\n' \
         > /etc/nginx/smartdns-local-names.map
 fi
-# EA's QoS coordinator forward (#10) - smartdns-sync's, empty until the admin
-# panel gives it an address.
-if [ "$ROLE" = relay ] && [ ! -f /etc/nginx/smartdns-ea-qos.conf ]; then
-    note_file /etc/nginx/smartdns-ea-qos.conf
-    printf '# EA QoS coordinator forward - kept by smartdns-sync.\n' > /etc/nginx/smartdns-ea-qos.conf
+# EA FC's QoS coordinator forward (0.11.1-0.11.2) is gone: a relay that had
+# it drops its files, so dnsmasq stops answering that name with the relay.
+if [ "$ROLE" = relay ]; then
+    rm -f /etc/nginx/smartdns-ea-qos.conf /etc/dnsmasq.d/smartdns-ea-qos.conf
 fi
 if is_relay && ! grep -q ' 1;$' "$SNI_MAP" 2>/dev/null; then
     note_file "$SNI_MAP"
@@ -2683,6 +2846,18 @@ if is_exit && [ -f /etc/smart-dns/upstream ]; then
         | grep -Ex '([0-9]{1,3}\.){3}[0-9]{1,3}( ([0-9]{1,3}\.){3}[0-9]{1,3})?' || true)"
 fi
 if [ "$ROLE" = exit ] || [ "$ROLE" = node ]; then relay_allows; fi
+# The certificate of the door to this machine's unbound, which the relays'
+# own resolver comes in by (exit-nginx.conf names it). Its own, made once:
+# the relay's nginx only wraps the DNS in TLS, inside the tunnel.
+if is_exit && [ ! -s /etc/smart-dns/resolver.key ]; then
+    mkdir -p /etc/smart-dns; chmod 700 /etc/smart-dns
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=resolver.doctor-dns.invalid" \
+        -keyout /etc/smart-dns/resolver.key -out /etc/smart-dns/resolver.crt >/dev/null 2>&1 \
+        || die "could not make the resolver door's certificate"
+    chmod 600 /etc/smart-dns/resolver.key
+    note_file /etc/smart-dns/resolver.key; note_file /etc/smart-dns/resolver.crt
+fi
+door_includes
 if [ "$ROLE" = relay ]; then
     install_payload RELAY_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1 || true
 else
@@ -2690,6 +2865,120 @@ else
 fi
 nginx -t || die "nginx rejected the config; the previous one is in $BACKUP_DIR"
 enable_service nginx nginx
+
+# ---------------------------------------------------------------- unbound
+# The servers' own resolver, for when the admin panel picks it instead of a
+# public one. On an exit (and a single machine, and a node) unbound finds
+# every answer itself, from the root down, and runs all the time - it is
+# small. On a relay it is only a cache in front of the exit's, reached
+# through the tunnel, and smartdns-sync starts it when the admin panel
+# picks it. Recursion from the relay itself does not work from Iran: the
+# world's name servers time out or come back altered, and some turn an
+# Iranian asker away. The configs are written before the package, so it
+# never starts on its own defaults - port 53, which dnsmasq has. Never a
+# reason to stop: without unbound, the public resolvers go on as before.
+step "unbound: the servers' own resolver"
+UNBOUND_CONF=/etc/unbound/unbound.conf.d/smartdns.conf
+UNBOUND_TUNING=/etc/unbound/smartdns-tuning.conf
+mkdir -p /etc/unbound/unbound.conf.d
+if [ ! -f "$UNBOUND_TUNING" ]; then
+    note_file "$UNBOUND_TUNING"
+    printf '%s\n' "# written by doctor dns from the admin panel's settings - do not edit" \
+        "cache-min-ttl: 0" "cache-max-ttl: 86400" > "$UNBOUND_TUNING"
+fi
+note_file "$UNBOUND_CONF"
+tmp="$(mktemp)"
+if is_exit; then
+    cat > "$tmp" <<'UNBOUND'
+# written by doctor dns (the installer) - do not edit
+# This machine's own resolver: every answer found from the root down, for the
+# relays (through nginx's door on 8653) and, on a single machine, its dnsmasq.
+server:
+    interface: 127.0.0.1
+    port: 5335
+    access-control: 127.0.0.0/8 allow
+    do-ip6: no
+    qname-minimisation: yes
+    prefetch: yes
+    serve-expired: yes
+    serve-expired-ttl: 3600
+    serve-expired-client-timeout: 1800
+    hide-identity: yes
+    hide-version: yes
+    msg-cache-size: 16m
+    rrset-cache-size: 32m
+    num-threads: 1
+    include: "/etc/unbound/smartdns-tuning.conf"
+UNBOUND
+else
+    cat > "$tmp" <<'UNBOUND'
+# written by doctor dns (smartdns-sync) - do not edit
+# The relay's cache in front of the exit's unbound, which finds the answers.
+server:
+    interface: 127.0.0.1
+    port: 5335
+    access-control: 127.0.0.0/8 allow
+    do-ip6: no
+    do-not-query-localhost: no
+    tcp-upstream: yes
+    module-config: "iterator"
+    prefetch: yes
+    serve-expired: yes
+    serve-expired-ttl: 3600
+    serve-expired-client-timeout: 1800
+    hide-identity: yes
+    hide-version: yes
+    msg-cache-size: 16m
+    rrset-cache-size: 32m
+    num-threads: 1
+    include: "/etc/unbound/smartdns-tuning.conf"
+forward-zone:
+    name: "."
+    forward-addr: 127.0.0.1@15353
+UNBOUND
+fi
+UNBOUND_CHANGED=""
+if cmp -s "$tmp" "$UNBOUND_CONF"; then rm -f "$tmp"
+else mv "$tmp" "$UNBOUND_CONF"; chmod 644 "$UNBOUND_CONF"; UNBOUND_CHANGED=1; fi
+if ! dpkg-query -W -f='${Status}' unbound 2>/dev/null | grep -q "install ok installed"; then
+    if DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unbound >/dev/null 2>&1 \
+            || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unbound >/dev/null 2>&1; }; then
+        info "installed: unbound"
+        UNBOUND_CHANGED=1
+    else
+        warn "unbound is not available here - the servers' own resolver stays off; the public ones work as before"
+    fi
+fi
+if command -v unbound-checkconf >/dev/null 2>&1; then
+    # It must never take the machine's own resolver: Ubuntu's hook for that.
+    systemctl disable --now unbound-resolvconf.service >/dev/null 2>&1 || true
+    # The DNSSEC root key, which unbound makes on its first start - the
+    # check below needs it first.
+    [ -s /var/lib/unbound/root.key ] || /usr/libexec/unbound-helper root_trust_anchor_update >/dev/null 2>&1 || true
+    if ! unbound-checkconf >/dev/null 2>&1; then
+        warn "unbound rejected its config - the servers' own resolver stays off: $(unbound-checkconf 2>&1 | tail -1)"
+        systemctl disable --now unbound >/dev/null 2>&1 || true
+    elif is_exit; then
+        systemctl enable unbound >/dev/null 2>&1 || true
+        if [ -n "$UNBOUND_CHANGED" ] || ! systemctl is-active --quiet unbound; then
+            systemctl restart unbound >/dev/null 2>&1 || true
+        fi
+        if systemctl is-active --quiet unbound; then
+            info "unbound runs: this machine's own resolver, on 127.0.0.1:5335"
+        else
+            warn "unbound did not start - the servers' own resolver stays off"
+        fi
+    elif grep -q '^server=127\.0\.0\.1#5335$' /etc/dnsmasq.d/upstream.conf 2>/dev/null; then
+        # The admin panel picked it: running, on the config above.
+        systemctl enable unbound >/dev/null 2>&1 || true
+        [ -z "$UNBOUND_CHANGED" ] || systemctl restart unbound >/dev/null 2>&1 || true
+        info "unbound runs: the relay's cache in front of the exit's resolver"
+    else
+        # Off until the admin panel picks it; smartdns-sync starts it then.
+        systemctl disable --now unbound >/dev/null 2>&1 || true
+        info "unbound ready, off until the admin panel picks the servers' own resolver"
+    fi
+fi
 
 # ---------------------------------------------------------------- relay only
 if is_relay; then
@@ -2749,6 +3038,18 @@ if is_relay; then
     step "dnsmasq: names that must NOT be routed"
     install_payload BYPASS /etc/dnsmasq.d/bypass.conf && DNSMASQ_CHANGED=1 || true
     rm -f /etc/dnsmasq.d/ea-bypass.conf   # superseded filename from an earlier build
+    # Up to 0.11 a timer pinned Epic's names to addresses it had checked, and
+    # Fortnite then never found a server. The timer goes before its file, so a
+    # run in progress cannot write it back.
+    if [ -e /etc/systemd/system/epic-pin.timer ] || [ -e /etc/dnsmasq.d/epic-pins.conf ]; then
+        systemctl disable --now epic-pin.timer >/dev/null 2>&1 || true
+        systemctl stop epic-pin.service >/dev/null 2>&1 || true
+        rm -f /usr/local/bin/epic-pin /etc/systemd/system/epic-pin.service \
+              /etc/systemd/system/epic-pin.timer /etc/dnsmasq.d/epic-pins.conf
+        systemctl daemon-reload
+        info "removed epic-pin; Fortnite's names resolve normally now"
+        DNSMASQ_CHANGED=1
+    fi
 
     step "dnsmasq: stop AAAA answers routing clients around us"
     install_payload NO_AAAA /etc/dnsmasq.d/no-aaaa.conf && DNSMASQ_CHANGED=1 || true
@@ -2845,23 +3146,6 @@ if is_relay; then
     chmod +x /usr/local/bin/smartdns-watch
     info "try: smartdns-watch <username or address>"
 
-    step "epic-pin, keeping Epic's backend on addresses that answer from here"
-    # epic-pins.conf is written later by epic-pin itself, but it is ours either
-    # way and uninstall needs to know to take it with us.
-    for f in /usr/local/bin/epic-pin \
-             /etc/systemd/system/epic-pin.service \
-             /etc/systemd/system/epic-pin.timer \
-             /etc/dnsmasq.d/epic-pins.conf
-    do
-        note_file "$f"
-    done
-    payload EPIC_PIN > /usr/local/bin/epic-pin
-    chmod +x /usr/local/bin/epic-pin
-    payload EPIC_PIN_SERVICE > /etc/systemd/system/epic-pin.service
-    payload EPIC_PIN_TIMER   > /etc/systemd/system/epic-pin.timer
-    systemctl daemon-reload
-    enable_service epic-pin.timer
-    systemctl start epic-pin.timer  >/dev/null 2>&1 || true
 fi
 
 # ------------------------------------------------------------------- TLS
@@ -2921,6 +3205,26 @@ note_file /usr/local/lib/smart-dns/smartdns-ctunnel
 payload SMARTDNS_MENU > /usr/local/bin/smartdns-menu
 chmod +x /usr/local/bin/smartdns-menu
 note_file /usr/local/bin/smartdns-menu
+# One command for all of them, its checks, and its completion.
+payload D_DNS > /usr/local/bin/d-dns
+chmod +x /usr/local/bin/d-dns
+note_file /usr/local/bin/d-dns
+# A template's own IP addresses, from the relays to the exits: smartdns-sync
+# runs it on a relay and a node, the admin panel on the main exit.
+payload SMARTDNS_IPWAY > /usr/local/bin/smartdns-ipway
+chmod +x /usr/local/bin/smartdns-ipway
+note_file /usr/local/bin/smartdns-ipway
+payload SMARTDNS_OPTIMIZE > /usr/local/bin/smartdns-optimize
+chmod +x /usr/local/bin/smartdns-optimize
+note_file /usr/local/bin/smartdns-optimize
+payload SMARTDNS_DOCTOR > /usr/local/bin/smartdns-doctor
+chmod +x /usr/local/bin/smartdns-doctor
+note_file /usr/local/bin/smartdns-doctor
+if [ -d /usr/share/bash-completion/completions ]; then
+    note_file /usr/share/bash-completion/completions/d-dns
+    /usr/local/bin/d-dns completion > /usr/share/bash-completion/completions/d-dns || true
+    chmod 644 /usr/share/bash-completion/completions/d-dns
+fi
 install_payload CERT_SERVICE /etc/systemd/system/smartdns-cert.service || true
 install_payload CERT_TIMER   /etc/systemd/system/smartdns-cert.timer   || true
 systemctl daemon-reload
@@ -3076,6 +3380,7 @@ EOF
     set_env_key /etc/smart-dns/panel.env TUNNEL_PORT "${TUNNEL_PORT:-}"
     set_env_key /etc/smart-dns/panel.env CTUNNEL_INDEX "${CTUNNEL_INDEX:-}"
     set_env_key /etc/smart-dns/panel.env TUNNEL_PRESET "${TUNNEL_PRESET:-}"
+    set_env_key /etc/smart-dns/panel.env CTUNNEL_PROFILE "${CTUNNEL_PROFILE:-eco}"
     umask 022
     chmod 600 /etc/smart-dns/panel.env
 
@@ -3113,6 +3418,9 @@ EOF
     if /usr/local/bin/smartdns-panel --make-key; then :; else
         warn "the pictures' sealing key is missing - see the admin panel's settings"
     fi
+    # The customers' database is root's alone; the panel closes the file
+    # itself as it starts, and this closes the folder before that.
+    chmod 700 "$STATE_DIR"
     systemctl daemon-reload
     enable_service smartdns-panel.service
     systemctl restart smartdns-panel.service
@@ -3142,6 +3450,12 @@ EOF
         payload SMARTDNS_ACCESS > /usr/local/bin/smartdns-access
         chmod +x /usr/local/bin/smartdns-access
         note_file /usr/local/bin/smartdns-access
+        payload SMARTDNS_ASSISTANT > /usr/local/bin/smartdns-assistant
+        chmod +x /usr/local/bin/smartdns-assistant
+        note_file /usr/local/bin/smartdns-assistant
+        payload SMARTDNS_MANAGE > /usr/local/bin/smartdns-manage
+        chmod +x /usr/local/bin/smartdns-manage
+        note_file /usr/local/bin/smartdns-manage
 
         # Generated once and kept. Regenerating on every run would move the URL
         # and change the password under the operator each time they upgraded.
@@ -3168,7 +3482,6 @@ EOF
                     warn " 18119    the exit's own route to Battle.net"
                     warn "  1119    Battle.net's launcher"
                     warn "  4070    Spotify's access point"
-                    warn " 10010    EA's QoS coordinator (and 11000)"
                     warn "on a relay, 3478 is taken as well."
                     warn "pick anything else, and open it in your firewall."
                     printf '\n'
@@ -3206,7 +3519,6 @@ EOF
                 853|3478) if [ "$ROLE" = single ]; then die "port $ADMIN_PORT is taken on a single machine - DoT and STUN"; fi ;;
                 1119) die "port 1119 carries Battle.net's launcher" ;;
                 4070) die "port 4070 carries Spotify's access point" ;;
-                10010|11000) die "port $ADMIN_PORT carries EA's QoS coordinator" ;;
                 53|80|443) die "port $ADMIN_PORT is the service's own - pick
     another. 22, 53, 80, 443, 1119, 4070, 8443, 8445, 8446 and 18119 are all taken." ;;
                 "${TUNNEL_PORT:-none}") die "port $ADMIN_PORT carries the tunnel - pick another" ;;
@@ -3411,6 +3723,7 @@ EOF
     set_env_key /etc/smart-dns/sync.env TUNNEL_PORT "${TUNNEL_PORT:-}"
     set_env_key /etc/smart-dns/sync.env CTUNNEL_INDEX "${CTUNNEL_INDEX:-}"
     set_env_key /etc/smart-dns/sync.env TUNNEL_PRESET "${TUNNEL_PRESET:-}"
+    set_env_key /etc/smart-dns/sync.env CTUNNEL_PROFILE "${CTUNNEL_PROFILE:-eco}"
     umask 022
     chmod 600 /etc/smart-dns/sync.env
 
@@ -3447,6 +3760,10 @@ EOF
     # so somebody whose address changed can still reach the page that fixes it.
     if [ -n "${PANEL_DOMAIN:-}" ]; then
         USER_PANEL_OUT="https://$PANEL_DOMAIN:8443/"
+        # With DoH, nginx answers the name on 443 too and sends people on.
+        if [ -n "${DOH_ON:-}" ] && grep -qiF "$PANEL_DOMAIN " "$DOH_NAMES_MAP" 2>/dev/null; then
+            USER_PANEL_OUT="https://$PANEL_DOMAIN/"
+        fi
     fi
     # Closed from the moment it is installed. This used to wait for the first
     # customer to register before shutting the door, on the reasoning that
@@ -3498,7 +3815,6 @@ else systemctl reload nginx 2>/dev/null || systemctl start nginx; fi
 if is_relay; then
     if [ "$DNSMASQ_CHANGED" = 1 ]; then systemctl restart dnsmasq
     else systemctl start dnsmasq 2>/dev/null || true; fi
-    /usr/local/bin/epic-pin || warn "epic-pin failed this run; the timer will retry"
 fi
 
 # ---------------------------------------------------------------- verify
@@ -3766,6 +4082,6 @@ if [ "$ROLE" = node ]; then
 ' "$B" "$N" "$PANEL_IP"
 fi
 
-printf '    Every command there is, in one menu:  %ssudo smartdns-menu%s\n\n' "$B" "$N"
+printf '    Every command there is, in one menu:  %ssudo d-dns%s\n\n' "$B" "$N"
 
 exit 0

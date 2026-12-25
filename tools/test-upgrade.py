@@ -270,10 +270,20 @@ logic = open(os.path.join(HERE, "installer-logic.sh"), encoding="utf-8").read()
 for what, pat in (
         ("the pairing token", r'SYNC_TOKEN:-\}" \] && \[ -z "\$\{ASSUME_YES:-\}" \] && \[ -z "\$UPGRADE" \]'),
         ("the domain", r'PANEL_DOMAIN:-\}" \] && \[ -z "\$\{ASSUME_YES:-\}" \] && \[ -z "\$UPGRADE" \]'),
-        ("proceed?", r'if \[ -z "\$\{ASSUME_YES:-\}" \] && \[ -z "\$UPGRADE" \]; then\n    read -r -p "  proceed\?'),
-        ("swap", r'SWAP_GB:-\}" \] && \[ -z "\$\{ASSUME_YES:-\}" \] && \[ -z "\$UPGRADE" \]'),
-        ("BBR", r'ASSUME_YES:-\}" \] \|\| \[ -n "\$UPGRADE" \]; then\n        # Keep whatever')):
+        ("proceed?", r'if \[ -z "\$\{ASSUME_YES:-\}" \] && \[ -z "\$UPGRADE" \]; then\n    read -r -p "  proceed\?'),):
     check("%s is skipped" % what, re.search(pat, logic) is not None)
+check("swap and BBR are asked of nobody", not re.search(r"read [^\n]*(?:SWAP_GB|BBR|swap file)", logic))
+# The block itself, run: a new install, an upgrade and an answer given.
+bbr = logic[logic.index('if [ -z "${ENABLE_BBR:-}" ]; then'):logic.index('case "$ENABLE_BBR" in')]
+for name, env, running, want in (
+        ("a new install turns BBR on", "", "cubic", "yes"),
+        ("an upgrade leaves it off where it was off", "UPGRADE=1", "cubic", "no"),
+        ("  and on where it was on", "UPGRADE=1", "bbr", "yes"),
+        ("a run that asks nothing changes nothing", "ASSUME_YES=1", "cubic", "no"),
+        ("ENABLE_BBR=no is kept to", "ENABLE_BBR=no", "bbr", "no")):
+    r = subprocess.run([BASH, "-c", "set -eu\nUPGRADE=; BBR_FILE=/nowhere\n%s\nsysctl(){ echo %s; }\n%s\n"
+                        "echo $ENABLE_BBR" % (env, running, bbr)], capture_output=True, text=True)
+    check(name, r.stdout.strip() == want, r.stdout + r.stderr)
 check("the role and addresses need no guard: they are set before the questions",
       logic.index('UPGRADE=""') < logic.index('ROLE="${ROLE:-}"; PEER_IP'))
 check("apt runs only when something is missing",

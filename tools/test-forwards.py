@@ -71,7 +71,6 @@ sync.DNSMASQ_D, sync.BASE_DIR, sync.PROFILE_DIR = d_main, d_base, d_prof
 sync.HIJACK_CONF = os.path.join(d_main, "smart-dns.conf")
 sync.BYPASS_CONF = os.path.join(d_main, "bypass.conf")
 sync.CUSTOM_CONF = os.path.join(d_main, "50-smartdns-custom.conf")
-sync.EPIC_PINS = os.path.join(d_main, "epic-pins.conf")
 sync.CFG = {"SELF_IP": ME}
 sync.sync_base_dir = lambda: False
 

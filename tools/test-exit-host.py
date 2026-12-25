@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """The exit's plain HTTP goes only to the names it is for.
 
-The destination is the name nginx matched the server by, never a header as it
-was sent, and only a plain name - letters, digits, dots, - and _ - is matched.
+nginx picks the server by the name in the request line when there is one, and
+leaves the Host header as it came. With the destination built from the header,
+"GET http://a.playstation.net/" beside "Host: 127.0.0.1:19999" had the exit
+connect to any site and port, its own loopback included. And a pattern that
+took any character let "example.com?.playstation.net" through, which in an
+address is example.com. Reported privately, and reproduced on nginx 1.24.
 """
 import os
 import re
@@ -37,7 +41,8 @@ consoles, blizzard = [re.compile(m.group(1)) for m in found if m]
 for rx, good, bad in (
         (consoles, ("gst.prod.dl.playstation.net", "assets1.xboxlive.com", "cdn.callofduty.com",
                     "cod-assets.cdn.callofduty.com", "dl.delivery.mp.microsoft.com",
-                    "level3.blizzard.com", "a_b-c.playstation.com"), ".playstation.net"),
+                    "level3.blizzard.com", "a_b-c.playstation.com", "ctest.cdn.nintendo.net",
+                    "conntest.nintendowifi.net"), ".playstation.net"),
         (blizzard, ("eu.patch.battle.net", "level3.blizzard.com"), ".battle.net")):
     check("the real names still are", all(rx.search(g) for g in good),
           [g for g in good if not rx.search(g)])

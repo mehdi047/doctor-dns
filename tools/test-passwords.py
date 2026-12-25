@@ -129,7 +129,7 @@ admin.CFG = {"ADMIN_PATH": "originalpath01", "ADMIN_PORT": "9443",
              "ADMIN_CERT": "/etc/letsencrypt/live/panel.example.com/fullchain.pem"}
 admin.STORE.run(
     "INSERT OR REPLACE INTO admin_sessions (token, expires_at) VALUES (?, ?)",
-    ("tok", (panel.datetime.now(panel.timezone.utc)
+    (admin.token_key("tok"), (panel.datetime.now(panel.timezone.utc)
              + panel.timedelta(hours=12)).isoformat(timespec="seconds")))
 moved = []
 
@@ -137,6 +137,7 @@ moved = []
 class FakeThreading:
     """Only Timer is replaced - Store still needs a real Lock."""
     Lock = threading.Lock
+    RLock = threading.RLock
 
     @staticmethod
     def Timer(*a, **kw):
@@ -276,7 +277,7 @@ check("and so does a scanner", r.sent.get("code") == 404, str(r.sent))
 # Signed in: the same address takes them to the panel instead.
 admin.STORE.run(
     "INSERT OR REPLACE INTO admin_sessions (token, expires_at) VALUES (?, ?)",
-    ("live", (panel.datetime.now(panel.timezone.utc)
+    (admin.token_key("live"), (panel.datetime.now(panel.timezone.utc)
               + panel.timedelta(hours=12)).isoformat(timespec="seconds")))
 r = Stray("/", cookie="sdns=live")
 r.do_GET()
@@ -299,14 +300,15 @@ check("still signed in after a restart", r.sent.get("code") == 303, str(r.sent))
 check("an expired one is not", True)
 admin.STORE.run(
     "INSERT OR REPLACE INTO admin_sessions (token, expires_at) VALUES (?, ?)",
-    ("stale", (panel.datetime.now(panel.timezone.utc)
+    (admin.token_key("stale"), (panel.datetime.now(panel.timezone.utc)
                - panel.timedelta(minutes=1)).isoformat(timespec="seconds")))
 r = Stray("/", cookie="sdns=stale")
 r.do_GET()
 check("an expired session gets the 404, not the panel",
       r.sent.get("code") == 404, str(r.sent))
 check("and is deleted on the way",
-      admin.STORE.one("SELECT 1 x FROM admin_sessions WHERE token='stale'") is None)
+      admin.STORE.one("SELECT 1 x FROM admin_sessions WHERE token = ?",
+                      (admin.token_key("stale"),)) is None)
 
 print("the pages tell the browser there is no favicon to fetch")
 src = open(os.path.join(HERE, "..", "templates", "smartdns-admin"),
