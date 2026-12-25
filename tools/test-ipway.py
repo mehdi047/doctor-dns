@@ -363,8 +363,12 @@ for state, level in (({"on": False}, None),
                        "links": {"ddip0": {"k": None}}}, "bad"),
                      ({"on": True, "locked": False, "forwarding": True, "links": {}}, "bad"),
                      ({"on": True, "locked": True, "forwarding": False, "links": {}}, "bad")):
-    doctor.run = lambda *a, **kw: Said(state)
-    out = doctor.check_ipway("relay")
+    # Under its own run(), so what that returns is tried too.
+    doctor.subprocess.run = lambda *a, **kw: Said(state)
+    try:
+        out = doctor.check_ipway("relay")
+    finally:
+        doctor.subprocess.run = real
     check("%s: %s" % (state, level), level in json.dumps(out) if level else out == [], out)
 
 print("installed and removed")

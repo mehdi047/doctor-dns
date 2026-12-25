@@ -51980,7 +51980,7 @@ exit 0
 #    if kind not in ("relay", "exit", "node") or not os.path.exists(IPWAY):
 #        return []
 #    try:
-#        state = json.loads(run(IPWAY, "status", "--json").stdout)
+#        state = json.loads(run(IPWAY, "status", "--json")[1])
 #    except ValueError:
 #        return []
 #    if not state.get("on"):
