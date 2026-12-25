@@ -67,7 +67,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # What this file is. Written to the machine once an install finishes, so the
 # next run can tell whether it is an upgrade, a re-run, or somebody about to
 # put an older version over a newer one by accident.
-VERSION="1.0.2"
+VERSION="1.0.3"
 
 # What this install did, so uninstall can undo exactly that and nothing more.
 # Without it, removal would be guesswork: whether dnsmasq was ours or already
@@ -41271,7 +41271,7 @@ exit 0
 #           "<button>شروع</button></form>"
 #           "<p class='muted'>«آی‌پی‌ها» برای بازی‌ای است که بدون دامنه وصل می‌شود. مشتری باید وایرگارد، "
 #           "OpenVPN یا L2TP داشته باشد. در این مدت همهٔ اینترنت همان یک مشتری از رله و با آی‌پی رله "
-#           "می‌رود و از حجمش کم می‌شود، پس به او خبر بدهید. سر وقت خودش بسته می‌شود؛ فقط آی‌پی، پورت و "
+#           "می‌رود و از حجمش کم می‌شود (در L2TP فقط اگر «همهٔ اینترنت از رله» روشن باشد)، پس به او خبر بدهید. سر وقت خودش بسته می‌شود؛ فقط آی‌پی، پورت و "
 #           "حجم دیده می‌شود، نه محتوا، و نتیجه یک روز می‌ماند.</p>" % p]
 #    if job:
 #        results = STORE.q("SELECT * FROM watch_results WHERE job_id = ? ORDER BY relay",
@@ -64815,7 +64815,7 @@ exit 0
 #"{days} جای «امروز» یا «۳ روز دیگر» را برای هر مشتری می‌گیرد. فقط به کسانی می‌رسد که تلگرامشان وصل است.": "{days} becomes \"today\" or \"in 3 days\" for each customer. Only customers with Telegram linked receive it.",
 #"|  ✅ تأیید امروز:": "|  ✅ Approved today:",
 #"|  🧪 تست امروز:": "|  🧪 Trials today:",
-#"«آی‌پی‌ها» برای بازی‌ای است که بدون دامنه وصل می‌شود. مشتری باید وایرگارد، OpenVPN یا L2TP داشته باشد. در این مدت همهٔ اینترنت همان یک مشتری از رله و با آی‌پی رله می‌رود و از حجمش کم می‌شود، پس به او خبر بدهید. سر وقت خودش بسته می‌شود؛ فقط آی‌پی، پورت و حجم دیده می‌شود، نه محتوا، و نتیجه یک روز می‌ماند.": "\"IP addresses\" is for a game that connects without asking a name. The customer needs WireGuard, OpenVPN or L2TP. For this long all of that one customer's internet goes through the relay, from the relay's address, and counts against their data, so tell them. It closes by itself on time; only addresses, ports and sizes are seen, not contents, and the result is kept for a day.",
+#"«آی‌پی‌ها» برای بازی‌ای است که بدون دامنه وصل می‌شود. مشتری باید وایرگارد، OpenVPN یا L2TP داشته باشد. در این مدت همهٔ اینترنت همان یک مشتری از رله و با آی‌پی رله می‌رود و از حجمش کم می‌شود (در L2TP فقط اگر «همهٔ اینترنت از رله» روشن باشد)، پس به او خبر بدهید. سر وقت خودش بسته می‌شود؛ فقط آی‌پی، پورت و حجم دیده می‌شود، نه محتوا، و نتیجه یک روز می‌ماند.": "\"IP addresses\" is for a game that connects without asking a name. The customer needs WireGuard, OpenVPN or L2TP. For this long all of that one customer's internet goes through the relay, from the relay's address, and counts against their data (with L2TP only when it carries all their internet), so tell them. It closes by itself on time; only addresses, ports and sizes are seen, not contents, and the result is kept for a day.",
 #"«ترافیک این ماه» از شمارندهٔ کارت شبکهٔ خود سرور است، همان چیزی که سرویس‌دهنده حساب می‌کند؛ رویش بزنید تا سقف ماهانه، روز شروع دوره و کاری که با رسیدن به سقف بشود را تعیین کنید. هشدار در ۸۰ و ۹۵ و ۱۰۰ درصد می‌آید.": "“This month’s traffic” comes from the server’s own network card counter, the same thing the provider bills; click it to set the monthly cap, the day the period starts and what happens when the cap is reached. Alerts come at 80, 95 and 100 percent.",
 #"· آخرین بررسی": "· last checked",
 #"· آخرین نسخه در گیت‌هاب:": "· latest on GitHub:",
