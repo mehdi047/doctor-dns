@@ -18174,6 +18174,10 @@ exit 0
 #LAST_ASSIGNMENT = None
 #
 #
+## Customers' tunnels: WireGuard, OpenVPN, L2TP.
+#TUNNEL_NETS = "{ 10.66.0.0/16, 10.67.0.0/16, 10.68.0.0/16 }"
+#
+#
 #def apply_redirects(ports, assignment, names=None):
 #    """Point each address at its profile's resolver, with one nftables set per
 #    profile and a redirect rule per set."""
@@ -18195,6 +18199,16 @@ exit 0
 #        if members:
 #            nft("add", "element", "ip", NAT_TABLE, setname,
 #                "{ %s }" % ", ".join(members))
+#            # From a tunnel, "redirect" would turn it to the tunnel's own
+#            # address, where no resolver listens: only the port is changed,
+#            # and only of what is for this relay.
+#            for proto in ("udp", "tcp"):
+#                nft("add", "rule", "ip", NAT_TABLE, "pre",
+#                    "ip saddr %s ip saddr @%s fib daddr type local %s dport 53 dnat to :%d"
+#                    % (TUNNEL_NETS, setname, proto, port))
+#                nft("add", "rule", "ip", NAT_TABLE, "pre",
+#                    "ip saddr %s ip saddr @%s %s dport 53 accept"
+#                    % (TUNNEL_NETS, setname, proto))
 #            nft("add", "rule", "ip", NAT_TABLE, "pre",
 #                "ip saddr @%s udp dport 53 redirect to :%d" % (setname, port))
 #            nft("add", "rule", "ip", NAT_TABLE, "pre",
@@ -18778,6 +18792,11 @@ exit 0
 #    # the page only while the admin has it open by itself.
 #    return ['iifname != "lo" ip saddr != @allowed udp dport 53 meter gateflood '
 #            '{ ip saddr limit rate over 20/second burst 40 packets } drop',
+#            # From a tunnel only the port changes, as in apply_redirects.
+#            'ip saddr %s ip saddr != @allowed fib daddr type local udp dport 53 dnat to :%d'
+#            % (TUNNEL_NETS, GATE_PORT),
+#            'ip saddr %s ip saddr != @allowed fib daddr type local tcp dport 53 dnat to :%d'
+#            % (TUNNEL_NETS, GATE_PORT),
 #            'iifname != "lo" ip saddr != @allowed udp dport 53 redirect to :%d' % GATE_PORT,
 #            'iifname != "lo" ip saddr != @allowed tcp dport 53 redirect to :%d' % GATE_PORT] + \
 #        (['iifname != "lo" ip saddr != @allowed tcp dport 80 redirect to :%d' % PORTAL_PORT]
@@ -18950,7 +18969,8 @@ exit 0
 #    if portal != PORTAL["open"] or any(
 #            mark not in have for mark in ("redirect to :%d" % GATE_PORT,
 #                                          "redirect to :%d" % GATE_DOT_PORT,
-#                                          "redirect to :%d" % GATE_DOH_PORT, "gateflood")):
+#                                          "redirect to :%d" % GATE_DOH_PORT, "gateflood",
+#                                          "dnat to :%d" % GATE_PORT)):
 #        nft("flush", "chain", "inet", "smartdns", GATE_CHAIN)
 #        for rule in gate_rules(PORTAL["open"]):
 #            r = nft("add", "rule", "inet", "smartdns", GATE_CHAIN, *rule.split())

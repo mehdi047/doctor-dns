@@ -96,6 +96,19 @@ import threading
 for p in (25, 7000):
     threading.Thread(target=S(('0.0.0.0', p), H).serve_forever).start()
 """
+RESOLVER = """
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('203.0.113.2', 5300))
+while True: s.sendto(b'template', s.recvfrom(99)[1])
+"""
+
+
+def asks(ns, ip):
+    return sh('python3 -c "import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);'
+              's.settimeout(2);s.bind((\'10.66.0.2\',0));s.connect((\'%s\',53));s.send(b\'q\');'
+              'print(s.recv(99).decode())"' % ip, ns, ok=True).stdout.strip()
+
+
 server = None
 try:
     sync = load_sync()
@@ -131,16 +144,24 @@ try:
     # by the relay and not by the config.
     sh("ip link add wgc type wireguard; wg set wgc private-key /dev/stdin peer %s "
        "endpoint 203.0.113.2:51820 allowed-ips 0.0.0.0/0; ip addr add 10.66.0.2/32 dev wgc; "
-       "ip link set wgc mtu 1280 up; ip route add 203.0.113.2 via 46.20.20.1; "
-       "ip route replace default dev wgc" % wp, C, ck)
+       "ip link set wgc mtu 1280 up; wg set wgc fwmark 7; ip rule add from 10.66.0.2 table 6; "
+       "ip route add default dev wgc table 6" % wp, C, ck)
     # An L2TP customer: a wire named as pppd names it.
     sh("ip link add ppp0 type veth peer name l0 netns %s" % C, R)
     sh("ip addr add 10.68.0.1/32 dev ppp0; ip link set ppp0 up; ip route add 10.68.0.2 dev ppp0", R)
     sh("ip addr add 10.68.0.2/32 dev l0; ip link set l0 up; ip route add 10.68.0.1 dev l0; "
        "ip route add default via 10.68.0.1 dev l0 table 5; ip rule add from 10.68.0.2 table 5; "
        "sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.l0.rp_filter=0", C)
-    check("the customer's tunnel is up", ping(C, "10.66.0.1"))
-    check("and goes nowhere", not ping(C, GAME))
+    check("the customer's tunnel is up", ping(C, "10.66.0.1", "10.66.0.2"))
+    check("and goes nowhere", not ping(C, GAME, "10.66.0.2"))
+
+    # Their template's own resolver listens on the relay's address alone.
+    sync.nft = lambda *a: sh("nft -f -", R, " ".join(a) + "\n", ok=True)
+    sync.apply_redirects({"3": 5300}, {"10.66.0.2": "3"}, {})
+    dns = subprocess.Popen(["ip", "netns", "exec", R, "python3", "-c", RESOLVER])
+    time.sleep(1)
+    check("their DNS reaches their template's resolver", asks(C, "203.0.113.2") == "template")
+    dns.kill()
 
     rk, rp = key()
     e0, ep0 = key()

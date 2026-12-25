@@ -116,6 +116,9 @@ check("unregistered port 53 goes to it, both kinds",
       any("udp dport 53 redirect to :5299" in r for r in chain["rules"])
       and any("tcp dport 53 redirect to :5299" in r for r in chain["rules"])
       and all("saddr != @allowed" in r for r in chain["rules"]))
+check("  from a tunnel too, where only the port may change",
+      sum("10.66.0.0/16" in r and "fib daddr type local" in r and r.endswith("dnat to :5299")
+          for r in chain["rules"]) == 2)
 check("  at a limited rate per address, before it is answered",
       "gateflood" in chain["rules"][0] and "drop" in chain["rules"][0])
 check("unregistered port 80 goes to the page that sends them to the panel",
@@ -132,7 +135,7 @@ check("the next sync changes nothing", not any(c[:2] in (("nft", "flush"), ("nft
 chain["rules"] = [r for r in chain["rules"] if ":5298" not in r and "gateflood" not in r]
 sync.apply_gate_dns()
 check("a relay upgraded from before the page is given it",
-      any(":5298" in r for r in chain["rules"]) and len(chain["rules"]) == 6)
+      any(":5298" in r for r in chain["rules"]) and len(chain["rules"]) == 8)
 
 print("the admin turns the page off")
 sync.PANEL_TO["url"] = ""
@@ -146,7 +149,7 @@ check("the panel's own name still answers, so a customer who goes to it gets in"
 check("  but no other name does: nothing sends them there by itself",
       "address=/#/" not in conf and "smartdns-dns-gate" in active)
 check("  and port 80 no longer goes to the page",
-      not any(":5298" in r for r in chain["rules"]) and len(chain["rules"]) == 5)
+      not any(":5298" in r for r in chain["rules"]) and len(chain["rules"]) == 7)
 check("  DoT and DoH still reach the gate - its answers, the panel's name only",
       any(":8853" in r for r in chain["rules"]) and any(":5297" in r for r in chain["rules"]))
 calls.clear()
@@ -158,7 +161,7 @@ sync.PORTAL["open"] = True
 sync.apply_gate_dns()
 check("turned on again, it all comes back",
       "address=/#/198.51.100.7" in open(sync.GATE_CONF).read()
-      and any(":5298" in r for r in chain["rules"]) and len(chain["rules"]) == 6)
+      and any(":5298" in r for r in chain["rules"]) and len(chain["rules"]) == 8)
 src = open(os.path.join(HERE, "..", "templates", "smartdns-sync"), encoding="utf-8").read()
 check("the relay takes it from the panel's answer, a panel from before meaning open",
       'opened = answer.get("portal_open") is not False' in src
