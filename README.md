@@ -83,11 +83,11 @@ certificate naming no console host at all.
 
 | | |
 |---|---|
-| **Routing** | dnsmasq hijacks a list of ~480 sanctioned domains; AAAA answers are filtered so clients cannot route around the proxy |
-| **Games** | PlayStation, Xbox and Steam storefronts and downloads; EA, Epic; STUN/TURN on the relay so console NAT detection still works |
+| **Routing** | dnsmasq hijacks a list of more than 1,300 sanctioned domains; AAAA answers are filtered so clients cannot route around the proxy |
+| **Games** | PlayStation, Xbox, Nintendo and Steam; EA, Call of Duty, Battle.net, Rockstar, Roblox and many more; STUN/TURN on the relay so console NAT detection still works. Fortnite and Epic's store go direct, because routing them breaks matchmaking; Epic's downloads are there to tick |
 | **Access control** | an nftables allowlist keyed on the customer's address, with per-address byte counters in the kernel |
 | **Quotas** | monthly or one-off, with warnings at 80% and 95% and automatic cutoff |
-| **Speed limits** | a per-customer download cap, shaped with htb + fq_codel rather than by dropping packets |
+| **Speed limits** | a per-customer download cap, shaped with htb + fq_codel rather than by dropping packets, over the DNS and over WireGuard, OpenVPN and L2TP alike |
 | **Service templates** | which brands a customer's plan routes, down to individual domains; a few groups ship visible but unticked, because routing them breaks the thing they belong to |
 | **Selling** | a plan is a template for some days with an allowance, a price and a number of devices; the customer picks one and sends the slip, and approving it puts the plan on; renewals, a free trial once per Telegram account, discount codes, extra devices bought on top of a plan, and a daily limit on new addresses |
 | **Wallet and invitations** | customers top up a wallet by receipt and buy from it at once, with no slip; each has an invitation link, and a share of what the people they bring pay goes into their wallet - the percent, and whether every purchase or only the first, the operator's to set |
@@ -99,18 +99,23 @@ certificate naming no console host at all.
 | **The panel comes up by itself** | an address not registered, or out of volume or days, that uses our DNS: its phone or console shows "sign in to network" and the customer panel opens - over plain DNS, DoT and DoH; any `http://` site shows it too |
 | **Usage dashboard** | the customer's speed now, 7 and 30 days against the period before, when the allowance runs out, daily download and upload, 24 hours of speed, busy hours, a connection check, and usage by service — kept as service, day and bytes for 30 days, never as a list of sites; the operator sees the same charts without the services |
 | **Upstream DNS** | the operator picks the public resolvers — Cloudflare, Quad9, Google, OpenDNS, AdGuard or any address — and each relay tests the pick from Iran before it takes it |
-| **Operator panel** | customers, plans, receipts, tickets, templates, domains, host monitoring, backup and restore; everybody's usage with each seller's share, and the owner's own customers' apart |
+| **Operator panel** | customers, plans, receipts, tickets, templates, domains, host monitoring, backup and restore; everybody's usage with each seller's share, and the owner's own customers' apart; days and gigabytes given to one customer or to everybody; each customer's address history; a log of what every admin did; an admin left idle is signed out by itself |
+| **Stats and reports** | who is online now and hour by hour, the day's peak, the games carried, refused and failed, who used the most, plans sold and money received |
 | **More servers** | more exits (nodes) that relays go out through, single servers in other countries on the same panel, customers and allowance shared by all; a standby node that keeps the latest backup and takes the panel over the day its machine is gone |
 | **Block lists** | ad networks (Iranian ones among them) and adult sites, closed per template row by row, or StevenBlack's full lists updated weekly |
 | **Public DNS** | one button that opens every relay to everyone, with no sign-up, and closes it again |
 | **Upgrades** | from GitHub with one button: the installer is checked against the hash GitHub published, this server is upgraded first, then every relay, node and single server one by one |
 | **Monitoring and backups** | alerts for a server gone quiet, a full disk or connection table, a certificate not renewed, high memory or processor; a monthly traffic cap per server; an encrypted backup of the whole panel sent by the bot |
 | **Usage resets** | a customer's or a seller's usage back to zero every so many days, whatever the plan |
-| **Telegram bot** | a ready bot for customers (buy, send the slip, register an address in one tap, the wallet, the invitation link, every server's DNS, DoT and DoH, tickets) and for the operator (approve a receipt with one button, answer tickets, a daily report, a message to many customers at once, with photos and videos); a channel customers must join first; set up from the admin panel; a seller sets up their own |
+| **Telegram bot** | a ready bot for customers (buy, send the slip, register an address in one tap, the wallet, the invitation link, every server's DNS, DoT, DoH and DoQ, tickets) and for the operator (approve a receipt with one button, answer tickets, a daily report, a message to many customers at once, with photos and videos); a channel customers must join first; set up from the admin panel; a seller sets up their own |
 | **WireGuard** | beside the DNS, for where DNS does not work: one config per relay, as a QR in the bot and on the customer's page; only the service's own sites go through it, the rest of the phone's internet goes direct, so it is not a VPN; by default a config works only from the customer's registered addresses; off until the admin turns it on |
+| **OpenVPN** | the same split as WireGuard, for where WireGuard does not get through: over UDP, TCP or both, on the ports, relays and plans you pick; each customer downloads their own profile; off until the admin turns it on |
+| **L2TP/IPsec** | with a shared key you choose, on the relays and plans you pick: by default it only signs a customer in, keeping their address registered while they are connected, for those whose address keeps changing; Android 12 and later has no L2TP; off until the admin turns it on |
 | **IP addresses beside the domains** | for a game that connects straight to an address and never asks a name: add addresses or ranges on the domains page, in a group if you like, and tick them in each template as you do a domain; the customers' WireGuard and OpenVPN send just those through the relay to the exit; counted, speed-limited, and closed to every other address, so it is never a VPN. L2TP can carry all of a customer's internet, if you tick it |
 | **The servers' own DNS** | instead of a public resolver: unbound on the exit finds every answer from the root, and the relays ask it, falling back to the public pick if it stops |
 | **Port sharing** | for operators who also sell a VPN: free the exit's 443 and 80 for it, and share the relays' by name |
+| **Tunnels** | BackPack, C-Tunnel or a tool of your own between the relay and the exit, for where the direct path is filtered |
+| **Terminal** | `d-dns`: one menu for everything, over ssh; **Check & fix** finds what is wrong and offers to fix it; `d-dns optimize` tunes the kernel, and undoes it |
 | **Assistant** | say what is wrong in your own words and it looks: read-only, on the AI service and key you give it; what it proposes is applied only when you press the button |
 | **English** | the admin panel, the customer's page and the bot, in Persian or English |
 | **API** | to plug in a sales bot of your own: [docs/bot-api.md](docs/bot-api.md) (in Persian) |
@@ -153,8 +158,9 @@ these pictures is real.)*
 
 ## Install in detail
 
-One script, run once on each machine. It asks which side it is on and the
-address of the other.
+One script, run once on each machine. It asks which side it is on - relay,
+exit, single server, node, or joining with a link from the admin panel - and
+the address of the other.
 
 ```sh
 curl -fsSLO https://github.com/mehdi047/doctor-dns/releases/latest/download/doctor-dns.sh && sudo bash doctor-dns.sh
@@ -166,7 +172,9 @@ its own file — and it asks questions, which a pipe would answer with
 end-of-file. Downloading also leaves you a copy to read, to re-run, and to
 uninstall from. It refuses to run if that copy is not whole.
 
-Run the **exit** first: it prints a pairing token that the relay asks for.
+Run the **exit** first. Then either add the relay from the panel's **Quick
+DNS** page, whose one-line command asks nothing on the relay, or run the
+installer there yourself: it asks for the pairing token the exit printed.
 
 Safe to re-run — configs are backed up, and a step that would change nothing
 does nothing. `sudo bash doctor-dns.sh --uninstall` puts the machine back,
@@ -303,7 +311,9 @@ Two machines with Debian or Ubuntu and a public address each:
 - **exit** — outside, reachable from the relay
 
 No pip, no npm, no containers. Python's standard library, nginx, dnsmasq,
-nftables and coturn, all from the distribution.
+nftables and coturn, all from the distribution - and so are WireGuard, OpenVPN,
+strongSwan, xl2tpd and unbound, for the parts that use them. A tunnel's engine
+is the one thing that is not, and it is fetched only if you choose one.
 
 ### ⚠️Choosing servers⚠️ - ⚠️what we have measured⚠️
 
@@ -365,6 +375,8 @@ can see, but a firewall rule you wrote yourself it cannot.
 | **18119** tcp | — | loopback only: the exit's route to Battle.net's version check |
 | **8444** tcp + udp | only with a tunnel: its port, answering the exit alone — a *reverse* tunnel listens here | the same, for a *direct* tunnel |
 | **51820** udp | only with WireGuard on: its port, changeable in the admin panel's WireGuard tab | — |
+| **1194** udp + tcp | only with OpenVPN on: its ports, changeable in the admin panel's OpenVPN tab | — |
+| **500, 4500** udp | only with L2TP on: IPsec. Without IPsec it is **1701** udp instead | — |
 | **51830-51837** udp | only with IP addresses on the domains page: the exits connect to the relay here, one port for each exit | — |
 | **22** tcp | ssh — never gated, so a wrong allowlist cannot lock you out | the same |
 
@@ -374,9 +386,10 @@ anything free; the installer stops you at 22, 53, 80, 443, 1119, 4070, 8443, 844
 check that nothing else is already listening.
 
 On a relay, ports 5299 to 5999 are the templates' own resolvers, 5297, 5298,
-8853 and 8454 the panel that comes up for addresses not let in, and 20000 to
-20999 the tunnels to nodes; both are the machine's own business - keep them
-free, and nothing needs opening. A single server with a domain needs 853 open
+8853 and 8454 the panel that comes up for addresses not let in, 20000 to
+20999 the tunnels to nodes, and 5335, 8653 and 15353 the servers' own DNS
+(5335 and 8653 on the exit too); all of it is the machine's own business - keep
+them free, and nothing needs opening. A single server with a domain needs 853 open
 like a relay, for DNS over TLS.
 
 Inbound, the relay is the machine customers reach, so its DNS, proxy, STUN and
@@ -394,8 +407,9 @@ every site shows on the way, and on some routes filtering acts on exactly that
 slowed to a crawl.
 
 The installer can put a [BackPack](https://github.com/AminMGMT/BackPack) tunnel
-— Amin Mohammadi's work, see [Credits](#credits) — on that link instead. The exit asks when it is installed — plain TCP or
-BackPack, which transport, which end dials, which port — and the relay learns
+— Amin Mohammadi's work, see [Credits](#credits) — on that link instead, or a [C-Tunnel](https://github.com/CIAUB/C-Tunnel) one,
+by CIAUB. The exit asks when it is installed — plain TCP, BackPack, C-Tunnel or
+a tool of your own, which transport, which end dials, which port — and the relay learns
 the answer from the pairing token, so the two ends cannot disagree. Customers
 notice nothing: DNS, the allowlist, usage, speed limits and both panels all sit
 in front of the tunnel.
@@ -406,21 +420,23 @@ in front of the tunnel.
 - The relay's sync with the panel (port 8443) goes through the tunnel too.
   Filtering kills a large upload on the direct path - a customer's receipt
   never arrived - and it falls back to direct when the tunnel's end is not up.
-- BackPack is fetched from its own releases when you ask for it and checked
-  against a hash pinned in the installer. It is not part of this project (it is
-  AGPL-3.0). A server with no internet: `BACKPACK_TARBALL=/path/to/the.tar.gz`.
+- BackPack and C-Tunnel are fetched from their own releases when you ask for one
+  and checked against a hash pinned in the installer. Neither is part of this
+  project (both are AGPL-3.0). For BackPack on a server with no internet: `BACKPACK_TARBALL=/path/to/the.tar.gz`.
 - The listening end's port answers the other machine and nobody else.
 - Back to plain TCP in one command, on either machine:
   `sudo smartdns-tunnel off`. To change the transport, the port or which end
   dials: `sudo bash doctor-dns.sh --tunnel` on the exit, then on the relay.
   `smartdns-logs` shows its log and `smartdns-restart` restarts it.
 
-Which transport suits a route depends on the route, so try one or two:
+**BackPack.** Which transport suits a route depends on the route, so try one or two:
 `--tunnel` makes changing it one line. **stealth** is encrypted and looks like
 random bytes, and is the default; **wss** and **wssmux** look like an ordinary
 HTTPS website; **tcp**, **ws** and their pooled forms are not encrypted, so the
-names of the sites still show. In our own test **quic** and **udp** did not
-connect at all.
+names of the sites still show - unless you add one of BackPack's encryptions to
+them on the tunnel's card in the admin panel. The same card has its newer
+transports, **sudoku**, **ledger**, **tide** and **chameleon**, for a reverse
+tunnel. In our own test **quic** and **udp** did not connect at all.
 
 A *direct* tunnel, where the relay dials the exit, is BackPack's own Direct as
 its menu makes it now: the two machines get a small network of their own, and
@@ -431,26 +447,33 @@ over udp or quic - has to be changed to another before upgrading: the installer
 says so and stops before it changes anything. A relay's tunnel to a node can be direct too, beside its tunnel to the exit, and
 while it carries nothing the relay goes straight to the node.
 
-Each tunnel can take one of BackPack's performance presets - **balance**,
+Each BackPack tunnel can take one of its performance presets - **balance**,
 **turbo**, **aggressive** or **throughput** - picked on the exit or on the
 tunnel's card in the admin panel and written at both ends at once. None
 picked is the tunnel as it has always been.
 
+**C-Tunnel.** The second engine, with more ways to carry the same traffic:
+ports over websockets in TLS (**wssmux**, its recommended one), plain or
+hand-made TCP, UDP or QUIC; a small network of the two machines' own, inside
+ping, encrypted streams or UDP with error correction; or the kernel's own
+tunnels, such as GRE and VXLAN, which are fast but not encrypted. The port
+methods are always dialled by the exit; for the rest you choose the end. Its
+profiles are **AUTO**, **ECO**, **TURBO** and **HYPER**.
+
+**A tool of your own.** Pick *custom tunnel* and nothing is installed: the
+installer lists the ports your tool must carry, and the relay goes through it.
+
 ### Access control
 
-A fresh relay answers everyone. That is not a default anybody chose - it is
-that a relay is installed before a single address is registered, and closing
-it against an empty allowlist cuts off every user at once, the operator
-included.
-
-So the relay closes itself at the first sync that brings a registered
-address, and only registered addresses get DNS, HTTP and HTTPS from then on.
-SSH is never gated, so a wrong allowlist cannot cost anyone access to the
-machine.
+A relay is closed from the moment it is installed: only registered addresses
+get DNS, HTTP and HTTPS. SSH is never gated, so a wrong allowlist cannot cost
+anyone access to the machine, and the customer panel stays open, so a new
+customer can sign up and register an address.
 
 ```sh
 smartdns-acl enforce status   # which it is right now
-smartdns-acl enforce off      # stay open, and cancel the automatic close
+smartdns-acl enforce off      # open it to everyone; an upgrade keeps it open
+smartdns-acl enforce on       # close it again
 ```
 
 While the relay is closed, an address not registered - or a customer out of
@@ -461,7 +484,7 @@ opens, as a hotel's wifi does; DoT and DoH the same. HTTPS sites show only
 "cannot be reached" - that is the browser's own security. None of it gives
 any service away, and each address is held to a rate.
 
-`ENFORCE=no` on the installer's command line opts out from the start.
+`ENFORCE=no` on the installer's command line leaves it open from the start.
 
 ## After installing
 
@@ -471,7 +494,8 @@ its password, shown once.
 
 The operator's panel is the whole administrative interface — customers, their
 quotas and speeds, plans, payment receipts, tickets, service templates, the
-domain list, host monitoring, the Telegram bot, and backup and restore. Everything below is for the cases a
+domain list, WireGuard, OpenVPN and L2TP, stats, host monitoring, the Telegram
+bot, and backup and restore. Everything below is for the cases a
 web page cannot serve: reading state over ssh, and getting back into a panel
 you can no longer reach.
 
@@ -674,7 +698,8 @@ feels irreversible from the far end of a broken connection. Add
 meant for a program.
 
 **`smartdns-ipway`** — the way your IP addresses take from the relay to the
-exit. The panel runs it; this is to look at it.
+exit. The panel runs it; this is to look at it. It needs the relay's UDP ports
+51830 to 51837 open.
 
 ```sh
 smartdns-ipway status            # whether it is up, and connected
@@ -912,9 +937,9 @@ reach the service from.
   this project only downloads his own unmodified releases, checks them against
   a pinned hash, and runs them. Thank you, Amin.
 - **[C-Tunnel](https://github.com/CIAUB/C-Tunnel)**, by **CIAUB**, is the second engine the
-  installer can put on that same tunnel (reverse, its layer-4 methods). Released under the
-  AGPL-3.0: this project only downloads its unmodified engine binary, checks it against a
-  pinned hash, and runs it.
+  installer can put on that same tunnel. Released under the AGPL-3.0: this project only
+  downloads its unmodified engine binary, and its script for the network methods, checks
+  them against pinned hashes, and runs them.
 
   Based on C-Tunnel by CIAUB
   https://github.com/CIAUB/C-Tunnel
