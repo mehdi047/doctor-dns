@@ -138,10 +138,11 @@ check("the installer seeds the list before nginx reads it",
       inst.index("SNI_MAP=/etc/nginx/smartdns-sni-allow.map")
       < inst.index("install_payload RELAY_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1"))
 
-print("#35 / #38 the exit's port 80")
+print("#35 / #38 / #50 the exit's port 80")
 pat = re.compile(r"^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|"
-                 r"delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
-for host in ("cod-assets.cdn.callofduty.com", "dl.delivery.mp.microsoft.com", "level3.blizzard.com"):
+                 r"delivery\.mp\.microsoft\.com|blizzard\.com|nintendo\.(net|com)|nintendowifi\.net)|cdn\.callofduty\.com)$")
+for host in ("cod-assets.cdn.callofduty.com", "dl.delivery.mp.microsoft.com", "level3.blizzard.com",
+             "ctest.cdn.nintendo.net", "conntest.nintendowifi.net"):
     check("%s is forwarded, not redirected" % host, pat.match(host) and sync.CONSOLE_HTTP.match(host))
 check("an unrelated host still is not", not sync.CONSOLE_HTTP.match("www.example.com"))
 check("the exit's nginx has the same names", pat.pattern.replace("^", "~^", 1) in solo.replace("\\\\", "\\"))
@@ -151,6 +152,9 @@ listed = set(read("domains/domains.txt").split())
 services = json.loads(read("domains/services.json"))["services"]
 svc = {s["key"]: {g["key"]: g for g in s["groups"]} for s in services}
 bypass = read("common/bypass.conf").splitlines()
+check("#50 the older Nintendos' connection test is routed, like the Switch's",
+      {"nintendo.net", "nintendowifi.net"} <= listed
+      and {"nintendo.net", "nintendowifi.net"} <= set(svc["nintendo"]["main"]["domains"]))
 check("#21 THE FINALS' login names are routed",
       {"embark.net", "es-dis.net"} <= listed
       and {"embark.net", "es-dis.net"} <= set(svc["shooters"]["thefinals"]["domains"]))

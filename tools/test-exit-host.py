@@ -41,7 +41,8 @@ consoles, blizzard = [re.compile(m.group(1)) for m in found if m]
 for rx, good, bad in (
         (consoles, ("gst.prod.dl.playstation.net", "assets1.xboxlive.com", "cdn.callofduty.com",
                     "cod-assets.cdn.callofduty.com", "dl.delivery.mp.microsoft.com",
-                    "level3.blizzard.com", "a_b-c.playstation.com"), ".playstation.net"),
+                    "level3.blizzard.com", "a_b-c.playstation.com", "ctest.cdn.nintendo.net",
+                    "conntest.nintendowifi.net"), ".playstation.net"),
         (blizzard, ("eu.patch.battle.net", "level3.blizzard.com"), ".battle.net")):
     check("the real names still are", all(rx.search(g) for g in good),
           [g for g in good if not rx.search(g)])

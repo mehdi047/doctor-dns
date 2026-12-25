@@ -10957,7 +10957,7 @@ def http_probe(host, address=None, timeout=6.0):
 
 
 # The names the exit forwards on port 80: its server_name there, the same.
-CONSOLE_HTTP = re.compile(r"^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
+CONSOLE_HTTP = re.compile(r"^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com|nintendo\.(net|com)|nintendowifi\.net)|cdn\.callofduty\.com)$")
 
 
 def check_host(host, address=None):
@@ -11025,6 +11025,7 @@ PROBE_HOSTS = {
     "slack-edge.com": "a.slack-edge.com", "nflxext.com": "assets.nflxext.com",
     "rbxcdn.com": "tr.rbxcdn.com", "rgpub.io": "static.rgpub.io",
     "playstation.net": "apollo2.dl.playstation.net",
+    "nintendowifi.net": "conntest.nintendowifi.net",
     "nflxvideo.net": None, "gcloudcs.com": None, "en25.com": None, "supercell.net": None,
     "battlenet.com": None,
     # Only a redirect, on 80, to the game's real site elsewhere.

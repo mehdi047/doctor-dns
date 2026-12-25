@@ -798,6 +798,7 @@ ngrok.io
 ni.com
 nintendo.com
 nintendo.net
+nintendowifi.net
 nirsoft.net
 nixos.org
 noctua.at

@@ -4397,7 +4397,10 @@ exit 0
 #    # streaming (cod-assets.cdn.callofduty.com) and the Xbox, PC and Battle.net
 #    # game updates (dl.delivery.mp.microsoft.com, *.blizzard.com) are plain
 #    # HTTP too, and their downloaders do not follow a redirect either: skins
-#    # stayed blank and Warzone stopped at "Applying Update". Scoped to these
+#    # stayed blank and Warzone stopped at "Applying Update". Nintendo's
+#    # consoles ask ctest.cdn.nintendo.net (older ones conntest.nintendowifi.net)
+#    # over plain HTTP whether there is internet at all, and take a redirect for
+#    # a no (#50). Scoped to these
 #    # domains deliberately: the relay's port 80 is open to the internet, and a
 #    # forward proxy that accepted any Host would be an open proxy.
 #    #
@@ -4412,7 +4415,7 @@ exit 0
 #        # operator's own service can have 80 (smartdns-admin writes the file;
 #        # the relays and the tunnel still knock on 80 and are sent on to it).
 #        include /etc/nginx/smartdns-exit-http.conf;
-#        server_name ~^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$;
+#        server_name ~^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com|nintendo\.(net|com)|nintendowifi\.net)|cdn\.callofduty\.com)$;
 #        # The relays this exit serves, one allow line each: written by the
 #        # installer and rewritten by the admin panel when a relay is added
 #        # or taken off - so a second relay no longer means re-running the
@@ -17556,7 +17559,7 @@ exit 0
 #
 #
 ## The names the exit forwards on port 80: its server_name there, the same.
-#CONSOLE_HTTP = re.compile(r"^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
+#CONSOLE_HTTP = re.compile(r"^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com|nintendo\.(net|com)|nintendowifi\.net)|cdn\.callofduty\.com)$")
 #
 #
 #def check_host(host, address=None):
@@ -38663,7 +38666,7 @@ exit 0
 #
 #
 ## The names the exit forwards on port 80: its server_name there, the same.
-#CONSOLE_HTTP = re.compile(r"^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com)|cdn\.callofduty\.com)$")
+#CONSOLE_HTTP = re.compile(r"^([a-z0-9._-]+\.(playstation\.(net|com)|xboxlive\.com|gamepass\.com|cdn\.callofduty\.com|delivery\.mp\.microsoft\.com|blizzard\.com|nintendo\.(net|com)|nintendowifi\.net)|cdn\.callofduty\.com)$")
 #
 #
 #def check_host(host, address=None):
@@ -38731,6 +38734,7 @@ exit 0
 #    "slack-edge.com": "a.slack-edge.com", "nflxext.com": "assets.nflxext.com",
 #    "rbxcdn.com": "tr.rbxcdn.com", "rgpub.io": "static.rgpub.io",
 #    "playstation.net": "apollo2.dl.playstation.net",
+#    "nintendowifi.net": "conntest.nintendowifi.net",
 #    "nflxvideo.net": None, "gcloudcs.com": None, "en25.com": None, "supercell.net": None,
 #    "battlenet.com": None,
 #    # Only a redirect, on 80, to the game's real site elsewhere.
@@ -56871,6 +56875,7 @@ exit 0
 #ni.com
 #nintendo.com
 #nintendo.net
+#nintendowifi.net
 #nirsoft.net
 #nixos.org
 #noctua.at
@@ -57527,7 +57532,8 @@ exit 0
 #          "label": "همه",
 #          "domains": [
 #            "nintendo.com",
-#            "nintendo.net"
+#            "nintendo.net",
+#            "nintendowifi.net"
 #          ]
 #        }
 #      ],
