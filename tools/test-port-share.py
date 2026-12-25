@@ -75,7 +75,7 @@ check("the table replaces itself whole",
       text.startswith("table ip smartdns_exitports\ndelete table ip smartdns_exitports\n"))
 doors = admin.exit_door_texts(8444, 8081)
 check("nginx's listen lines, IPv6 for 80 as before",
-      doors["https"] == "listen 8444;\n" and "listen [::]:8081;" in doors["http"]
+      doors["https"] == "listen 8444 backlog=4096;\n" and "listen [::]:8081;" in doors["http"]
       and "default_server" in doors["http_default"])
 check("the node's copy is the admin panel's",
       sync.exit_ports_nft_text(8444, 8081, ["198.51.100.1"])

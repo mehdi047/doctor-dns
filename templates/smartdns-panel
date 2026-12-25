@@ -7642,6 +7642,9 @@ class TLSServer(http.server.ThreadingHTTPServer):
 
     ctx=None serves plain http. That is for tests - serve_api never does.
     """
+    # Waiting to be accepted: Python's own 5 is full the moment a page's
+    # pictures and a few customers arrive together, and the rest hang.
+    request_queue_size = 512
     daemon_threads = True
 
     def __init__(self, addr, handler, ctx):

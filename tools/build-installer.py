@@ -41,6 +41,7 @@ PAYLOADS = [
     ("SMARTDNS_ACL", "templates/smartdns-acl"),
     ("SMARTDNS_SHAPE", "templates/smartdns-shape"),
     ("SMARTDNS_IPWAY", "templates/smartdns-ipway"),
+    ("SMARTDNS_OPTIMIZE", "templates/smartdns-optimize"),
     ("ACL_SAVE_SERVICE", "templates/smartdns-acl-save.service"),
     ("ACL_SAVE_TIMER", "templates/smartdns-acl-save.timer"),
     ("PANEL", "templates/smartdns-panel"),

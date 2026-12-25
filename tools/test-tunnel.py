@@ -300,7 +300,7 @@ check("  or straight to the exit without one",
       "default       $share_out;" in doff and "server 203.0.113.2:443;" in doff
       and "backup;" not in doff)
 check("  and the plain 443 block is gone, so 443 is not listened on twice",
-      don.count("listen 443;") == 1 and doff.count("listen 443;") == 1)
+      don.count("listen 443 backlog=4096;") == 1 and doff.count("listen 443 backlog=4096;") == 1)
 check("853 ends TLS and says who connected",
       "listen 853 ssl;" in don and "proxy_protocol on;" in don
       and "proxy_pass 127.0.0.1:8054;" in don)
@@ -309,7 +309,7 @@ check("the DoH server speaks HTTP/2, on loopback only - the gate is the way in",
       and "proxy_pass http://127.0.0.1:8055;" in don)
 check("without a certificate there is no trace of DoH",
       "8453" not in on and "853" not in on and "https_target" not in on
-      and "8454" not in on and on.count("listen 443;") == 1
+      and "8454" not in on and on.count("listen 443 backlog=4096;") == 1
       and "include /etc/nginx/smartdns-share-http.conf;" in on)
 for name, text in (("with DoH", don), ("with DoH, no tunnel", doff)):
     check("%s: no placeholder left, braces balanced" % name,

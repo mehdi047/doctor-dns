@@ -2123,9 +2123,10 @@ EXIT_PORTS_STATE = {"nft": None}
 
 
 def exit_door_texts(https, http):
-    return {"https": "listen %d;\n" % https,
+    return {"https": "listen %d backlog=4096;\n" % https,
             "http": "listen %d;\nlisten [::]:%d;\n" % (http, http),
-            "http_default": "listen %d default_server;\nlisten [::]:%d default_server;\n"
+            "http_default": "listen %d default_server backlog=4096;\n"
+                            "listen [::]:%d default_server backlog=4096;\n"
                             % (http, http)}
 
 
@@ -13308,6 +13309,9 @@ class TLSServer(http.server.ThreadingHTTPServer):
 
     ctx=None serves plain http. That is for tests - main() refuses to.
     """
+    # Waiting to be accepted: Python's own 5 is full the moment a page's
+    # pictures and a few customers arrive together, and the rest hang.
+    request_queue_size = 512
     daemon_threads = True
 
     def __init__(self, addr, handler, ctx):

@@ -275,7 +275,7 @@ door_includes() {
     local f
     if [ "$ROLE" = single ] || [ ! -s /etc/nginx/smartdns-exit-https.conf ]; then
         note_file /etc/nginx/smartdns-exit-https.conf
-        printf 'listen 443;
+        printf 'listen 443 backlog=4096;
 ' > /etc/nginx/smartdns-exit-https.conf
     fi
     if [ "$ROLE" = single ] || [ ! -s /etc/nginx/smartdns-exit-http.conf ] \
@@ -285,8 +285,8 @@ door_includes() {
         printf 'listen 80;
 listen [::]:80;
 ' > /etc/nginx/smartdns-exit-http.conf
-        printf 'listen 80 default_server;
-listen [::]:80 default_server;
+        printf 'listen 80 default_server backlog=4096;
+listen [::]:80 default_server backlog=4096;
 ' \
             > /etc/nginx/smartdns-exit-http-default.conf
     fi
@@ -1750,6 +1750,11 @@ uninstall() {
         /usr/local/bin/smartdns-ipway off >/dev/null 2>&1 || true
     fi
 
+    # d-dns optimize: the kernel's settings from before it.
+    if [ -x /usr/local/bin/smartdns-optimize ] && [ -f /etc/smart-dns/optimize.json ]; then
+        /usr/local/bin/smartdns-optimize undo || true
+    fi
+
     step "Removing files this install created"
     local f
     for f in $(recall files-created); do
@@ -2692,6 +2697,12 @@ case "$ENABLE_BBR" in
         fi
         ;;
 esac
+# A server the operator optimized (d-dns optimize) stays so: the files above
+# have just put their own values back, by this version's list this time.
+if [ -f /etc/smart-dns/optimize.json ]; then
+    payload SMARTDNS_OPTIMIZE | python3 - apply --quiet || true
+    info "optimized before - kept (d-dns optimize status)"
+fi
 # The queue the kernel was told to use, put on the main network card now:
 # net.core.default_qdisc reaches only an interface made after it is set, so
 # a running server kept its old one - pfifo_fast on the test relay, a plain
@@ -3173,6 +3184,9 @@ note_file /usr/local/bin/d-dns
 payload SMARTDNS_IPWAY > /usr/local/bin/smartdns-ipway
 chmod +x /usr/local/bin/smartdns-ipway
 note_file /usr/local/bin/smartdns-ipway
+payload SMARTDNS_OPTIMIZE > /usr/local/bin/smartdns-optimize
+chmod +x /usr/local/bin/smartdns-optimize
+note_file /usr/local/bin/smartdns-optimize
 payload SMARTDNS_DOCTOR > /usr/local/bin/smartdns-doctor
 chmod +x /usr/local/bin/smartdns-doctor
 note_file /usr/local/bin/smartdns-doctor

@@ -626,6 +626,9 @@ class DoH(http.server.BaseHTTPRequestHandler):
 
 
 class DoHServer(http.server.ThreadingHTTPServer):
+    # Waiting to be accepted: Python's own 5 is full the moment a page's
+    # pictures and a few customers arrive together, and the rest hang.
+    request_queue_size = 512
     daemon_threads = True
     allow_reuse_address = True
 

@@ -677,6 +677,17 @@ exit. The panel runs it; this is to look at it.
 smartdns-ipway status            # whether it is up, and connected
 ```
 
+**`d-dns optimize`** — tunes this server's kernel for many customers and long
+links: BBR with fq_codel, longer queues, buffers and a connection table by the
+machine's memory, and our ports kept from being lent to outgoing connections.
+Run it on each server. It lasts through reboots and upgrades.
+
+```sh
+sudo d-dns optimize              # do it, and see what changed
+sudo d-dns optimize status       # each setting, and what it is now
+sudo d-dns optimize undo         # put back what was there before
+```
+
 **`smartdns-shape`** — per-customer download limits, htb + fq_codel.
 
 ```sh

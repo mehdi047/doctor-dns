@@ -275,7 +275,7 @@ door_includes() {
     local f
     if [ "$ROLE" = single ] || [ ! -s /etc/nginx/smartdns-exit-https.conf ]; then
         note_file /etc/nginx/smartdns-exit-https.conf
-        printf 'listen 443;
+        printf 'listen 443 backlog=4096;
 ' > /etc/nginx/smartdns-exit-https.conf
     fi
     if [ "$ROLE" = single ] || [ ! -s /etc/nginx/smartdns-exit-http.conf ] \
@@ -285,8 +285,8 @@ door_includes() {
         printf 'listen 80;
 listen [::]:80;
 ' > /etc/nginx/smartdns-exit-http.conf
-        printf 'listen 80 default_server;
-listen [::]:80 default_server;
+        printf 'listen 80 default_server backlog=4096;
+listen [::]:80 default_server backlog=4096;
 ' \
             > /etc/nginx/smartdns-exit-http-default.conf
     fi
@@ -1750,6 +1750,11 @@ uninstall() {
         /usr/local/bin/smartdns-ipway off >/dev/null 2>&1 || true
     fi
 
+    # d-dns optimize: the kernel's settings from before it.
+    if [ -x /usr/local/bin/smartdns-optimize ] && [ -f /etc/smart-dns/optimize.json ]; then
+        /usr/local/bin/smartdns-optimize undo || true
+    fi
+
     step "Removing files this install created"
     local f
     for f in $(recall files-created); do
@@ -2692,6 +2697,12 @@ case "$ENABLE_BBR" in
         fi
         ;;
 esac
+# A server the operator optimized (d-dns optimize) stays so: the files above
+# have just put their own values back, by this version's list this time.
+if [ -f /etc/smart-dns/optimize.json ]; then
+    payload SMARTDNS_OPTIMIZE | python3 - apply --quiet || true
+    info "optimized before - kept (d-dns optimize status)"
+fi
 # The queue the kernel was told to use, put on the main network card now:
 # net.core.default_qdisc reaches only an interface made after it is set, so
 # a running server kept its old one - pfifo_fast on the test relay, a plain
@@ -3173,6 +3184,9 @@ note_file /usr/local/bin/d-dns
 payload SMARTDNS_IPWAY > /usr/local/bin/smartdns-ipway
 chmod +x /usr/local/bin/smartdns-ipway
 note_file /usr/local/bin/smartdns-ipway
+payload SMARTDNS_OPTIMIZE > /usr/local/bin/smartdns-optimize
+chmod +x /usr/local/bin/smartdns-optimize
+note_file /usr/local/bin/smartdns-optimize
 payload SMARTDNS_DOCTOR > /usr/local/bin/smartdns-doctor
 chmod +x /usr/local/bin/smartdns-doctor
 note_file /usr/local/bin/smartdns-doctor
@@ -4058,8 +4072,8 @@ exit 0
 #
 ## Congestion control is NOT set here. BBR helps this workload a great deal, but
 ## it changes how every connection on the machine behaves, including services
-## that have nothing to do with this one - so it is asked for rather than
-## assumed, and lives in its own file the installer writes only on request.
+## that have nothing to do with this one - so it can be left out
+## (ENABLE_BBR=no) and lives in its own file.
 #
 ## At 90 ms RTT a socket needs ~11 MB in flight to fill a 1 Gbit/s path. The
 ## stock 4 MB write buffer caps a single stream well below that.
@@ -4096,8 +4110,8 @@ exit 0
 #__BEGIN_SYSCTL_BBR__
 ## /etc/sysctl.d/99-smartdns-bbr.conf
 ##
-## Written only when the operator asks for it, because congestion control is
-## machine-wide: it changes every connection on the box, not just this service's.
+## Congestion control is machine-wide: it changes every connection on the box,
+## not just this service's. A new install turns it on; ENABLE_BBR=no does not.
 ##
 ## For this workload it is the single most useful setting there is. The upstream
 ## leg is a 90 ms Iran -> Frankfurt hop, and the stock algorithm reads loss as
@@ -4105,8 +4119,8 @@ exit 0
 ## capacity unused. BBR paces by measured bandwidth instead, and fq is the
 ## queueing discipline it expects.
 ##
-## Remove this file and reboot, or re-run the installer and answer no, to go
-## back to the kernel default.
+## Remove this file and reboot, or re-run the installer with ENABLE_BBR=no, to
+## go back to the kernel default.
 #net.core.default_qdisc = fq
 #net.ipv4.tcp_congestion_control = bbr
 #__END_SYSCTL_BBR__
@@ -4811,7 +4825,7 @@ exit 0
 #        default       $share_out;
 #    }
 #    server {
-#        listen 443;
+#        listen 443 backlog=4096;
 #        ssl_preread on;
 #        proxy_connect_timeout 10s;
 #        proxy_timeout 10m;
@@ -4861,7 +4875,7 @@ exit 0
 #    # doh end
 #    # nodoh begin
 #    server {
-#        listen 443;
+#        listen 443 backlog=4096;
 #        # To read the name - which names go on, and the usage chart; nothing
 #        # is decrypted.
 #        ssl_preread on;
@@ -4886,7 +4900,7 @@ exit 0
 #    # redirect straight into a TLS failure. The exit decides what to do with
 #    # each Host now - proxying playstation traffic, redirecting the rest.
 #    server {
-#        listen 80;
+#        listen 80 backlog=4096;
 #        proxy_connect_timeout 10s;
 #        proxy_timeout 10m;
 #        proxy_pass ${to_exit}_http;
@@ -6651,6 +6665,290 @@ exit 0
 #if __name__ == "__main__":
 #    raise SystemExit(main())
 #__END_SMARTDNS_IPWAY__
+
+#__BEGIN_SMARTDNS_OPTIMIZE__
+##!/usr/bin/env python3
+#"""Tune this server's kernel for many customers and long links - d-dns optimize.
+#
+#  smartdns-optimize            do it, and say what changed
+#  smartdns-optimize status     what it sets, beside what the kernel has now
+#  smartdns-optimize undo       put back what was there before
+#
+#BBR with fq_codel, longer queues for connections coming in, bigger buffers and
+#a bigger connection table, by this machine's memory, and the ports of our own
+#that Linux could otherwise lend to an outgoing connection.
+#
+#What was there is kept in STATE before the first change. The settings are in a
+#file whose name sorts last: they are read at boot in the order of their names,
+#and the 99- files of ours come before 99-sysctl.conf, which is
+#/etc/sysctl.conf - where every "VPS optimizer" writes.
+#
+#Left alone on purpose: ip_forward (WireGuard and the addresses' way turn it on
+#themselves, with the firewall that belongs to it), and swap.
+#"""
+#import json
+#import os
+#import re
+#import subprocess
+#import sys
+#
+#ROOT = os.environ.get("SMARTDNS_OPTIMIZE_ROOT", "")
+#CONF = ROOT + "/etc/sysctl.d/zz-smartdns-optimize.conf"
+#MODULES = ROOT + "/etc/modules-load.d/smartdns-optimize.conf"
+#STATE = ROOT + "/etc/smart-dns/optimize.json"
+#PROC = ROOT + "/proc"
+#RESERVED = "net.ipv4.ip_local_reserved_ports"
+#TRACKED = "net.netfilter.nf_conntrack_max"
+#QDISC = "net.core.default_qdisc"
+## The relay's end of the way to each exit (smartdns-ipway), and WireGuard's own.
+#OUR_PORTS = {51820} | set(range(51830, 51838))
+#
+#
+#def run(*args):
+#    try:
+#        return subprocess.run(args, capture_output=True, text=True, timeout=20)
+#    except (OSError, subprocess.TimeoutExpired) as e:
+#        return subprocess.CompletedProcess(args, 1, "", str(e))
+#
+#
+#def text(path):
+#    try:
+#        with open(path, encoding="utf-8") as fh:
+#            return fh.read()
+#    except OSError:
+#        return ""
+#
+#
+#def write(path, body):
+#    os.makedirs(os.path.dirname(path), exist_ok=True)
+#    with open(path + ".new", "w", encoding="utf-8", newline="\n") as fh:
+#        fh.write(body)
+#    os.replace(path + ".new", path)
+#
+#
+#def live(key):
+#    """What the kernel has, None where it has no such setting."""
+#    r = run("sysctl", "-n", key)
+#    return " ".join(r.stdout.split()) if r.returncode == 0 else None
+#
+#
+#def memory_mb():
+#    m = re.search(r"^MemTotal:\s+(\d+)", text(PROC + "/meminfo"), re.M)
+#    return int(m.group(1)) // 1024 if m else 1024
+#
+#
+#def ports_of(spec):
+#    out = set()
+#    for part in (spec or "").replace(" ", "").split(","):
+#        m = re.match(r"^(\d+)(?:-(\d+))?$", part)
+#        if m:
+#            out |= set(range(int(m.group(1)), int(m.group(2) or m.group(1)) + 1))
+#    return out
+#
+#
+#def spec_of(ports):
+#    """As the kernel writes them: 51820,51830-51837."""
+#    out = []
+#    for p in sorted(ports):
+#        if out and p == out[-1][1] + 1:
+#            out[-1][1] = p
+#        else:
+#            out.append([p, p])
+#    return ",".join(str(a) if a == b else "%d-%d" % (a, b) for a, b in out)
+#
+#
+#def listening():
+#    """Our ports, and what a service here listens on, among those Linux lends:
+#    one lent out cannot be bound by its owner, and nothing shows why."""
+#    low, high = (int(x) for x in (live("net.ipv4.ip_local_port_range") or "32768 60999").split())
+#    ports = set(OUR_PORTS)
+#    for name in ("tcp", "tcp6"):
+#        for line in text(PROC + "/net/" + name).splitlines()[1:]:
+#            f = line.split()
+#            if len(f) > 3 and f[3] == "0A":
+#                ports.add(int(f[1].rsplit(":", 1)[1], 16))
+#    m = re.search(r"\d+", run("wg", "show", "wg0", "listen-port").stdout)
+#    if m:
+#        ports.add(int(m.group()))
+#    for line in run("ss", "-Hlunp").stdout.splitlines():
+#        f = line.split()
+#        if '"openvpn"' in line and len(f) > 3 and f[3].rsplit(":", 1)[-1].isdigit():
+#            ports.add(int(f[3].rsplit(":", 1)[1]))
+#    return {p for p in ports if low <= p <= high}
+#
+#
+#def wanted():
+#    """[(setting, value, what for)], for this machine."""
+#    mb = memory_mb()
+#    big = mb >= 2000
+#    buf = 67108864 if big else 33554432
+#    # At most a few percent of the memory, were it ever to fill.
+#    track = min(max(mb * 64, 131072), 1048576)
+#    now = live(TRACKED)
+#    rows = [
+#        ("net.ipv4.tcp_congestion_control", "bbr", "speed on a long or lossy link"),
+#        (QDISC, "fq_codel", "a download does not hold a game up"),
+#        ("net.core.rmem_max", buf, "room to fill a fast, far link"),
+#        ("net.core.wmem_max", buf, ""),
+#        ("net.ipv4.tcp_rmem", "4096 131072 %d" % buf, ""),
+#        ("net.ipv4.tcp_wmem", "4096 65536 %d" % buf, ""),
+#        ("net.core.rmem_default", 1048576 if big else 524288, "UDP: tunnels, VPN, DNS"),
+#        ("net.core.wmem_default", 1048576 if big else 524288, ""),
+#        ("net.core.somaxconn", 65535, "many connecting at once"),
+#        ("net.ipv4.tcp_max_syn_backlog", 20480, ""),
+#        ("net.core.netdev_max_backlog", 32768, ""),
+#        ("net.ipv4.tcp_max_tw_buckets", 262144 if big else 65536, ""),
+#        ("net.ipv4.tcp_tw_reuse", 1, "closed connections freed sooner"),
+#        ("net.ipv4.tcp_fin_timeout", 15, ""),
+#        ("net.ipv4.tcp_window_scaling", 1, ""),
+#        ("net.ipv4.tcp_fastopen", 3, "faster start"),
+#        ("net.ipv4.tcp_slow_start_after_idle", 0, ""),
+#        ("net.ipv4.tcp_mtu_probing", 1, "no stall on a path with a small MTU"),
+#        ("net.ipv4.tcp_notsent_lowat", 131072, "lower latency under load"),
+#        # Never less than the machine already allows.
+#        (TRACKED, max(track, int(now)) if (now or "").isdigit() else track, "room for more connections"),
+#        ("net.netfilter.nf_conntrack_tcp_timeout_established", 86400, ""),
+#        (RESERVED, spec_of(ports_of(live(RESERVED)) | listening()), "our ports, not lent out"),
+#    ]
+#    return [(k, str(v), why) for k, v, why in rows]
+#
+#
+#def device():
+#    m = re.search(r"\bdev (\S+)", run("ip", "-4", "route", "show", "default").stdout)
+#    return m.group(1) if m else None
+#
+#
+#def requeue(kind):
+#    """The main card's queue, now: default_qdisc reaches only a card made after
+#    it. Not while customers' speed limits hang on it (htb): those have fq_codel
+#    under them already. Says what it has."""
+#    dev = device()
+#    if not dev or not kind:
+#        return None
+#    def has(what):
+#        return re.search(r"^qdisc %s " % re.escape(what),
+#                         run("tc", "qdisc", "show", "dev", dev).stdout, re.M)
+#    if has("htb"):
+#        return "%s keeps the customers' speed limits, with fq_codel under each" % dev
+#    if not has(kind):
+#        # Without a root of its own the kernel gives the card the default one.
+#        run("tc", "qdisc", "del", "dev", dev, "root")
+#        if not has(kind):
+#            run("tc", "qdisc", "replace", "dev", dev, "root", kind)
+#    return "%s queues with %s" % (dev, kind) if has(kind) else "%s did not take %s" % (dev, kind)
+#
+#
+#def state():
+#    try:
+#        return json.loads(text(STATE))
+#    except ValueError:
+#        return {}
+#
+#
+#def apply(quiet=False):
+#    for module in ("tcp_bbr", "nf_conntrack", "sch_fq_codel"):
+#        run("modprobe", module)
+#    rows = wanted()
+#    was = state().get("was") or {}
+#    # Before anything is touched, and only the first time: a second run would
+#    # otherwise remember our own values as the ones to go back to.
+#    now = {k: live(k) for k, _, _ in rows}
+#    was = dict({k: v for k, v in now.items() if v is not None}, **was)
+#    write(STATE, json.dumps({"was": was}, indent=1) + "\n")
+#    changed, refused, body = [], [], []
+#    for key, value, _ in rows:
+#        if now[key] != value:
+#            r = run("sysctl", "-qw", "%s=%s" % (key, value))
+#            if r.returncode != 0 or live(key) != value:
+#                refused.append((key, (r.stderr or r.stdout).strip().splitlines()[-1:] or ["not taken"]))
+#                continue
+#            changed.append((key, now[key], value))
+#        body.append("%s = %s" % (key, value))
+#    write(CONF, "# written by d-dns optimize - d-dns optimize undo takes it away\n"
+#                "# named to be read last at boot, after /etc/sysctl.conf\n%s\n" % "\n".join(body))
+#    # Both have settings only once they are loaded, and at boot that is late.
+#    write(MODULES, "# written by d-dns optimize\ntcp_bbr\nnf_conntrack\n")
+#    queue = requeue(live(QDISC))
+#    if quiet:
+#        return 0
+#    why = {k: w for k, _, w in rows}
+#    for key, old, new in changed:
+#        print("   ✓ %-46s %s -> %s%s" % (key, old or "(empty)", new,
+#                                         "   (%s)" % why[key] if why[key] else ""))
+#    if not changed:
+#        print("   ✓ nothing to change, it was optimized already")
+#    for key, reason in refused:
+#        print("   ✗ %-46s %s" % (key, reason[0]))
+#    if queue:
+#        print("   ✓ " + queue)
+#    print("\n   %d settings in place, and kept after a reboot." % len(body))
+#    if refused:
+#        print("   %d refused by this server's kernel; on a container VPS only the provider can"
+#              " change those." % len(refused))
+#    print("   To go back:  d-dns optimize undo")
+#    return 0
+#
+#
+#def status():
+#    on = os.path.exists(CONF)
+#    print("   %s\n" % ("optimized" if on else "not optimized - do it with:  d-dns optimize"))
+#    good = 0
+#    rows = wanted()
+#    for key, value, _ in rows:
+#        have = live(key)
+#        good += have == value
+#        print("   %s %-46s %s%s" % ("✓" if have == value else "·", key, have or "(empty)",
+#                                    "" if have == value else "   -> %s" % value))
+#    print("\n   %d of %d as it sets them" % (good, len(rows)))
+#    return 0
+#
+#
+#def undo():
+#    was = state().get("was")
+#    if not was and not os.path.exists(CONF):
+#        print("   it was not optimized - nothing to undo")
+#        return 0
+#    for path in (CONF, MODULES):
+#        if os.path.exists(path):
+#            os.unlink(path)
+#    left = []
+#    for key, value in (was or {}).items():
+#        if live(key) != value and run("sysctl", "-qw", "%s=%s" % (key, value)).returncode != 0:
+#            left.append(key)
+#    requeue((was or {}).get(QDISC))
+#    if os.path.exists(STATE):
+#        os.unlink(STATE)
+#    print("   ✓ %d settings are back to what they were" % (len(was or {}) - len(left)))
+#    for key in left:
+#        print("   ✗ %s stays until a reboot" % key)
+#    return 0
+#
+#
+#def main(args):
+#    cmd = args[0] if args else "apply"
+#    if cmd in ("-h", "--help", "help"):
+#        print("usage: d-dns optimize           tune this server: BBR with fq_codel, queues,\n"
+#              "                                buffers, connection table\n"
+#              "       d-dns optimize status    what it sets, and what is set now\n"
+#              "       d-dns optimize undo      put back what was there before")
+#        return 0
+#    if cmd not in ("apply", "status", "undo"):
+#        print("no such command: %s - see:  d-dns optimize -h" % cmd, file=sys.stderr)
+#        return 2
+#    if not ROOT and hasattr(os, "geteuid") and os.geteuid() != 0:
+#        print("run it as root:  sudo d-dns optimize", file=sys.stderr)
+#        return 1
+#    return {"status": status, "undo": undo}.get(cmd, lambda: apply("--quiet" in args))()
+#
+#
+#if __name__ == "__main__":
+#    for _s in (sys.stdout, sys.stderr):
+#        try:
+#            _s.reconfigure(encoding="utf-8", errors="replace")
+#        except (AttributeError, ValueError):
+#            pass
+#    sys.exit(main(sys.argv[1:]))
+#__END_SMARTDNS_OPTIMIZE__
 
 #__BEGIN_ACL_SAVE_SERVICE__
 #[Unit]
@@ -14325,6 +14623,9 @@ exit 0
 #
 #    ctx=None serves plain http. That is for tests - serve_api never does.
 #    """
+#    # Waiting to be accepted: Python's own 5 is full the moment a page's
+#    # pictures and a few customers arrive together, and the rest hang.
+#    request_queue_size = 512
 #    daemon_threads = True
 #
 #    def __init__(self, addr, handler, ctx):
@@ -20999,9 +21300,10 @@ exit 0
 #
 #
 #def exit_door_texts(https, http):
-#    return {"https": "listen %d;\n" % https,
+#    return {"https": "listen %d backlog=4096;\n" % https,
 #            "http": "listen %d;\nlisten [::]:%d;\n" % (http, http),
-#            "http_default": "listen %d default_server;\nlisten [::]:%d default_server;\n"
+#            "http_default": "listen %d default_server backlog=4096;\n"
+#                            "listen [::]:%d default_server backlog=4096;\n"
 #                            % (http, http)}
 #
 #
@@ -27572,9 +27874,13 @@ exit 0
 #        self.answer(body=False)
 #
 #
+#class PortalServer(http.server.ThreadingHTTPServer):
+#    request_queue_size = 512     # as PanelServer's
+#
+#
 #def serve_portal():
 #    try:
-#        httpd = http.server.ThreadingHTTPServer(("0.0.0.0", PORTAL_PORT), PortalPage)
+#        httpd = PortalServer(("0.0.0.0", PORTAL_PORT), PortalPage)
 #    except OSError as e:
 #        log(WARN, "the page for addresses not let in could not start on %d: %s"
 #            % (PORTAL_PORT, e))
@@ -27636,6 +27942,9 @@ exit 0
 #    connection's own thread, under a deadline, so a stalled visitor stalls
 #    only itself.
 #    """
+#    # Waiting to be accepted: Python's own 5 is full the moment a page's
+#    # pictures and a few customers arrive together, and the rest hang.
+#    request_queue_size = 512
 #    daemon_threads = True
 #
 #    def __init__(self, addr, handler, ctx):
@@ -28409,6 +28718,9 @@ exit 0
 #
 #
 #class DoHServer(http.server.ThreadingHTTPServer):
+#    # Waiting to be accepted: Python's own 5 is full the moment a page's
+#    # pictures and a few customers arrive together, and the rest hang.
+#    request_queue_size = 512
 #    daemon_threads = True
 #    allow_reuse_address = True
 #
@@ -31036,9 +31348,10 @@ exit 0
 #
 #
 #def exit_door_texts(https, http):
-#    return {"https": "listen %d;\n" % https,
+#    return {"https": "listen %d backlog=4096;\n" % https,
 #            "http": "listen %d;\nlisten [::]:%d;\n" % (http, http),
-#            "http_default": "listen %d default_server;\nlisten [::]:%d default_server;\n"
+#            "http_default": "listen %d default_server backlog=4096;\n"
+#                            "listen [::]:%d default_server backlog=4096;\n"
 #                            % (http, http)}
 #
 #
@@ -42221,6 +42534,9 @@ exit 0
 #
 #    ctx=None serves plain http. That is for tests - main() refuses to.
 #    """
+#    # Waiting to be accepted: Python's own 5 is full the moment a page's
+#    # pictures and a few customers arrive together, and the rest hang.
+#    request_queue_size = 512
 #    daemon_threads = True
 #
 #    def __init__(self, addr, handler, ctx):
@@ -50727,6 +51043,7 @@ exit 0
 #    head_ "Installation"
 #    line "tunnel [on|off|change]" "the tunnel between the relay and the exit"
 #    line "ipway" "the way your IP addresses take to the exit"
+#    line "optimize [status|undo]" "tune this server: BBR, fq_codel, queues, buffers"
 #    line "cert <domain>" "get or renew a certificate"
 #    line "update" "install the latest version"
 #    line "uninstall" "remove doctor dns from this machine"
@@ -50735,7 +51052,7 @@ exit 0
 #    printf '\n  Each of these has its own help: d-dns <command> -h\n\n'
 #}
 #
-#COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin bot-logs backup restore ask ai assistant proposals tunnel ipway cert update uninstall menu completion version help"
+#COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin bot-logs backup restore ask ai assistant proposals tunnel ipway optimize cert update uninstall menu completion version help"
 #completion() {
 #    cat <<EOF
 ## bash completion for d-dns
@@ -50750,6 +51067,7 @@ exit 0
 #            speed) words="list off" ;;
 #            admin) words="port path username password rotate" ;;
 #            tunnel) words="status on off change" ;;
+#            optimize) words="status undo" ;;
 #            ai) words="show set model models use names delete" ;;
 #            proposals) words="list show apply reject undo" ;;
 #            logs) words="-e -f -n" ;;
@@ -51124,6 +51442,7 @@ exit 0
 #do_mcp() { need exit; exec smartdns-assistant mcp "$@"; }
 #do_proposals() { need exit; smartdns-assistant proposals "$@"; }
 #do_ipway() { need any; smartdns-ipway status; }
+#do_optimize() { need any; smartdns-optimize "$@"; }
 #do_tunnel() {
 #    case "${1:-}" in change) shift; installer --tunnel ;; *) smartdns-tunnel "$@" ;; esac
 #}
@@ -51631,6 +51950,9 @@ exit 0
 #        'Connect a program on your computer|over SSH, no API key - d-dns assistant|run assistant'
 #    )
 #    rows+=(
+#        'Optimize this server|BBR with fq_codel, queues, buffers - d-dns optimize|run optimize'
+#        'Is it optimized?|each setting, and what it is now - d-dns optimize status|run optimize status'
+#        '!Undo the optimizing|puts back what was there before - d-dns optimize undo|confirmed "the kernel settings from before come back" optimize undo'
 #        'Certificate|get or renew one for a domain - d-dns cert|asked "domain" cert'
 #        'Update|install the latest version - d-dns update|run update; again'
 #        '!Uninstall|remove doctor dns from this machine|run uninstall; again'

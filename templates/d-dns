@@ -120,6 +120,7 @@ usage() {
     head_ "Installation"
     line "tunnel [on|off|change]" "the tunnel between the relay and the exit"
     line "ipway" "the way your IP addresses take to the exit"
+    line "optimize [status|undo]" "tune this server: BBR, fq_codel, queues, buffers"
     line "cert <domain>" "get or renew a certificate"
     line "update" "install the latest version"
     line "uninstall" "remove doctor dns from this machine"
@@ -128,7 +129,7 @@ usage() {
     printf '\n  Each of these has its own help: d-dns <command> -h\n\n'
 }
 
-COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin bot-logs backup restore ask ai assistant proposals tunnel ipway cert update uninstall menu completion version help"
+COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin bot-logs backup restore ask ai assistant proposals tunnel ipway optimize cert update uninstall menu completion version help"
 completion() {
     cat <<EOF
 # bash completion for d-dns
@@ -143,6 +144,7 @@ _d_dns() {
             speed) words="list off" ;;
             admin) words="port path username password rotate" ;;
             tunnel) words="status on off change" ;;
+            optimize) words="status undo" ;;
             ai) words="show set model models use names delete" ;;
             proposals) words="list show apply reject undo" ;;
             logs) words="-e -f -n" ;;
@@ -517,6 +519,7 @@ do_assistant() { need exit; smartdns-assistant connect "$@"; }
 do_mcp() { need exit; exec smartdns-assistant mcp "$@"; }
 do_proposals() { need exit; smartdns-assistant proposals "$@"; }
 do_ipway() { need any; smartdns-ipway status; }
+do_optimize() { need any; smartdns-optimize "$@"; }
 do_tunnel() {
     case "${1:-}" in change) shift; installer --tunnel ;; *) smartdns-tunnel "$@" ;; esac
 }
@@ -1024,6 +1027,9 @@ part_system() {
         'Connect a program on your computer|over SSH, no API key - d-dns assistant|run assistant'
     )
     rows+=(
+        'Optimize this server|BBR with fq_codel, queues, buffers - d-dns optimize|run optimize'
+        'Is it optimized?|each setting, and what it is now - d-dns optimize status|run optimize status'
+        '!Undo the optimizing|puts back what was there before - d-dns optimize undo|confirmed "the kernel settings from before come back" optimize undo'
         'Certificate|get or renew one for a domain - d-dns cert|asked "domain" cert'
         'Update|install the latest version - d-dns update|run update; again'
         '!Uninstall|remove doctor dns from this machine|run uninstall; again'
