@@ -3727,6 +3727,10 @@ EOF
     # so somebody whose address changed can still reach the page that fixes it.
     if [ -n "${PANEL_DOMAIN:-}" ]; then
         USER_PANEL_OUT="https://$PANEL_DOMAIN:8443/"
+        # With DoH, nginx answers the name on 443 too and sends people on.
+        if [ -n "${DOH_ON:-}" ] && grep -qiF "$PANEL_DOMAIN " "$DOH_NAMES_MAP" 2>/dev/null; then
+            USER_PANEL_OUT="https://$PANEL_DOMAIN/"
+        fi
     fi
     # Closed from the moment it is installed. This used to wait for the first
     # customer to register before shutting the door, on the reasoning that
@@ -4352,7 +4356,7 @@ exit 0
 #            proxy_read_timeout 10s;
 #        }
 #        location / {
-#            return 302 https://__DOH_HOST__:8443/;
+#            return 302 https://__DOH_HOST__:8443$request_uri;
 #        }
 #    }
 #    # The gate's DoH, for an address not let in, as on a relay.
@@ -4374,7 +4378,7 @@ exit 0
 #            proxy_read_timeout 10s;
 #        }
 #        location / {
-#            return 302 https://__DOH_HOST__:8443/;
+#            return 302 https://__DOH_HOST__:8443$request_uri;
 #        }
 #    }
 #    # doh end
@@ -4990,9 +4994,12 @@ exit 0
 #            proxy_read_timeout 10s;
 #        }
 #
-#        # Somebody who types the relay's name into a browser wants the panel.
+#        # The customer panel's address as people are given it, with no port:
+#        # sent on to the panel with the rest of the address as it came - a
+#        # one-time sign-in link, an invitation. $request_uri is the raw line,
+#        # never decoded, so nothing in it can end the header.
 #        location / {
-#            return 302 https://__DOH_HOST__:8443/;
+#            return 302 https://__DOH_HOST__:8443$request_uri;
 #        }
 #    }
 #
@@ -5019,7 +5026,7 @@ exit 0
 #        }
 #
 #        location / {
-#            return 302 https://__DOH_HOST__:8443/;
+#            return 302 https://__DOH_HOST__:8443$request_uri;
 #        }
 #    }
 #}
@@ -17702,13 +17709,27 @@ exit 0
 #PANEL_URL_RE = re.compile(r"https://[a-z0-9.-]{3,253}(:\d{1,5})?/")
 #
 #
+#def own_panel_url():
+#    """This relay's customer panel, the way people are given it; "" with none.
+#    Without the port when nginx answers the name on 443 - with a certificate
+#    that has it, which is what the map lists - and sends them on; that takes
+#    DoH, so a relay without it still says 8443."""
+#    own = ((CFG or {}).get("PANEL_DOMAIN") or "").strip().lower().strip(".")
+#    if not is_domain(own):
+#        return ""
+#    names = (read_text(DOH_NAMES_MAP) or "") if os.path.exists(DOH_FLAG) else ""
+#    if own in {line.split()[0] for line in names.lower().splitlines() if line.split()}:
+#        return "https://%s/" % own
+#    return "https://%s:%d/" % (own, PANEL_TLS_PORT)
+#
+#
 #def portal_target(named):
 #    """The customer panel to send the unregistered to, from this relay."""
 #    if PANEL_TO["url"]:
 #        return PANEL_TO["url"]
-#    own = ((CFG or {}).get("PANEL_DOMAIN") or "").strip().lower().strip(".")
-#    if is_domain(own):
-#        return "https://%s:%d/" % (own, PANEL_TLS_PORT)
+#    own = own_panel_url()
+#    if own:
+#        return own
 #    named = str(named or "")
 #    return named if PANEL_URL_RE.fullmatch(named) else ""
 #
@@ -21601,8 +21622,7 @@ exit 0
 #    # exit from its own loopback, and the address it came from would no longer
 #    # say which relay sent it - usage is counted per relay.
 #    # Where this relay's customer panel is, so the panel can send people to it.
-#    url = ("https://%s:%d/" % (CFG["PANEL_DOMAIN"], PANEL_TLS_PORT)
-#           if CFG.get("PANEL_DOMAIN") else "")
+#    url = own_panel_url()
 #    payload = {"counters": counters, "host": host, "relay": CFG["SELF_IP"],
 #               # The address customers are given as their DNS now (#16).
 #               "dns_ip": answer_ip(),
@@ -25401,6 +25421,14 @@ exit 0
 #        self.end_headers()
 #        self.wfile.write(blob)
 #
+#    def shown_host(self):
+#        """The name this page was opened by, as its address is given to
+#        people: the panel's own without the port where that is enough."""
+#        host = (self.headers.get("Host") or "").strip()
+#        own = urllib.parse.urlparse(own_panel_url())
+#        return own.netloc if own.hostname and host.lower() in (
+#            own.hostname, "%s:%d" % (own.hostname, PANEL_TLS_PORT)) else host
+#
 #    def session(self):
 #        cookie = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
 #        return cookie["sdu"].value if "sdu" in cookie else ""
@@ -26285,7 +26313,7 @@ exit 0
 #        sections["ping"] = [ping_box(info)]
 #        sections["buy"] = [trial_box(info), receipt_box(info), device_box(info)]
 #        sections["wallet"] = [wallet_box(info),
-#                              ref_box(info, (self.headers.get("Host") or "").strip())]
+#                              ref_box(info, self.shown_host())]
 #        sections["support"] = [support_box(info), "" if info.get("telegram_required")
 #                               else telegram_box(info)]
 #        body = []

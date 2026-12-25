@@ -186,6 +186,25 @@ check("and its resolver answers that panel's name truly",
 sync.CFG = {"PANEL_DOMAIN": "r2.example.com", "SELF_IP": "198.51.100.8"}
 check("with a panel of its own, its own",
       sync.portal_target("https://users.example.com:8443/") == "https://r2.example.com:8443/")
+kept = sync.DOH_FLAG, sync.DOH_NAMES_MAP
+sync.DOH_FLAG = sync.DOH_NAMES_MAP = os.path.join(os.path.dirname(sync.GATE_CONF), "names.map")
+for text, want, why in (
+        ("r2.example.com 127.0.0.1:8453;\n", "https://r2.example.com/",
+         "with its name answered on 443, the address has no port"),
+        ("dns.example.com 127.0.0.1:8453;\nr2.example.com 127.0.0.1:8453;\n",
+         "https://r2.example.com/", "nor beside a DoH name of the admin's"),
+        ("dns.example.com 127.0.0.1:8453;\n", "https://r2.example.com:8443/",
+         "with no certificate for it there, the port stays"),
+        ("xr2.example.com 127.0.0.1:8453;\n", "https://r2.example.com:8443/",
+         "nor is another name taken for it")):
+    with open(sync.DOH_NAMES_MAP, "w") as fh:
+        fh.write(text)
+    check("  " + why, sync.own_panel_url() == want == sync.portal_target(""), sync.own_panel_url())
+os.unlink(sync.DOH_NAMES_MAP)
+check("  without DoH the port stays", sync.own_panel_url() == "https://r2.example.com:8443/")
+sync.DOH_FLAG, sync.DOH_NAMES_MAP = kept
+check("the panel is told the same address", "url = own_panel_url()" in
+      open(os.path.join(HERE, "..", "templates", "smartdns-sync"), encoding="utf-8").read())
 sync.PANEL_TO["url"] = "https://users.example.com:8443/"
 check("  unless the admin took that panel off it",
       sync.portal_target("") == "https://users.example.com:8443/")

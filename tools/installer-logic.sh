@@ -3727,6 +3727,10 @@ EOF
     # so somebody whose address changed can still reach the page that fixes it.
     if [ -n "${PANEL_DOMAIN:-}" ]; then
         USER_PANEL_OUT="https://$PANEL_DOMAIN:8443/"
+        # With DoH, nginx answers the name on 443 too and sends people on.
+        if [ -n "${DOH_ON:-}" ] && grep -qiF "$PANEL_DOMAIN " "$DOH_NAMES_MAP" 2>/dev/null; then
+            USER_PANEL_OUT="https://$PANEL_DOMAIN/"
+        fi
     fi
     # Closed from the moment it is installed. This used to wait for the first
     # customer to register before shutting the door, on the reasoning that

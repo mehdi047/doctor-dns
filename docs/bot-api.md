@@ -101,7 +101,7 @@ curl -s -H "Authorization: Bearer $KEY" $API/users/123456789
 ```json
 {"ok": true, "user": {
   "id": 7, "telegram_id": 123456789, "name": "علی", "username": "ali_gamer",
-  "panel_url": "https://user.example.com:8443/",
+  "panel_url": "https://user.example.com/",
   "status": "active",
   "plan": {"id": 1, "name": "گیمینگ ماهانه"}, "template": "بازی",
   "unlimited": false, "quota_bytes": 107374182400, "used_bytes": 5368709120,
