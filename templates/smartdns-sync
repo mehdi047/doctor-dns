@@ -1316,15 +1316,20 @@ def recent_logs(units=LOG_UNITS, lines=LOG_LINES):
     return text[-LOG_MAX:]
 
 
+def watch_seconds(job):
+    """Ten minutes at most when it opens a customer's way, five otherwise."""
+    try:
+        return max(10, min(600 if job.get("trace") else 300, int(job.get("seconds") or 60)))
+    except (TypeError, ValueError):
+        return 60
+
+
 def run_watch(job):
     """Run smartdns-watch for the panel, for as long as it asked, and keep
     what it printed for the next sync. In its own thread: it takes minutes,
     and the syncs must go on meanwhile."""
     target = str(job.get("target") or "")
-    try:
-        seconds = max(10, min(300, int(job.get("seconds") or 60)))
-    except (TypeError, ValueError):
-        seconds = 60
+    seconds = watch_seconds(job)
     if target and not re.fullmatch(r"[A-Za-z0-9._@-]{1,40}", target):
         WATCH_DONE["result"] = {"id": job["id"], "text": "not a customer or address: %r"
                                 % target[:40]}
@@ -1333,13 +1338,136 @@ def run_watch(job):
     # summary line - a kill would lose that.
     cmd = ["timeout", str(seconds), WATCH] + ([target] if target else [])
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 30)
-        text = (r.stdout + ("\n" + r.stderr if r.stderr.strip() else "")).strip()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        WATCH_DONE["proc"] = proc
+        try:
+            out, err = proc.communicate(timeout=seconds + 30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise
+        finally:
+            WATCH_DONE["proc"] = None
+        text = (out + ("\n" + err if err.strip() else "")).strip()
     except Exception as e:
         text = "smartdns-watch: %s" % e
     if len(text) > WATCH_MAX:
         text = "... (only the end)\n" + text[-WATCH_MAX:]
     WATCH_DONE["result"] = {"id": job["id"], "text": text or "(nothing seen)"}
+
+
+# ------------------------------------------------ the addresses, not only names
+# A game that connects straight to an address asks no name, so no DNS log has
+# it. With "show addresses" ticked, all of one customer's internet comes down
+# their WireGuard, OpenVPN or L2TP for the length of the watch, and
+# smartdns-ipway counts where it goes. It closes by itself: the kernel holds
+# the time, and a restart of this service closes what the last one left.
+# Which request was opened last, kept through a restart of this service: that
+# closes what is open, and the panel repeating the request must not open it again.
+TRACE_LAST = "/var/lib/smart-dns/trace-last"
+TRACE = {"id": None, "cns": frozenset(), "stop": None, "report": None, "nudge": False}
+TRACE_EVERY = 3
+
+
+def ipway_verb(verb, data=None):
+    r = subprocess.run([IPWAY, verb], input=json.dumps(data or {}), capture_output=True,
+                       text=True, timeout=60)
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        raise RuntimeError((r.stderr or "no answer").strip()[:200])
+
+
+def clean_trace(raw):
+    """Whose way to open, as the panel says it: tunnel addresses, OpenVPN
+    names, an L2TP account, and every address their DNS may come from."""
+    raw = raw if isinstance(raw, dict) else {}
+    addrs = [str(a) for a in raw.get("addrs") or [] if is_ipv4(str(a))
+             and str(a).startswith(("10.66.", "10.67."))]
+    name = str(raw.get("l2tp") or "")
+    return {"addrs": addrs[:50],
+            "cns": frozenset(c for c in map(str, raw.get("cns") or []) if OVPN_CN_RE.fullmatch(c)),
+            "l2tp": name if L2TP_NAME_RE.fullmatch(name) else "",
+            "ips": [str(i) for i in raw.get("ips") or [] if is_ipv4(str(i))][:50]}
+
+
+def l2tp_inner(name):
+    """The address an L2TP account has in the tunnel now, or None."""
+    for who, _ip, _pid, ifname, _since in l2tp_sessions():
+        if who == name:
+            m = re.search(r"\bpeer (10\.68\.\d{1,3}\.\d{1,3})\b",
+                          sh("ip", "-4", "-o", "addr", "show", "dev", ifname).stdout)
+            return m.group(1) if m else None
+    return None
+
+
+def trace_names(proc, names):
+    """{address: name} from the customer's own DNS answers, as they pass."""
+    for line in proc.stdout:
+        try:
+            d = json.loads(line)
+            for a in d.get("a") or []:
+                if len(names) < 5000:
+                    names[str(a)] = str(d["name"])[:253]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+
+
+def run_trace(job, who, seconds, stop):
+    """In its own thread, beside run_watch."""
+    until, names, proc, error = time.time() + seconds, {}, None, ""
+    rows, opened = [], False
+    try:
+        if who["ips"] and os.path.exists(WATCH):
+            proc = subprocess.Popen([WATCH, "--json"] + who["ips"], stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True)
+            threading.Thread(target=trace_names, args=(proc, names), daemon=True).start()
+        while True:
+            left = int(until - time.time())
+            if left < 1 or stop.is_set():
+                break
+            inner = l2tp_inner(who["l2tp"]) if who["l2tp"] else None
+            res = ipway_verb("trace", {"addrs": who["addrs"] + ([inner] if inner else []),
+                                       "seconds": left})
+            if res.get("error"):
+                raise RuntimeError(res["error"])
+            if not opened:
+                opened = True
+                log(INFO, "all of one customer's internet comes through for %d s,"
+                          " to see its addresses" % seconds)
+            rows = ipway_verb("traced").get("rows") or rows
+            TRACE["report"] = trace_report(job, rows, names, True, "")
+            stop.wait(min(TRACE_EVERY, left))
+        rows = ipway_verb("traced").get("rows") or rows
+    except Exception as e:
+        error = str(e)[:300]
+        log(ERROR, "the addresses of a customer not watched: %s" % error)
+    finally:
+        try:
+            ipway_verb("untrace")
+        except Exception as e:
+            log(ERROR, "smartdns-ipway untrace: %s" % e)
+        if proc and proc.poll() is None:
+            proc.terminate()
+        cns, TRACE["cns"] = TRACE["cns"], frozenset()
+        ovpn_unfull(cns)
+        TRACE["report"] = trace_report(job, rows, names, False, error)
+        if opened:
+            log(INFO, "closed again: only the relay and the listed addresses come through")
+
+
+def trace_report(job, rows, names, on, error):
+    return {"id": job["id"], "on": on, "error": error,
+            "rows": [list(r[:5]) + [names.get(r[0], "")] for r in rows]}
+
+
+def trace_left_over():
+    """Closed at start: what the last run of this service was killed in."""
+    if os.path.exists(IPWAY) and not is_single():
+        try:
+            ipway_verb("untrace")
+        except Exception as e:
+            log(WARN, "smartdns-ipway untrace: %s" % e)
+        ovpn_unfull(None)
 
 
 def tls_probe(host, address=None, timeout=6.0):
@@ -1498,11 +1626,46 @@ def start_probe(job):
     return True
 
 
+def stop_watch():
+    """End the watch that is running, and close what it opened."""
+    proc = WATCH_DONE.get("proc")
+    if proc and proc.poll() is None:
+        proc.terminate()                # timeout(1) passes it on
+    if TRACE["stop"]:
+        TRACE["stop"].set()
+    if TRACE.get("thread"):
+        TRACE["thread"].join(30)
+
+
+def start_trace(job):
+    if (read_text(TRACE_LAST) or "").strip() == str(job["id"]):
+        return
+    write_if_changed(TRACE_LAST, "%s\n" % job["id"], 0o600)
+    who = clean_trace(job["trace"])
+    stop = threading.Event()
+    # apply_ovpn, later in this same pass, gives these profiles the way.
+    TRACE.update(id=job["id"], cns=who["cns"], stop=stop, report=None, nudge=bool(who["cns"]))
+    TRACE["thread"] = threading.Thread(target=run_trace, daemon=True,
+                                       args=(job, who, watch_seconds(job), stop))
+    TRACE["thread"].start()
+
+
 def start_watch(job):
-    """A request from the panel, once per request."""
-    if not isinstance(job, dict) or not job.get("id") or job["id"] == WATCH_DONE["id"]:
+    """A request from the panel, once per request - and the word to end the
+    one that is running."""
+    if not isinstance(job, dict) or not job.get("id"):
         return False
+    if job.get("stop"):
+        if job["id"] == WATCH_DONE["id"]:
+            stop_watch()
+        WATCH_DONE["id"] = job["id"]
+        return False
+    if job["id"] == WATCH_DONE["id"]:
+        return False
+    stop_watch()
     WATCH_DONE["id"] = job["id"]
+    if job.get("trace") and os.path.exists(IPWAY) and not is_single():
+        start_trace(job)
     threading.Thread(target=run_watch, args=(job,), daemon=True).start()
     return True
 
@@ -4661,7 +4824,9 @@ def ip_ranges(raw):
 # so the allowed list, the templates, the counters and the gate all treat it
 # the same. Nothing arriving on wg0 is forwarded anywhere but to an exit, and
 # there only to the addresses the customer's template lists (smartdns-ipway,
-# which checks each packet before this lock does): it is never a VPN.
+# which checks each packet before this lock does): it is never a VPN. The one
+# mark the lock lets by is a trace's - one customer the admin picked, for ten
+# minutes at most (run_trace here, trace in smartdns-ipway).
 WG_BIN = "/usr/bin/wg"
 WG_IF = "wg0"
 WG_ADDR = "10.66.0.1/16"
@@ -4707,6 +4872,7 @@ def wg_nft_text(port, bind=False, ok=()):
             "table inet %s {\n%s"
             "    chain forward {\n"
             "        type filter hook forward priority -10 ; policy accept ;\n"
+            "        meta mark & 0x40000000 == 0x40000000 accept\n"
             "        iifname \"%s\" oifname != \"ddip*\" drop\n"
             "        oifname \"%s\" iifname != \"ddip*\" drop\n"
             "    }\n"
@@ -4933,6 +5099,7 @@ def ovpn_nft_text(ports=None, bind=False, ok=()):
             "table inet %s {\n%s"
             "    chain forward {\n"
             "        type filter hook forward priority -10 ; policy accept ;\n"
+            "        meta mark & 0x40000000 == 0x40000000 accept\n"
             "        iifname \"ovpn-*\" oifname != \"ddip*\" drop\n"
             "        oifname \"ovpn-*\" iifname != \"ddip*\" drop\n"
             "    }\n"
@@ -5080,11 +5247,74 @@ def ovpn_ccd(proto, clients):
         write_if_changed(os.path.join(d, cn), "ifconfig-push %s %s\n" % (
             pair[proto], OVPN_MASK) + "".join(
                 "push \"route %s %s\"\n" % (n.network_address, n.netmask)
-                for n in pair.get("routes") or ()), 0o644)
+                for n in pair.get("routes") or ())
+            + (OVPN_FULL if cn in TRACE["cns"] else ""), 0o644)
     gone = [n for n in os.listdir(d) if n not in clients]
     for n in gone:
         os.unlink(os.path.join(d, n))
     return gone
+
+
+# What a profile is told while all of its internet comes through.
+OVPN_FULL = "push \"redirect-gateway def1\"\n"
+
+
+def ovpn_unfull(cns):
+    """The way back to normal, now rather than at the next sync: that may not
+    come for a while, and until then the app would send everything here to be
+    dropped. `cns`: which profiles, None for any that has it."""
+    cut = set()
+    for proto in OVPN_SIDES:
+        d = os.path.join(OVPN_DIR, "smartdns-ccd-" + proto)
+        try:
+            names = os.listdir(d) if cns is None else sorted(cns)
+        except OSError:
+            continue
+        for cn in names:
+            text = read_text(os.path.join(d, cn)) or ""
+            if OVPN_FULL in text:
+                write_if_changed(os.path.join(d, cn), text.replace(OVPN_FULL, ""), 0o644)
+                cut.add(cn)
+    ovpn_again(cut)
+
+
+def ovpn_again(cns):
+    """These profiles told to connect again, to be given their new routes:
+    client-kill sends the app a restart, where kill only drops it here."""
+    for proto in OVPN_SIDES if cns else ():
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(5)
+                s.connect("/run/openvpn-server/%s.sock" % OVPN_SIDES[proto][0])
+                s.sendall(b"status 2\n")
+                text = b""
+                while b"\nEND" not in text and len(text) < 4000000:
+                    got = s.recv(65536)
+                    if not got:
+                        break
+                    text += got
+                for cid in ovpn_cids(text.decode("utf-8", "replace"), cns):
+                    s.sendall(("client-kill %s\n" % cid).encode("ascii"))
+                    s.recv(4096)
+                s.sendall(b"quit\n")
+        except (OSError, AttributeError) as e:
+            # A listener that is off has no socket, and nobody on it.
+            if not isinstance(e, (FileNotFoundError, ConnectionRefusedError)):
+                log(WARN, "OpenVPN (%s): not told to connect again: %s" % (proto, e))
+
+
+def ovpn_cids(text, cns):
+    """The client ids of these profiles, in what "status 2" answers."""
+    cols, out = [], []
+    for line in text.splitlines():
+        f = line.strip().split(",")
+        if f[:2] == ["HEADER", "CLIENT_LIST"]:
+            cols = f[2:]
+        elif f[0] == "CLIENT_LIST" and cols:
+            row = dict(zip(cols, f[1:]))
+            if row.get("Common Name") in cns and row.get("Client ID", "").isdigit():
+                out.append(row["Client ID"])
+    return out
 
 
 def ovpn_kill(proto, cns):
@@ -5301,6 +5531,7 @@ def l2tp_nft_text(ipsec=True, through=False):
             "    }\n"
             "    chain forward {\n"
             "        type filter hook forward priority -10 ; policy accept ;\n"
+            "        meta mark & 0x40000000 == 0x40000000 accept\n"
             "        ip saddr %s drop\n"
             "        ip daddr %s drop\n"
             "    }\n"
@@ -5678,6 +5909,9 @@ def sync_once():
     finished = WATCH_DONE["result"]
     if finished:
         payload["watch_result"] = finished
+    seen = TRACE["report"]
+    if seen:
+        payload["trace"] = seen
     checked = PROBE_DONE["result"]
     if checked:
         payload["probe_result"] = checked
@@ -5785,6 +6019,8 @@ def sync_once():
     # Delivered: the panel has it, so it is not sent again.
     if finished and WATCH_DONE["result"] is finished:
         WATCH_DONE["result"] = None
+    if seen and not seen["on"] and TRACE["report"] is seen:
+        TRACE["report"] = None
     if checked and PROBE_DONE["result"] is checked:
         PROBE_DONE["result"] = None
     try:
@@ -5882,6 +6118,9 @@ def sync_once():
     except Exception as e:
         OVPN_REPORT["state"] = {"on": False, "pki": "", "error": str(e)[:300]}
         log_exception("OpenVPN not applied: %s" % e)
+    if TRACE["nudge"]:
+        TRACE["nudge"] = False
+        ovpn_again(TRACE["cns"])
     try:
         apply_l2tp(answer.get("l2tp"))
     except Exception as e:
@@ -10459,6 +10698,7 @@ def main():
     CFG = load_config()
     if not os.path.exists(ACL):
         sys.exit("%s is missing - run the installer first" % ACL)
+    trace_left_over()
     threading.Thread(target=sync_loop, daemon=True).start()
     threading.Thread(target=serve_portal, daemon=True).start()
     threading.Thread(target=ct_auto_loop, daemon=True).start()

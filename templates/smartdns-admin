@@ -537,6 +537,11 @@ class Store:
         with self.lock:
             return self.db.execute(sql, args).fetchall()
 
+    def setting(self, key, default=""):
+        """As the panel's own store has it: its functions are used here too."""
+        row = self.one("SELECT value FROM settings WHERE key = ?", (key,))
+        return row["value"] if row else default
+
     def one(self, sql, args=()):
         rows = self.q(sql, args)
         return rows[0] if rows else None
@@ -9492,6 +9497,102 @@ def wg_config(dev):
                wg_port(), ", ".join([dev["relay"] + "/32"] + routes), "PersistentKeepalive = %d\n" % keep if keep else ""))
 
 
+def wg_full_config(dev):
+    """The same config with all of the phone's internet in it - for the
+    minutes a watch keeps the way open; after them only the relay and the
+    listed addresses answer, as with the customer's own."""
+    return re.sub(r"(?m)^AllowedIPs = .*$", "AllowedIPs = 0.0.0.0/0, ::/0", wg_config(dev))
+
+
+def watch_now():
+    """The last request for a watch, and its age in seconds."""
+    try:
+        job = json.loads(STORE.one("SELECT value FROM settings WHERE key = 'watch_job'")
+                         ["value"] or "null")
+    except (TypeError, ValueError):
+        job = None
+    if not isinstance(job, dict):
+        return None, 1e9
+    asked = parse_ts(job.get("asked_at"))
+    return job, ((datetime.now(timezone.utc) - asked).total_seconds() if asked else 1e9)
+
+
+def watch_running(job, age):
+    return bool(job) and not job.get("stop") and age < int(job.get("seconds") or 60) + 60
+
+
+def watch_who(target):
+    """The customer a watch names: by username, u12, or an address of theirs."""
+    extra, args = mine()
+    m = re.fullmatch(r"[uU](\d{1,12})", target)
+    return (STORE.one("SELECT * FROM users u WHERE lower(u.username) = lower(?)" + extra,
+                      (target,) + args)
+            or (STORE.one("SELECT * FROM users u WHERE u.id = ?" + extra,
+                          (int(m.group(1)),) + args) if m else None)
+            or STORE.one("SELECT u.* FROM users u JOIN ips i ON i.user_id = u.id"
+                         " WHERE i.ip = ?" + extra, (target,) + args))
+
+
+def trace_part(job, running):
+    """The addresses the customer's devices opened, and - while the way is
+    open - what the customer does for it."""
+    p, uid, out = CFG["ADMIN_PATH"], job["uid"], []
+    if running:
+        out.append(
+            "<p><b>حالا مشتری این کار را بکند:</b></p><ul>"
+            "<li><b>OpenVPN:</b> وصل باشد؛ اگر تا یک دقیقه خودش دوباره وصل نشد، یک بار قطع و وصل کند.</li>"
+            "<li><b>L2TP:</b> وصل شود و در تنظیمات گوشی «Send All Traffic» روشن باشد.</li>"
+            "<li><b>وایرگارد:</b> کانفیگ خودش را خاموش و کانفیگ موقت زیر را روشن کند.</li></ul>"
+            "<p>بعد برنامه یا بازی را باز کند. همهٔ اینترنتش در این مدت از رله رد می‌شود.</p>")
+        for d in STORE.q("SELECT * FROM wg_devices WHERE user_id = ? ORDER BY id", (uid,)):
+            text = wg_full_config(d) if wg_on() else ""
+            if not text:
+                continue
+            qr = panel_mod().wg_qr_png(text)
+            out.append(
+                "<details><summary>کانفیگ موقت وایرگارد — رله <code dir='ltr'>%s</code></summary>"
+                "%s<div class='row conf-acts'><button type='button' class='ghost' data-copy='%s'>"
+                "کپی کانفیگ</button><a class='dl' href='/%s/wg-full/%d' download>دانلود فایل "
+                "کانفیگ</a></div></details>"
+                % (html.escape(d["relay"]),
+                   "<p><img alt='QR' width='240' src='data:image/png;base64,%s'></p>"
+                   % base64.b64encode(qr).decode("ascii") if qr else "",
+                   html.escape(text, quote=True), p, d["id"]))
+    got = False
+    for r in STORE.q("SELECT key, value FROM settings WHERE key LIKE 'trace:%' ORDER BY key"):
+        try:
+            res = json.loads(r["value"])
+        except ValueError:
+            continue
+        if not isinstance(res, dict) or res.get("id") != job.get("id"):
+            continue
+        got = True
+        relay = r["key"][len("trace:"):]
+        if res.get("error"):
+            out.append("<p class='bad'>رله <code>%s</code>: آی‌پی‌ها دیده نشد — <span dir='ltr'>"
+                       "%s</span></p>" % (html.escape(relay), html.escape(res["error"])))
+        # The ones no name was asked for first: they are what this is for.
+        rows = sorted(res.get("rows") or [], key=lambda x: (bool(x[5]), -x[3]))
+        if not rows:
+            out.append("<p class='muted'>رله <code>%s</code>: %s</p>" % (html.escape(relay),
+                       "هنوز چیزی از مشتری رد نشده" if res.get("on") else
+                       "چیزی از مشتری رد نشد؛ یعنی در این مدت با VPN وصل نبود یا همهٔ "
+                       "اینترنتش از آن نمی‌رفت"))
+            continue
+        out.append(
+            "<h3>آی‌پی‌ها — رله <code>%s</code></h3><p class='muted'>بالایی‌ها دامنه‌ای نپرسیده‌اند؛ "
+            "آی‌پی یک بازی معمولاً آنجاست، اغلب با UDP و حجم زیاد.</p>"
+            "<table><tr><th>آی‌پی</th><th>پورت</th><th>حجم</th><th>دامنه</th><th>مسیر</th></tr>"
+            "%s</table>" % (html.escape(relay), "".join(
+                "<tr><td><code dir='ltr'>%s</code></td><td dir='ltr'>%s %d</td><td>%s</td>"
+                "<td dir='ltr'>%s</td><td>%s</td></tr>"
+                % (html.escape(x[0]), html.escape(x[2].upper()), x[1], human(x[3]),
+                   html.escape(x[5]) or "—", "سرور خارج" if x[4] else "مستقیم") for x in rows)))
+    if not got and not running:
+        out.append("<p class='muted'>رله‌ای آی‌پی‌ها را نفرستاد.</p>")
+    return "".join(out)
+
+
 def wg_ready_relays():
     """The relays WireGuard is ready on and the admin left it on."""
     only = wg_list("wg_relays")
@@ -11392,11 +11493,8 @@ def diagnose_page():
 def watch_card(pre):
     """Asking the relays to run smartdns-watch, and what they saw."""
     p = CFG["ADMIN_PATH"]
-    try:
-        job = json.loads(STORE.one("SELECT value FROM settings WHERE key = 'watch_job'")
-                         ["value"] or "null")
-    except (TypeError, ValueError):
-        job = None
+    job, age = watch_now()
+    running = watch_running(job, age)
     out = ["<div id='watch'></div><div class='card'><h2>دامنه‌هایی که مشتری باز می‌کند "
            "<span class='muted'>(smartdns-watch)</span></h2>"
            "<p class='muted'>برای پیدا کردن اینکه یک سرویس چه دامنه‌ای لازم دارد: مشتری را "
@@ -11410,19 +11508,31 @@ def watch_card(pre):
            " maxlength='40' style='min-width:220px'>"
            "<select name='seconds'><option value='60'>۱ دقیقه</option>"
            "<option value='120' selected>۲ دقیقه</option>"
-           "<option value='300'>۵ دقیقه</option></select>"
-           "<button>شروع</button></form>" % p]
+           "<option value='300'>۵ دقیقه</option>"
+           "<option value='600'>۱۰ دقیقه (فقط با آی‌پی‌ها)</option></select>"
+           "<label><input type='checkbox' name='ips' value='1'> آی‌پی‌ها را هم نشان بده</label>"
+           "<button>شروع</button></form>"
+           "<p class='muted'>«آی‌پی‌ها» برای بازی‌ای است که بدون دامنه وصل می‌شود. مشتری باید وایرگارد، "
+           "OpenVPN یا L2TP داشته باشد. در این مدت همهٔ اینترنت همان یک مشتری از رله و با آی‌پی رله "
+           "می‌رود و از حجمش کم می‌شود، پس به او خبر بدهید. سر وقت خودش بسته می‌شود؛ فقط آی‌پی، پورت و "
+           "حجم دیده می‌شود، نه محتوا، و نتیجه یک روز می‌ماند.</p>" % p]
     if job:
-        asked = parse_ts(job.get("asked_at"))
-        age = (datetime.now(timezone.utc) - asked).total_seconds() if asked else 1e9
         results = STORE.q("SELECT * FROM watch_results WHERE job_id = ? ORDER BY relay",
                           (job.get("id"),))
         waiting = age < int(job.get("seconds") or 60) + 120 and not results
+        if job.get("stop"):
+            waiting = waiting and age - (job.get("stopped_after") or 0) < 90
         out.append("<p>درخواست برای <b>%s</b>، %d ثانیه — %s%s</p>" % (
             html.escape(job.get("target") or "همهٔ مشتری‌ها"), int(job.get("seconds") or 60),
             html.escape(ago(job.get("asked_at"))),
             " · <span class='warn'>در حال ضبط؛ این صفحه خودش تازه می‌شود</span>"
-            if waiting else ""))
+            if waiting and not job.get("stop") else
+            " · <span class='muted'>بسته شد</span>" if job.get("stop") else ""))
+        if running and not results:
+            out.append("<form method='post' action='/%s/watch-stop'><button class='del'>همین حالا "
+                       "ببند</button></form>" % p)
+        if job.get("uid"):
+            out.append(trace_part(job, running and not results))
         for r in results:
             out.append("<p class='muted'>%s <code>%s</code> — %s</p>%s"
                        % ("تک‌سرور" if is_single_server(r["relay"]) else "سرور ایران",
@@ -11928,7 +12038,7 @@ ACTION_SECTION = {
     "dns-bench": "settings", "dns-upstream": "settings", "dns-tuning": "settings",
     "exit-ports": "settings", "port-shares": "settings", "alert-silent": "nodes",
     "doh-name": "settings",
-    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
+    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "watch-stop": "logs", "diagnose-start": "logs", "domain-test": "logs",
     "local-names": "settings", "admin-idle": OWNER,
     "proposal-apply": OWNER, "proposal-reject": OWNER, "proposal-undo": OWNER,
     "ai-save": OWNER, "ai-use": OWNER, "ai-del": OWNER, "chat-ask": OWNER, "chat-stop": OWNER,
@@ -14163,7 +14273,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
         if not self.session_ok():
             return self.send(login_page(CFG))
         special = ("receipts" if rest.startswith("receipt/") else
-                   "users" if rest.startswith(("wg-conf/", "ovpn-udp/", "ovpn-tcp/")) else
+                   "users" if rest.startswith(("wg-conf/", "wg-full/", "ovpn-udp/", "ovpn-tcp/")) else
                    "tickets" if rest.startswith("ticket-image/") else
                    OWNER if rest in ("backup.db", "db.key") else
                    PAGE_SECTION.get(rest, OWNER))
@@ -14185,6 +14295,20 @@ class Admin(http.server.BaseHTTPRequestHandler):
             return self.send_key()
         if rest.startswith("receipt/"):
             return self.send_receipt(rest.split("/", 1)[1])
+        if rest.startswith("wg-full/"):
+            # Only for the customer being watched, while they are.
+            extra, args = mine()
+            job, age = watch_now()
+            dev = STORE.one("SELECT d.* FROM wg_devices d JOIN users u ON u.id = d.user_id"
+                            " WHERE d.id = ? AND d.user_id = ?" + extra,
+                            (ident, (job or {}).get("uid") or 0) + args) \
+                if watch_running(job, age) else None
+            text = wg_full_config(dev) if dev else ""
+            if not text:
+                return self.send("<h1>404</h1>", 404)
+            return self.send(text, 200, {
+                "Content-Type": "text/plain; charset=utf-8",
+                "Content-Disposition": "attachment; filename=temp-%s" % wg_file_name(dev["id"])})
         if rest.startswith("wg-conf/"):
             extra, args = mine()
             dev = STORE.one("SELECT d.* FROM wg_devices d JOIN users u ON u.id = d.user_id"
@@ -16288,14 +16412,37 @@ class Admin(http.server.BaseHTTPRequestHandler):
             if target and not re.fullmatch(r"[A-Za-z0-9._@-]{1,40}", target):
                 return self.redirect("logs?m=!نام کاربری یا آی‌پی درست نیست")
             seconds = one("seconds")
-            seconds = int(seconds) if seconds in ("60", "120", "300") else 120
-            job = {"id": secrets.token_hex(6), "target": target, "seconds": seconds,
-                   "asked_at": now()}
+            seconds = int(seconds) if seconds in ("60", "120", "300", "600") else 120
+            job = {"id": secrets.token_hex(6), "target": target, "asked_at": now()}
+            if one("ips") == "1":
+                user = watch_who(target) if target else None
+                if not user:
+                    return self.redirect("logs?m=!برای دیدن آی‌پی‌ها نام کاربری یک مشتری را "
+                                         "بنویسید")
+                if user["status"] != "active":
+                    return self.redirect("logs?m=!سرویس این مشتری فعال نیست")
+                if not any(panel_mod().trace_who(STORE, user["id"], r) for r in relay_list()):
+                    return self.redirect("logs?m=!این مشتری وایرگارد، OpenVPN یا L2TP ندارد؛ "
+                                         "بدون آن‌ها آی‌پی‌ها از رله رد نمی‌شوند")
+                job["uid"] = user["id"]
+                # As the relays know the customer, with every address of theirs.
+                job["target"] = user["username"] or "u%d" % user["id"]
+            else:
+                seconds = min(seconds, 300)
+            job["seconds"] = seconds
             STORE.run("INSERT INTO settings (key, value) VALUES ('watch_job', ?)"
                       " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                       (json.dumps(job),))
             return self.redirect("logs?m=درخواست رفت؛ تا ۳۰ ثانیه دیگر رله‌ها شروع "
                                  "می‌کنند. از مشتری بخواهید سرویس را باز کند")
+
+        if rest == "watch-stop":
+            job, age = watch_now()
+            if not watch_running(job, age):
+                return self.redirect("logs?m=چیزی در حال ضبط نیست")
+            job.update(stop=True, stopped_after=int(age))
+            STORE.run("UPDATE settings SET value = ? WHERE key = 'watch_job'", (json.dumps(job),))
+            return self.redirect("logs?m=تا ۳۰ ثانیهٔ دیگر روی رله‌ها بسته می‌شود")
 
         if rest == "bot-setup":
             if not os.path.exists(BOT_BIN):

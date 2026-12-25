@@ -126,8 +126,19 @@ class Thread:
 
 real_thread = sync.threading.Thread
 sync.threading.Thread = Thread
-sync.subprocess.run = lambda cmd, **kw: ran.append(cmd) or Ran(
-    "watching ali - ctrl-c to stop\n08:01:02  www.ea.com   direct 1.2.3.4\n1 names: 1 direct")
+sync.subprocess.run = lambda cmd, **kw: Ran("")
+
+
+class Proc:
+    def __init__(self, cmd, **kw):
+        ran.append(cmd)
+
+    def communicate(self, timeout=None):
+        return ("watching ali - ctrl-c to stop\n08:01:02  www.ea.com   direct 1.2.3.4\n"
+                "1 names: 1 direct", "")
+
+
+real_popen, sync.subprocess.Popen = sync.subprocess.Popen, Proc
 sync.post = lambda path, payload: sent.append(payload) or {
     "allowed": [], "profiles": {}, "extra_domains": [], "templates": {},
     "watch": {"id": "job1", "target": "ali", "seconds": 120}}
@@ -147,6 +158,7 @@ check("a target that is not a name or an address is not run",
       not ran and "not a customer" in sync.WATCH_DONE["result"]["text"])
 sync.WATCH_DONE["result"] = None
 sync.threading.Thread = real_thread
+sync.subprocess.Popen = real_popen
 
 print("the panel keeps the latest, per relay")
 tmp = tempfile.mkdtemp()

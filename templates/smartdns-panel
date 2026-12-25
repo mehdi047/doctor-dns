@@ -7439,7 +7439,60 @@ def probe_job(store):
     return {"id": job.get("id"), "hosts": job.get("hosts")}
 
 
-def watch_job(store):
+# How long the addresses a customer opened stay here after a watch.
+TRACE_KEEP = 86400
+TRACE_FRESH = 180
+
+
+def trace_who(store, uid, relay):
+    """Whose way a relay opens for a watch that shows addresses: what this
+    customer has there of WireGuard, OpenVPN and L2TP; None when nothing, or
+    their service is not active."""
+    user = store.one("SELECT * FROM users WHERE id = ?", (uid,))
+    if not user or user["status"] != "active":
+        return None
+    addrs, cns, name = [], [], ""
+    if wg_on(store) and wg_relay_enabled(store, relay):
+        addrs += [r["address"] for r in store.q(
+            "SELECT address FROM wg_devices WHERE user_id = ? AND relay = ?", (uid, relay))]
+    if ovpn_on(store) and ovpn_relay_enabled(store, relay) and ovpn_plan_allows(store, user):
+        for r in store.q("SELECT cn, address, address_tcp FROM ovpn_devices"
+                         " WHERE user_id = ? AND relay = ?", (uid, relay)):
+            addrs += [r["address"], r["address_tcp"]]
+            cns.append(r["cn"])
+    if l2tp_ready(store) and l2tp_relay_enabled(store, relay) and l2tp_plan_allows(store, user):
+        row = store.one("SELECT name FROM l2tp_accounts WHERE user_id = ?", (uid,))
+        name = row["name"] if row else ""
+    if not addrs and not name:
+        return None
+    return {"addrs": addrs, "cns": cns, "l2tp": name,
+            "ips": [r["ip"] for r in store.q("SELECT ip FROM ips WHERE user_id = ?", (uid,))]}
+
+
+def record_trace(store, relay, raw):
+    """The addresses a relay counted, so far or in the end, for the admin's
+    logs page - of the latest request only, and a day at most."""
+    if isinstance(raw, dict) and isinstance(raw.get("rows"), list):
+        rows = []
+        for r in raw["rows"][:300]:
+            if isinstance(r, list) and len(r) == 6 and valid_ip(str(r[0])) \
+                    and report_int(r[1]) is not None and r[2] in ("tcp", "udp") \
+                    and report_int(r[3]) is not None:
+                rows.append([str(r[0]), report_int(r[1]), r[2], report_int(r[3]), bool(r[4]),
+                             str(r[5])[:253]])
+        store.set_setting("trace:" + relay, json.dumps({
+            "id": str(raw.get("id"))[:40], "at": int(time.time()), "on": bool(raw.get("on")),
+            "error": str(raw.get("error") or "")[:300], "rows": rows}))
+    for r in store.q("SELECT key, value FROM settings WHERE key LIKE 'trace:%'"):
+        try:
+            old = time.time() - json.loads(r["value"])["at"] > TRACE_KEEP
+        except (ValueError, KeyError, TypeError):
+            old = True
+        if old:
+            store.run("DELETE FROM settings WHERE key = ?", (r["key"],))
+
+
+def watch_job(store, relay=None):
     """The admin panel's current request to run smartdns-watch, while fresh."""
     try:
         job = json.loads(store.setting("watch_job") or "null")
@@ -7448,10 +7501,21 @@ def watch_job(store):
     if not isinstance(job, dict):
         return None
     asked = parse_ts(job.get("asked_at"))
-    if not asked or (datetime.now(timezone.utc) - asked).total_seconds() > WATCH_FRESH:
+    age = (datetime.now(timezone.utc) - asked).total_seconds() if asked else 1e9
+    if job.get("stop"):
+        # Said for as long as it could still be running somewhere.
+        return {"id": job.get("id"), "stop": True} if age < 2 * WATCH_FRESH else None
+    if age > WATCH_FRESH:
         return None
-    return {"id": job.get("id"), "target": job.get("target") or "",
-            "seconds": job.get("seconds") or 60}
+    out = {"id": job.get("id"), "target": job.get("target") or "",
+           "seconds": job.get("seconds") or 60}
+    # Opened only by a relay that hears of it soon: one that was down should
+    # not carry somebody's internet ten minutes after it was asked to.
+    if job.get("uid") and relay and age < TRACE_FRESH:
+        who = trace_who(store, job["uid"], relay)
+        if who:
+            out["trace"] = who
+    return out
 
 
 def enforce_quotas(store):
@@ -7865,6 +7929,10 @@ class API(http.server.BaseHTTPRequestHandler):
                 self.store.run("INSERT OR REPLACE INTO watch_results (relay, job_id, at, text)"
                                " VALUES (?, ?, ?, ?)", (who, str(done.get("id"))[:40], now(),
                                                         done["text"][-40000:]))
+            try:
+                record_trace(self.store, who, body.get("trace"))
+            except Exception as e:
+                log(WARN, "a customer's addresses not kept: %s" % e)
             # Where customers sign in, so a bot can send them there. Only a
             # plain https address; the relay knows its own domain, nobody
             # has to type it twice.
@@ -8079,7 +8147,7 @@ class API(http.server.BaseHTTPRequestHandler):
                                     # The resolvers to time, and when last asked.
                                     "bench": bench_wanted(self.store),
                                     "templates": self.store.template_names(),
-                                    "watch": watch_job(self.store),
+                                    "watch": watch_job(self.store, who),
                                     # The admin panel's service check, if asked.
                                     "probe": probe_job(self.store),
                                     # This relay's tunnel, when the admin

@@ -6141,6 +6141,10 @@ exit 0
 #usage: smartdns-ipway apply    read the wanted state as JSON on stdin
 #       smartdns-ipway status   what is in force, and whether it is connected
 #       smartdns-ipway off      take all of it away
+#       smartdns-ipway trace    open one customer's whole internet for a while and
+#                               count where it goes - JSON on stdin, see trace()
+#       smartdns-ipway traced   what it has counted
+#       smartdns-ipway untrace  close it now
 #
 #DNS can only send names through the relay. A game that connects straight to
 #an address never asks a name, so the admin lists addresses in a template, the
@@ -6163,6 +6167,11 @@ exit 0
 #The one exception is the admin's own choice, "through": every packet of an
 #L2TP customer, the listed addresses to the exit and the rest out of the
 #relay itself - never to a private network, and never to port 25.
+#
+#And one that ends by itself: `trace`, for finding the addresses a game uses.
+#The admin picks one customer, for ten minutes at most, and the kernel counts
+#the minutes: the customer's addresses are in a set with a timeout, so it
+#closes on time even if everything that opened it has died.
 #"""
 #import ipaddress
 #import json
@@ -6185,6 +6194,13 @@ exit 0
 #LINK_NET = ipaddress.ip_network("10.69.0.0/16")
 #CLIENT_NETS = "10.66.0.0/16, 10.67.0.0/16, 10.68.0.0/16"
 #L2TP_NET = "10.68.0.0/16"
+#TRACE_TABLE = "smartdns_trace"
+#TRACE_BIT = 0x40000000        # above every shaping mark and ours; the locks let it by
+#TRACE_MAX = 600               # seconds, whatever is asked
+#TRACE_ROWS = 300
+## Written while forwarding is on only for a trace; gone with a reboot, as the
+## trace itself is.
+#TRACE_FWD = os.environ.get("SMARTDNS_TRACE_FWD", "/run/smartdns-trace.fwd")
 #FRESH = 180                   # a live link shakes hands every two minutes
 #KEEPALIVE = 20
 #KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
@@ -6462,7 +6478,7 @@ exit 0
 #    """Turn forwarding on. True when it is on because of us."""
 #    if read(SYSCTL) is not None:
 #        ours = True
-#    elif (read("/proc/sys/net/ipv4/ip_forward") or "").strip() == "1":
+#    elif read(TRACE_FWD) is None and (read("/proc/sys/net/ipv4/ip_forward") or "").strip() == "1":
 #        return False
 #    else:
 #        ours = write(SYSCTL, "# written by smartdns-ipway: customers' listed addresses are"
@@ -6626,7 +6642,8 @@ exit 0
 #    if read(SYSCTL) is not None:
 #        # Forwarding was off before us, so off again.
 #        os.unlink(SYSCTL)
-#        run("sysctl", "-qw", "net.ipv4.ip_forward=0")
+#        if read(TRACE_FWD) is None:
+#            run("sysctl", "-qw", "net.ipv4.ip_forward=0")
 #    for path in (os.path.join(NFT_D, NFT_NAME), os.path.join(DIR, NFT_NAME)):
 #        if os.path.exists(path):
 #            os.unlink(path)
@@ -6670,6 +6687,152 @@ exit 0
 #        return {"on": False, "error": str(e)[:300]}
 #
 #
+## ------------------------------------------------------------------ a trace
+#KEYS = "ipv4_addr . inet_proto . inet_service"
+#
+#
+#def trace_nft(out, ours):
+#    """One customer's way out, for as long as their address stays in @open,
+#    and what is counted of it: where to, by which port, how much. Never a
+#    private network, never port 25. The packets carry a mark that the locks
+#    of WireGuard, OpenVPN and L2TP let by; it is taken off again after them,
+#    leaving the customer's speed limit, which is a mark too, as it was."""
+#    count = "".join("    set %s {\n        type %s\n        size 8192\n"
+#                    "        flags dynamic\n        counter\n    }\n" % (n, KEYS)
+#                    for n in ("sent", "got", "listed"))
+#    let = "meta mark set meta mark | 0x%x\n        %s" % (TRACE_BIT, CLAMP)
+#    return "".join([
+#        "table inet %s\ndelete table inet %s\ntable inet %s {\n"
+#        "    set open {\n        type ipv4_addr\n        flags timeout\n    }\n"
+#        % ((TRACE_TABLE,) * 3),
+#        a_set("private", PRIVATE, True), count,
+#        "    chain forward {\n"
+#        "        type filter hook forward priority -30 ; policy accept ;\n"
+#        "        iifname { \"wg0\", \"ovpn-udp\", \"ovpn-tcp\" } ip saddr @open jump leave\n"
+#        "        iifname \"ppp*\" ip saddr @open fib saddr . iif oif exists jump leave\n"
+#        "        ip daddr @open ct state established,related jump back\n",
+#        "        iifname \"%s\" oifname \"%s\" drop\n" % (out, out) if ours else "",
+#        "    }\n"
+#        "    chain leave {\n"
+#        "        ip daddr @private return\n"
+#        "        tcp dport 25 return\n"
+#        "        meta l4proto { tcp, udp } update @sent"
+#        " { ip daddr . meta l4proto . th dport counter }\n"
+#        "        oifname \"ddip*\" meta l4proto { tcp, udp } update @listed"
+#        " { ip daddr . meta l4proto . th dport counter }\n"
+#        "        oifname != \"%s\" return\n"
+#        "        %s\n"
+#        "    }\n" % (out, let),
+#        "    chain back {\n"
+#        "        meta l4proto { tcp, udp } update @got"
+#        " { ip saddr . meta l4proto . th sport counter }\n"
+#        "        iifname != \"%s\" return\n"
+#        "        %s\n"
+#        "    }\n" % (out, let),
+#        "    chain unmark {\n"
+#        "        type filter hook forward priority 5 ; policy accept ;\n"
+#        "        meta mark & 0x%x == 0x%x meta mark set meta mark & 0x%x\n"
+#        "    }\n" % (TRACE_BIT, TRACE_BIT, 0xffffffff ^ TRACE_BIT),
+#        "    chain postrouting {\n"
+#        "        type nat hook postrouting priority 100 ; policy accept ;\n"
+#        "        oifname \"%s\" ip saddr @open masquerade\n"
+#        "    }\n}\n" % out])
+#
+#
+#def trace_there():
+#    return run("nft", "list", "table", "inet", TRACE_TABLE).returncode == 0
+#
+#
+#def trace_set(name):
+#    """The elements of one of its sets, as nft gives them in JSON."""
+#    r = run("nft", "-j", "list", "set", "inet", TRACE_TABLE, name)
+#    try:
+#        for part in json.loads(r.stdout)["nftables"]:
+#            if "set" in part:
+#                return part["set"].get("elem") or []
+#    except (ValueError, KeyError, TypeError):
+#        pass
+#    return []
+#
+#
+#def trace_open():
+#    out = set()
+#    for e in trace_set("open"):
+#        out.add(e["elem"]["val"] if isinstance(e, dict) else e)
+#    return out
+#
+#
+#def trace_counts(name):
+#    out = {}
+#    for e in trace_set(name):
+#        try:
+#            ip, proto, port = e["elem"]["val"]["concat"]
+#            proto = {6: "tcp", 17: "udp"}.get(proto, proto)
+#            out[(ip, str(proto), int(port))] = int(e["elem"]["counter"]["bytes"])
+#        except (KeyError, TypeError, ValueError):
+#            continue
+#    return out
+#
+#
+#def trace_iptables(on):
+#    rule_ = ["-m", "mark", "--mark", "0x%x/0x%x" % (TRACE_BIT, TRACE_BIT), "-j", "ACCEPT"]
+#    try:
+#        have = run("iptables", "-C", "FORWARD", *rule_).returncode == 0
+#        if on and not have and "-P FORWARD DROP" in run("iptables", "-S", "FORWARD").stdout:
+#            run("iptables", "-I", "FORWARD", *rule_)
+#        elif have and not on:
+#            run("iptables", "-D", "FORWARD", *rule_)
+#    except OSError:
+#        pass
+#
+#
+#def trace(raw):
+#    """{"addrs": [the customer's tunnel addresses], "seconds": how long yet}.
+#    Asked again it keeps what it counted, and the addresses that are open
+#    keep the time they had: asking again never makes it longer for one."""
+#    want = {ip4(a) for a in raw.get("addrs") or [] if ip4(a)
+#            and any(in_net(ip4(a), n) for n in CLIENT_NETS.split(", "))}
+#    seconds = raw.get("seconds")
+#    if not isinstance(seconds, int) or isinstance(seconds, bool) or not 1 <= seconds <= TRACE_MAX:
+#        raise ValueError("seconds must be 1 to %d" % TRACE_MAX)
+#    if not trace_there():
+#        on = (read("/proc/sys/net/ipv4/ip_forward") or "").strip() == "1"
+#        ours = not on or read(SYSCTL) is not None or read(TRACE_FWD) is not None
+#        must("nft", "-f", "-", data=trace_nft(wan(), ours))
+#        if not on:
+#            write(TRACE_FWD, "forwarding was off before the trace\n", 0o644)
+#            turn_on_forwarding()
+#        trace_iptables(True)
+#    have = trace_open()
+#    for ip in have - want:
+#        run("nft", "delete", "element", "inet", TRACE_TABLE, "open", "{ %s }" % ip)
+#    for ip in want - have:
+#        must("nft", "add", "element", "inet", TRACE_TABLE, "open",
+#             "{ %s timeout %ds }" % (ip, seconds))
+#    return {"on": True, "open": sorted(want)}
+#
+#
+#def traced():
+#    """[[address, port, protocol, bytes, whether it is listed already - and so
+#    went by the exit]], the most first."""
+#    if not trace_there():
+#        return {"on": False, "rows": []}
+#    sent, got, listed = (trace_counts(n) for n in ("sent", "got", "listed"))
+#    rows = [[k[0], k[2], k[1], n + got.get(k, 0), k in listed] for k, n in sent.items()]
+#    rows.sort(key=lambda r: -r[3])
+#    return {"on": True, "open": sorted(trace_open()), "rows": rows[:TRACE_ROWS]}
+#
+#
+#def untrace():
+#    run("nft", "delete", "table", "inet", TRACE_TABLE)
+#    trace_iptables(False)
+#    if read(TRACE_FWD) is not None:
+#        if read(SYSCTL) is None:
+#            run("sysctl", "-qw", "net.ipv4.ip_forward=0")
+#        os.unlink(TRACE_FWD)
+#    return {"on": False}
+#
+#
 #def status():
 #    names = ours_up()
 #    locked = run("nft", "list", "table", "inet", TABLE).returncode == 0
@@ -6704,7 +6867,20 @@ exit 0
 #                                          if alive(age) else "NOT CONNECTED"))
 #        return 0
 #    if verb == "off":
+#        untrace()
 #        print(json.dumps(off()))
+#        return 0
+#    if verb == "trace":
+#        try:
+#            raw = json.loads(sys.stdin.read())
+#            res = trace(raw if isinstance(raw, dict) else {})
+#        except (RuntimeError, ValueError, TypeError, OSError, subprocess.SubprocessError) as e:
+#            untrace()
+#            res = {"on": False, "error": str(e)[:300]}
+#        print(json.dumps(res))
+#        return 1 if res.get("error") else 0
+#    if verb in ("traced", "untrace"):
+#        print(json.dumps(traced() if verb == "traced" else untrace()))
 #        return 0
 #    sys.stderr.write(__doc__.split("\n\n")[1] + "\n")
 #    return 1
@@ -14468,7 +14644,60 @@ exit 0
 #    return {"id": job.get("id"), "hosts": job.get("hosts")}
 #
 #
-#def watch_job(store):
+## How long the addresses a customer opened stay here after a watch.
+#TRACE_KEEP = 86400
+#TRACE_FRESH = 180
+#
+#
+#def trace_who(store, uid, relay):
+#    """Whose way a relay opens for a watch that shows addresses: what this
+#    customer has there of WireGuard, OpenVPN and L2TP; None when nothing, or
+#    their service is not active."""
+#    user = store.one("SELECT * FROM users WHERE id = ?", (uid,))
+#    if not user or user["status"] != "active":
+#        return None
+#    addrs, cns, name = [], [], ""
+#    if wg_on(store) and wg_relay_enabled(store, relay):
+#        addrs += [r["address"] for r in store.q(
+#            "SELECT address FROM wg_devices WHERE user_id = ? AND relay = ?", (uid, relay))]
+#    if ovpn_on(store) and ovpn_relay_enabled(store, relay) and ovpn_plan_allows(store, user):
+#        for r in store.q("SELECT cn, address, address_tcp FROM ovpn_devices"
+#                         " WHERE user_id = ? AND relay = ?", (uid, relay)):
+#            addrs += [r["address"], r["address_tcp"]]
+#            cns.append(r["cn"])
+#    if l2tp_ready(store) and l2tp_relay_enabled(store, relay) and l2tp_plan_allows(store, user):
+#        row = store.one("SELECT name FROM l2tp_accounts WHERE user_id = ?", (uid,))
+#        name = row["name"] if row else ""
+#    if not addrs and not name:
+#        return None
+#    return {"addrs": addrs, "cns": cns, "l2tp": name,
+#            "ips": [r["ip"] for r in store.q("SELECT ip FROM ips WHERE user_id = ?", (uid,))]}
+#
+#
+#def record_trace(store, relay, raw):
+#    """The addresses a relay counted, so far or in the end, for the admin's
+#    logs page - of the latest request only, and a day at most."""
+#    if isinstance(raw, dict) and isinstance(raw.get("rows"), list):
+#        rows = []
+#        for r in raw["rows"][:300]:
+#            if isinstance(r, list) and len(r) == 6 and valid_ip(str(r[0])) \
+#                    and report_int(r[1]) is not None and r[2] in ("tcp", "udp") \
+#                    and report_int(r[3]) is not None:
+#                rows.append([str(r[0]), report_int(r[1]), r[2], report_int(r[3]), bool(r[4]),
+#                             str(r[5])[:253]])
+#        store.set_setting("trace:" + relay, json.dumps({
+#            "id": str(raw.get("id"))[:40], "at": int(time.time()), "on": bool(raw.get("on")),
+#            "error": str(raw.get("error") or "")[:300], "rows": rows}))
+#    for r in store.q("SELECT key, value FROM settings WHERE key LIKE 'trace:%'"):
+#        try:
+#            old = time.time() - json.loads(r["value"])["at"] > TRACE_KEEP
+#        except (ValueError, KeyError, TypeError):
+#            old = True
+#        if old:
+#            store.run("DELETE FROM settings WHERE key = ?", (r["key"],))
+#
+#
+#def watch_job(store, relay=None):
 #    """The admin panel's current request to run smartdns-watch, while fresh."""
 #    try:
 #        job = json.loads(store.setting("watch_job") or "null")
@@ -14477,10 +14706,21 @@ exit 0
 #    if not isinstance(job, dict):
 #        return None
 #    asked = parse_ts(job.get("asked_at"))
-#    if not asked or (datetime.now(timezone.utc) - asked).total_seconds() > WATCH_FRESH:
+#    age = (datetime.now(timezone.utc) - asked).total_seconds() if asked else 1e9
+#    if job.get("stop"):
+#        # Said for as long as it could still be running somewhere.
+#        return {"id": job.get("id"), "stop": True} if age < 2 * WATCH_FRESH else None
+#    if age > WATCH_FRESH:
 #        return None
-#    return {"id": job.get("id"), "target": job.get("target") or "",
-#            "seconds": job.get("seconds") or 60}
+#    out = {"id": job.get("id"), "target": job.get("target") or "",
+#           "seconds": job.get("seconds") or 60}
+#    # Opened only by a relay that hears of it soon: one that was down should
+#    # not carry somebody's internet ten minutes after it was asked to.
+#    if job.get("uid") and relay and age < TRACE_FRESH:
+#        who = trace_who(store, job["uid"], relay)
+#        if who:
+#            out["trace"] = who
+#    return out
 #
 #
 #def enforce_quotas(store):
@@ -14894,6 +15134,10 @@ exit 0
 #                self.store.run("INSERT OR REPLACE INTO watch_results (relay, job_id, at, text)"
 #                               " VALUES (?, ?, ?, ?)", (who, str(done.get("id"))[:40], now(),
 #                                                        done["text"][-40000:]))
+#            try:
+#                record_trace(self.store, who, body.get("trace"))
+#            except Exception as e:
+#                log(WARN, "a customer's addresses not kept: %s" % e)
 #            # Where customers sign in, so a bot can send them there. Only a
 #            # plain https address; the relay knows its own domain, nobody
 #            # has to type it twice.
@@ -15108,7 +15352,7 @@ exit 0
 #                                    # The resolvers to time, and when last asked.
 #                                    "bench": bench_wanted(self.store),
 #                                    "templates": self.store.template_names(),
-#                                    "watch": watch_job(self.store),
+#                                    "watch": watch_job(self.store, who),
 #                                    # The admin panel's service check, if asked.
 #                                    "probe": probe_job(self.store),
 #                                    # This relay's tunnel, when the admin
@@ -18805,15 +19049,20 @@ exit 0
 #    return text[-LOG_MAX:]
 #
 #
+#def watch_seconds(job):
+#    """Ten minutes at most when it opens a customer's way, five otherwise."""
+#    try:
+#        return max(10, min(600 if job.get("trace") else 300, int(job.get("seconds") or 60)))
+#    except (TypeError, ValueError):
+#        return 60
+#
+#
 #def run_watch(job):
 #    """Run smartdns-watch for the panel, for as long as it asked, and keep
 #    what it printed for the next sync. In its own thread: it takes minutes,
 #    and the syncs must go on meanwhile."""
 #    target = str(job.get("target") or "")
-#    try:
-#        seconds = max(10, min(300, int(job.get("seconds") or 60)))
-#    except (TypeError, ValueError):
-#        seconds = 60
+#    seconds = watch_seconds(job)
 #    if target and not re.fullmatch(r"[A-Za-z0-9._@-]{1,40}", target):
 #        WATCH_DONE["result"] = {"id": job["id"], "text": "not a customer or address: %r"
 #                                % target[:40]}
@@ -18822,13 +19071,136 @@ exit 0
 #    # summary line - a kill would lose that.
 #    cmd = ["timeout", str(seconds), WATCH] + ([target] if target else [])
 #    try:
-#        r = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 30)
-#        text = (r.stdout + ("\n" + r.stderr if r.stderr.strip() else "")).strip()
+#        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+#        WATCH_DONE["proc"] = proc
+#        try:
+#            out, err = proc.communicate(timeout=seconds + 30)
+#        except subprocess.TimeoutExpired:
+#            proc.kill()
+#            raise
+#        finally:
+#            WATCH_DONE["proc"] = None
+#        text = (out + ("\n" + err if err.strip() else "")).strip()
 #    except Exception as e:
 #        text = "smartdns-watch: %s" % e
 #    if len(text) > WATCH_MAX:
 #        text = "... (only the end)\n" + text[-WATCH_MAX:]
 #    WATCH_DONE["result"] = {"id": job["id"], "text": text or "(nothing seen)"}
+#
+#
+## ------------------------------------------------ the addresses, not only names
+## A game that connects straight to an address asks no name, so no DNS log has
+## it. With "show addresses" ticked, all of one customer's internet comes down
+## their WireGuard, OpenVPN or L2TP for the length of the watch, and
+## smartdns-ipway counts where it goes. It closes by itself: the kernel holds
+## the time, and a restart of this service closes what the last one left.
+## Which request was opened last, kept through a restart of this service: that
+## closes what is open, and the panel repeating the request must not open it again.
+#TRACE_LAST = "/var/lib/smart-dns/trace-last"
+#TRACE = {"id": None, "cns": frozenset(), "stop": None, "report": None, "nudge": False}
+#TRACE_EVERY = 3
+#
+#
+#def ipway_verb(verb, data=None):
+#    r = subprocess.run([IPWAY, verb], input=json.dumps(data or {}), capture_output=True,
+#                       text=True, timeout=60)
+#    try:
+#        return json.loads(r.stdout)
+#    except ValueError:
+#        raise RuntimeError((r.stderr or "no answer").strip()[:200])
+#
+#
+#def clean_trace(raw):
+#    """Whose way to open, as the panel says it: tunnel addresses, OpenVPN
+#    names, an L2TP account, and every address their DNS may come from."""
+#    raw = raw if isinstance(raw, dict) else {}
+#    addrs = [str(a) for a in raw.get("addrs") or [] if is_ipv4(str(a))
+#             and str(a).startswith(("10.66.", "10.67."))]
+#    name = str(raw.get("l2tp") or "")
+#    return {"addrs": addrs[:50],
+#            "cns": frozenset(c for c in map(str, raw.get("cns") or []) if OVPN_CN_RE.fullmatch(c)),
+#            "l2tp": name if L2TP_NAME_RE.fullmatch(name) else "",
+#            "ips": [str(i) for i in raw.get("ips") or [] if is_ipv4(str(i))][:50]}
+#
+#
+#def l2tp_inner(name):
+#    """The address an L2TP account has in the tunnel now, or None."""
+#    for who, _ip, _pid, ifname, _since in l2tp_sessions():
+#        if who == name:
+#            m = re.search(r"\bpeer (10\.68\.\d{1,3}\.\d{1,3})\b",
+#                          sh("ip", "-4", "-o", "addr", "show", "dev", ifname).stdout)
+#            return m.group(1) if m else None
+#    return None
+#
+#
+#def trace_names(proc, names):
+#    """{address: name} from the customer's own DNS answers, as they pass."""
+#    for line in proc.stdout:
+#        try:
+#            d = json.loads(line)
+#            for a in d.get("a") or []:
+#                if len(names) < 5000:
+#                    names[str(a)] = str(d["name"])[:253]
+#        except (ValueError, KeyError, TypeError, AttributeError):
+#            continue
+#
+#
+#def run_trace(job, who, seconds, stop):
+#    """In its own thread, beside run_watch."""
+#    until, names, proc, error = time.time() + seconds, {}, None, ""
+#    rows, opened = [], False
+#    try:
+#        if who["ips"] and os.path.exists(WATCH):
+#            proc = subprocess.Popen([WATCH, "--json"] + who["ips"], stdout=subprocess.PIPE,
+#                                    stderr=subprocess.DEVNULL, text=True)
+#            threading.Thread(target=trace_names, args=(proc, names), daemon=True).start()
+#        while True:
+#            left = int(until - time.time())
+#            if left < 1 or stop.is_set():
+#                break
+#            inner = l2tp_inner(who["l2tp"]) if who["l2tp"] else None
+#            res = ipway_verb("trace", {"addrs": who["addrs"] + ([inner] if inner else []),
+#                                       "seconds": left})
+#            if res.get("error"):
+#                raise RuntimeError(res["error"])
+#            if not opened:
+#                opened = True
+#                log(INFO, "all of one customer's internet comes through for %d s,"
+#                          " to see its addresses" % seconds)
+#            rows = ipway_verb("traced").get("rows") or rows
+#            TRACE["report"] = trace_report(job, rows, names, True, "")
+#            stop.wait(min(TRACE_EVERY, left))
+#        rows = ipway_verb("traced").get("rows") or rows
+#    except Exception as e:
+#        error = str(e)[:300]
+#        log(ERROR, "the addresses of a customer not watched: %s" % error)
+#    finally:
+#        try:
+#            ipway_verb("untrace")
+#        except Exception as e:
+#            log(ERROR, "smartdns-ipway untrace: %s" % e)
+#        if proc and proc.poll() is None:
+#            proc.terminate()
+#        cns, TRACE["cns"] = TRACE["cns"], frozenset()
+#        ovpn_unfull(cns)
+#        TRACE["report"] = trace_report(job, rows, names, False, error)
+#        if opened:
+#            log(INFO, "closed again: only the relay and the listed addresses come through")
+#
+#
+#def trace_report(job, rows, names, on, error):
+#    return {"id": job["id"], "on": on, "error": error,
+#            "rows": [list(r[:5]) + [names.get(r[0], "")] for r in rows]}
+#
+#
+#def trace_left_over():
+#    """Closed at start: what the last run of this service was killed in."""
+#    if os.path.exists(IPWAY) and not is_single():
+#        try:
+#            ipway_verb("untrace")
+#        except Exception as e:
+#            log(WARN, "smartdns-ipway untrace: %s" % e)
+#        ovpn_unfull(None)
 #
 #
 #def tls_probe(host, address=None, timeout=6.0):
@@ -18987,11 +19359,46 @@ exit 0
 #    return True
 #
 #
+#def stop_watch():
+#    """End the watch that is running, and close what it opened."""
+#    proc = WATCH_DONE.get("proc")
+#    if proc and proc.poll() is None:
+#        proc.terminate()                # timeout(1) passes it on
+#    if TRACE["stop"]:
+#        TRACE["stop"].set()
+#    if TRACE.get("thread"):
+#        TRACE["thread"].join(30)
+#
+#
+#def start_trace(job):
+#    if (read_text(TRACE_LAST) or "").strip() == str(job["id"]):
+#        return
+#    write_if_changed(TRACE_LAST, "%s\n" % job["id"], 0o600)
+#    who = clean_trace(job["trace"])
+#    stop = threading.Event()
+#    # apply_ovpn, later in this same pass, gives these profiles the way.
+#    TRACE.update(id=job["id"], cns=who["cns"], stop=stop, report=None, nudge=bool(who["cns"]))
+#    TRACE["thread"] = threading.Thread(target=run_trace, daemon=True,
+#                                       args=(job, who, watch_seconds(job), stop))
+#    TRACE["thread"].start()
+#
+#
 #def start_watch(job):
-#    """A request from the panel, once per request."""
-#    if not isinstance(job, dict) or not job.get("id") or job["id"] == WATCH_DONE["id"]:
+#    """A request from the panel, once per request - and the word to end the
+#    one that is running."""
+#    if not isinstance(job, dict) or not job.get("id"):
 #        return False
+#    if job.get("stop"):
+#        if job["id"] == WATCH_DONE["id"]:
+#            stop_watch()
+#        WATCH_DONE["id"] = job["id"]
+#        return False
+#    if job["id"] == WATCH_DONE["id"]:
+#        return False
+#    stop_watch()
 #    WATCH_DONE["id"] = job["id"]
+#    if job.get("trace") and os.path.exists(IPWAY) and not is_single():
+#        start_trace(job)
 #    threading.Thread(target=run_watch, args=(job,), daemon=True).start()
 #    return True
 #
@@ -22150,7 +22557,9 @@ exit 0
 ## so the allowed list, the templates, the counters and the gate all treat it
 ## the same. Nothing arriving on wg0 is forwarded anywhere but to an exit, and
 ## there only to the addresses the customer's template lists (smartdns-ipway,
-## which checks each packet before this lock does): it is never a VPN.
+## which checks each packet before this lock does): it is never a VPN. The one
+## mark the lock lets by is a trace's - one customer the admin picked, for ten
+## minutes at most (run_trace here, trace in smartdns-ipway).
 #WG_BIN = "/usr/bin/wg"
 #WG_IF = "wg0"
 #WG_ADDR = "10.66.0.1/16"
@@ -22196,6 +22605,7 @@ exit 0
 #            "table inet %s {\n%s"
 #            "    chain forward {\n"
 #            "        type filter hook forward priority -10 ; policy accept ;\n"
+#            "        meta mark & 0x40000000 == 0x40000000 accept\n"
 #            "        iifname \"%s\" oifname != \"ddip*\" drop\n"
 #            "        oifname \"%s\" iifname != \"ddip*\" drop\n"
 #            "    }\n"
@@ -22422,6 +22832,7 @@ exit 0
 #            "table inet %s {\n%s"
 #            "    chain forward {\n"
 #            "        type filter hook forward priority -10 ; policy accept ;\n"
+#            "        meta mark & 0x40000000 == 0x40000000 accept\n"
 #            "        iifname \"ovpn-*\" oifname != \"ddip*\" drop\n"
 #            "        oifname \"ovpn-*\" iifname != \"ddip*\" drop\n"
 #            "    }\n"
@@ -22569,11 +22980,74 @@ exit 0
 #        write_if_changed(os.path.join(d, cn), "ifconfig-push %s %s\n" % (
 #            pair[proto], OVPN_MASK) + "".join(
 #                "push \"route %s %s\"\n" % (n.network_address, n.netmask)
-#                for n in pair.get("routes") or ()), 0o644)
+#                for n in pair.get("routes") or ())
+#            + (OVPN_FULL if cn in TRACE["cns"] else ""), 0o644)
 #    gone = [n for n in os.listdir(d) if n not in clients]
 #    for n in gone:
 #        os.unlink(os.path.join(d, n))
 #    return gone
+#
+#
+## What a profile is told while all of its internet comes through.
+#OVPN_FULL = "push \"redirect-gateway def1\"\n"
+#
+#
+#def ovpn_unfull(cns):
+#    """The way back to normal, now rather than at the next sync: that may not
+#    come for a while, and until then the app would send everything here to be
+#    dropped. `cns`: which profiles, None for any that has it."""
+#    cut = set()
+#    for proto in OVPN_SIDES:
+#        d = os.path.join(OVPN_DIR, "smartdns-ccd-" + proto)
+#        try:
+#            names = os.listdir(d) if cns is None else sorted(cns)
+#        except OSError:
+#            continue
+#        for cn in names:
+#            text = read_text(os.path.join(d, cn)) or ""
+#            if OVPN_FULL in text:
+#                write_if_changed(os.path.join(d, cn), text.replace(OVPN_FULL, ""), 0o644)
+#                cut.add(cn)
+#    ovpn_again(cut)
+#
+#
+#def ovpn_again(cns):
+#    """These profiles told to connect again, to be given their new routes:
+#    client-kill sends the app a restart, where kill only drops it here."""
+#    for proto in OVPN_SIDES if cns else ():
+#        try:
+#            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+#                s.settimeout(5)
+#                s.connect("/run/openvpn-server/%s.sock" % OVPN_SIDES[proto][0])
+#                s.sendall(b"status 2\n")
+#                text = b""
+#                while b"\nEND" not in text and len(text) < 4000000:
+#                    got = s.recv(65536)
+#                    if not got:
+#                        break
+#                    text += got
+#                for cid in ovpn_cids(text.decode("utf-8", "replace"), cns):
+#                    s.sendall(("client-kill %s\n" % cid).encode("ascii"))
+#                    s.recv(4096)
+#                s.sendall(b"quit\n")
+#        except (OSError, AttributeError) as e:
+#            # A listener that is off has no socket, and nobody on it.
+#            if not isinstance(e, (FileNotFoundError, ConnectionRefusedError)):
+#                log(WARN, "OpenVPN (%s): not told to connect again: %s" % (proto, e))
+#
+#
+#def ovpn_cids(text, cns):
+#    """The client ids of these profiles, in what "status 2" answers."""
+#    cols, out = [], []
+#    for line in text.splitlines():
+#        f = line.strip().split(",")
+#        if f[:2] == ["HEADER", "CLIENT_LIST"]:
+#            cols = f[2:]
+#        elif f[0] == "CLIENT_LIST" and cols:
+#            row = dict(zip(cols, f[1:]))
+#            if row.get("Common Name") in cns and row.get("Client ID", "").isdigit():
+#                out.append(row["Client ID"])
+#    return out
 #
 #
 #def ovpn_kill(proto, cns):
@@ -22790,6 +23264,7 @@ exit 0
 #            "    }\n"
 #            "    chain forward {\n"
 #            "        type filter hook forward priority -10 ; policy accept ;\n"
+#            "        meta mark & 0x40000000 == 0x40000000 accept\n"
 #            "        ip saddr %s drop\n"
 #            "        ip daddr %s drop\n"
 #            "    }\n"
@@ -23167,6 +23642,9 @@ exit 0
 #    finished = WATCH_DONE["result"]
 #    if finished:
 #        payload["watch_result"] = finished
+#    seen = TRACE["report"]
+#    if seen:
+#        payload["trace"] = seen
 #    checked = PROBE_DONE["result"]
 #    if checked:
 #        payload["probe_result"] = checked
@@ -23274,6 +23752,8 @@ exit 0
 #    # Delivered: the panel has it, so it is not sent again.
 #    if finished and WATCH_DONE["result"] is finished:
 #        WATCH_DONE["result"] = None
+#    if seen and not seen["on"] and TRACE["report"] is seen:
+#        TRACE["report"] = None
 #    if checked and PROBE_DONE["result"] is checked:
 #        PROBE_DONE["result"] = None
 #    try:
@@ -23371,6 +23851,9 @@ exit 0
 #    except Exception as e:
 #        OVPN_REPORT["state"] = {"on": False, "pki": "", "error": str(e)[:300]}
 #        log_exception("OpenVPN not applied: %s" % e)
+#    if TRACE["nudge"]:
+#        TRACE["nudge"] = False
+#        ovpn_again(TRACE["cns"])
 #    try:
 #        apply_l2tp(answer.get("l2tp"))
 #    except Exception as e:
@@ -27948,6 +28431,7 @@ exit 0
 #    CFG = load_config()
 #    if not os.path.exists(ACL):
 #        sys.exit("%s is missing - run the installer first" % ACL)
+#    trace_left_over()
 #    threading.Thread(target=sync_loop, daemon=True).start()
 #    threading.Thread(target=serve_portal, daemon=True).start()
 #    threading.Thread(target=ct_auto_loop, daemon=True).start()
@@ -29809,6 +30293,11 @@ exit 0
 #    def q(self, sql, args=()):
 #        with self.lock:
 #            return self.db.execute(sql, args).fetchall()
+#
+#    def setting(self, key, default=""):
+#        """As the panel's own store has it: its functions are used here too."""
+#        row = self.one("SELECT value FROM settings WHERE key = ?", (key,))
+#        return row["value"] if row else default
 #
 #    def one(self, sql, args=()):
 #        rows = self.q(sql, args)
@@ -38765,6 +39254,102 @@ exit 0
 #               wg_port(), ", ".join([dev["relay"] + "/32"] + routes), "PersistentKeepalive = %d\n" % keep if keep else ""))
 #
 #
+#def wg_full_config(dev):
+#    """The same config with all of the phone's internet in it - for the
+#    minutes a watch keeps the way open; after them only the relay and the
+#    listed addresses answer, as with the customer's own."""
+#    return re.sub(r"(?m)^AllowedIPs = .*$", "AllowedIPs = 0.0.0.0/0, ::/0", wg_config(dev))
+#
+#
+#def watch_now():
+#    """The last request for a watch, and its age in seconds."""
+#    try:
+#        job = json.loads(STORE.one("SELECT value FROM settings WHERE key = 'watch_job'")
+#                         ["value"] or "null")
+#    except (TypeError, ValueError):
+#        job = None
+#    if not isinstance(job, dict):
+#        return None, 1e9
+#    asked = parse_ts(job.get("asked_at"))
+#    return job, ((datetime.now(timezone.utc) - asked).total_seconds() if asked else 1e9)
+#
+#
+#def watch_running(job, age):
+#    return bool(job) and not job.get("stop") and age < int(job.get("seconds") or 60) + 60
+#
+#
+#def watch_who(target):
+#    """The customer a watch names: by username, u12, or an address of theirs."""
+#    extra, args = mine()
+#    m = re.fullmatch(r"[uU](\d{1,12})", target)
+#    return (STORE.one("SELECT * FROM users u WHERE lower(u.username) = lower(?)" + extra,
+#                      (target,) + args)
+#            or (STORE.one("SELECT * FROM users u WHERE u.id = ?" + extra,
+#                          (int(m.group(1)),) + args) if m else None)
+#            or STORE.one("SELECT u.* FROM users u JOIN ips i ON i.user_id = u.id"
+#                         " WHERE i.ip = ?" + extra, (target,) + args))
+#
+#
+#def trace_part(job, running):
+#    """The addresses the customer's devices opened, and - while the way is
+#    open - what the customer does for it."""
+#    p, uid, out = CFG["ADMIN_PATH"], job["uid"], []
+#    if running:
+#        out.append(
+#            "<p><b>حالا مشتری این کار را بکند:</b></p><ul>"
+#            "<li><b>OpenVPN:</b> وصل باشد؛ اگر تا یک دقیقه خودش دوباره وصل نشد، یک بار قطع و وصل کند.</li>"
+#            "<li><b>L2TP:</b> وصل شود و در تنظیمات گوشی «Send All Traffic» روشن باشد.</li>"
+#            "<li><b>وایرگارد:</b> کانفیگ خودش را خاموش و کانفیگ موقت زیر را روشن کند.</li></ul>"
+#            "<p>بعد برنامه یا بازی را باز کند. همهٔ اینترنتش در این مدت از رله رد می‌شود.</p>")
+#        for d in STORE.q("SELECT * FROM wg_devices WHERE user_id = ? ORDER BY id", (uid,)):
+#            text = wg_full_config(d) if wg_on() else ""
+#            if not text:
+#                continue
+#            qr = panel_mod().wg_qr_png(text)
+#            out.append(
+#                "<details><summary>کانفیگ موقت وایرگارد — رله <code dir='ltr'>%s</code></summary>"
+#                "%s<div class='row conf-acts'><button type='button' class='ghost' data-copy='%s'>"
+#                "کپی کانفیگ</button><a class='dl' href='/%s/wg-full/%d' download>دانلود فایل "
+#                "کانفیگ</a></div></details>"
+#                % (html.escape(d["relay"]),
+#                   "<p><img alt='QR' width='240' src='data:image/png;base64,%s'></p>"
+#                   % base64.b64encode(qr).decode("ascii") if qr else "",
+#                   html.escape(text, quote=True), p, d["id"]))
+#    got = False
+#    for r in STORE.q("SELECT key, value FROM settings WHERE key LIKE 'trace:%' ORDER BY key"):
+#        try:
+#            res = json.loads(r["value"])
+#        except ValueError:
+#            continue
+#        if not isinstance(res, dict) or res.get("id") != job.get("id"):
+#            continue
+#        got = True
+#        relay = r["key"][len("trace:"):]
+#        if res.get("error"):
+#            out.append("<p class='bad'>رله <code>%s</code>: آی‌پی‌ها دیده نشد — <span dir='ltr'>"
+#                       "%s</span></p>" % (html.escape(relay), html.escape(res["error"])))
+#        # The ones no name was asked for first: they are what this is for.
+#        rows = sorted(res.get("rows") or [], key=lambda x: (bool(x[5]), -x[3]))
+#        if not rows:
+#            out.append("<p class='muted'>رله <code>%s</code>: %s</p>" % (html.escape(relay),
+#                       "هنوز چیزی از مشتری رد نشده" if res.get("on") else
+#                       "چیزی از مشتری رد نشد؛ یعنی در این مدت با VPN وصل نبود یا همهٔ "
+#                       "اینترنتش از آن نمی‌رفت"))
+#            continue
+#        out.append(
+#            "<h3>آی‌پی‌ها — رله <code>%s</code></h3><p class='muted'>بالایی‌ها دامنه‌ای نپرسیده‌اند؛ "
+#            "آی‌پی یک بازی معمولاً آنجاست، اغلب با UDP و حجم زیاد.</p>"
+#            "<table><tr><th>آی‌پی</th><th>پورت</th><th>حجم</th><th>دامنه</th><th>مسیر</th></tr>"
+#            "%s</table>" % (html.escape(relay), "".join(
+#                "<tr><td><code dir='ltr'>%s</code></td><td dir='ltr'>%s %d</td><td>%s</td>"
+#                "<td dir='ltr'>%s</td><td>%s</td></tr>"
+#                % (html.escape(x[0]), html.escape(x[2].upper()), x[1], human(x[3]),
+#                   html.escape(x[5]) or "—", "سرور خارج" if x[4] else "مستقیم") for x in rows)))
+#    if not got and not running:
+#        out.append("<p class='muted'>رله‌ای آی‌پی‌ها را نفرستاد.</p>")
+#    return "".join(out)
+#
+#
 #def wg_ready_relays():
 #    """The relays WireGuard is ready on and the admin left it on."""
 #    only = wg_list("wg_relays")
@@ -40665,11 +41250,8 @@ exit 0
 #def watch_card(pre):
 #    """Asking the relays to run smartdns-watch, and what they saw."""
 #    p = CFG["ADMIN_PATH"]
-#    try:
-#        job = json.loads(STORE.one("SELECT value FROM settings WHERE key = 'watch_job'")
-#                         ["value"] or "null")
-#    except (TypeError, ValueError):
-#        job = None
+#    job, age = watch_now()
+#    running = watch_running(job, age)
 #    out = ["<div id='watch'></div><div class='card'><h2>دامنه‌هایی که مشتری باز می‌کند "
 #           "<span class='muted'>(smartdns-watch)</span></h2>"
 #           "<p class='muted'>برای پیدا کردن اینکه یک سرویس چه دامنه‌ای لازم دارد: مشتری را "
@@ -40683,19 +41265,31 @@ exit 0
 #           " maxlength='40' style='min-width:220px'>"
 #           "<select name='seconds'><option value='60'>۱ دقیقه</option>"
 #           "<option value='120' selected>۲ دقیقه</option>"
-#           "<option value='300'>۵ دقیقه</option></select>"
-#           "<button>شروع</button></form>" % p]
+#           "<option value='300'>۵ دقیقه</option>"
+#           "<option value='600'>۱۰ دقیقه (فقط با آی‌پی‌ها)</option></select>"
+#           "<label><input type='checkbox' name='ips' value='1'> آی‌پی‌ها را هم نشان بده</label>"
+#           "<button>شروع</button></form>"
+#           "<p class='muted'>«آی‌پی‌ها» برای بازی‌ای است که بدون دامنه وصل می‌شود. مشتری باید وایرگارد، "
+#           "OpenVPN یا L2TP داشته باشد. در این مدت همهٔ اینترنت همان یک مشتری از رله و با آی‌پی رله "
+#           "می‌رود و از حجمش کم می‌شود، پس به او خبر بدهید. سر وقت خودش بسته می‌شود؛ فقط آی‌پی، پورت و "
+#           "حجم دیده می‌شود، نه محتوا، و نتیجه یک روز می‌ماند.</p>" % p]
 #    if job:
-#        asked = parse_ts(job.get("asked_at"))
-#        age = (datetime.now(timezone.utc) - asked).total_seconds() if asked else 1e9
 #        results = STORE.q("SELECT * FROM watch_results WHERE job_id = ? ORDER BY relay",
 #                          (job.get("id"),))
 #        waiting = age < int(job.get("seconds") or 60) + 120 and not results
+#        if job.get("stop"):
+#            waiting = waiting and age - (job.get("stopped_after") or 0) < 90
 #        out.append("<p>درخواست برای <b>%s</b>، %d ثانیه — %s%s</p>" % (
 #            html.escape(job.get("target") or "همهٔ مشتری‌ها"), int(job.get("seconds") or 60),
 #            html.escape(ago(job.get("asked_at"))),
 #            " · <span class='warn'>در حال ضبط؛ این صفحه خودش تازه می‌شود</span>"
-#            if waiting else ""))
+#            if waiting and not job.get("stop") else
+#            " · <span class='muted'>بسته شد</span>" if job.get("stop") else ""))
+#        if running and not results:
+#            out.append("<form method='post' action='/%s/watch-stop'><button class='del'>همین حالا "
+#                       "ببند</button></form>" % p)
+#        if job.get("uid"):
+#            out.append(trace_part(job, running and not results))
 #        for r in results:
 #            out.append("<p class='muted'>%s <code>%s</code> — %s</p>%s"
 #                       % ("تک‌سرور" if is_single_server(r["relay"]) else "سرور ایران",
@@ -41201,7 +41795,7 @@ exit 0
 #    "dns-bench": "settings", "dns-upstream": "settings", "dns-tuning": "settings",
 #    "exit-ports": "settings", "port-shares": "settings", "alert-silent": "nodes",
 #    "doh-name": "settings",
-#    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "diagnose-start": "logs", "domain-test": "logs",
+#    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "watch-stop": "logs", "diagnose-start": "logs", "domain-test": "logs",
 #    "local-names": "settings", "admin-idle": OWNER,
 #    "proposal-apply": OWNER, "proposal-reject": OWNER, "proposal-undo": OWNER,
 #    "ai-save": OWNER, "ai-use": OWNER, "ai-del": OWNER, "chat-ask": OWNER, "chat-stop": OWNER,
@@ -43436,7 +44030,7 @@ exit 0
 #        if not self.session_ok():
 #            return self.send(login_page(CFG))
 #        special = ("receipts" if rest.startswith("receipt/") else
-#                   "users" if rest.startswith(("wg-conf/", "ovpn-udp/", "ovpn-tcp/")) else
+#                   "users" if rest.startswith(("wg-conf/", "wg-full/", "ovpn-udp/", "ovpn-tcp/")) else
 #                   "tickets" if rest.startswith("ticket-image/") else
 #                   OWNER if rest in ("backup.db", "db.key") else
 #                   PAGE_SECTION.get(rest, OWNER))
@@ -43458,6 +44052,20 @@ exit 0
 #            return self.send_key()
 #        if rest.startswith("receipt/"):
 #            return self.send_receipt(rest.split("/", 1)[1])
+#        if rest.startswith("wg-full/"):
+#            # Only for the customer being watched, while they are.
+#            extra, args = mine()
+#            job, age = watch_now()
+#            dev = STORE.one("SELECT d.* FROM wg_devices d JOIN users u ON u.id = d.user_id"
+#                            " WHERE d.id = ? AND d.user_id = ?" + extra,
+#                            (ident, (job or {}).get("uid") or 0) + args) \
+#                if watch_running(job, age) else None
+#            text = wg_full_config(dev) if dev else ""
+#            if not text:
+#                return self.send("<h1>404</h1>", 404)
+#            return self.send(text, 200, {
+#                "Content-Type": "text/plain; charset=utf-8",
+#                "Content-Disposition": "attachment; filename=temp-%s" % wg_file_name(dev["id"])})
 #        if rest.startswith("wg-conf/"):
 #            extra, args = mine()
 #            dev = STORE.one("SELECT d.* FROM wg_devices d JOIN users u ON u.id = d.user_id"
@@ -45561,14 +46169,37 @@ exit 0
 #            if target and not re.fullmatch(r"[A-Za-z0-9._@-]{1,40}", target):
 #                return self.redirect("logs?m=!نام کاربری یا آی‌پی درست نیست")
 #            seconds = one("seconds")
-#            seconds = int(seconds) if seconds in ("60", "120", "300") else 120
-#            job = {"id": secrets.token_hex(6), "target": target, "seconds": seconds,
-#                   "asked_at": now()}
+#            seconds = int(seconds) if seconds in ("60", "120", "300", "600") else 120
+#            job = {"id": secrets.token_hex(6), "target": target, "asked_at": now()}
+#            if one("ips") == "1":
+#                user = watch_who(target) if target else None
+#                if not user:
+#                    return self.redirect("logs?m=!برای دیدن آی‌پی‌ها نام کاربری یک مشتری را "
+#                                         "بنویسید")
+#                if user["status"] != "active":
+#                    return self.redirect("logs?m=!سرویس این مشتری فعال نیست")
+#                if not any(panel_mod().trace_who(STORE, user["id"], r) for r in relay_list()):
+#                    return self.redirect("logs?m=!این مشتری وایرگارد، OpenVPN یا L2TP ندارد؛ "
+#                                         "بدون آن‌ها آی‌پی‌ها از رله رد نمی‌شوند")
+#                job["uid"] = user["id"]
+#                # As the relays know the customer, with every address of theirs.
+#                job["target"] = user["username"] or "u%d" % user["id"]
+#            else:
+#                seconds = min(seconds, 300)
+#            job["seconds"] = seconds
 #            STORE.run("INSERT INTO settings (key, value) VALUES ('watch_job', ?)"
 #                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 #                      (json.dumps(job),))
 #            return self.redirect("logs?m=درخواست رفت؛ تا ۳۰ ثانیه دیگر رله‌ها شروع "
 #                                 "می‌کنند. از مشتری بخواهید سرویس را باز کند")
+#
+#        if rest == "watch-stop":
+#            job, age = watch_now()
+#            if not watch_running(job, age):
+#                return self.redirect("logs?m=چیزی در حال ضبط نیست")
+#            job.update(stop=True, stopped_after=int(age))
+#            STORE.run("UPDATE settings SET value = ? WHERE key = 'watch_job'", (json.dumps(job),))
+#            return self.redirect("logs?m=تا ۳۰ ثانیهٔ دیگر روی رله‌ها بسته می‌شود")
 #
 #        if rest == "bot-setup":
 #            if not os.path.exists(BOT_BIN):
@@ -50277,7 +50908,7 @@ exit 0
 #            self.pending[(client, port, qid)] = (name, self.clock())
 #        elif is_answer and not asking:
 #            self.pending.pop((client, port, qid), None)
-#            self.report(client, name, self.verdict(rcode, addrs))
+#            self.report(client, name, self.verdict(rcode, addrs), addrs=addrs)
 #
 #    def verdict(self, rcode, addrs):
 #        if rcode == 3:
@@ -50316,12 +50947,14 @@ exit 0
 #            return
 #        self.report(client or "u" + key, name, verdict, via=kind.upper())
 #
-#    def report(self, client, name, verdict, via=""):
+#    def report(self, client, name, verdict, via="", addrs=()):
 #        if self.as_json:
 #            # Every answer, not only the changes: the one keeping the report
 #            # counts them, and a name asked again is news to it.
-#            self.out(json.dumps({"t": int(self.clock()), "ip": client,
-#                                 "name": name, "v": verdict}))
+#            line = {"t": int(self.clock()), "ip": client, "name": name, "v": verdict}
+#            if verdict.startswith("direct"):
+#                line["a"] = list(addrs)     # every one, to know an address by its name
+#            self.out(json.dumps(line))
 #            return
 #        kind = "direct" if verdict.startswith("direct") else verdict
 #        if self.shown.get((client, name, via)) == kind:
@@ -64032,6 +64665,7 @@ exit 0
 #". یک بار، با یک کلیک، بدون رسید.": ". Once, with one click, no receipt.",
 #"50000 یا -50000": "50000 or -50000",
 #": true بفرستید": ": true",
+#": آی‌پی‌ها دیده نشد —": ": the addresses were not seen —",
 #": این نوع تونل این پروفایل را ندارد": ": this kind of tunnel does not have this preset",
 #"API ربات": "Bot API",
 #"API همگام‌سازی": "sync API",
@@ -64181,6 +64815,7 @@ exit 0
 #"{days} جای «امروز» یا «۳ روز دیگر» را برای هر مشتری می‌گیرد. فقط به کسانی می‌رسد که تلگرامشان وصل است.": "{days} becomes \"today\" or \"in 3 days\" for each customer. Only customers with Telegram linked receive it.",
 #"|  ✅ تأیید امروز:": "|  ✅ Approved today:",
 #"|  🧪 تست امروز:": "|  🧪 Trials today:",
+#"«آی‌پی‌ها» برای بازی‌ای است که بدون دامنه وصل می‌شود. مشتری باید وایرگارد، OpenVPN یا L2TP داشته باشد. در این مدت همهٔ اینترنت همان یک مشتری از رله و با آی‌پی رله می‌رود و از حجمش کم می‌شود، پس به او خبر بدهید. سر وقت خودش بسته می‌شود؛ فقط آی‌پی، پورت و حجم دیده می‌شود، نه محتوا، و نتیجه یک روز می‌ماند.": "\"IP addresses\" is for a game that connects without asking a name. The customer needs WireGuard, OpenVPN or L2TP. For this long all of that one customer's internet goes through the relay, from the relay's address, and counts against their data, so tell them. It closes by itself on time; only addresses, ports and sizes are seen, not contents, and the result is kept for a day.",
 #"«ترافیک این ماه» از شمارندهٔ کارت شبکهٔ خود سرور است، همان چیزی که سرویس‌دهنده حساب می‌کند؛ رویش بزنید تا سقف ماهانه، روز شروع دوره و کاری که با رسیدن به سقف بشود را تعیین کنید. هشدار در ۸۰ و ۹۵ و ۱۰۰ درصد می‌آید.": "“This month’s traffic” comes from the server’s own network card counter, the same thing the provider bills; click it to set the monthly cap, the day the period starts and what happens when the cap is reached. Alerts come at 80, 95 and 100 percent.",
 #"· آخرین بررسی": "· last checked",
 #"· آخرین نسخه در گیت‌هاب:": "· latest on GitHub:",
@@ -64381,6 +65016,8 @@ exit 0
 #"آی‌پی یدکی رلهٔ": "spare address of relay",
 #"آی‌پی:": "IP:",
 #"آی‌پی‌ها": "IPs",
+#"آی‌پی‌ها را هم نشان بده": "Show IP addresses too",
+#"آی‌پی‌ها — رله": "IP addresses — relay",
 #"آی‌پی‌های ثبت‌شده": "Registered IPs",
 #"آی‌پی‌های شما (": "Your IP addresses (",
 #"آی‌پی‌های متصل": "Connected IPs",
@@ -64661,6 +65298,7 @@ exit 0
 #"این مدل نمی‌تواند از ابزارها استفاده کند؛ مدل دیگری انتخاب کنید": "This model cannot use tools; choose another one",
 #"این مشتری از سرور خارج هر رله می‌رود": "This customer goes through each relay’s exit server",
 #"این مشتری تا یک دقیقه دیگر روی همهٔ رله‌ها از": "Within a minute, on every relay, this customer goes through",
+#"این مشتری وایرگارد، OpenVPN یا L2TP ندارد؛ بدون آن‌ها آی‌پی‌ها از رله رد نمی‌شوند": "This customer has no WireGuard, OpenVPN or L2TP; without one the addresses do not pass through the relay",
 #"این مورد در فهرست نیست": "This is not on the list",
 #"این نام کاربری قبلاً گرفته شده. یکی دیگر بنویسید یا وارد شوید": "This username is already taken. Write another one or sign in",
 #"این نام کاربری مال مالک است": "This username is the owner’s",
@@ -64760,6 +65398,7 @@ exit 0
 #"بافر سوکت unbound برای جواب‌هایی که می‌رسد؛ ۰ یعنی پیش‌فرض سیستم. بیش از ۳۲ نمی‌شود، سقف کرنل روی سرورها.": "unbound's socket buffer for incoming answers; 0 means the system default. At most 32, the kernel ceiling on these servers.",
 #"باقی‌مانده": "Left",
 #"بالاتر": "Up",
+#"بالایی‌ها دامنه‌ای نپرسیده‌اند؛ آی‌پی یک بازی معمولاً آنجاست، اغلب با UDP و حجم زیاد.": "The ones on top asked no name; a game's address is usually there, often UDP with a lot of data.",
 #"بایت": "bytes",
 #"باید عددی از": "must be a number from",
 #"بتسدا": "Bethesda",
@@ -64800,6 +65439,7 @@ exit 0
 #"برای حذف کانفیگ به پشتیبانی پیام بدهید": "Message support to delete a config",
 #"برای خرید یا تمدید، اول حسابتان را به تلگرام وصل کنید. هر تلگرام فقط به یک حساب وصل می‌شود.": "To buy or renew, first link your account to Telegram. Each Telegram links to only one account.",
 #"برای خرید، اول حسابتان را به تلگرام وصل کنید": "To buy, first link your account to Telegram",
+#"برای دیدن آی‌پی‌ها نام کاربری یک مشتری را بنویسید": "To see IP addresses, write one customer's username",
 #"برای دیدن حساب و ثبت آی‌پی وارد شوید.": "Sign in to see your account and register your IP.",
 #"برای روزی که نام فعلی در ایران فیلتر شود. اول یک رکورد A برای نام تازه بسازید که به آی‌پی رله اشاره کند؛ بعد اینجا ذخیره کنید. رله برای نام تازه گواهی می‌گیرد (حدود بیست ثانیه پورت ۸۰ به Let": "For the day the current name is filtered in Iran. First make an A record for the new name pointing at the relay’s IP; then save it here. The relay gets a certificate for the new name (for about twenty seconds port 80 is given to Let’",
 #"برای روش پرداخت با پشتیبانی تماس بگیرید.": "Contact support for how to pay.",
@@ -64860,6 +65500,7 @@ exit 0
 #"بستن تیکت": "Close ticket",
 #"بستن راهنما": "Close the guide",
 #"بسته": "Closed",
+#"بسته شد": "closed",
 #"بعد از": "After",
 #"بعد از اعمال این پیشنهاد، این دامنه‌ها دوباره عوض شده‌اند؛ از صفحهٔ دامنه‌ها خودتان درستش کنید": "These domains were changed again after this was applied; set them right yourself on the Domains page",
 #"بعد از افزودن، دستور یک‌خطی نصب در کارت همان سرور می‌آید: ۳۰ دقیقه اعتبار دارد، یک‌بار مصرف است و فقط از همان آی‌پی پذیرفته می‌شود.": "Once added, a one-line install command shows on that server's card: good for 30 minutes, once, and only from that IP.",
@@ -64868,6 +65509,7 @@ exit 0
 #"بعد از نصب هر دو سرور آزمایش می‌شود": "tested once both servers are installed",
 #"بعد از ۲۰ دقیقه از آپدیتش خبری نداده؛ بقیهٔ سرورها آپدیت نشدند. لاگ آن سرور را ببینید.": "has not reported on its upgrade after 20 minutes; the other servers were not upgraded. See that server’s log.",
 #"بعد از ۲۰ دقیقه جوابی نداد": "gave no answer after 20 minutes",
+#"بعد برنامه یا بازی را باز کند. همهٔ اینترنتش در این مدت از رله رد می‌شود.": "Then they open the app or the game. All of their internet goes through the relay meanwhile.",
 #"بعد تونل‌های «مستقیم» رله‌ها به این سرور را از ستون «تونل» دوباره ذخیره کنید.": "Then save the relays’ “direct” tunnels to this server again from the “Tunnel” column.",
 #"بعدی:": "Next:",
 #"بقیه": "Other",
@@ -64938,6 +65580,7 @@ exit 0
 #"تا چند دقیقهٔ دیگر بکاپ و نصب‌کننده را می‌گیرد.": "It picks up the backup and installer within a few minutes.",
 #"تا یک دقیقه دیگر از": "Within a minute from",
 #"تا ۳ روز دیگر تمام می‌شود.": "run out within 3 days.",
+#"تا ۳۰ ثانیهٔ دیگر روی رله‌ها بسته می‌شود": "It closes on the relays within 30 seconds",
 #"تاریخ": "Date",
 #"تاریخ پایان": "End date",
 #"تاریخچهٔ آی‌پی‌ها": "IP history",
@@ -65174,6 +65817,7 @@ exit 0
 #"حال سرورها": "the servers",
 #"حال هر سرور، افزودن سرور تازه و تنظیم رله‌ها و تونل‌ها": "Each server's health, adding servers, relays and tunnels",
 #"حالا اگر رمز پنل را فراموش کنید، کد بازیابی همین‌جا می‌آید.": "Now if you forget your panel password, the recovery code will come here.",
+#"حالا مشتری این کار را بکند:": "Now the customer does this:",
 #"حالت مستقیم فقط xdi، pck و sni را دارد": "direct has only xdi, pck and sni",
 #"حجم": "Traffic",
 #"حجم (گیگ)": "Quota (GB)",
@@ -65648,6 +66292,7 @@ exit 0
 #"رله:": "Relay:",
 #"رلهٔ": "relay",
 #"رله‌ای": "relay",
+#"رله‌ای آی‌پی‌ها را نفرستاد.": "No relay sent the addresses.",
 #"رله‌ها": "Relays",
 #"رله‌ها (": "Relays (",
 #"رله‌ها از سرورهای خارج دیگر بروند": "The relays go through the other exit servers",
@@ -65894,6 +66539,7 @@ exit 0
 #"سرورهای دیگر": "The other servers",
 #"سروری": "server",
 #"سرویس": "Service",
+#"سرویس این مشتری فعال نیست": "This customer's service is not active",
 #"سرویس تا تمدید کار نمی‌کند.": "The service does not work until renewed.",
 #"سرویس تا شارژ مجدد قطع است.": "The service is cut off until topped up again.",
 #"سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "The tunnel service is not on this relay; run the installer on the relay once more",
@@ -66248,6 +66894,7 @@ exit 0
 #"مسدود ⛔": "Blocked ⛔",
 #"مسدودشده‌ها": "the blocked",
 #"مسدودی‌های دستی (": "Manual blocks (",
+#"مسیر": "Way",
 #"مسیر باید ۸ تا ۶۴ نویسه از حروف، رقم، - و _ باشد": "The path must be 8 to 64 characters of letters, digits, - and _",
 #"مسیر تصادفی": "Random path",
 #"مسیر مخفی": "Secret path",
@@ -66545,6 +67192,7 @@ exit 0
 #"همین آدرس": "This address",
 #"همین آی‌پی را ثبت کن": "Register this IP",
 #"همین الان": "Just now",
+#"همین حالا ببند": "Close it now",
 #"همین حالا بفرست": "Send now",
 #"همین حالا:": "Right now:",
 #"همین رمز برای «سرور پشتیبان» هم لازم است؛ فایل‌های بکاپ با آن رمزگذاری می‌شوند. جایی جدا نگهش دارید.": "The standby server needs this same password; backup files are encrypted with it. Keep it somewhere safe.",
@@ -66579,6 +67227,7 @@ exit 0
 #"هنوز پلنی نساخته‌اید. تا وقتی پلنی نباشد، مشتری رسید را بدون انتخاب پلن می‌فرستد و سهمیه را خودتان می‌گذارید.": "You have not made any plans yet. Until there is a plan, the customer sends a receipt without choosing one and you set the quota yourself.",
 #"هنوز پلنی نیست": "No plans yet",
 #"هنوز چیزی از این‌جا ساخته نشده. هر سرور ساخته‌شده این‌جا قدم‌به‌قدم دنبال می‌شود.": "Nothing built from here yet. Each setup is followed here step by step.",
+#"هنوز چیزی از مشتری رد نشده": "nothing from the customer has passed yet",
 #"هنوز چیزی نرسیده.": "Nothing has arrived yet.",
 #"هنوز چیزی ننوشته‌اید؛ مشتری موقع خرید نمی‌داند کجا واریز کند.": "You have not written anything yet; at purchase the customer does not know where to pay.",
 #"هنوز چیزی نیامده و نرفته.": "Nothing has come in or gone out yet.",
@@ -66637,8 +67286,10 @@ exit 0
 #"وصل": "Connected",
 #"وصل ·": "Connected ·",
 #"وصل الان": "Connected now",
+#"وصل باشد؛ اگر تا یک دقیقه خودش دوباره وصل نشد، یک بار قطع و وصل کند.": "stay connected; if it does not reconnect by itself within a minute, disconnect and connect once.",
 #"وصل شد، بی جواب HTTP": "Connected, no HTTP answer",
 #"وصل شد؛ گواهی برای زیردامنه‌ها": "Connected; certificate for subdomains",
+#"وصل شود و در تنظیمات گوشی «Send All Traffic» روشن باشد.": "connect, with \"Send All Traffic\" on in the phone's settings.",
 #"وصل شوید و اجرا کنید:": "connect and run:",
 #"وصل کردن برنامهٔ روی کامپیوتر خودتان": "Connect a program on your own computer",
 #"وصل کردن تلگرام دیگر اجباری نیست": "Linking Telegram is no longer required",
@@ -66847,8 +67498,10 @@ exit 0
 #"چه بخش‌هایی را ببیند": "Which parts they see",
 #"چه کاری؟": "Which action?",
 #"چه کسی": "Who",
+#"چیزی از مشتری رد نشد؛ یعنی در این مدت با VPN وصل نبود یا همهٔ اینترنتش از آن نمی‌رفت": "nothing from the customer passed: they were not connected by VPN meanwhile, or not all of their internet went through it",
 #"چیزی برای بازگردانی نیست": "Nothing to restore",
 #"چیزی ثبت نشده": "Nothing recorded",
+#"چیزی در حال ضبط نیست": "Nothing is being recorded",
 #"چیزی رد نشده": "Nothing refused",
 #"چیزی نیست": "Nothing",
 #"چیزی پیدا نشد.": "Nothing found.",
@@ -66881,7 +67534,9 @@ exit 0
 #"کانفیگ": "configs",
 #"کانفیگ تازه را بگیرید و جای قبلی بگذارید تا همهٔ بازی‌ها و سرویس‌ها درست کار کنند.": "Get the new config and put it in place of the old, so that every game and service works.",
 #"کانفیگ حذف شد": "Config deleted",
+#"کانفیگ خودش را خاموش و کانفیگ موقت زیر را روشن کند.": "turn their own config off and the temporary one below on.",
 #"کانفیگ مثل DNS فقط از اینترنت ثبت‌شدهٔ مشتری کار کند": "Like DNS, the config works only from the customer's registered connection",
+#"کانفیگ موقت وایرگارد — رله": "Temporary WireGuard config — relay",
 #"کانفیگ هنوز آماده نیست؛ یک دقیقهٔ دیگر دوباره امتحان کنید": "The config is not ready yet; try again in a minute",
 #"کانفیگ وایرگارد": "WireGuard config",
 #"کانفیگ وایرگارد برای همهٔ سرورها ساخته شد؛ تا یک دقیقهٔ دیگر فعال می‌شوند": "WireGuard configs made for every server; they work within a minute",
@@ -67067,6 +67722,7 @@ exit 0
 #"۱. برنامهٔ": "1. Install the",
 #"۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.": "1. Install OpenVPN Connect from the App Store or Google Play.",
 #"۱. برنامهٔ WireGuard را از App Store یا Google Play نصب کنید.": "1. Install the WireGuard app from the App Store or Google Play.",
+#"۱۰ دقیقه (فقط با آی‌پی‌ها)": "10 minutes (only with IP addresses)",
 #"۱۰ مشتری پرمصرف — ۳۰ روز": "Top 10 customers by usage — 30 days",
 #"۱۰ پیشنهاد منتظر تصمیم است؛ اول به آن‌ها رسیدگی شود": "10 proposals are waiting for a decision; deal with those first",
 #"۱۲٫۴ گیگابایت": "12.4 GB",

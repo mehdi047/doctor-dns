@@ -670,7 +670,8 @@ sudo smartdns del example.com
 ```
 
 What this cannot fix: names a service looks up itself without asking DNS -
-some mobile games do, and nothing shows in `smartdns-watch` for them - traffic
+some mobile games do, and nothing shows in `smartdns-watch` for them (the admin
+panel's Logs page can show their addresses, below) - traffic
 that is neither HTTPS nor plain HTTP, and names that are `filtered in Iran`.
 When a set of names works, [open an issue](https://github.com/mehdi047/doctor-dns/issues)
 with them, so they can go in the default list.
@@ -755,6 +756,17 @@ nginx errors - a relay sends its last lines every five minutes, secrets
 masked. The
 same page runs `smartdns-watch` on the relays for a customer you name, for one
 to five minutes, and shows what their device asked for and where each name went.
+
+For a game that connects straight to an address and asks no name, tick **Show
+IP addresses too**. The customer needs WireGuard, OpenVPN or L2TP. For up to
+ten minutes all of that one customer's internet goes through the relay, and the
+page lists every address, port, protocol and size, the ones without a name
+first; add what you find on the Domains page. WireGuard needs the temporary
+config the page gives; L2TP needs "Send All Traffic" on. It is not a way past
+filtering: the traffic leaves from the relay, inside Iran. It closes by itself,
+or at once with **Close it now**, and private networks and port 25 stay shut.
+Tell the customer first: it shows everywhere their device connects, though not
+what it says.
 
 **`smartdns-bot-logs`** (exit) — the Telegram bot's log, its token masked:
 `-f` live, `-e` only what went wrong, `-n 500` more lines. Also on the admin

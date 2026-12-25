@@ -4,6 +4,10 @@
 usage: smartdns-ipway apply    read the wanted state as JSON on stdin
        smartdns-ipway status   what is in force, and whether it is connected
        smartdns-ipway off      take all of it away
+       smartdns-ipway trace    open one customer's whole internet for a while and
+                               count where it goes - JSON on stdin, see trace()
+       smartdns-ipway traced   what it has counted
+       smartdns-ipway untrace  close it now
 
 DNS can only send names through the relay. A game that connects straight to
 an address never asks a name, so the admin lists addresses in a template, the
@@ -26,6 +30,11 @@ both ends, before the interfaces are even up.
 The one exception is the admin's own choice, "through": every packet of an
 L2TP customer, the listed addresses to the exit and the rest out of the
 relay itself - never to a private network, and never to port 25.
+
+And one that ends by itself: `trace`, for finding the addresses a game uses.
+The admin picks one customer, for ten minutes at most, and the kernel counts
+the minutes: the customer's addresses are in a set with a timeout, so it
+closes on time even if everything that opened it has died.
 """
 import ipaddress
 import json
@@ -48,6 +57,13 @@ RT_BASE = 770                 # routing table and rule priority, + slot
 LINK_NET = ipaddress.ip_network("10.69.0.0/16")
 CLIENT_NETS = "10.66.0.0/16, 10.67.0.0/16, 10.68.0.0/16"
 L2TP_NET = "10.68.0.0/16"
+TRACE_TABLE = "smartdns_trace"
+TRACE_BIT = 0x40000000        # above every shaping mark and ours; the locks let it by
+TRACE_MAX = 600               # seconds, whatever is asked
+TRACE_ROWS = 300
+# Written while forwarding is on only for a trace; gone with a reboot, as the
+# trace itself is.
+TRACE_FWD = os.environ.get("SMARTDNS_TRACE_FWD", "/run/smartdns-trace.fwd")
 FRESH = 180                   # a live link shakes hands every two minutes
 KEEPALIVE = 20
 KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
@@ -325,7 +341,7 @@ def forwarding():
     """Turn forwarding on. True when it is on because of us."""
     if read(SYSCTL) is not None:
         ours = True
-    elif (read("/proc/sys/net/ipv4/ip_forward") or "").strip() == "1":
+    elif read(TRACE_FWD) is None and (read("/proc/sys/net/ipv4/ip_forward") or "").strip() == "1":
         return False
     else:
         ours = write(SYSCTL, "# written by smartdns-ipway: customers' listed addresses are"
@@ -489,7 +505,8 @@ def off():
     if read(SYSCTL) is not None:
         # Forwarding was off before us, so off again.
         os.unlink(SYSCTL)
-        run("sysctl", "-qw", "net.ipv4.ip_forward=0")
+        if read(TRACE_FWD) is None:
+            run("sysctl", "-qw", "net.ipv4.ip_forward=0")
     for path in (os.path.join(NFT_D, NFT_NAME), os.path.join(DIR, NFT_NAME)):
         if os.path.exists(path):
             os.unlink(path)
@@ -533,6 +550,152 @@ def apply(raw):
         return {"on": False, "error": str(e)[:300]}
 
 
+# ------------------------------------------------------------------ a trace
+KEYS = "ipv4_addr . inet_proto . inet_service"
+
+
+def trace_nft(out, ours):
+    """One customer's way out, for as long as their address stays in @open,
+    and what is counted of it: where to, by which port, how much. Never a
+    private network, never port 25. The packets carry a mark that the locks
+    of WireGuard, OpenVPN and L2TP let by; it is taken off again after them,
+    leaving the customer's speed limit, which is a mark too, as it was."""
+    count = "".join("    set %s {\n        type %s\n        size 8192\n"
+                    "        flags dynamic\n        counter\n    }\n" % (n, KEYS)
+                    for n in ("sent", "got", "listed"))
+    let = "meta mark set meta mark | 0x%x\n        %s" % (TRACE_BIT, CLAMP)
+    return "".join([
+        "table inet %s\ndelete table inet %s\ntable inet %s {\n"
+        "    set open {\n        type ipv4_addr\n        flags timeout\n    }\n"
+        % ((TRACE_TABLE,) * 3),
+        a_set("private", PRIVATE, True), count,
+        "    chain forward {\n"
+        "        type filter hook forward priority -30 ; policy accept ;\n"
+        "        iifname { \"wg0\", \"ovpn-udp\", \"ovpn-tcp\" } ip saddr @open jump leave\n"
+        "        iifname \"ppp*\" ip saddr @open fib saddr . iif oif exists jump leave\n"
+        "        ip daddr @open ct state established,related jump back\n",
+        "        iifname \"%s\" oifname \"%s\" drop\n" % (out, out) if ours else "",
+        "    }\n"
+        "    chain leave {\n"
+        "        ip daddr @private return\n"
+        "        tcp dport 25 return\n"
+        "        meta l4proto { tcp, udp } update @sent"
+        " { ip daddr . meta l4proto . th dport counter }\n"
+        "        oifname \"ddip*\" meta l4proto { tcp, udp } update @listed"
+        " { ip daddr . meta l4proto . th dport counter }\n"
+        "        oifname != \"%s\" return\n"
+        "        %s\n"
+        "    }\n" % (out, let),
+        "    chain back {\n"
+        "        meta l4proto { tcp, udp } update @got"
+        " { ip saddr . meta l4proto . th sport counter }\n"
+        "        iifname != \"%s\" return\n"
+        "        %s\n"
+        "    }\n" % (out, let),
+        "    chain unmark {\n"
+        "        type filter hook forward priority 5 ; policy accept ;\n"
+        "        meta mark & 0x%x == 0x%x meta mark set meta mark & 0x%x\n"
+        "    }\n" % (TRACE_BIT, TRACE_BIT, 0xffffffff ^ TRACE_BIT),
+        "    chain postrouting {\n"
+        "        type nat hook postrouting priority 100 ; policy accept ;\n"
+        "        oifname \"%s\" ip saddr @open masquerade\n"
+        "    }\n}\n" % out])
+
+
+def trace_there():
+    return run("nft", "list", "table", "inet", TRACE_TABLE).returncode == 0
+
+
+def trace_set(name):
+    """The elements of one of its sets, as nft gives them in JSON."""
+    r = run("nft", "-j", "list", "set", "inet", TRACE_TABLE, name)
+    try:
+        for part in json.loads(r.stdout)["nftables"]:
+            if "set" in part:
+                return part["set"].get("elem") or []
+    except (ValueError, KeyError, TypeError):
+        pass
+    return []
+
+
+def trace_open():
+    out = set()
+    for e in trace_set("open"):
+        out.add(e["elem"]["val"] if isinstance(e, dict) else e)
+    return out
+
+
+def trace_counts(name):
+    out = {}
+    for e in trace_set(name):
+        try:
+            ip, proto, port = e["elem"]["val"]["concat"]
+            proto = {6: "tcp", 17: "udp"}.get(proto, proto)
+            out[(ip, str(proto), int(port))] = int(e["elem"]["counter"]["bytes"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def trace_iptables(on):
+    rule_ = ["-m", "mark", "--mark", "0x%x/0x%x" % (TRACE_BIT, TRACE_BIT), "-j", "ACCEPT"]
+    try:
+        have = run("iptables", "-C", "FORWARD", *rule_).returncode == 0
+        if on and not have and "-P FORWARD DROP" in run("iptables", "-S", "FORWARD").stdout:
+            run("iptables", "-I", "FORWARD", *rule_)
+        elif have and not on:
+            run("iptables", "-D", "FORWARD", *rule_)
+    except OSError:
+        pass
+
+
+def trace(raw):
+    """{"addrs": [the customer's tunnel addresses], "seconds": how long yet}.
+    Asked again it keeps what it counted, and the addresses that are open
+    keep the time they had: asking again never makes it longer for one."""
+    want = {ip4(a) for a in raw.get("addrs") or [] if ip4(a)
+            and any(in_net(ip4(a), n) for n in CLIENT_NETS.split(", "))}
+    seconds = raw.get("seconds")
+    if not isinstance(seconds, int) or isinstance(seconds, bool) or not 1 <= seconds <= TRACE_MAX:
+        raise ValueError("seconds must be 1 to %d" % TRACE_MAX)
+    if not trace_there():
+        on = (read("/proc/sys/net/ipv4/ip_forward") or "").strip() == "1"
+        ours = not on or read(SYSCTL) is not None or read(TRACE_FWD) is not None
+        must("nft", "-f", "-", data=trace_nft(wan(), ours))
+        if not on:
+            write(TRACE_FWD, "forwarding was off before the trace\n", 0o644)
+            turn_on_forwarding()
+        trace_iptables(True)
+    have = trace_open()
+    for ip in have - want:
+        run("nft", "delete", "element", "inet", TRACE_TABLE, "open", "{ %s }" % ip)
+    for ip in want - have:
+        must("nft", "add", "element", "inet", TRACE_TABLE, "open",
+             "{ %s timeout %ds }" % (ip, seconds))
+    return {"on": True, "open": sorted(want)}
+
+
+def traced():
+    """[[address, port, protocol, bytes, whether it is listed already - and so
+    went by the exit]], the most first."""
+    if not trace_there():
+        return {"on": False, "rows": []}
+    sent, got, listed = (trace_counts(n) for n in ("sent", "got", "listed"))
+    rows = [[k[0], k[2], k[1], n + got.get(k, 0), k in listed] for k, n in sent.items()]
+    rows.sort(key=lambda r: -r[3])
+    return {"on": True, "open": sorted(trace_open()), "rows": rows[:TRACE_ROWS]}
+
+
+def untrace():
+    run("nft", "delete", "table", "inet", TRACE_TABLE)
+    trace_iptables(False)
+    if read(TRACE_FWD) is not None:
+        if read(SYSCTL) is None:
+            run("sysctl", "-qw", "net.ipv4.ip_forward=0")
+        os.unlink(TRACE_FWD)
+    return {"on": False}
+
+
 def status():
     names = ours_up()
     locked = run("nft", "list", "table", "inet", TABLE).returncode == 0
@@ -567,7 +730,20 @@ def main():
                                           if alive(age) else "NOT CONNECTED"))
         return 0
     if verb == "off":
+        untrace()
         print(json.dumps(off()))
+        return 0
+    if verb == "trace":
+        try:
+            raw = json.loads(sys.stdin.read())
+            res = trace(raw if isinstance(raw, dict) else {})
+        except (RuntimeError, ValueError, TypeError, OSError, subprocess.SubprocessError) as e:
+            untrace()
+            res = {"on": False, "error": str(e)[:300]}
+        print(json.dumps(res))
+        return 1 if res.get("error") else 0
+    if verb in ("traced", "untrace"):
+        print(json.dumps(traced() if verb == "traced" else untrace()))
         return 0
     sys.stderr.write(__doc__.split("\n\n")[1] + "\n")
     return 1

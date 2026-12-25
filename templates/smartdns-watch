@@ -188,7 +188,7 @@ class Watcher:
             self.pending[(client, port, qid)] = (name, self.clock())
         elif is_answer and not asking:
             self.pending.pop((client, port, qid), None)
-            self.report(client, name, self.verdict(rcode, addrs))
+            self.report(client, name, self.verdict(rcode, addrs), addrs=addrs)
 
     def verdict(self, rcode, addrs):
         if rcode == 3:
@@ -227,12 +227,14 @@ class Watcher:
             return
         self.report(client or "u" + key, name, verdict, via=kind.upper())
 
-    def report(self, client, name, verdict, via=""):
+    def report(self, client, name, verdict, via="", addrs=()):
         if self.as_json:
             # Every answer, not only the changes: the one keeping the report
             # counts them, and a name asked again is news to it.
-            self.out(json.dumps({"t": int(self.clock()), "ip": client,
-                                 "name": name, "v": verdict}))
+            line = {"t": int(self.clock()), "ip": client, "name": name, "v": verdict}
+            if verdict.startswith("direct"):
+                line["a"] = list(addrs)     # every one, to know an address by its name
+            self.out(json.dumps(line))
             return
         kind = "direct" if verdict.startswith("direct") else verdict
         if self.shown.get((client, name, via)) == kind:
