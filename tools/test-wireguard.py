@@ -390,6 +390,7 @@ check("a config made for a customer", made is not None and "m=" in rec.to
 admin.Admin.action(rec, "user-wg-new", {"id": ["3"]})
 check("  a second refused: one device", "m=!" in rec.to and store.one(
     "SELECT count(*) c FROM wg_devices WHERE user_id = 3")["c"] == 1)
+admin.panel_mod = lambda: panel
 page = admin.wg_page("/p/wg?u=3")
 check("its page: the config to copy and download, and delete",
       "Address = %s/32" % made["address"] in page and "Endpoint = %s:443" % RELAY in page

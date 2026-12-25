@@ -258,7 +258,7 @@ check("the admin decides whether customers make their own",
       "name='self' value='1'" in asrc and '"wg_self": "1" if one("self") == "1" else "0",' in asrc)
 logic = open(os.path.join(HERE, "installer-logic.sh"), encoding="utf-8").read()
 check("the exit gets qrencode for the QR, and uninstall may take it",
-      'python3 openssl nftables qrencode"' in logic
+      'python3 openssl nftables qrencode wireguard-tools"' in logic
       and "wireguard-tools qrencode $packages" in logic)
 docs_text = open(os.path.join(ROOT, "docs", "bot-api.md"), encoding="utf-8").read()
 check("the bot API's page says how", "/users/{telegram_id}/wg" in docs_text)

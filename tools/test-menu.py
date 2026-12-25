@@ -60,7 +60,7 @@ def tool(name, body):
 
 tool("id", 'echo "${FAKE_UID:-0}"')
 TOOLS = ["smartdns", "smartdns-acl", "smartdns-logs", "smartdns-rules", "smartdns-watch",
-         "smartdns-shape", "smartdns-tunnel", "smartdns-restart", "smartdns-cert", "smartdns-access",
+         "smartdns-shape", "smartdns-ipway", "smartdns-tunnel", "smartdns-restart", "smartdns-cert", "smartdns-access",
          "smartdns-bot-logs", "smartdns-doctor", "smartdns-admin"]
 for t in TOOLS:
     tool(t, 'echo "%s $*" >> "$CALLS"' % t)
@@ -135,6 +135,7 @@ for argv, want, etc in (
         (["customers", "add", "5.1.2.3", "ali"], "smartdns-acl add 5.1.2.3 ali", RELAY),
         (["domains", "test", "a.com"], "smartdns test a.com", RELAY),
         (["speed"], "smartdns-shape list", RELAY), (["tunnel", "off"], "smartdns-tunnel off", RELAY),
+        (["ipway"], "smartdns-ipway status", EXIT),
         (["doctor", "--json"], "smartdns-doctor --json", RELAY), (["admin"], "smartdns-access", EXIT),
         (["proposals", "apply", "3"], "smartdns-assistant proposals apply 3", EXIT),
         (["mcp", "--show-names"], "smartdns-assistant mcp --show-names", EXIT),
@@ -399,7 +400,7 @@ NAMES = {"smartdns": "domains", "smartdns-acl": "customers", "smartdns-logs": "l
          "smartdns-rules": "rules", "smartdns-watch": "watch", "smartdns-shape": "speed",
          "smartdns-tunnel": "tunnel", "smartdns-restart": "restart", "smartdns-cert": "cert",
          "smartdns-access": "admin", "smartdns-bot-logs": "bot-logs"}
-SAME = {"domains status": "run status", "domains resolver": "run resolver",
+SAME = {"smartdns-ipway status": "run ipway", "domains status": "run status", "domains resolver": "run resolver",
         "logs --report": "run report", "doctor-dns.sh --tunnel": "installer --tunnel",
         "doctor-dns.sh --uninstall": "installer --uninstall", "doctor-dns.sh --version": "--version"}
 EXAMPLES = {"example.com", "api.example.com", "spotify", "5.188.44.19", "ali", "<ip>|--all", "test",

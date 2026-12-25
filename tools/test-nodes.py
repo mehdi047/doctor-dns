@@ -150,6 +150,7 @@ check("a node is told the relays to let in, the resolvers to ask and to time",
                                 "resolver": {}, "bench": panel.bench_wanted(store),
                                 "exit_ports": {"https": 443, "http": 80},
                                 "tunnels": {}, "upgrade": None, "upgrade_ack": False,
+                                "ip_way": {"role": "exit", "relays": [], "nets": []},
                                 "panel": {"host": panel.exit_self(), "standby": ""},
                                 "standby": None}, reply)
 check("  and its health, logs and resolvers are kept",

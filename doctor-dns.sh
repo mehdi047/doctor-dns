@@ -50676,6 +50676,7 @@ exit 0
 #    line "proposals [...]" "what the assistant proposed: apply, reject, undo"
 #    head_ "Installation"
 #    line "tunnel [on|off|change]" "the tunnel between the relay and the exit"
+#    line "ipway" "the way the templates' IP addresses take to the exit"
 #    line "cert <domain>" "get or renew a certificate"
 #    line "update" "install the latest version"
 #    line "uninstall" "remove doctor dns from this machine"
@@ -50684,7 +50685,7 @@ exit 0
 #    printf '\n  Each of these has its own help: d-dns <command> -h\n\n'
 #}
 #
-#COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin bot-logs backup restore ask ai assistant proposals tunnel cert update uninstall menu completion version help"
+#COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin bot-logs backup restore ask ai assistant proposals tunnel ipway cert update uninstall menu completion version help"
 #completion() {
 #    cat <<EOF
 ## bash completion for d-dns
@@ -51072,6 +51073,7 @@ exit 0
 #do_assistant() { need exit; smartdns-assistant connect "$@"; }
 #do_mcp() { need exit; exec smartdns-assistant mcp "$@"; }
 #do_proposals() { need exit; smartdns-assistant proposals "$@"; }
+#do_ipway() { need any; smartdns-ipway status; }
 #do_tunnel() {
 #    case "${1:-}" in change) shift; installer --tunnel ;; *) smartdns-tunnel "$@" ;; esac
 #}
@@ -51541,7 +51543,8 @@ exit 0
 #        'Is it carrying traffic?|d-dns tunnel|run tunnel' \
 #        'Turn it on|d-dns tunnel on|run tunnel on' \
 #        '!Turn it off|traffic goes straight to the exit - d-dns tunnel off|confirmed "traffic goes straight to the exit from now on" tunnel off' \
-#        'Change it|transport, port, which end dials - d-dns tunnel change|run tunnel change'
+#        'Change it|transport, port, which end dials - d-dns tunnel change|run tunnel change' \
+#        'The templates'"'"' IP addresses|is their way to the exit up? - d-dns ipway|run ipway'
 #}
 #
 #pick_backup() {

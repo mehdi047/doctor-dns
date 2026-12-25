@@ -256,7 +256,8 @@ check("  only the relay through the tunnel: its route and its DNS, no gateway",
       and 'push "dhcp-option DNS %s"' % RELAY in udp_conf and "redirect-gateway" not in udp_conf)
 nft_text = open(sync.OVPN_NFT, encoding="utf-8").read()
 check("  and the lock: nothing forwarded into or out of its tuns",
-      'iifname "ovpn-*" drop' in nft_text and 'oifname "ovpn-*" drop' in nft_text
+      'iifname "ovpn-*" oifname != "ddip*" drop' in nft_text
+      and 'oifname "ovpn-*" iifname != "ddip*" drop' in nft_text
       and "hook forward" in nft_text and any(c.endswith("-f " + sync.OVPN_NFT) for c in ran))
 check("  the certificates kept as the panel sent them, the hash the panel's",
       sync.OVPN_REPORT["state"]["pki"] == spec["pki_hash"] and sync.OVPN_REPORT["state"]["on"],
@@ -276,7 +277,7 @@ check("bad entries from the panel are left out", sync.clean_ovpn_clients([
     {"cn": "dd-1-0123456789ab", "udp": "10.67.128.9", "tcp": "10.67.0.9"},
     {"cn": "dd-1-0123456789ab", "udp": "10.67.0.1", "tcp": "10.67.128.9"}, "junk",
     {"cn": "dd-1-0123456789ab", "udp": "10.67.1.1", "tcp": "10.67.129.1"}])
-    == {"dd-1-0123456789ab": {"udp": "10.67.1.1", "tcp": "10.67.129.1"}})
+    == {"dd-1-0123456789ab": {"udp": "10.67.1.1", "tcp": "10.67.129.1", "routes": []}})
 calls.clear()
 with q:
     sync.apply_ovpn(dict(spec, pki=None, tcp=0))
