@@ -704,6 +704,18 @@ L2TP_HELP = ("🔐 L2TP — ثبت خودکار آی‌پی\n\n"
              "remote network» را بردارید.\n"
              "اندروید ۱۲ به بعد L2TP ندارد.\n\n"
              "اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود.")
+# While the admin has L2TP carry everything.
+L2TP_FULL_HELP = ("🔐 L2TP\n\n"
+                  "بدون نصب برنامه، همهٔ اینترنت شما از این سرور رد می‌شود و آی‌پی‌تان هم خودکار "
+                  "ثبت است. DNS را هم مثل همیشه تنظیم کنید.\n\n"
+                  "آیفون: Settings ← VPN ← Add VPN Configuration ← Type: L2TP. اطلاعات پیام بعد "
+                  "را بگذارید و Send All Traffic را روشن کنید.\n"
+                  "ویندوز: نوع L2TP/IPsec؛ تیک «Use default gateway on remote network» را نگه "
+                  "دارید.\n"
+                  "اندروید ۱۲ به بعد L2TP ندارد.\n\n"
+                  "تا وقتی وصل هستید همهٔ مصرف اینترنت از حجم شما کم می‌شود، نه فقط سرویس‌ها. "
+                  "این اتصال فیلترشکن نیست. اگر قبلاً Send All Traffic را خاموش کرده بودید، الان "
+                  "روشنش کنید.")
 OVPN_HELP = ("🔒 OpenVPN\n\n"
              "یک راه دیگر کنار DNS و وایرگارد. برای هر سرور دو فایل: UDP و TCP.\n\n"
              "۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.\n"
@@ -1145,6 +1157,9 @@ class Bot:
                                           "⛔ تا فردا قطع (آی‌پی زیاد)" if d.get("blocked") else
                                           "آخرین اتصال: %s" % d["last"] if d.get("last")
                                           else "هنوز وصل نشده"))
+        if any(d.get("stale") for d in devices):
+            lines += ["", "⚠️ کانفیگ شما به‌روزرسانی شده است. کانفیگ تازه را بگیرید و جای قبلی "
+                      "بگذارید تا همهٔ بازی‌ها و سرویس‌ها درست کار کنند."]
         if wg.get("self") and wg.get("room"):
             # Every server still without one gets its config in the same go.
             rows.append([{"text": "📥 کانفیگ سرورهای تازه" if devices
@@ -1203,7 +1218,7 @@ class Bot:
             res = self.panel.call("GET", "/users/%d/l2tp" % sender["id"])
         except ApiError as e:
             return self.say(chat, "⚠️ " + str(e))
-        self.say(chat, self.t(L2TP_HELP))
+        self.say(chat, self.t(L2TP_FULL_HELP if res.get("through") else L2TP_HELP))
         lines = []
         for s in res.get("servers") or []:
             lines.append("Server (%s): %s" % (s.get("server") or s["relay"], s["relay"]))

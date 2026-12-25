@@ -106,7 +106,8 @@ CREATE TABLE IF NOT EXISTS ips (
 );
 
 -- WireGuard configs: a customer's phone reaching one relay over WireGuard,
--- and through it only that relay - its DNS and the services it routes. Each
+-- and through it only that relay - its DNS and the services it routes, and
+-- the addresses the customer's template lists (template_ips). Each
 -- has a fixed address of its own, registered in ips beside the addresses
 -- customers type (ips.wg = 1), so templates, counters and the gate treat it
 -- like any other; the triggers below keep the two rows together. The private
@@ -589,6 +590,27 @@ CREATE TABLE IF NOT EXISTS forward_templates (
     PRIMARY KEY (domain, template_id)
 );
 
+-- IP addresses a template sends through the exit, for what never asks a
+-- name: a network and the admin's note. Only over a customer's tunnel.
+CREATE TABLE IF NOT EXISTS template_ips (
+    template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+    cidr        TEXT NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
+    added_at    TEXT NOT NULL,
+    PRIMARY KEY (template_id, cidr)
+);
+-- The two ends of the way they take between a relay and an exit: each
+-- server's number and its key, sealed.
+CREATE TABLE IF NOT EXISTS ip_way_ends (
+    host        TEXT NOT NULL,
+    side        TEXT NOT NULL,
+    num         INTEGER NOT NULL,
+    public_key  TEXT NOT NULL,
+    private_key BLOB NOT NULL,
+    PRIMARY KEY (host, side),
+    UNIQUE (side, num)
+);
+
 -- Host health, one row per sample per machine. Written every thirty seconds
 -- by whatever reports it, and pruned to a day, which at that rate is a few
 -- thousand rows per host - small enough to keep in the same database rather
@@ -906,6 +928,12 @@ MIGRATIONS = [
     ("users", "extra_devices", "INTEGER NOT NULL DEFAULT 0"),
     # An address that is a WireGuard config's, not one the customer typed.
     ("ips", "wg", "INTEGER NOT NULL DEFAULT 0"),
+    # The addresses the config had in it when the customer last took it, so
+    # they can be told when the template's have changed since.
+    ("wg_devices", "routes", "TEXT"),
+    # An L2TP account's own address, while L2TP carries everything
+    # (ips.wg = 4): what counts, limits and lets it through goes by that.
+    ("l2tp_accounts", "address", "TEXT"),
 ]
 
 # A WireGuard config and its address in ips go together, whichever goes
@@ -925,6 +953,8 @@ WG_TRIGGERS = [
     "CREATE TRIGGER IF NOT EXISTS l2tp_account_gone AFTER DELETE ON l2tp_accounts"
     " BEGIN DELETE FROM l2tp_sessions WHERE user_id = OLD.user_id;"
     " DELETE FROM ips WHERE wg = 3 AND user_id = OLD.user_id; END",
+    "CREATE TRIGGER IF NOT EXISTS l2tp_address_gone AFTER DELETE ON l2tp_accounts"
+    " BEGIN DELETE FROM ips WHERE wg = 4 AND user_id = OLD.user_id; END",
 ]
 
 # Indexes that have to exist whether the table was created by SCHEMA or grown
@@ -3450,7 +3480,8 @@ def wg_config(store, device_id):
     if not server or priv is None:
         return ""
     # Only the relay goes through the tunnel: its DNS, and the addresses its
-    # DNS gives for the services it routes, which are its own.
+    # DNS gives for the services it routes, which are its own - and the
+    # addresses the customer's template lists.
     mtu, keep = wg_mtu(store), wg_keepalive(store)
     return ("[Interface]\n"
             "PrivateKey = %s\n"
@@ -3461,12 +3492,30 @@ def wg_config(store, device_id):
             "[Peer]\n"
             "PublicKey = %s\n"
             "Endpoint = %s:%d\n"
-            "AllowedIPs = %s/32\n"
+            "AllowedIPs = %s\n"
             "%s"
             % (priv.decode("ascii"), dev["address"], dev["relay"],
                "MTU = %d\n" % mtu if mtu else "", server,
-               wg_endpoint_host(store, dev["relay"]), wg_port(store), dev["relay"],
+               wg_endpoint_host(store, dev["relay"]), wg_port(store),
+               ", ".join([dev["relay"] + "/32"] + wg_routes(store, dev)),
                "PersistentKeepalive = %d\n" % keep if keep else ""))
+
+
+def wg_routes(store, dev):
+    user = store.one("SELECT * FROM users WHERE id = ?", (dev["user_id"],))
+    return ipway_routes(store, user, dev["relay"]) if user else []
+
+
+def wg_taken(store, dev):
+    """The customer has the config as it is now."""
+    store.run("UPDATE wg_devices SET routes = ? WHERE id = ?",
+              (" ".join(wg_routes(store, dev)), dev["id"]))
+
+
+def wg_stale(store, dev):
+    """Whether the template's addresses changed since they took it: the app
+    keeps the old ones until the config is imported again."""
+    return (dev["routes"] or "") != " ".join(wg_routes(store, dev))
 
 
 def wg_self(store):
@@ -3517,6 +3566,7 @@ def wg_view(store, user, relays):
                      "last": show_date(d["last_handshake"], cal, True)
                      if d["last_handshake"] else "",
                      "online": bool(d["last_handshake"] and d["last_handshake"] > recent),
+                     "stale": wg_stale(store, d),
                      "blocked": d["blocked_day"] == day}
                     for d in devices]}
     view["room"] = len(view["relays"])
@@ -3549,6 +3599,7 @@ def wg_handout(store, uid, device_id):
     if not text:
         return refused("wg_not_ready", "کانفیگ هنوز آماده نیست؛ یک دقیقهٔ دیگر دوباره "
                                        "امتحان کنید")
+    wg_taken(store, dev)
     qr = wg_qr_png(text)
     return {"ok": True, "id": dev["id"], "config": text, "file": wg_file_name(wg_name(store),
                                                                               dev["id"]),
@@ -4007,7 +4058,8 @@ def ovpn_spec(store, relay):
     bind = wg_bind(store)
     # A plan the admin took OpenVPN from: its customers' profiles are not the
     # relay's any more (ccd-exclusive refuses them), as L2TP's accounts.
-    rows = [r for r in store.q("SELECT d.cn, d.address, d.address_tcp, d.user_id, u.plan_id"
+    rows = [r for r in store.q("SELECT d.cn, d.address, d.address_tcp, d.user_id, u.plan_id,"
+                               " u.template_id"
                                " FROM ovpn_devices d JOIN users u ON u.id = d.user_id"
                                " WHERE d.relay = ? ORDER BY d.id", (relay,))
             if ovpn_plan_allows(store, r)]
@@ -4016,9 +4068,14 @@ def ovpn_spec(store, relay):
         for r in store.q("SELECT i.user_id, i.ip FROM ips i JOIN ovpn_devices d"
                          " ON d.user_id = i.user_id WHERE d.relay = ? AND i.wg = 0", (relay,)):
             typed.setdefault(r["user_id"], set()).add(r["ip"])
+    # The addresses of each customer's template, which the relay gives the
+    # app as it connects: nothing to download again when they change.
+    lists = ipway_lists(store) if ipway_ready(store, relay) else {}
     out = {"on": True, "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
            "relay": relay, "pki_hash": digest, "bind": bind,
-           "clients": [dict({"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"]},
+           "clients": [dict({"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"],
+                             "routes": lists.get(ipway_template(store, r), [])
+                             if lists else []},
                             **({"ips": sorted(typed.get(r["user_id"], ()))} if bind else {}))
                        for r in rows]}
     if store.setting("ovpn_pki:" + relay) != digest:
@@ -4100,6 +4157,40 @@ def l2tp_ready(store):
     return l2tp_on(store) and (not l2tp_ipsec(store) or bool(l2tp_psk(store)))
 
 
+def l2tp_through(store):
+    """Whether L2TP carries all of a customer's internet through the relay -
+    the admin's choice, off unless ticked - rather than only signing them in."""
+    return l2tp_ready(store) and store.setting("l2tp_through") == "1"
+
+
+def l2tp_addresses(store):
+    """While it does, a fixed address for every account, registered in ips
+    (ips.wg = 4): so what is counted, limited, let through and which template
+    all go by it, as with a WireGuard config. Off, none has one."""
+    if not l2tp_through(store):
+        if store.one("SELECT 1 FROM ips WHERE wg = 4 LIMIT 1"):
+            store.run("DELETE FROM ips WHERE wg = 4")
+        return
+    for a in store.q("SELECT a.user_id, a.address FROM l2tp_accounts a WHERE NOT EXISTS"
+                     " (SELECT 1 FROM ips i WHERE i.user_id = a.user_id AND i.wg = 4"
+                     "  AND i.ip = a.address)"):
+        with store.lock:
+            address = a["address"]
+            if not address:
+                taken = {r[0] for r in store.db.execute(
+                    "SELECT address FROM l2tp_accounts WHERE address IS NOT NULL")}
+                address = next((x for x in ("10.68.%d.%d" % (n // 256, n % 256)
+                                            for n in range(2, 256 * 255)
+                                            if n % 256 not in (0, 255)) if x not in taken), None)
+                if address is None:
+                    return
+                store.db.execute("UPDATE l2tp_accounts SET address = ? WHERE user_id = ?",
+                                 (address, a["user_id"]))
+            store.db.execute("INSERT OR IGNORE INTO ips (user_id, ip, added_at, wg)"
+                             " VALUES (?, ?, ?, 4)", (a["user_id"], address, now()))
+            store.db.commit()
+
+
 def l2tp_account(store, uid, create=True):
     """(name, password) of the customer's account, made the first time; None
     when there is none, or its password is sealed on another machine."""
@@ -4139,7 +4230,7 @@ def l2tp_view(store, user, relays):
     live = {r["relay"]: r["ip"] for r in store.q(
         "SELECT relay, ip FROM l2tp_sessions WHERE user_id = ?", (user["id"],))}
     return {"on": True, "name": acct[0], "password": acct[1], "psk": l2tp_psk(store),
-            "ipsec": l2tp_ipsec(store),
+            "ipsec": l2tp_ipsec(store), "through": l2tp_through(store),
             "servers": [{"relay": r, "server": wg_server_label(store, r, relays, shown),
                          "note": server_note(store, user, r), "connected": live.get(r, "")}
                         for r in l2tp_relays_for(store, user, relays)],
@@ -4153,15 +4244,16 @@ def l2tp_spec(store, relay):
     the gate shows them why, as with WireGuard."""
     if not l2tp_ready(store) or not l2tp_relay_enabled(store, relay):
         return {"on": False}
-    accounts = []
-    for r in store.q("SELECT a.name, a.password, u.* FROM l2tp_accounts a JOIN users u"
+    accounts, full = [], l2tp_through(store)
+    for r in store.q("SELECT a.name, a.password, a.address, u.* FROM l2tp_accounts a JOIN users u"
                      " ON u.id = a.user_id WHERE u.status != 'suspended' ORDER BY a.user_id"):
         if not l2tp_plan_allows(store, r):
             continue
         pw = unseal(r["password"])
         if pw:
-            accounts.append({"name": r["name"], "password": pw.decode("ascii")})
-    return {"on": True, "ipsec": l2tp_ipsec(store), "psk": l2tp_psk(store),
+            accounts.append(dict({"name": r["name"], "password": pw.decode("ascii")},
+                                 **({"addr": r["address"]} if full and r["address"] else {})))
+    return {"on": True, "ipsec": l2tp_ipsec(store), "psk": l2tp_psk(store), "through": full,
             "accounts": accounts}
 
 
@@ -4254,6 +4346,238 @@ def l2tp_forget_relay(store, relay):
                 store.db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 3",
                                  (r["user_id"], r["ip"]))
         store.db.commit()
+
+
+# ---------------------------------------------------- a template's addresses
+# IP addresses a template lists, for what connects straight to an address and
+# never asks a name: a customer's WireGuard and OpenVPN send just those to the
+# relay, which passes them to an exit over a WireGuard between the two servers
+# (smartdns-ipway, on both). The exit dials the relay. Each server has one
+# key, made here and kept sealed, and a number: a relay's is its address in
+# 10.69.0.0/16, an exit's is its port on every relay, IPWAY_PORT + number.
+IPWAY_PORT = 51830
+IPWAY_EXITS = 8
+IPWAY_RELAYS = 250
+IPWAY_MAX = 200              # lines in one template
+IPWAY_WIDEST = 8             # the shortest prefix a line may have
+IPWAY_MOST = 1 << 27         # addresses one template may cover
+IPWAY_CLOSED = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3")]
+
+
+def ipway_line(text):
+    """The networks one line names: an address, a range with a slash, or
+    first-last. ValueError says what is wrong with it."""
+    text = text.strip()
+    try:
+        if "-" in text:
+            a, b = (ipaddress.IPv4Address(x.strip()) for x in text.split("-", 1))
+            return list(ipaddress.summarize_address_range(a, b))
+        return [ipaddress.IPv4Network(text, strict=False)]
+    except (ValueError, TypeError):
+        raise ValueError("«%s» آی‌پی یا رنج IPv4 درست نیست" % text[:40])
+
+
+def ipway_parse(text, relays=()):
+    """[(network, note)] of what the admin typed, one to a line with a note
+    after it. ValueError, in the admin's words, for the first bad line."""
+    out, seen = [], set()
+    for line in (text or "").splitlines():
+        line = line.split("#", 1)[0].strip() if line.strip().startswith("#") else line.strip()
+        if not line:
+            continue
+        # "1.2.3.4 - 1.2.3.9 note": a range written with spaces round its dash.
+        m = re.match(r"^([0-9.]+)\s*-\s*([0-9.]+)(?:\s+(.*))?$", line)
+        what, note = ("%s-%s" % (m.group(1), m.group(2)), m.group(3) or "") if m \
+            else (line.split(None, 1) + [""])[:2]
+        for net in ipway_line(what):
+            if net.prefixlen < IPWAY_WIDEST:
+                raise ValueError("«%s» خیلی بزرگ است؛ بزرگ‌ترین رنج مجاز /%d است"
+                                 % (what[:40], IPWAY_WIDEST))
+            if any(net.overlaps(c) for c in IPWAY_CLOSED):
+                raise ValueError("«%s» آی‌پی اینترنتی نیست (خصوصی یا رزروشده)" % what[:40])
+            hit = next((r for r in relays if ipaddress.ip_address(r) in net), None)
+            if hit:
+                # The customer's tunnel itself goes to the relay.
+                raise ValueError("«%s» آی‌پی رلهٔ خودتان (%s) را هم دارد؛ رنج کوچک‌تری بگذارید"
+                                 % (what[:40], hit))
+            if str(net) not in seen:
+                seen.add(str(net))
+                out.append((str(net), note.strip()[:60]))
+    if len(out) > IPWAY_MAX:
+        raise ValueError("هر قالب تا %d آی‌پی یا رنج می‌گیرد" % IPWAY_MAX)
+    whole = ipaddress.collapse_addresses(ipaddress.ip_network(n) for n, _ in out)
+    if sum(n.num_addresses for n in whole) > IPWAY_MOST:
+        raise ValueError("مجموع این رنج‌ها خیلی بزرگ است؛ این بخش برای چند سرور مشخص است، "
+                         "نه کل اینترنت")
+    return out
+
+
+def ipway_lists(store):
+    """{template id: [network, ...]} of the templates that list any, each
+    without overlaps."""
+    out = {}
+    for r in store.q("SELECT template_id, cidr FROM template_ips ORDER BY template_id, cidr"):
+        out.setdefault(r["template_id"], []).append(ipaddress.ip_network(r["cidr"]))
+    return {t: [str(n) for n in ipaddress.collapse_addresses(v)] for t, v in out.items()}
+
+
+def ipway_template(store, user):
+    """The template this customer is on: their own, or the default."""
+    row = store.one("SELECT id FROM templates WHERE id = ?", (user["template_id"],)) \
+        or store.one("SELECT id FROM templates WHERE is_default = 1")
+    return row["id"] if row else 0
+
+
+def ipway_ready(store, relay):
+    """Whether this relay has carried them to an exit: until then no config
+    names an address, or the customer's way to it would only be closed."""
+    row = store.one("SELECT value FROM settings WHERE key = ?", ("ipway_ready:" + relay,))
+    return bool(row and row["value"] == "1")
+
+
+def ipway_routes(store, user, relay):
+    """What this customer's tunnel to this relay carries beside the relay."""
+    if not ipway_ready(store, relay):
+        return []
+    return ipway_lists(store).get(ipway_template(store, user), [])
+
+
+def ipway_end(store, host, side):
+    """This server's number and keys: (number, private, public) - made the
+    first time, and made again when sealed on another machine. None when no
+    number is left."""
+    row = store.one("SELECT * FROM ip_way_ends WHERE host = ? AND side = ?", (host, side))
+    if row:
+        priv = unseal(row["private_key"])
+        if priv:
+            return row["num"], priv.decode("ascii"), row["public_key"]
+        priv, pub = wg_keypair()
+        store.run("UPDATE ip_way_ends SET public_key = ?, private_key = ? WHERE host = ?"
+                  " AND side = ?", (pub, seal(priv.encode("ascii")), host, side))
+        return row["num"], priv, pub
+    priv, pub = wg_keypair()
+    numbers = range(IPWAY_EXITS) if side == "exit" else range(1, IPWAY_RELAYS + 1)
+    with store.lock:
+        # Another thread may have made it since.
+        if not store.db.execute("SELECT 1 FROM ip_way_ends WHERE host = ? AND side = ?",
+                                (host, side)).fetchone():
+            used = {r[0] for r in store.db.execute(
+                "SELECT num FROM ip_way_ends WHERE side = ?", (side,))}
+            num = next((n for n in numbers if n not in used), None)
+            if num is None:
+                return None
+            store.db.execute("INSERT INTO ip_way_ends (host, side, num, public_key, private_key)"
+                             " VALUES (?, ?, ?, ?, ?)",
+                             (host, side, num, pub, seal(priv.encode("ascii"))))
+            store.db.commit()
+            return num, priv, pub
+    return ipway_end(store, host, side)
+
+
+def ipway_prune(store, relays, exits):
+    """The numbers of servers no longer here, free again."""
+    for r in store.q("SELECT host, side FROM ip_way_ends"):
+        if r["host"] not in (exits if r["side"] == "exit" else relays):
+            store.run("DELETE FROM ip_way_ends WHERE host = ? AND side = ?",
+                      (r["host"], r["side"]))
+
+
+def ipway_wanted(store):
+    """The lists, while a customer has a tunnel to reach them by; else {}."""
+    row = {r["key"]: r["value"] for r in store.q(
+        "SELECT key, value FROM settings WHERE key IN ('wg_on', 'ovpn_on', 'l2tp_on',"
+        " 'l2tp_through')")}
+    if row.get("wg_on") == "1" or row.get("ovpn_on") == "1" \
+            or (row.get("l2tp_on") == "1" and row.get("l2tp_through") == "1"):
+        return ipway_lists(store)
+    return {}
+
+
+def ipway_relay_spec(store, relay, relays, nodes, main, by_ip, off):
+    """What a relay's sync is told. `by_ip`: the active customers' addresses,
+    as the allowed list has them; `off`: customers who are not this relay's."""
+    out = {"role": "relay", "links": [], "lists": {}, "clients": {}, "custom": {},
+           "order": [], "through": None}
+    if relay not in relays or store.setting("single:" + relay) == "1":
+        return out
+    mine = {ip: v for ip, v in by_ip.items() if v["uid"] not in off
+            and ip.startswith(("10.66.", "10.67.", "10.68."))}
+    if l2tp_through(store) and l2tp_relay_enabled(store, relay):
+        out["through"] = sorted(ip for ip in mine if ip.startswith("10.68."))
+    lists, plan = ipway_wanted(store), relay_exits(store, relay, relays, nodes, main)
+    if not lists or not plan:
+        return out
+    exits = plan["order"]
+    ipway_prune(store, set(relays), {main} | set(nodes))
+    me = ipway_end(store, relay, "relay")
+    if not me:
+        return out
+    slots = {}
+    for ip in exits:
+        end = ipway_end(store, ip, "exit")
+        if end:
+            slots[ip] = end[0]
+            out["links"].append({"slot": end[0], "peer": end[2], "port": IPWAY_PORT + end[0],
+                                 "exit": ip})
+    capped = set(plan["capped"] or ())
+    out.update(
+        addr="10.69.0.%d" % me[0], priv=me[1],
+        lists={str(t): v for t, v in lists.items()},
+        # Exits past their monthly cap only when nothing else answers.
+        order=[slots[ip] for ip in sorted((e for e in exits if e in slots),
+                                          key=lambda e: e in capped)],
+        clients={ip: str(v["tid"]) for ip, v in mine.items() if v["tid"] in lists},
+        custom={ip: slots[to] for ip, to in customer_exits(
+            store, [main] + list(nodes), relay).items() if ip in mine and to in slots})
+    return out
+
+
+def ipway_exit_spec(store, host, relays, opener=None):
+    """What an exit is told - the main one by the admin panel, a node by its
+    sync. Only what the relays' answers have already made is read here."""
+    out = {"role": "exit", "relays": [], "nets": []}
+    lists = ipway_wanted(store)
+    row = store.one("SELECT * FROM ip_way_ends WHERE host = ? AND side = 'exit'", (host,))
+    if not lists or not row:
+        return out
+    priv = (opener or unseal)(row["private_key"])
+    if not priv:
+        return out
+    every = ipaddress.collapse_addresses(
+        ipaddress.ip_network(n) for v in lists.values() for n in v)
+    ends = store.q("SELECT host, num, public_key FROM ip_way_ends WHERE side = 'relay'"
+                   " ORDER BY num")
+    out.update(addr="10.69.255.%d" % (row["num"] + 1), priv=priv.decode("ascii"),
+               nets=[str(n) for n in every],
+               relays=[{"ip": r["host"], "addr": "10.69.0.%d" % r["num"],
+                        "pub": r["public_key"], "port": IPWAY_PORT + row["num"]}
+                       for r in ends if r["host"] in relays])
+    return out
+
+
+def record_ipway_state(store, host, state):
+    """What a server says of it: whether it is on, which exits a relay
+    reaches, and what went wrong - for the admin panel. A relay that has
+    reached one is ready from then on."""
+    if not isinstance(state, dict):
+        return
+    links = {}
+    if isinstance(state.get("links"), dict):
+        hosts = {str(r["num"]): r["host"] for r in store.q(
+            "SELECT host, num FROM ip_way_ends WHERE side = 'exit'")}
+        for slot, age in list(state["links"].items())[:IPWAY_EXITS]:
+            if str(slot) in hosts:
+                links[hosts[str(slot)]] = isinstance(age, int) and 0 <= age < 180
+    text = json.dumps({"on": bool(state.get("on")), "links": links,
+                       "error": str(state.get("error") or "")[:300]},
+                      ensure_ascii=False, sort_keys=True)
+    if store.setting("ipway_state:" + host) != text:
+        store.set_setting("ipway_state:" + host, text)
+    if any(links.values()) and not ipway_ready(store, host):
+        store.set_setting("ipway_ready:" + host, "1")
+        log(INFO, "relay %s carries the templates' addresses to an exit" % host)
 
 
 # ---------------------------------------------------------------- at rest
@@ -4441,7 +4765,7 @@ SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_b
 # seal_existing - each is sealed as it is written.
 SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
                ("ovpn_pki", "value"), ("l2tp_accounts", "password"),
-               ("assistant_ai", "api_key"))
+               ("assistant_ai", "api_key"), ("ip_way_ends", "private_key"))
 
 
 def seal_existing(store):
@@ -7645,6 +7969,10 @@ class API(http.server.BaseHTTPRequestHandler):
                 record_l2tp_state(self.store, who, state)
             except Exception as e:
                 log_exception("L2TP state not recorded: %r" % e)
+            try:
+                record_ipway_state(self.store, who, body.get("ipway_state"))
+            except Exception as e:
+                log_exception("the addresses' way not recorded: %r" % e)
             report = body.get("upstream")
             if isinstance(report, dict):
                 text = json.dumps(report, ensure_ascii=False, sort_keys=True)[:2000]
@@ -7675,6 +8003,10 @@ class API(http.server.BaseHTTPRequestHandler):
                     prune_usage(self.store)
                 except Exception as e:
                     log_exception("usage prune failed: %r" % e)
+            try:
+                l2tp_addresses(self.store)
+            except Exception as e:
+                log_exception("L2TP addresses not given: %r" % e)
             by_ip, profiles = self.store.profiles(CATALOGUE, DEFAULT_TEMPLATE[0])
             # The label goes into the nftables element as a comment, so that
             # `smartdns-acl list` on the relay is readable without the
@@ -7698,6 +8030,13 @@ class API(http.server.BaseHTTPRequestHandler):
             except Exception as e:
                 doh = {}
                 log_exception("DoH tokens not built: %r" % e)
+            try:
+                ip_way = ipway_relay_spec(self.store, who, self.relays, self.nodes,
+                                          exit_self(), by_ip, off)
+            except Exception as e:
+                # None: the relay keeps what it has.
+                ip_way = None
+                log_exception("the addresses' way not built: %r" % e)
             return self.reply(200, {"allowed": allowed, "profiles": profiles,
                                     "extra_domains": extra, "doh": doh,
                                     # Names that leave from the relay itself (#20).
@@ -7779,6 +8118,9 @@ class API(http.server.BaseHTTPRequestHandler):
                                     # relay's - none on a single machine.
                                     "wg": wg_spec(self.store, who)
                                     if who in self.relays else {"on": False},
+                                    # The templates' IP addresses, for those
+                                    # who reach it by a tunnel.
+                                    "ip_way": ip_way,
                                     # OpenVPN, the same way.
                                     "ovpn": ovpn_spec(self.store, who)
                                     if who in self.relays else {"on": False},
@@ -7981,7 +8323,9 @@ class API(http.server.BaseHTTPRequestHandler):
                     key = "node_tunnel_state:%s:%s" % (who, r_ip)
                     if self.store.setting(key) != ("1" if up else "0"):
                         self.store.set_setting(key, "1" if up else "0")
+        record_ipway_state(self.store, who, body.get("ipway_state"))
         return 200, {"relays": list(self.relays),
+                     "ip_way": ipway_exit_spec(self.store, who, self.relays),
                      "upstream": (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split(),
                      "resolver": resolver_spec(self.store),
                      # Where 443 and 80 moved to, on every exit.

@@ -281,7 +281,8 @@ check("  each config by its key, at its own address only",
       and "ListenPort = 51820" in text and text.count("[Peer]") == 2)
 nft_text = open(sync.WG_NFT, encoding="utf-8").read()
 check("  and the lock: nothing forwarded into or out of wg0, whatever ip_forward says",
-      'iifname "wg0" drop' in nft_text and 'oifname "wg0" drop' in nft_text
+      'iifname "wg0" oifname != "ddip*" drop' in nft_text
+      and 'oifname "wg0" iifname != "ddip*" drop' in nft_text
       and "hook forward" in nft_text and any(c.endswith("-f " + sync.WG_NFT) for c in ran))
 check("  what it says back: its key, its port, who connected from where",
       sync.WG_REPORT["state"] == {"on": True, "pub": SERVER_PUB, "port": 51820,

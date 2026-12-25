@@ -52,6 +52,7 @@ from datetime import date, datetime, timedelta, timezone
 CONFIG = "/etc/smart-dns/sync.env"
 ACL = "/usr/local/bin/smartdns-acl"
 SHAPE = "/usr/local/bin/smartdns-shape"
+IPWAY = "/usr/local/bin/smartdns-ipway"
 INTERVAL = 30
 # The customer-facing panel, and the only port it is ever served on. Outside
 # the gated ports (53, 80, 443) on purpose: somebody whose address changed is
@@ -1079,6 +1080,22 @@ HEALTH = Health()
 # a plan, and re-running tc every thirty seconds for no reason would be thirty
 # subprocesses a minute to arrive at the state already in the kernel.
 SHAPED = None
+SHAPED_ON = None
+
+
+def tunnel_devices():
+    """The customers' tunnels up now, each with the kernel's number for it: a
+    limit is on the interface, so one made anew has none until it is put back."""
+    out = []
+    try:
+        names = os.listdir("/sys/class/net")
+    except OSError:
+        return out
+    for n in sorted(names):
+        if n in ("wg0", "ovpn-udp", "ovpn-tcp") or (
+                n.startswith("ppp") and os.path.exists(os.path.join(L2TP_RUN, n))):
+            out.append((n, (read_text("/sys/class/net/%s/ifindex" % n) or "").strip()))
+    return out
 
 
 def apply_speeds(allowed):
@@ -1088,12 +1105,13 @@ def apply_speeds(allowed):
     the shaper's job is exactly "these are the limited ones" and an account
     going back to unlimited removes its class rather than setting it huge.
     """
-    global SHAPED
+    global SHAPED, SHAPED_ON
     wanted = sorted(
         ({"ip": a["ip"], "mark": int(a["uid"]), "kbps": int(a.get("kbps") or 0)}
          for a in allowed if a.get("uid") and int(a.get("kbps") or 0) > 0),
-        key=lambda w: w["mark"])
-    if wanted == SHAPED:
+        key=lambda w: (w["mark"], w["ip"]))
+    where = tunnel_devices() if wanted else []
+    if wanted == SHAPED and where == SHAPED_ON:
         return
     if not os.path.exists(SHAPE):
         # An older relay that has not been upgraded yet. Say so once rather
@@ -1111,7 +1129,7 @@ def apply_speeds(allowed):
         return
     if r.stdout.strip():
         print(r.stdout.strip(), flush=True)
-    SHAPED = wanted
+    SHAPED, SHAPED_ON = wanted, where
 
 
 AUTO_ENFORCE = "/etc/smart-dns/auto-enforce"
@@ -3963,6 +3981,8 @@ def node_once():
     if BENCH_STATE["ms"]:
         payload["resolver_bench"] = {"at": int(BENCH_STATE["at"]), "ms": BENCH_STATE["ms"]}
     payload["version"] = installed_version()
+    if IPWAY_STATE["report"] is not None:
+        payload["ipway_state"] = IPWAY_STATE["report"]
     finished_upgrade = upgrade_result()
     if finished_upgrade:
         payload["upgrade_result"] = finished_upgrade
@@ -4014,6 +4034,12 @@ def node_once():
         log_exception("unbound's settings not applied: %s" % e)
     # How fast each resolver answers this node, for the admin panel's card.
     maybe_bench(answer.get("bench"))
+    try:
+        # Its end of the way the templates' addresses take.
+        apply_ipway(answer.get("ip_way"))
+    except Exception as e:
+        IPWAY_STATE["report"] = {"on": False, "error": str(e)[:300]}
+        log_exception("the templates' addresses not applied: %s" % e)
     try:
         apply_relay_tunnels(answer.get("tunnels"))
     except Exception as e:
@@ -4546,13 +4572,75 @@ def upgrade_heard():
         pass
 
 
+# ------------------------------------------------- the templates' addresses
+# IP addresses a template lists, taken from customers' tunnels to an exit:
+# smartdns-ipway does it, told here what the panel says. It is told again
+# every pass, the panel answering or not: which exit is up is seen here, and
+# the panel lives on one of them.
+IPWAY_STATE = {"spec": None, "report": None}
+
+
+def run_ipway(spec):
+    r = subprocess.run([IPWAY, "apply"], input=json.dumps(spec), capture_output=True,
+                       text=True, timeout=120)
+    try:
+        res = json.loads(r.stdout)
+    except ValueError:
+        res = {"on": False, "error": (r.stderr or "no answer").strip()[:300]}
+    return res if isinstance(res, dict) else {"on": False}
+
+
+def apply_ipway(raw):
+    """Bring the addresses' way to what the panel says. None - a panel too
+    old, or one that failed to say - leaves it as it is."""
+    if raw is not None:
+        IPWAY_STATE["spec"] = raw if isinstance(raw, dict) else None
+    spec = IPWAY_STATE["spec"]
+    if spec is None or is_single():
+        return
+    if not os.path.exists(IPWAY):
+        IPWAY_STATE["report"] = {"on": False}
+        return
+    before = IPWAY_STATE["report"] or {}
+    now_ = run_ipway(spec)
+    if now_.get("error") and now_["error"] != before.get("error"):
+        log(ERROR, "the templates' addresses: %s" % now_["error"])
+    if now_.get("on") and now_.get("pick") != before.get("pick"):
+        log(INFO, "the templates' addresses go by exit %s" % next(
+            (l.get("exit") for l in spec.get("links") or []
+             if l.get("slot") == now_["pick"]), "-"))
+    IPWAY_STATE["report"] = now_
+
+
+def ipway_through():
+    """Whether it is up with L2TP carrying everything: only then may L2TP's
+    own lock open."""
+    rep = IPWAY_STATE["report"] or {}
+    return bool(rep.get("on") and rep.get("through"))
+
+
+def ip_ranges(raw):
+    """The networks in a list from the panel, valid ones only."""
+    out = []
+    for v in raw if isinstance(raw, list) else []:
+        try:
+            n = ipaddress.IPv4Network(str(v))
+        except ValueError:
+            continue
+        if n.prefixlen >= 8:
+            out.append(n)
+    return out
+
+
 # ------------------------------------------------------------- WireGuard
 # Split WireGuard: a customer's phone reaches this relay over WireGuard, from
 # inside Iran, and through it only this relay - its DNS, and the services its
 # DNS sends here, which go on through the tunnel to the exit as ever. Each
 # config has an address of its own that the panel registers like any other,
 # so the allowed list, the templates, the counters and the gate all treat it
-# the same. Nothing arriving on wg0 is forwarded anywhere: it is never a VPN.
+# the same. Nothing arriving on wg0 is forwarded anywhere but to an exit, and
+# there only to the addresses the customer's template lists (smartdns-ipway,
+# which checks each packet before this lock does): it is never a VPN.
 WG_BIN = "/usr/bin/wg"
 WG_IF = "wg0"
 WG_ADDR = "10.66.0.1/16"
@@ -4598,8 +4686,8 @@ def wg_nft_text(port, bind=False, ok=()):
             "table inet %s {\n%s"
             "    chain forward {\n"
             "        type filter hook forward priority -10 ; policy accept ;\n"
-            "        iifname \"%s\" drop\n"
-            "        oifname \"%s\" drop\n"
+            "        iifname \"%s\" oifname != \"ddip*\" drop\n"
+            "        oifname \"%s\" iifname != \"ddip*\" drop\n"
             "    }\n"
             "}\n" % (WG_TABLE, WG_TABLE, WG_TABLE, door, WG_IF, WG_IF))
 
@@ -4782,7 +4870,8 @@ def apply_wg(raw):
 # registers like any other (one per listener), so the allowed list, counters
 # and gate treat them the same. The panel holds the CA and makes every
 # certificate; a listener lets in only the profiles it is told of
-# (ccd-exclusive), and nothing arriving on its tun is forwarded anywhere.
+# (ccd-exclusive), and nothing arriving on its tun is forwarded anywhere but
+# to an exit, for the addresses the customer's template lists - as WireGuard.
 OVPN_BIN = "/usr/sbin/openvpn"
 OVPN_DIR = "/etc/openvpn/server"
 OVPN_KEYS = os.path.join(OVPN_DIR, "smartdns")
@@ -4823,8 +4912,8 @@ def ovpn_nft_text(ports=None, bind=False, ok=()):
             "table inet %s {\n%s"
             "    chain forward {\n"
             "        type filter hook forward priority -10 ; policy accept ;\n"
-            "        iifname \"ovpn-*\" drop\n"
-            "        oifname \"ovpn-*\" drop\n"
+            "        iifname \"ovpn-*\" oifname != \"ddip*\" drop\n"
+            "        oifname \"ovpn-*\" iifname != \"ddip*\" drop\n"
             "    }\n"
             "}\n" % (OVPN_TABLE, OVPN_TABLE, OVPN_TABLE, door))
 
@@ -4893,8 +4982,9 @@ def clean_ovpn_clients(raw):
         if not isinstance(c, dict) or not OVPN_CN_RE.fullmatch(str(c.get("cn") or "")):
             continue
         pair = {p: str(c.get(p) or "") for p in ("udp", "tcp")}
+        pair["routes"] = ip_ranges(c.get("routes"))
         if all(ovpn_in_net(pair[p], p) and pair[p].split(".")[3] not in ("0", "255")
-               and pair[p] != ovpn_server_addr(p) for p in pair):
+               and pair[p] != ovpn_server_addr(p) for p in ("udp", "tcp")):
             out[str(c["cn"])] = pair
     return out
 
@@ -4960,13 +5050,16 @@ def ovpn_write_pki(pki):
 
 def ovpn_ccd(proto, clients):
     """One file for each profile this listener lets in, its fixed address in
-    it; the rest removed. Returns the common names removed."""
+    it and the addresses its customer's template lists - which the app is
+    given as it connects; the rest removed. Returns the common names removed."""
     d = os.path.join(OVPN_DIR, "smartdns-ccd-" + proto)
     os.makedirs(d, mode=0o755, exist_ok=True)
     os.chmod(d, 0o755)
     for cn, pair in clients.items():
-        write_if_changed(os.path.join(d, cn), "ifconfig-push %s %s\n" % (pair[proto], OVPN_MASK),
-                         0o644)
+        write_if_changed(os.path.join(d, cn), "ifconfig-push %s %s\n" % (
+            pair[proto], OVPN_MASK) + "".join(
+                "push \"route %s %s\"\n" % (n.network_address, n.netmask)
+                for n in pair.get("routes") or ()), 0o644)
     gone = [n for n in os.listdir(d) if n not in clients]
     for n in gone:
         os.unlink(os.path.join(d, n))
@@ -5124,6 +5217,12 @@ def apply_ovpn(raw):
 # arriving through the tunnel goes anywhere. One pre-shared key for the
 # service (IPsec), a name and password for each customer (PPP), and one
 # connection at a time for each name on this relay.
+#
+# Unless the admin ticks "through": then all of the customer's internet comes
+# down the tunnel - the addresses their template lists on to the exit, the
+# rest out of this relay (smartdns-ipway). Each account has an address of its
+# own for that, which the panel registers, so it is counted, limited and shut
+# like any other.
 L2TP_SWANCTL = "/etc/swanctl/conf.d/smartdns-l2tp.conf"
 L2TP_XL2TPD = "/etc/xl2tpd/xl2tpd.conf"
 L2TP_PPP_OPTIONS = "/etc/ppp/options.smartdns-l2tp"
@@ -5143,10 +5242,33 @@ L2TP_UNITS = ("strongswan", "xl2tpd")
 L2TP_MARK = "# written by smartdns-sync"
 
 
-def l2tp_nft_text(ipsec=True):
+# What a customer whose L2TP carries everything may ask of this relay: its
+# DNS and services, and the page that says why, when their plan has ended.
+L2TP_OPEN = "53, 80, 443, 853, 1119, 4070, 5297-5299, 8853"
+
+
+def l2tp_nft_text(ipsec=True, through=False):
     """L2TP only inside IPsec - unless the admin turned IPsec off - and
     nothing from the tunnel to anywhere, this relay included: the sign-in is
-    all it is for."""
+    all it is for. `through`: smartdns-ipway says what may pass, and here
+    only the relay's own services are open."""
+    if through:
+        return ("%s: L2TP%s, carrying its customers' internet\n"
+                "table inet %s\n"
+                "delete table inet %s\n"
+                "table inet %s {\n"
+                "    chain input {\n"
+                "        type filter hook input priority -15 ; policy accept ;\n"
+                "%s"
+                "        ip saddr %s iifname != \"ppp*\" drop\n"
+                "        ip saddr %s meta l4proto { tcp, udp } th dport { %s } accept\n"
+                "        ip saddr %s icmp type echo-request accept\n"
+                "        ip saddr %s drop\n"
+                "    }\n"
+                "}\n" % (L2TP_MARK, " only inside IPsec" if ipsec else
+                         " without IPsec, as the admin set", L2TP_TABLE, L2TP_TABLE, L2TP_TABLE,
+                         "        udp dport 1701 meta ipsec missing drop\n" if ipsec else "",
+                         L2TP_NET, L2TP_NET, L2TP_OPEN, L2TP_NET, L2TP_NET))
     return ("%s: L2TP%s, and nothing through it\n"
             "table inet %s\n"
             "delete table inet %s\n"
@@ -5201,20 +5323,23 @@ def l2tp_swanctl_text(psk):
             "}\n" % (L2TP_MARK, psk))
 
 
-def l2tp_xl2tpd_text():
+def l2tp_xl2tpd_text(through=False):
+    """`through`: the address is the account's own, from chap-secrets."""
     return ("; written by smartdns-sync: L2TP, the sign-in for the DNS service\n"
             "[global]\n"
             "port = 1701\n"
             "\n"
             "[lns default]\n"
-            "ip range = 10.68.0.2-10.68.255.254\n"
+            "%s"
             "local ip = 10.68.0.1\n"
             "require chap = yes\n"
             "refuse pap = yes\n"
             "require authentication = yes\n"
             "name = %s\n"
             "pppoptfile = %s\n"
-            "length bit = yes\n" % (L2TP_SERVER_NAME, L2TP_PPP_OPTIONS))
+            "length bit = yes\n" % ("assign ip = no\n" if through else
+                                    "ip range = 10.68.0.2-10.68.255.254\n",
+                                    L2TP_SERVER_NAME, L2TP_PPP_OPTIONS))
 
 
 def l2tp_ppp_text(relay):
@@ -5262,8 +5387,22 @@ def clean_l2tp_accounts(raw):
     return out
 
 
-def l2tp_secrets_text(old, accounts):
-    """chap-secrets with our accounts in it, the lines of anything else kept."""
+def clean_l2tp_addresses(raw):
+    """{name: its own address}, while L2TP carries everything."""
+    out, seen = {}, set()
+    for a in raw if isinstance(raw, list) else []:
+        name, addr = str((a or {}).get("name") or ""), str((a or {}).get("addr") or "")
+        if L2TP_NAME_RE.fullmatch(name) and is_ipv4(addr) and addr != "10.68.0.1" \
+                and addr not in seen \
+                and ipaddress.IPv4Address(addr) in ipaddress.ip_network(L2TP_NET):
+            seen.add(addr)
+            out[name] = addr
+    return out
+
+
+def l2tp_secrets_text(old, accounts, addresses=None):
+    """chap-secrets with our accounts in it, the lines of anything else kept.
+    `addresses`: each account only on its own; one without has no line."""
     keep = [l for l in (old or "").splitlines()
             if not l.endswith(" # smartdns-l2tp") and l != "# smartdns-l2tp accounts below"]
     while keep and not keep[-1].strip():
@@ -5272,8 +5411,10 @@ def l2tp_secrets_text(old, accounts):
         return "\n".join(keep) + "\n" if keep else ""
     lines = keep + ["", "# smartdns-l2tp accounts below"] if keep else \
         ["# smartdns-l2tp accounts below"]
-    lines += ['"%s" %s "%s" * # smartdns-l2tp' % (n, L2TP_SERVER_NAME, accounts[n])
-              for n in sorted(accounts)]
+    lines += ['"%s" %s "%s" %s # smartdns-l2tp' % (
+                  n, L2TP_SERVER_NAME, accounts[n],
+                  "*" if addresses is None else addresses[n])
+              for n in sorted(accounts) if addresses is None or n in addresses]
     return "\n".join(lines) + "\n"
 
 
@@ -5383,9 +5524,13 @@ def apply_l2tp(raw):
         return
     relay = CFG["SELF_IP"]
     accounts = clean_l2tp_accounts(raw.get("accounts"))
+    # All of the customers' internet, once smartdns-ipway - run just before
+    # this - is there to police it.
+    through = raw.get("through") is True and ipway_through()
+    addresses = clean_l2tp_addresses(raw.get("accounts")) if through else None
     # The lock first: without it, better no L2TP than one open to anything.
     os.makedirs(os.path.dirname(L2TP_NFT), exist_ok=True)
-    if write_if_changed(L2TP_NFT, l2tp_nft_text(ipsec)) \
+    if write_if_changed(L2TP_NFT, l2tp_nft_text(ipsec, through)) \
             or nft("list", "table", "inet", L2TP_TABLE).returncode:
         locked = nft("-f", L2TP_NFT)
         if locked.returncode:
@@ -5396,7 +5541,8 @@ def apply_l2tp(raw):
     for path, text, mode in ((L2TP_UP, L2TP_UP_TEXT, 0o755), (L2TP_DOWN, L2TP_DOWN_TEXT, 0o755)):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         write_if_changed(path, text, mode)
-    write_if_changed(L2TP_SECRETS, l2tp_secrets_text(read_text(L2TP_SECRETS), accounts), 0o600)
+    write_if_changed(L2TP_SECRETS, l2tp_secrets_text(read_text(L2TP_SECRETS), accounts,
+                                                     addresses), 0o600)
     errors = []
     if not ipsec:
         # Plain L2TP: no IPsec under it, so none running here either.
@@ -5416,7 +5562,7 @@ def apply_l2tp(raw):
             errors.append("IPsec: %s" % (loaded.stderr or loaded.stdout).strip()[:150])
         else:
             log(INFO, "L2TP: IPsec ready")
-    l2tp_new = write_if_changed(L2TP_XL2TPD, l2tp_xl2tpd_text(), 0o644)
+    l2tp_new = write_if_changed(L2TP_XL2TPD, l2tp_xl2tpd_text(through), 0o644)
     l2tp_new |= write_if_changed(L2TP_PPP_OPTIONS, l2tp_ppp_text(relay), 0o644)
     if l2tp_new or sh("systemctl", "is-active", "xl2tpd").returncode:
         sh("systemctl", "enable", "xl2tpd")
@@ -5426,6 +5572,10 @@ def apply_l2tp(raw):
         else:
             log(INFO, "L2TP on, %d account(s)" % len(accounts))
     L2TP_REPORT["accounts"] = set(accounts)
+    if raw.get("through") is True and not through:
+        errors.append("همهٔ اینترنت هنوز از رله رد نمی‌شود: %s" % (
+            (IPWAY_STATE["report"] or {}).get("error")
+            or "نصب‌کننده را یک بار دیگر روی رله اجرا کنید"))
     L2TP_REPORT["state"] = {"on": not errors, "error": "؛ ".join(errors),
                             "sessions": l2tp_police(accounts, l2tp_sessions())}
 
@@ -5528,6 +5678,8 @@ def sync_once():
             except Exception as e:
                 log(WARN, "WireGuard not read: %s" % e)
         payload["wg_state"] = WG_REPORT["state"]
+    if IPWAY_STATE["report"] is not None:
+        payload["ipway_state"] = IPWAY_STATE["report"]
     if OVPN_REPORT["state"] is not None:
         if OVPN_REPORT["state"].get("on"):
             try:
@@ -5694,6 +5846,12 @@ def sync_once():
     except Exception as e:
         log_exception("your own tunnel not checked: %s" % e)
     try:
+        # Before the tunnels: L2TP opens its lock only once this is up.
+        apply_ipway(answer.get("ip_way"))
+    except Exception as e:
+        IPWAY_STATE["report"] = {"on": False, "error": str(e)[:300]}
+        log_exception("the templates' addresses not applied: %s" % e)
+    try:
         apply_wg(answer.get("wg"))
     except Exception as e:
         WG_REPORT["state"] = {"on": False, "error": str(e)[:300]}
@@ -5822,6 +5980,12 @@ def sync_loop():
             fails = 0
         except Exception as e:
             fails += 1
+            try:
+                # The exit that is down may be the one the panel is on: its
+                # customers' addresses go by another meanwhile.
+                apply_ipway(None)
+            except Exception as why:
+                log(WARN, "the templates' addresses not looked after: %s" % why)
             # Noisy for the first few, then quiet: if the exit is down for an
             # hour the journal should not be mostly this message. The allowlist
             # already in the kernel keeps working throughout - a sync outage
@@ -8552,6 +8716,9 @@ def wg_box(info):
         out.append("<p class='note' style='margin:2px 16px'><b>%s</b>%s: %s</p>"
                    % (html.escape(d.get("server") or d["address"]),
                       " — %s" % html.escape(d["note"]) if d.get("note") else "", wg_state(d)))
+    if any(d.get("stale") for d in devices):
+        out.append("<p class='note'><b>⚠️ کانفیگ شما به‌روزرسانی شده است.</b> کانفیگ تازه را "
+                   "بگیرید و جای قبلی بگذارید تا همهٔ بازی‌ها و سرویس‌ها درست کار کنند.</p>")
     if wg.get("self") and wg.get("room"):
         # Every server still without one gets its config in the same go.
         out.append("<form method='post' action='/wg-new'><button>%s</button></form>"
@@ -8653,6 +8820,20 @@ L2TP_HELP = ("<h3>تنظیم در گوشی</h3>"
              "<p class='note'>اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود. "
              "DNS گوشی را مثل همیشه روی آدرس‌های DNS سرویس بگذارید.</p>")
 
+# While L2TP carries everything, "send all traffic" is what makes it work.
+L2TP_FULL_HELP = ("<h3>تنظیم</h3>"
+                  "<p class='note'><b>آیفون:</b> Settings ← VPN ← Add VPN Configuration ← Type: "
+                  "<b>L2TP</b>. اطلاعات بالا را بگذارید و <b>Send All Traffic را روشن کنید</b>."
+                  "<br><b>مک:</b> System Settings ← VPN ← Add VPN ← L2TP over IPSec؛ در Options "
+                  "«Send all traffic over VPN connection» را روشن کنید.<br>"
+                  "<b>ویندوز:</b> Settings ← VPN ← Add؛ نوع L2TP/IPsec. تیک «Use default gateway "
+                  "on remote network» را نگه دارید (خودش روشن است).<br>"
+                  "<b>اندروید:</b> اندروید ۱۲ به بعد L2TP ندارد؛ از وایرگارد یا OpenVPN استفاده "
+                  "کنید.</p>"
+                  "<p class='note'>تا وقتی وصل هستید همهٔ اینترنت شما از این سرور رد می‌شود و "
+                  "<b>همهٔ آن از حجم شما کم می‌شود</b>، نه فقط سرویس‌ها. این اتصال فیلترشکن "
+                  "نیست. اگر قبلاً Send All Traffic را خاموش کرده بودید، الان روشنش کنید.</p>")
+
 L2TP_PLAIN_HELP = ("<h3>تنظیم</h3>"
                    "<p class='note'>این سرویس L2TP را <b>بدون IPsec و بدون کلید مشترک</b> می‌دهد: "
                    "نوع اتصال L2TP ساده است و Secret خالی می‌ماند. آیفون، مک و اندروید این حالت "
@@ -8667,7 +8848,11 @@ def l2tp_box(info):
     lt = info.get("l2tp") or {}
     if not lt.get("on"):
         return ""
-    out = ["<details class='pw' id='l2tp'><summary>🔐 L2TP — ثبت خودکار آی‌پی</summary>",
+    full = bool(lt.get("through"))
+    out = ["<details class='pw' id='l2tp'><summary>🔐 L2TP</summary>",
+           "<p class='note'>با L2TP به سرور وصل شوید: بدون نصب برنامه، همهٔ اینترنت شما از این "
+           "سرور رد می‌شود و آی‌پی‌تان هم خودکار ثبت است. DNS را هم مثل همیشه تنظیم کنید.</p>"
+           ] if full else ["<details class='pw' id='l2tp'><summary>🔐 L2TP — ثبت خودکار آی‌پی</summary>",
            "<p class='note'>آی‌پی اینترنتتان مدام عوض می‌شود؟ با L2TP به سرور وصل شوید: تا "
            "وقتی وصل هستید، آی‌پی فعلی‌تان خودکار برایتان ثبت است — حدود یک دقیقه بعد از "
            "وصل شدن. سرویس‌ها مثل همیشه از DNS می‌روند؛ L2TP فقط شما را می‌شناساند.</p>"]
@@ -8681,9 +8866,11 @@ def l2tp_box(info):
     out.append(copy_field(lt.get("password") or "", "Password — رمز"))
     if lt.get("psk"):
         out.append(copy_field(lt["psk"], "Secret — کلید مشترک (PSK)"))
-        out.append(L2TP_HELP + "</details>")
+        out.append((L2TP_FULL_HELP if full else L2TP_HELP) + "</details>")
     else:
-        out.append(L2TP_PLAIN_HELP + "</details>")
+        out.append((L2TP_FULL_HELP + "<p class='note'>این سرویس L2TP را بدون IPsec می‌دهد؛ آیفون "
+                    "و مک وصل نمی‌شوند. از روتر، MikroTik یا ویندوز (با تنظیم رجیستری "
+                    "ProhibitIpSec) وصل شوید.</p>" if full else L2TP_PLAIN_HELP) + "</details>")
     return "".join(out)
 
 

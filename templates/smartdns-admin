@@ -449,6 +449,27 @@ class Store:
                 "CREATE TRIGGER IF NOT EXISTS l2tp_account_gone AFTER DELETE ON l2tp_accounts"
                 " BEGIN DELETE FROM l2tp_sessions WHERE user_id = OLD.user_id;"
                 " DELETE FROM ips WHERE wg = 3 AND user_id = OLD.user_id; END")
+        # An address for each account while L2TP carries everything (ips.wg =
+        # 4), and the addresses a WireGuard config had when it was taken.
+        for table, col in (("l2tp_accounts", "address"), ("wg_devices", "routes")):
+            if col not in {r[1] for r in self.db.execute("PRAGMA table_info(%s)" % table)}:
+                self.db.execute("ALTER TABLE %s ADD COLUMN %s TEXT" % (table, col))
+        if have:
+            self.db.execute(
+                "CREATE TRIGGER IF NOT EXISTS l2tp_address_gone AFTER DELETE ON l2tp_accounts"
+                " BEGIN DELETE FROM ips WHERE wg = 4 AND user_id = OLD.user_id; END")
+        # The IP addresses each template sends through the exit, and the two
+        # ends of their way - the panel's too.
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS template_ips ("
+            " template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,"
+            " cidr TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', added_at TEXT NOT NULL,"
+            " PRIMARY KEY (template_id, cidr))")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS ip_way_ends ("
+            " host TEXT NOT NULL, side TEXT NOT NULL, num INTEGER NOT NULL,"
+            " public_key TEXT NOT NULL, private_key BLOB NOT NULL,"
+            " PRIMARY KEY (host, side), UNIQUE (side, num))")
         # Plans bought to start when the running one ends - the panel's too.
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS reserved_plans ("
@@ -1932,7 +1953,8 @@ SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_b
 # Where the sealed keys are kept - counted with the pictures.
 SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
                ("l2tp_accounts", "password"),
-               ("ovpn_pki", "value"), ("assistant_ai", "api_key"))
+               ("ovpn_pki", "value"), ("assistant_ai", "api_key"),
+               ("ip_way_ends", "private_key"))
 
 
 # ---------------------------------------------------------------- resolvers
@@ -2765,6 +2787,48 @@ def handover_tick(now=None):
             ip, why or "the relay has its new setting - this end follows"))
 
 
+SMARTDNS_IPWAY = "/usr/local/bin/smartdns-ipway"
+IPWAY_TICK = {"at": 0.0, "off": False}
+
+
+def ipway_tick():
+    """This exit's end of the way the templates' IP addresses take, every
+    half minute - a node's is its own sync's to keep."""
+    if time.time() - IPWAY_TICK["at"] < 30:
+        return
+    IPWAY_TICK["at"] = time.time()
+    if one_server() or not os.path.exists(SMARTDNS_IPWAY):
+        return
+    mod, me_ = panel_mod(), exit_address()
+    spec = mod.ipway_exit_spec(STORE, me_, relay_list(), unseal)
+    idle = not spec["relays"]
+    if idle and IPWAY_TICK["off"]:
+        return
+    r = subprocess.run([SMARTDNS_IPWAY, "apply"], input=json.dumps(spec), capture_output=True,
+                       text=True, timeout=120)
+    try:
+        state = json.loads(r.stdout)
+    except ValueError:
+        state = {"on": False, "error": (r.stderr or "").strip()[:300] or "no answer"}
+    before = ipway_state(me_).get("error")
+    if state.get("error") and state["error"] != before:
+        log(ERROR, "the templates' addresses: %s" % state["error"])
+    IPWAY_TICK["off"] = idle and not state.get("error")
+    text = json.dumps({"on": bool(state.get("on")), "links": {},
+                       "error": str(state.get("error") or "")[:300]},
+                      ensure_ascii=False, sort_keys=True)
+    if setting("ipway_state:" + me_) != text:
+        put_setting("ipway_state:" + me_, text)
+
+
+def ipway_state(host):
+    try:
+        state = json.loads(setting("ipway_state:" + host) or "{}")
+    except ValueError:
+        state = {}
+    return state if isinstance(state, dict) else {}
+
+
 def handover_loop():
     while True:
         time.sleep(5)
@@ -2772,6 +2836,10 @@ def handover_loop():
             handover_tick()
         except Exception as e:
             log(WARN, "tunnel handover: %r" % e)
+        try:
+            ipway_tick()
+        except Exception as e:
+            log(WARN, "the templates' addresses: %r" % e)
         try:
             ct_auto_tick()
         except Exception as e:
@@ -9410,11 +9478,12 @@ def wg_config(dev):
     if not server or priv is None:
         return ""
     mtu, keep = wg_mtu(), wg_keepalive()
+    routes = panel_mod().wg_routes(STORE, dev)
     return ("[Interface]\nPrivateKey = %s\nAddress = %s/32\nDNS = %s\n%s\n"
-            "[Peer]\nPublicKey = %s\nEndpoint = %s:%d\nAllowedIPs = %s/32\n%s"
+            "[Peer]\nPublicKey = %s\nEndpoint = %s:%d\nAllowedIPs = %s\n%s"
             % (priv.decode("ascii"), dev["address"], dev["relay"],
                "MTU = %d\n" % mtu if mtu else "", server, wg_endpoint_host(dev["relay"]),
-               wg_port(), dev["relay"], "PersistentKeepalive = %d\n" % keep if keep else ""))
+               wg_port(), ", ".join([dev["relay"] + "/32"] + routes), "PersistentKeepalive = %d\n" % keep if keep else ""))
 
 
 def wg_ready_relays():
@@ -9636,6 +9705,9 @@ def wg_page(path):
                   for r in wg_ready_relays()) if len(wg_ready_relays()) > 1 else "")]
     for d in devs:
         text = wg_config(d)
+        if text and wg_setting("wg_self") == "0":
+            # The customer cannot fetch it: it is copied from here for them.
+            panel_mod().wg_taken(STORE, d)
         seen = (show_date(d["last_handshake"], True) if d["last_handshake"]
                 else "هنوز وصل نشده")
         out.append(
@@ -10072,7 +10144,12 @@ def l2tp_admin_page(p):
         "<form method='post' action='/%s/l2tp-save' class='settings'>"
         "<div class='set-group'><h3>کلی</h3>"
         "<label class='set-row'><span><b>روشن</b><small>L2TP روی رله‌های انتخاب‌شده"
-        "</small></span><input type='checkbox' name='on' value='1'%s></label></div>"
+        "</small></span><input type='checkbox' name='on' value='1'%s></label>"
+        "<label class='set-row'><span><b>همهٔ اینترنت مشتری از رله برود</b><small>خاموش: L2TP "
+        "فقط آی‌پی مشتری را ثبت می‌کند. روشن: هر چه مشتری در اینترنت باز کند از این رله رد "
+        "می‌شود؛ حجم رله خیلی بیشتر مصرف می‌شود (هر گیگ دانلود، حدود دو گیگ ترافیک رله) و کارهای "
+        "مشتری به اسم آی‌پی رلهٔ شما ثبت می‌شود</small></span>"
+        "<input type='checkbox' name='through' value='1'%s></label></div>"
         "<div class='set-group'><h3>کلید مشترک (PSK)</h3>"
         "<label class='set-row'><span><b>IPsec با کلید مشترک</b><small>خاموش: اتصال بدون "
         "کلید و بدون رمزگذاری؛ آیفون و مک این حالت را ندارند</small></span>"
@@ -10094,6 +10171,11 @@ def l2tp_admin_page(p):
         "یک دقیقه بعد از وصل شدن. قطع که کرد، آن آی‌پی هم برداشته می‌شود. برای کسی که آی‌پی‌اش "
         "مدام عوض می‌شود، دیگر ثبت دستی لازم نیست. خود سرویس‌ها مثل همیشه از DNS می‌روند و رله "
         "چیزی را از تونل L2TP جایی نمی‌برد.</p>"
+        "<p class='muted'>با «همهٔ اینترنت مشتری از رله برود» برعکس می‌شود: Send All Traffic باید "
+        "<b>روشن</b> باشد. آی‌پی‌های قالب مشتری از سرور خارج می‌روند و بقیه از اینترنت خود رله، پس "
+        "فیلترشکن نیست. همه‌اش از حجم مشتری کم می‌شود، محدودیت سرعت دارد و با تمام شدن پلن بسته "
+        "می‌شود. شبکهٔ داخلی سرور و پورت ۲۵ (ایمیل) بسته است. با عوض کردن این تیک، راهنمای مشتری "
+        "در پنل و ربات هم عوض می‌شود؛ به مشتری‌های قبلی خبر بدهید تنظیم گوشی‌شان را عوض کنند.</p>"
         "<p class='muted'>بدون IPsec نام کاربری و رمز هنوز لازم است، ولی اتصال رمزگذاری "
         "نمی‌شود و آیفون و مک وصل نمی‌شوند؛ برای روتر، MikroTik و ویندوز (با تنظیم رجیستری "
         "ProhibitIpSec) است.</p>"
@@ -10103,7 +10185,8 @@ def l2tp_admin_page(p):
         "تازه قبلی را قطع می‌کند. پورت‌های UDP ۵۰۰، ۴۵۰۰ و ۱۷۰۱ رله برای L2TP است. اگر آی‌پی "
         "مشتری به حساب دیگری ثبت باشد (مثلاً دو نفر پشت یک اینترنت)، برایش ثبت نمی‌شود.</p>"
         "</details></div>"
-        % (p, " checked" if on else "", " checked" if ipsec else "",
+        % (p, " checked" if on else "", " checked" if setting("l2tp_through") == "1" else "",
+           " checked" if ipsec else "",
            html.escape(psk, quote=True),
            "".join(relay_rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
            " checked" if picked_plans is None else "", " checked" if picked_plans is not None
@@ -11814,6 +11897,7 @@ ACTION_SECTION = {
     "devices-settings": "plans", "wallet-settings": "plans", "ref-settings": "plans",
     "template-new": "templates", "template-save": "templates", "template-delete": "templates",
     "template-rules": "templates", "template-blocklists": "templates",
+    "template-ips": "templates",
     "domain-add": "templates", "domain-del": "templates", "blocked-add": "templates",
     "group-add": "templates", "group-save": "templates", "group-del": "templates",
     "blocked-del": "templates", "forward-add": "templates", "forward-del": "templates",
@@ -11874,6 +11958,7 @@ RESELLER_SECTIONS = {"users", "receipts", "tickets", "plans", "templates", "bot"
 # And inside those, what is set for every customer at once.
 RESELLER_NEVER = {"domains", "discount-save", "discount-active", "discount-delete",
                   "devices-settings", "wallet-settings", "ref-settings", "domain-add",
+                  "template-ips",       # out of the owner's servers, like a domain
                   "domain-del", "group-add", "group-save", "group-del", "blocked-add", "blocked-del", "forward-add", "forward-del",
                   # The bot page is their own bot; the API page is every key.
                   "api", "api-key-new", "api-key-revoke", "api-webhook-save",
@@ -14087,6 +14172,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
             text = wg_config(dev) if dev else ""
             if not text:
                 return self.send("<h1>404</h1>", 404)
+            panel_mod().wg_taken(STORE, dev)
             return self.send(text, 200, {
                 "Content-Type": "text/plain; charset=utf-8",
                 "Content-Disposition": "attachment; filename=%s" % wg_file_name(dev["id"])})
@@ -15286,8 +15372,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
                     "علامت خورده‌اند، حتی در این قالب هم مسیریابی نمی‌شوند. "
                     "برای روشن کردنشان یک قالب تازه بسازید و آنجا تیکشان بزنید."
                     "</p></div>"
-                    % html.escape(t["name"])) + template_rules_card(t, p) \
-                + template_lists_card(t, p)
+                    % html.escape(t["name"])) + template_ips_card(t, p) \
+                + template_rules_card(t, p) + template_lists_card(t, p)
 
         groups = STORE.template_groups(t["id"])
         off = STORE.template_domains_off(t["id"])
@@ -15471,6 +15557,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
   });
 })();
 </script>""")
+        out.append(template_ips_card(t, p))
         out.append(template_rules_card(t, p))
         out.append(template_lists_card(t, p))
         return "".join(out)
@@ -17039,6 +17126,26 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 domain, "؛ جزو %s هم بود و دیگر از رله نمی‌رود" % "، ".join(also[:3])
                 if also else ""))
 
+        if rest == "template-ips":
+            tid = int(one("id")) if one("id").isdigit() else 0
+            if not STORE.one("SELECT 1 FROM templates WHERE id = ?", (tid,)):
+                return self.redirect("templates?m=!قالب پیدا نشد")
+            try:
+                rows = panel_mod().ipway_parse(one("ips"), relay_list())
+            except ValueError as e:
+                return self.redirect("templates?t=%d&m=!%s؛ چیزی ذخیره نشد" % (tid, e))
+            before = {r["cidr"] for r in STORE.q(
+                "SELECT cidr FROM template_ips WHERE template_id = ?", (tid,))}
+            with STORE.lock:
+                STORE.db.execute("DELETE FROM template_ips WHERE template_id = ?", (tid,))
+                STORE.db.executemany(
+                    "INSERT INTO template_ips (template_id, cidr, note, added_at)"
+                    " VALUES (?, ?, ?, ?)", [(tid, c, n, now()) for c, n in rows])
+                STORE.db.commit()
+            return self.redirect("templates?t=%d&m=%s" % (tid, (
+                "ذخیره شد؛ تا یک دقیقه دیگر روی سرورها اعمال می‌شود. مشتری‌های وایرگارد باید "
+                "کانفیگ را دوباره بگیرند" if before != {c for c, _ in rows} else "ذخیره شد")))
+
         if rest == "template-blocklists":
             tid = int(one("id") or 0)
             ids = [r["id"] for r in STORE.q("SELECT id FROM templates ORDER BY id")]
@@ -17367,6 +17474,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 return back("!برای IPsec کلید مشترک بگذارید، یا IPsec را خاموش کنید")
             settings = {"l2tp_on": "1" if one("on") == "1" else "0",
                         "l2tp_ipsec": "1" if ipsec else "0", "l2tp_psk": psk,
+                        "l2tp_through": "1" if one("through") == "1" else "0",
                         "l2tp_relays": "" if set(ticked) == set(known) else json.dumps(ticked),
                         "l2tp_plans": "" if one("plans_mode") != "some" else json.dumps(plans)}
             for key, value in settings.items():
@@ -18265,6 +18373,69 @@ def custom_groups_card(p, groups, rows):
         out.append("<p class='muted'>حذف گروه دامنه‌های داخلش را هم پاک می‌کند.</p>")
     out.append("</div>")
     return "".join(out)
+
+
+def ipway_line():
+    """How the way the addresses take is doing, a line for each relay."""
+    if one_server():
+        return ("<p class='bad'>این سرور هم رله است و هم خارج؛ وایرگارد و OpenVPN اینجا نیستند، "
+                "پس این لیست کاری نمی‌کند.</p>")
+    if not (wg_on() or setting("ovpn_on") == "1"
+            or (setting("l2tp_on") == "1" and setting("l2tp_through") == "1")):
+        return ("<p class='bad'>وایرگارد و OpenVPN خاموش‌اند؛ تا یکی را از تنظیمات روشن نکنید، "
+                "این لیست کاری نمی‌کند.</p>")
+    here = ipway_state(exit_address())
+    out = []
+    if here.get("error"):
+        out.append("<p class='bad'>سرور خارج: %s</p>" % html.escape(here["error"]))
+    for r in relay_list():
+        if setting("single:" + r) == "1":
+            continue
+        st, links = ipway_state(r), ipway_state(r).get("links") or {}
+        up = [ip for ip, ok in links.items() if ok]
+        out.append("<p style='margin:4px 0'>رله <code dir='ltr'>%s</code>: %s</p>" % (
+            html.escape(r),
+            "<span class='bad'>%s</span>" % html.escape(st["error"]) if st.get("error") else
+            "<span class='pill ok'>وصل</span> به %s" % "، ".join(
+                "<code dir='ltr'>%s</code>" % html.escape(x) for x in up) if up else
+            "<span class='bad'>به هیچ سرور خارجی وصل نیست</span> — پورت UDP %d این رله باید باز "
+            "باشد" % panel_mod().IPWAY_PORT if links else
+            "<span class='muted'>در انتظار رله؛ اگر چند دقیقه همین ماند، نصب‌کنندهٔ همین نسخه را "
+            "روی رله هم اجرا کنید</span>"))
+    return "".join(out)
+
+
+def template_ips_card(t, p):
+    """A template's own page: the IP addresses its customers' tunnels send
+    through the exit. The owner's to set - a reseller sees none of it."""
+    if seller() is not None:
+        return ""
+    rows = STORE.q("SELECT cidr, note FROM template_ips WHERE template_id = ?"
+                   " ORDER BY added_at, rowid", (t["id"],))
+    text = "\n".join((r["cidr"][:-3] if r["cidr"].endswith("/32") else r["cidr"])
+                     + ("  " + r["note"] if r["note"] else "") for r in rows)
+    return ("<div class='card' id='ips'><h2>🧭 آی‌پی‌های این قالب%s</h2>"
+            "<p class='muted'>برای بازی یا برنامه‌ای که مستقیم به آی‌پی وصل می‌شود و DNS رویش اثر "
+            "ندارد. دستگاه مشتری فقط همین آی‌پی‌ها را از <b>وایرگارد</b> یا <b>OpenVPN</b> به رله "
+            "می‌فرستد و از سرور خارج بیرون می‌روند؛ بقیهٔ اینترنتش مستقیم می‌ماند.</p>%s"
+            "<form method='post' action='/%s/template-ips'>"
+            "<input type='hidden' name='id' value='%d'>"
+            "<label>هر خط یک آی‌پی یا رنج، و بعدش اگر خواستید یک یادداشت</label>"
+            "<textarea name='ips' rows='%d' dir='ltr' spellcheck='false' "
+            "placeholder='34.107.0.0/17  Creative servers'>%s</textarea>"
+            "<div style='margin-top:10px'><button>ذخیره</button></div></form>"
+            "<details class='help'><summary>راهنما</summary>"
+            "<p class='muted'>شکل‌های درست: <code dir='ltr'>34.107.5.23</code>، "
+            "<code dir='ltr'>34.107.0.0/17</code> یا <code dir='ltr'>34.107.5.1-34.107.5.90</code>. "
+            "آی‌پی خصوصی، رنج بزرگ‌تر از /8 و رنجی که آی‌پی رلهٔ خودتان در آن است قبول نمی‌شود.</p>"
+            "<p class='muted'>بعد از عوض کردن لیست، مشتری وایرگارد باید <b>کانفیگ را دوباره بگیرد</b> "
+            "(در پنل و ربات به او گفته می‌شود) و مشتری OpenVPN یک بار قطع و وصل کند. PS5 و "
+            "ایکس‌باکس خودشان وایرگارد ندارند؛ کانفیگ را روی روتر بگذارید.</p>"
+            "<p class='muted'>این ترافیک از حجم مشتری کم می‌شود و محدودیت سرعتش هم رویش هست. هر "
+            "آی‌پی دیگری بسته است تا کسی از آن فیلترشکن نسازد. روی L2TP فقط وقتی کار می‌کند که در "
+            "تنظیمات L2TP «همهٔ اینترنت مشتری از رله برود» روشن باشد.</p></details></div>"
+            % (" (%d)" % len(rows) if rows else "", ipway_line() if rows else "", p, t["id"],
+               min(max(len(rows) + 2, 4), 16), html.escape(text)))
 
 
 def template_rules_card(t, p):

@@ -1744,6 +1744,12 @@ uninstall() {
     done
     rm -f /etc/systemd/system/doctor-dns-bot@.service
 
+    # The way the templates' IP addresses take, while its program is still
+    # here to take it away: interfaces, routes, firewall, forwarding.
+    if [ -x /usr/local/bin/smartdns-ipway ]; then
+        /usr/local/bin/smartdns-ipway off >/dev/null 2>&1 || true
+    fi
+
     step "Removing files this install created"
     local f
     for f in $(recall files-created); do
@@ -2563,7 +2569,9 @@ elif [ "$ROLE" = relay ]; then
 else
     # nftables for the rule that keeps strangers off the sync API.
     # qrencode for the WireGuard config's QR code the panel hands customers.
-    WANT="nginx libnginx-mod-stream dnsutils curl python3 openssl nftables qrencode"
+    # wireguard-tools for the way the templates' IP addresses come by from the
+    # relays (smartdns-ipway); nothing is up until a template lists one.
+    WANT="nginx libnginx-mod-stream dnsutils curl python3 openssl nftables qrencode wireguard-tools"
 fi
 # Note what was missing beforehand, so uninstall can name exactly what this
 # script added rather than offering to purge nginx from a web server.
@@ -3184,6 +3192,11 @@ note_file /usr/local/bin/smartdns-menu
 payload D_DNS > /usr/local/bin/d-dns
 chmod +x /usr/local/bin/d-dns
 note_file /usr/local/bin/d-dns
+# A template's own IP addresses, from the relays to the exits: smartdns-sync
+# runs it on a relay and a node, the admin panel on the main exit.
+payload SMARTDNS_IPWAY > /usr/local/bin/smartdns-ipway
+chmod +x /usr/local/bin/smartdns-ipway
+note_file /usr/local/bin/smartdns-ipway
 payload SMARTDNS_DOCTOR > /usr/local/bin/smartdns-doctor
 chmod +x /usr/local/bin/smartdns-doctor
 note_file /usr/local/bin/smartdns-doctor

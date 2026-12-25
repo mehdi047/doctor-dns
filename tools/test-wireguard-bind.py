@@ -85,8 +85,8 @@ check("only the registered addresses reach WireGuard's port",
       and "elements = { 151.234.1.1, 5.209.1.1, 80.191.1.1 }" in text)
 check("  and none kept off", "udp dport 51820 ip saddr @deny drop" in text
       and "flags timeout" in text)
-check("  the forwarding lock as always", 'iifname "wg0" drop' in text
-      and 'oifname "wg0" drop' in text)
+check("  the forwarding lock as always", 'iifname "wg0" oifname != "ddip*" drop' in text
+      and 'oifname "wg0" iifname != "ddip*" drop' in text)
 empty = sync.wg_nft_text(51820, True, set())
 check("  no config's customer has an address: nobody reaches it",
       "ip saddr != @ok drop" in empty and "elements" not in empty)

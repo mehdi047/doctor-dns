@@ -59,6 +59,13 @@ TEXT = {
     "tunnel.bad": ("on, but carrying nothing - traffic goes straight to the exit",
                    "روشن است ولی چیزی رد نمی‌کند؛ ترافیک مستقیم به سرور خارج می‌رود"),
     "tunnel.off": ("set up, but switched off", "ساخته شده ولی خاموش است"),
+    "ipway": ("Templates' IP addresses", "آی‌پی‌های قالب‌ها"),
+    "ipway.ok": ("the way between the servers is up", "راه بین سرورها وصل است"),
+    "ipway.full": ("L2TP customers' internet passes through", "اینترنت مشتری‌های L2TP رد می‌شود"),
+    "ipway.bad": ("not connected - the relay's UDP ports 51830-51837 must be open",
+                  "وصل نیست؛ پورت‌های UDP ۵۱۸۳۰ تا ۵۱۸۳۷ رله باید باز باشد"),
+    "ipway.lock": ("its firewall is not loaded", "فایروالش بار نشده است"),
+    "ipway.fwd": ("forwarding is off in the kernel", "عبور ترافیک در هستهٔ سرور خاموش است"),
     "cert": ("Certificate", "گواهی HTTPS"),
     "cert.ok": ("good for %(days)d more days", "تا %(days)d روز دیگر معتبر است"),
     "cert.warn": ("runs out in %(days)d days", "تا %(days)d روز دیگر تمام می‌شود"),
@@ -300,6 +307,33 @@ def check_tunnel(kind):
                     fix=None if env.get("TUNNEL") == "custom" else ("restart", "smartdns-tunnel"))]
 
 
+IPWAY = os.environ.get("SMARTDNS_IPWAY", "/usr/local/bin/smartdns-ipway")
+
+
+def check_ipway(kind):
+    """The way the templates' IP addresses take, on a server that has one."""
+    if kind not in ("relay", "exit", "node") or not os.path.exists(IPWAY):
+        return []
+    try:
+        state = json.loads(run(IPWAY, "status", "--json").stdout)
+    except ValueError:
+        return []
+    if not state.get("on"):
+        return []
+    restart = ("restart", {"relay": "smartdns-sync", "exit": "smartdns-admin",
+                           "node": "smartdns-node"}[kind])
+    if not state.get("locked"):
+        return [finding("bad", "ipway", "ipway.lock", fix=restart)]
+    if not state.get("forwarding"):
+        return [finding("bad", "ipway", "ipway.fwd", fix=restart)]
+    ages = [a for peers in (state.get("links") or {}).values() for a in peers.values()]
+    if not ages:
+        return [finding("ok", "ipway", "ipway.full")]
+    if any(a is not None and a < 180 for a in ages):
+        return [finding("ok", "ipway", "ipway.ok")]
+    return [finding("bad", "ipway", "ipway.bad")]
+
+
 def cert_file():
     """(certificate, the name to renew it by) of this machine's panel."""
     path = env_file("admin.env").get("ADMIN_CERT", "")
@@ -455,10 +489,11 @@ def check_servers(kind):
     return out
 
 
-CHECKS = (check_services, check_dns, check_internet, check_path, check_tunnel, check_cert,
-          check_servers, check_room, check_clock)
+CHECKS = (check_services, check_dns, check_internet, check_path, check_tunnel, check_ipway,
+          check_cert, check_servers, check_room, check_clock)
 CHECK_NAMES = {check_services: "services", check_dns: "dns", check_internet: "internet",
-               check_path: "path", check_tunnel: "tunnel", check_cert: "cert",
+               check_path: "path", check_tunnel: "tunnel", check_ipway: "ipway",
+               check_cert: "cert",
                check_servers: "db", check_room: "disk", check_clock: "clock"}
 
 

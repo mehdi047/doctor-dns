@@ -1744,6 +1744,12 @@ uninstall() {
     done
     rm -f /etc/systemd/system/doctor-dns-bot@.service
 
+    # The way the templates' IP addresses take, while its program is still
+    # here to take it away: interfaces, routes, firewall, forwarding.
+    if [ -x /usr/local/bin/smartdns-ipway ]; then
+        /usr/local/bin/smartdns-ipway off >/dev/null 2>&1 || true
+    fi
+
     step "Removing files this install created"
     local f
     for f in $(recall files-created); do
@@ -2563,7 +2569,9 @@ elif [ "$ROLE" = relay ]; then
 else
     # nftables for the rule that keeps strangers off the sync API.
     # qrencode for the WireGuard config's QR code the panel hands customers.
-    WANT="nginx libnginx-mod-stream dnsutils curl python3 openssl nftables qrencode"
+    # wireguard-tools for the way the templates' IP addresses come by from the
+    # relays (smartdns-ipway); nothing is up until a template lists one.
+    WANT="nginx libnginx-mod-stream dnsutils curl python3 openssl nftables qrencode wireguard-tools"
 fi
 # Note what was missing beforehand, so uninstall can name exactly what this
 # script added rather than offering to purge nginx from a web server.
@@ -3184,6 +3192,11 @@ note_file /usr/local/bin/smartdns-menu
 payload D_DNS > /usr/local/bin/d-dns
 chmod +x /usr/local/bin/d-dns
 note_file /usr/local/bin/d-dns
+# A template's own IP addresses, from the relays to the exits: smartdns-sync
+# runs it on a relay and a node, the admin panel on the main exit.
+payload SMARTDNS_IPWAY > /usr/local/bin/smartdns-ipway
+chmod +x /usr/local/bin/smartdns-ipway
+note_file /usr/local/bin/smartdns-ipway
 payload SMARTDNS_DOCTOR > /usr/local/bin/smartdns-doctor
 chmod +x /usr/local/bin/smartdns-doctor
 note_file /usr/local/bin/smartdns-doctor
@@ -5290,6 +5303,14 @@ exit 0
 #        meta mark set ip daddr map @speed
 #    }
 #
+#    # A template's own IP addresses, and L2TP when it carries everything, go
+#    # through this relay rather than ending at it (smartdns-ipway): the same
+#    # mark, on the way back to the customer's tunnel.
+#    chain shape_fwd {
+#        type filter hook forward priority mangle ; policy accept ;
+#        meta mark set ip daddr map @speed
+#    }
+#
 #    # Enforcement lands here. Empty unless `smartdns-acl enforce on` has been
 #    # run. It sits at priority -10, ahead of the counting chains, so blocked
 #    # packets are not billed to anyone.
@@ -5318,6 +5339,14 @@ exit 0
 #        ip daddr @allowed udp sport 53 update @down { ip daddr counter }
 #        ip daddr @allowed tcp sport { 53, 80, 443, 853, 1119, 4070 } update @down { ip daddr counter }
 #        ip daddr @allowed udp sport 853 update @down { ip daddr counter }
+#    }
+#
+#    # And counted like the rest - only the customers' tunnels: nothing else
+#    # here is forwarded for them.
+#    chain count_fwd {
+#        type filter hook forward priority 10 ; policy accept ;
+#        ip saddr { 10.66.0.0/16, 10.67.0.0/16, 10.68.0.0/16 } ip saddr @allowed update @up { ip saddr counter }
+#        ip daddr { 10.66.0.0/16, 10.67.0.0/16, 10.68.0.0/16 } ip daddr @allowed update @down { ip daddr counter }
 #    }
 #
 #    # Amplification defence. An open resolver is worth roughly its bandwidth
@@ -5707,6 +5736,14 @@ exit 0
 #The wanted state is a list of {"ip", "mark", "kbps"}. kbps is kilobits per
 #second; a customer with no limit is simply absent from it.
 #
+#The interfaces shaped are the one to the internet and every tunnel customers
+#reach this relay by - wg0, ovpn-*, L2TP's ppp*. A tunnel wraps a packet
+#before it leaves, and the mark is on the one inside, so out there it is only
+#one more unmarked packet: the limit has to be put on the tunnel itself.
+#
+#A customer may have several addresses - a home line, a WireGuard config. They
+#all carry the one mark, and share its class on each interface.
+#
 #Why this shape and not another
 #------------------------------
 #Only the download direction is shaped - what the relay sends to the customer.
@@ -5729,6 +5766,7 @@ exit 0
 #question "which addresses does this box know about" keeps exactly one answer.
 #"""
 #import json
+#import os
 #import re
 #import subprocess
 #import sys
@@ -5797,6 +5835,19 @@ exit 0
 #    if "dev" not in fields:
 #        die("no device in: %s" % r.stdout.strip())
 #    return fields[fields.index("dev") + 1]
+#
+#
+#L2TP_RUN = "/run/smartdns-l2tp"
+#
+#
+#def tunnels():
+#    """The customers' tunnels that are up now."""
+#    try:
+#        names = os.listdir("/sys/class/net")
+#    except OSError:
+#        return []
+#    return sorted(n for n in names if n in ("wg0", "ovpn-udp", "ovpn-tcp")
+#                  or (n.startswith("ppp") and os.path.exists(os.path.join(L2TP_RUN, n))))
 #
 #
 ## ------------------------------------------------------------------- state
@@ -5918,7 +5969,7 @@ exit 0
 ## ------------------------------------------------------------------ verbs
 #def apply_wanted(wanted):
 #    dev = wan()
-#    seen = set()
+#    seen = {}
 #    clean = []
 #    for w in wanted:
 #        try:
@@ -5927,23 +5978,37 @@ exit 0
 #            die("bad entry: %r" % (w,))
 #        if not 1 <= mark <= MAX_MARK:
 #            die("mark %d is outside 1..%d" % (mark, MAX_MARK))
-#        if mark in seen:
-#            die("mark %d appears twice" % mark)
 #        if kbps <= 0:
 #            continue                     # no limit means no class
-#        seen.add(mark)
+#        # Several addresses of one customer share a mark, and so a limit.
+#        if seen.setdefault(mark, kbps) != kbps:
+#            die("mark %d has two speeds" % mark)
 #        clean.append({"ip": w["ip"], "mark": mark, "kbps": kbps})
 #
 #    if not clean:
 #        # Nobody is limited, so leave the interface as the kernel set it up.
 #        # htb replaces the multi-queue root, which costs a little throughput on
 #        # a busy relay - not much, but not worth paying to shape nobody.
+#        for t in tunnels():
+#            teardown(t, "no speed limits set")
 #        return teardown(dev, "no speed limits set")
 #
+#    want = {w["mark"]: w["kbps"] for w in clean}
+#    set_map(clean)
+#    shape_dev(dev, want)
+#    for t in tunnels():
+#        # One that went down a moment ago must not stop the others.
+#        try:
+#            shape_dev(t, want)
+#        except SystemExit:
+#            continue
+#    return 0
+#
+#
+#def shape_dev(dev, want):
+#    """The wanted classes on this interface: {mark: kbps}."""
 #    built = ensure_root(dev)
 #    have = current_classes(dev)
-#    want = {w["mark"]: w["kbps"] for w in clean}
-#
 #    added = changed = removed = 0
 #    for mark, kbps in sorted(want.items()):
 #        if mark not in have:
@@ -5957,12 +6022,10 @@ exit 0
 #        drop_class(dev, mark)
 #        removed += 1
 #
-#    set_map(clean)
 #    if built or added or changed or removed:
 #        print("shaping on %s: %d limited (+%d ~%d -%d)%s"
-#              % (dev, len(clean), added, changed, removed,
+#              % (dev, len(want), added, changed, removed,
 #                 " [root created]" if built else ""))
-#    return 0
 #
 #
 #def show():
@@ -5974,7 +6037,7 @@ exit 0
 #        for item in json.loads(r.stdout).get("nftables", []):
 #            for e in (item.get("map", {}).get("elem") or []):
 #                if isinstance(e, list) and len(e) == 2:
-#                    by_mark[int(e[1])] = e[0]
+#                    by_mark.setdefault(int(e[1]), []).append(str(e[0]))
 #    if not have:
 #        print("no speed limits in force on %s" % dev)
 #        return 0
@@ -5983,7 +6046,8 @@ exit 0
 #        kbps = have[mark]
 #        speed = ("%.1f Mbit/s" % (kbps / 1000.0)) if kbps >= 1000 \
 #            else "%d kbit/s" % kbps
-#        print("%-16s %-8d %s" % (by_mark.get(mark, "?"), mark, speed))
+#        for ip in sorted(by_mark.get(mark, ["?"])):
+#            print("%-16s %-8d %s" % (ip, mark, speed))
 #    return 0
 #
 #
@@ -6006,6 +6070,9 @@ exit 0
 #
 #def off():
 #    dev = wan()
+#    for t in tunnels():
+#        teardown(t, "shaping removed")
+#        tc("qdisc", "del", "dev", t, "root", check=False)
 #    teardown(dev, "shaping removed")
 #    # Unconditionally here, unlike the reconciling path: `off` is a person
 #    # asking for the root to go, whether or not any class is left.
@@ -6035,6 +6102,586 @@ exit 0
 #if __name__ == "__main__":
 #    raise SystemExit(main())
 #__END_SMARTDNS_SHAPE__
+
+#__BEGIN_SMARTDNS_IPWAY__
+##!/usr/bin/env python3
+#"""smartdns-ipway - carries a template's IP addresses from customers' tunnels.
+#
+#usage: smartdns-ipway apply    read the wanted state as JSON on stdin
+#       smartdns-ipway status   what is in force, and whether it is connected
+#       smartdns-ipway off      take all of it away
+#
+#DNS can only send names through the relay. A game that connects straight to
+#an address never asks a name, so the admin lists addresses in a template, the
+#customer's WireGuard or OpenVPN sends just those here, and this carries them:
+#
+#    customer -> relay (wg0, ovpn-*, ppp*) -> ddipN -> exit (ddip) -> internet
+#
+#The way between the servers is a WireGuard of its own. The exit dials the
+#relay, because a cloud exit usually has its inbound ports closed. A relay has
+#one interface for each exit (ddip0, ddip1, ...); an exit has one, ddip, with
+#every relay on it. A relay shows itself to every exit as one address of
+#10.69.0.0/16, so an exit never has to know the customers behind it.
+#
+#It must never become a VPN for anybody. On the relay only a customer whose
+#service is active, to an address their own template lists, is marked, and only
+#what is marked leaves through ddipN. The exit checks the address again
+#against everything listed. All else that would be forwarded is dropped, at
+#both ends, before the interfaces are even up.
+#
+#The one exception is the admin's own choice, "through": every packet of an
+#L2TP customer, the listed addresses to the exit and the rest out of the
+#relay itself - never to a private network, and never to port 25.
+#"""
+#import ipaddress
+#import json
+#import os
+#import re
+#import subprocess
+#import sys
+#import time
+#
+#DIR = os.environ.get("SMARTDNS_IPWAY_DIR", "/etc/smart-dns/ipway")
+#NFT_D = os.environ.get("SMARTDNS_NFT_D", "/etc/nftables.d")
+#SYSCTL = os.environ.get("SMARTDNS_IPWAY_SYSCTL", "/etc/sysctl.d/62-smartdns-ipway.conf")
+#NFT_NAME = "45-smartdns-ipway.conf"
+#TABLE = "smartdns_ipway"
+#EXIT_IF = "ddip"
+#IF_RE = re.compile(r"^ddip\d?$")
+#SLOTS = 8                     # exits a relay can have a way to
+#MARK = 0xDD0000               # + slot + 1; above every shaping mark
+#RT_BASE = 770                 # routing table and rule priority, + slot
+#LINK_NET = ipaddress.ip_network("10.69.0.0/16")
+#CLIENT_NETS = "10.66.0.0/16, 10.67.0.0/16, 10.68.0.0/16"
+#L2TP_NET = "10.68.0.0/16"
+#FRESH = 180                   # a live link shakes hands every two minutes
+#KEEPALIVE = 20
+#KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
+## Where no customer's packet may go, whatever a list says.
+#PRIVATE = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+#           "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15",
+#           "224.0.0.0/3")
+#
+#
+#def run(*args, data=None):
+#    return subprocess.run(list(args), input=data, capture_output=True, text=True, timeout=60)
+#
+#
+#def must(*args, data=None):
+#    r = run(*args, data=data)
+#    if r.returncode:
+#        raise RuntimeError("%s: %s" % (" ".join(args[:4]), (r.stderr or r.stdout).strip()[:200]))
+#    return r.stdout
+#
+#
+#def read(path):
+#    try:
+#        with open(path, encoding="utf-8") as fh:
+#            return fh.read()
+#    except OSError:
+#        return None
+#
+#
+#def write(path, text, mode):
+#    """Write it if it is not so already; True when it changed."""
+#    if read(path) == text:
+#        return False
+#    os.makedirs(os.path.dirname(path), exist_ok=True)
+#    tmp = path + ".new"
+#    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+#    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+#        fh.write(text)
+#    os.chmod(tmp, mode)
+#    os.replace(tmp, path)
+#    return True
+#
+#
+## ------------------------------------------------------------------ the spec
+#def ip4(v):
+#    try:
+#        return str(ipaddress.IPv4Address(str(v)))
+#    except ValueError:
+#        return None
+#
+#
+#def nets(raw):
+#    """The ranges of a list: IPv4, none of them private - collapsed, so two
+#    that overlap are one."""
+#    out = []
+#    private = [ipaddress.ip_network(p) for p in PRIVATE]
+#    for v in raw if isinstance(raw, list) else []:
+#        try:
+#            n = ipaddress.IPv4Network(str(v))
+#        except ValueError:
+#            continue
+#        if n.prefixlen >= 8 and not any(n.overlaps(p) for p in private):
+#            out.append(n)
+#    return [str(n) for n in ipaddress.collapse_addresses(out)]
+#
+#
+#def slot_of(v):
+#    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < SLOTS else None
+#
+#
+#def port_of(v):
+#    return v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 65535 else None
+#
+#
+#def in_net(ip, net):
+#    return ipaddress.IPv4Address(ip) in ipaddress.ip_network(net)
+#
+#
+#def clean_relay(raw):
+#    lists = {}
+#    for tid, v in (raw.get("lists") or {}).items():
+#        got = nets(v)
+#        if re.fullmatch(r"\d{1,9}", str(tid)) and got:
+#            lists[str(tid)] = got
+#    clients = {}
+#    for ip, tid in (raw.get("clients") or {}).items():
+#        ip = ip4(ip)
+#        if ip and str(tid) in lists and any(
+#                in_net(ip, n) for n in CLIENT_NETS.split(", ")):
+#            clients[ip] = str(tid)
+#    links, seen = [], set()
+#    for l in raw.get("links") or []:
+#        slot, port = slot_of(l.get("slot")), port_of(l.get("port"))
+#        if slot is None or port is None or slot in seen \
+#                or not KEY_RE.fullmatch(str(l.get("peer") or "")):
+#            continue
+#        seen.add(slot)
+#        links.append({"slot": slot, "port": port, "peer": l["peer"]})
+#    order = [s for s in raw.get("order") or [] if slot_of(s) is not None and s in seen]
+#    order += [l["slot"] for l in links if l["slot"] not in order]
+#    custom = {}
+#    for ip, slot in (raw.get("custom") or {}).items():
+#        if ip4(ip) in clients and slot_of(slot) is not None and slot in seen:
+#            custom[ip4(ip)] = slot
+#    full = raw.get("through")
+#    through = sorted({ip4(v) for v in full if ip4(v) and in_net(ip4(v), L2TP_NET)}) \
+#        if isinstance(full, list) else None
+#    addr, priv = ip4(raw.get("addr")), str(raw.get("priv") or "")
+#    if links and (not addr or not in_net(addr, str(LINK_NET)) or not KEY_RE.fullmatch(priv)):
+#        raise ValueError("the relay's own address or key is not valid")
+#    if not lists:
+#        links, order, custom = [], [], {}
+#    return {"lists": lists, "clients": clients, "links": links, "order": order,
+#            "custom": custom, "through": through, "addr": addr, "priv": priv}
+#
+#
+#def clean_exit(raw):
+#    relays = []
+#    for r in raw.get("relays") or []:
+#        ip, addr, port = ip4(r.get("ip")), ip4(r.get("addr")), port_of(r.get("port"))
+#        if ip and addr and port and in_net(addr, str(LINK_NET)) \
+#                and KEY_RE.fullmatch(str(r.get("pub") or "")):
+#            relays.append({"ip": ip, "addr": addr, "port": port, "pub": r["pub"]})
+#    addr, priv = ip4(raw.get("addr")), str(raw.get("priv") or "")
+#    if relays and (not addr or not in_net(addr, str(LINK_NET)) or not KEY_RE.fullmatch(priv)):
+#        raise ValueError("the exit's own address or key is not valid")
+#    return {"relays": relays, "nets": nets(raw.get("nets")), "addr": addr, "priv": priv}
+#
+#
+## -------------------------------------------------------------- the firewall
+#def wan():
+#    r = run("ip", "-o", "route", "get", "1.1.1.1")
+#    f = r.stdout.split()
+#    if r.returncode or "dev" not in f:
+#        raise RuntimeError("no way to the internet: %s" % r.stderr.strip()[:200])
+#    dev = f[f.index("dev") + 1]
+#    if not re.fullmatch(r"[A-Za-z0-9_.@:-]{1,15}", dev):
+#        raise RuntimeError("cannot use the interface %r" % dev)
+#    return dev
+#
+#
+#def a_set(name, elements, interval=False):
+#    return ("    set %s {\n        type ipv4_addr\n%s%s    }\n"
+#            % (name, "        flags interval\n" if interval else "",
+#               "        elements = { %s }\n" % ", ".join(elements) if elements else ""))
+#
+#
+#def head(what):
+#    return ("# written by smartdns-ipway: %s\n"
+#            "table inet %s\ndelete table inet %s\ntable inet %s {\n"
+#            % (what, TABLE, TABLE, TABLE))
+#
+#
+## A tunnel inside a tunnel carries less in each packet; TCP is told so.
+#CLAMP = "tcp flags syn tcp option maxseg size set rt mtu"
+#
+#
+#def relay_nft(spec, out, pick, ours):
+#    """`pick`: the slot the lists go through now. `ours`: forwarding is on
+#    here because of this program, so nothing else may use it."""
+#    text = [head("listed addresses to the exit, and nothing else")]
+#    for tid, ranges in sorted(spec["lists"].items()):
+#        text.append(a_set("n" + tid, ranges, True))
+#        text.append(a_set("c" + tid, sorted(ip for ip, t in spec["clients"].items()
+#                                            if t == tid)))
+#    for slot in sorted(set(spec["custom"].values())):
+#        text.append(a_set("x%d" % slot, sorted(ip for ip, s in spec["custom"].items()
+#                                               if s == slot)))
+#    if spec["through"] is not None:
+#        text.append(a_set("through", spec["through"]))
+#        text.append(a_set("private", PRIVATE, True))
+#    text.append("    chain choose {\n")
+#    if pick is not None:
+#        for tid in sorted(spec["lists"]):
+#            text.append("        ip saddr @c%s ip daddr @n%s meta mark set 0x%x\n"
+#                        % (tid, tid, MARK + pick + 1))
+#        for slot in sorted(set(spec["custom"].values())):
+#            text.append("        meta mark 0x%x ip saddr @x%d meta mark set 0x%x\n"
+#                        % (MARK + pick + 1, slot, MARK + slot + 1))
+#    text.append("    }\n"
+#                "    chain prerouting {\n"
+#                "        type filter hook prerouting priority -150 ; policy accept ;\n"
+#                "        iifname \"wg0\" jump choose\n"
+#                "        iifname \"ovpn-*\" jump choose\n")
+#    if spec["through"] is not None:
+#        # What an L2TP customer sends must be from the address it was given;
+#        # WireGuard and OpenVPN see to that themselves.
+#        text.append("        iifname \"ppp*\" ip saddr %s fib saddr . iif oif missing drop\n"
+#                    "        iifname \"ppp*\" ip saddr %s jump choose\n" % (L2TP_NET, L2TP_NET))
+#    text.append("    }\n")
+#    text.append("    chain forward {\n"
+#                "        type filter hook forward priority -20 ; policy accept ;\n"
+#                "        oifname \"ddip*\" ip saddr { %s } meta mark & 0xffff00 == 0x%x"
+#                " jump carry\n"
+#                "        oifname \"ddip*\" drop\n"
+#                "        iifname \"ddip*\" ct state established,related jump carry\n"
+#                "        iifname \"ddip*\" drop\n" % (CLIENT_NETS, MARK))
+#    if spec["through"] is not None:
+#        text.append("        iifname \"ppp*\" ip saddr %s jump through\n"
+#                    "        iifname \"%s\" oifname \"ppp*\" ip daddr %s"
+#                    " ct state established,related jump carry\n"
+#                    "        oifname \"ppp*\" ip daddr %s drop\n"
+#                    % (L2TP_NET, out, L2TP_NET, L2TP_NET))
+#    if ours:
+#        text.append("        iifname \"%s\" oifname \"%s\" drop\n" % (out, out))
+#    text.append("    }\n"
+#                "    chain carry {\n        %s\n        accept\n    }\n" % CLAMP)
+#    if spec["through"] is not None:
+#        text.append("    chain through {\n"
+#                    "        ip saddr != @through drop\n"
+#                    "        ip daddr @private drop\n"
+#                    "        tcp dport 25 drop\n"
+#                    "        oifname \"%s\" jump carry\n"
+#                    "        drop\n"
+#                    "    }\n" % out)
+#    text.append("    chain input {\n"
+#                "        type filter hook input priority -5 ; policy accept ;\n"
+#                "        iifname \"ddip*\" icmp type echo-request accept\n"
+#                "        iifname \"ddip*\" ct state established,related accept\n"
+#                "        iifname \"ddip*\" drop\n"
+#                "    }\n"
+#                "    chain postrouting {\n"
+#                "        type nat hook postrouting priority 100 ; policy accept ;\n")
+#    if spec["links"]:
+#        text.append("        oifname \"ddip*\" ip saddr { %s } snat ip to %s\n"
+#                    % (CLIENT_NETS, spec["addr"]))
+#    if spec["through"] is not None:
+#        text.append("        oifname \"%s\" ip saddr %s masquerade\n" % (out, L2TP_NET))
+#    text.append("    }\n}\n")
+#    return "".join(text)
+#
+#
+#def exit_nft(spec, out, ours):
+#    return "".join([
+#        head("the relays' listed addresses, and nothing else"),
+#        a_set("nets", spec["nets"], True),
+#        a_set("relays", sorted(r["addr"] for r in spec["relays"])),
+#        "    chain forward {\n"
+#        "        type filter hook forward priority -20 ; policy accept ;\n"
+#        "        iifname \"ddip*\" ip saddr @relays ip daddr @nets oifname \"%s\" jump carry\n"
+#        "        iifname \"ddip*\" drop\n"
+#        "        iifname \"%s\" oifname \"ddip*\" ct state established,related jump carry\n"
+#        "        oifname \"ddip*\" drop\n" % (out, out),
+#        "        iifname \"%s\" oifname \"%s\" drop\n" % (out, out) if ours else "",
+#        "    }\n"
+#        "    chain carry {\n        %s\n        accept\n    }\n"
+#        "    chain input {\n"
+#        "        type filter hook input priority -5 ; policy accept ;\n"
+#        "        iifname \"ddip*\" icmp type echo-request accept\n"
+#        "        iifname \"ddip*\" ct state established,related accept\n"
+#        "        iifname \"ddip*\" drop\n"
+#        "    }\n"
+#        "    chain postrouting {\n"
+#        "        type nat hook postrouting priority 100 ; policy accept ;\n"
+#        "        oifname \"%s\" ip saddr %s masquerade\n"
+#        "    }\n}\n" % (CLAMP, out, LINK_NET)])
+#
+#
+#def nft_path():
+#    # A relay loads nftables.d at boot; an exit has none, and there this is
+#    # put back when the panel starts.
+#    return os.path.join(NFT_D if os.path.isdir(NFT_D) else DIR, NFT_NAME)
+#
+#
+#def lock(text):
+#    """The firewall loaded, or RuntimeError: without it nothing goes up. The
+#    file is kept only once the kernel has taken it."""
+#    path = nft_path()
+#    if read(path) == text and run("nft", "list", "table", "inet", TABLE).returncode == 0:
+#        return
+#    must("nft", "-f", "-", data=text)
+#    write(path, text, 0o600)
+#
+#
+#def forwarding():
+#    """Turn forwarding on. True when it is on because of us."""
+#    if read(SYSCTL) is not None:
+#        ours = True
+#    elif (read("/proc/sys/net/ipv4/ip_forward") or "").strip() == "1":
+#        return False
+#    else:
+#        ours = write(SYSCTL, "# written by smartdns-ipway: customers' listed addresses are"
+#                             " forwarded to the exit\nnet.ipv4.ip_forward = 1\n", 0o644)
+#    return ours
+#
+#
+#def turn_on_forwarding():
+#    must("sysctl", "-qw", "net.ipv4.ip_forward=1")
+#
+#
+#def iptables_let(on, through=False):
+#    """ufw and Docker leave the FORWARD chain closed; what the lock above has
+#    already let through is let through there too."""
+#    rules = [("-i", "ddip+"), ("-o", "ddip+")]
+#    both = rules + [("-s", L2TP_NET), ("-d", L2TP_NET)]
+#    try:
+#        shut = "-P FORWARD DROP" in run("iptables", "-S", "FORWARD").stdout
+#    except OSError:
+#        return
+#    want = (both if through else rules) if on and shut else []
+#    for rule in both:
+#        have = run("iptables", "-C", "FORWARD", *rule, "-j", "ACCEPT").returncode == 0
+#        if rule in want and not have:
+#            run("iptables", "-I", "FORWARD", *rule, "-j", "ACCEPT")
+#        elif have and rule not in want:
+#            run("iptables", "-D", "FORWARD", *rule, "-j", "ACCEPT")
+#
+#
+## ------------------------------------------------------------ the interfaces
+#def ours_up():
+#    try:
+#        return sorted(n for n in os.listdir("/sys/class/net") if IF_RE.fullmatch(n))
+#    except OSError:
+#        return []
+#
+#
+#def link_up(name, conf, addr, routes=()):
+#    fresh = name not in ours_up()
+#    if fresh:
+#        must("ip", "link", "add", name, "type", "wireguard")
+#    path = os.path.join(DIR, name + ".conf")
+#    if write(path, conf, 0o600) or fresh:
+#        must("wg", "syncconf", name, path)
+#    must("ip", "addr", "replace", addr + "/32", "dev", name)
+#    must("ip", "link", "set", name, "up")
+#    # Replies come back on this interface from addresses routed elsewhere.
+#    run("sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=2" % name)
+#    for r in routes:
+#        must("ip", "route", "replace", *r, "dev", name)
+#
+#
+#def link_down(name):
+#    run("ip", "link", "del", name)
+#    try:
+#        os.unlink(os.path.join(DIR, name + ".conf"))
+#    except OSError:
+#        pass
+#
+#
+#def handshakes(name):
+#    """{public key: seconds since its last handshake, None for never}."""
+#    out = {}
+#    for line in run("wg", "show", name, "latest-handshakes").stdout.splitlines():
+#        f = line.split()
+#        if len(f) == 2 and f[1].isdigit():
+#            out[f[0]] = max(0, int(time.time()) - int(f[1])) if f[1] != "0" else None
+#    return out
+#
+#
+#def alive(age):
+#    return age is not None and age < FRESH
+#
+#
+#def rules_now():
+#    """{slot} of the rules of ours that are there."""
+#    out = set()
+#    for line in run("ip", "-4", "rule", "show").stdout.splitlines():
+#        m = re.search(r"fwmark 0x(dd00[0-9a-f]{2})\b", line)
+#        if m:
+#            out.add(int(m.group(1), 16) - MARK - 1)
+#    return out
+#
+#
+#def rule(verb, slot):
+#    return run("ip", "-4", "rule", verb, "fwmark", "0x%x" % (MARK + slot + 1),
+#               "lookup", str(RT_BASE + slot), "priority", str(RT_BASE + slot))
+#
+#
+#def relay_conf(spec, l):
+#    return ("[Interface]\nPrivateKey = %s\nListenPort = %d\n\n"
+#            "[Peer]\nPublicKey = %s\nAllowedIPs = 0.0.0.0/0\n"
+#            % (spec["priv"], l["port"], l["peer"]))
+#
+#
+#def exit_conf(spec):
+#    return "[Interface]\nPrivateKey = %s\n" % spec["priv"] + "".join(
+#        "\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/32\nEndpoint = %s:%d\n"
+#        "PersistentKeepalive = %d\n" % (r["pub"], r["addr"], r["ip"], r["port"], KEEPALIVE)
+#        for r in sorted(spec["relays"], key=lambda r: r["addr"]))
+#
+#
+#def pick_slot(order, up):
+#    """The first exit that answers; none does, the first."""
+#    return next((s for s in order if s in up), order[0] if order else None)
+#
+#
+#def apply_relay(spec):
+#    want = {"ddip%d" % l["slot"]: l for l in spec["links"]}
+#    ages = {}
+#    for name, l in want.items():
+#        ages[l["slot"]] = handshakes(name).get(l["peer"]) if name in ours_up() else None
+#    up = {s for s, age in ages.items() if alive(age)}
+#    pick = pick_slot(spec["order"], up)
+#    # A customer's own exit that is down: the others, as with names.
+#    spec = dict(spec, custom={ip: s for ip, s in spec["custom"].items()
+#                              if s in up and s != pick})
+#    lock(relay_nft(spec, wan(), pick, forwarding()))
+#    for name in ours_up():
+#        if name not in want:
+#            link_down(name)
+#    for name, l in sorted(want.items()):
+#        link_up(name, relay_conf(spec, l), spec["addr"])
+#        must("ip", "route", "replace", "default", "dev", name, "table",
+#             str(RT_BASE + l["slot"]))
+#    slots, have = {l["slot"] for l in spec["links"]}, rules_now()
+#    for slot in have - slots:
+#        rule("del", slot)
+#    for slot in slots - have:
+#        if rule("add", slot).returncode:
+#            raise RuntimeError("ip rule for exit %d not added" % slot)
+#    turn_on_forwarding()
+#    iptables_let(True, spec["through"] is not None)
+#    return {"on": True, "links": {str(s): a for s, a in ages.items()}, "pick": pick,
+#            "through": spec["through"] is not None}
+#
+#
+#def apply_exit(spec):
+#    lock(exit_nft(spec, wan(), forwarding()))
+#    for name in ours_up():
+#        if name != EXIT_IF:
+#            link_down(name)
+#    link_up(EXIT_IF, exit_conf(spec), spec["addr"], [(str(LINK_NET),)])
+#    turn_on_forwarding()
+#    iptables_let(True)
+#    seen = handshakes(EXIT_IF)
+#    return {"on": True, "relays": {r["ip"]: seen.get(r["pub"]) for r in spec["relays"]}}
+#
+#
+#def interfaces_off():
+#    for name in ours_up():
+#        link_down(name)
+#    for slot in rules_now():
+#        rule("del", slot)
+#
+#
+#def off():
+#    """All of it away, quietly when there is none. The lock goes last."""
+#    interfaces_off()
+#    iptables_let(False)
+#    if read(SYSCTL) is not None:
+#        # Forwarding was off before us, so off again.
+#        os.unlink(SYSCTL)
+#        run("sysctl", "-qw", "net.ipv4.ip_forward=0")
+#    for path in (os.path.join(NFT_D, NFT_NAME), os.path.join(DIR, NFT_NAME)):
+#        if os.path.exists(path):
+#            os.unlink(path)
+#    run("nft", "delete", "table", "inet", TABLE)
+#    try:
+#        os.rmdir(DIR)
+#    except OSError:
+#        pass
+#    return {"on": False}
+#
+#
+#def there_is_any():
+#    return bool(ours_up() or read(SYSCTL) is not None
+#                or any(os.path.exists(os.path.join(d, NFT_NAME)) for d in (NFT_D, DIR))
+#                or run("nft", "list", "table", "inet", TABLE).returncode == 0)
+#
+#
+#def apply(raw):
+#    try:
+#        if raw.get("role") == "relay":
+#            spec = clean_relay(raw)
+#            idle = not spec["links"] and spec["through"] is None
+#        elif raw.get("role") == "exit":
+#            spec = clean_exit(raw)
+#            idle = not spec["relays"] or not spec["nets"]
+#        else:
+#            raise ValueError("no role")
+#        if idle:
+#            return off() if there_is_any() else {"on": False}
+#        if (spec.get("links") or spec.get("relays")) and run("which", "wg").returncode:
+#            raise RuntimeError("wireguard-tools is not installed - run the installer again")
+#        return (apply_relay if raw["role"] == "relay" else apply_exit)(spec)
+#    except (RuntimeError, ValueError, TypeError, AttributeError, OSError,
+#            subprocess.SubprocessError) as e:
+#        # Without its lock nothing of it is left standing.
+#        try:
+#            if run("nft", "list", "table", "inet", TABLE).returncode:
+#                off()
+#        except (OSError, subprocess.SubprocessError):
+#            pass
+#        return {"on": False, "error": str(e)[:300]}
+#
+#
+#def status():
+#    names = ours_up()
+#    locked = run("nft", "list", "table", "inet", TABLE).returncode == 0
+#    return {"on": bool(names or locked), "locked": locked,
+#            "links": {n: handshakes(n) for n in names},
+#            "forwarding": (read("/proc/sys/net/ipv4/ip_forward") or "").strip() == "1"}
+#
+#
+#def main():
+#    verb = sys.argv[1] if len(sys.argv) > 1 else ""
+#    if verb == "apply":
+#        try:
+#            raw = json.loads(sys.stdin.read())
+#        except ValueError as e:
+#            sys.exit("stdin is not valid json: %s" % e)
+#        res = apply(raw if isinstance(raw, dict) else {})
+#        print(json.dumps(res))
+#        return 1 if res.get("error") else 0
+#    if verb == "status":
+#        if "--json" in sys.argv:
+#            print(json.dumps(status()))
+#            return 0
+#        s = status()
+#        if not s["on"]:
+#            print("off - no template lists an address")
+#            return 0
+#        print("firewall: %s" % ("loaded" if s["locked"] else "NOT LOADED"))
+#        print("forwarding: %s" % ("on" if s["forwarding"] else "OFF"))
+#        for name, peers in s["links"].items():
+#            for key, age in peers.items():
+#                print("%-6s %s...  %s" % (name, key[:8], "connected, %ds ago" % age
+#                                          if alive(age) else "NOT CONNECTED"))
+#        return 0
+#    if verb == "off":
+#        print(json.dumps(off()))
+#        return 0
+#    sys.stderr.write(__doc__.split("\n\n")[1] + "\n")
+#    return 1
+#
+#
+#if __name__ == "__main__":
+#    raise SystemExit(main())
+#__END_SMARTDNS_IPWAY__
 
 #__BEGIN_ACL_SAVE_SERVICE__
 #[Unit]
@@ -6173,7 +6820,8 @@ exit 0
 #);
 #
 #-- WireGuard configs: a customer's phone reaching one relay over WireGuard,
-#-- and through it only that relay - its DNS and the services it routes. Each
+#-- and through it only that relay - its DNS and the services it routes, and
+#-- the addresses the customer's template lists (template_ips). Each
 #-- has a fixed address of its own, registered in ips beside the addresses
 #-- customers type (ips.wg = 1), so templates, counters and the gate treat it
 #-- like any other; the triggers below keep the two rows together. The private
@@ -6656,6 +7304,27 @@ exit 0
 #    PRIMARY KEY (domain, template_id)
 #);
 #
+#-- IP addresses a template sends through the exit, for what never asks a
+#-- name: a network and the admin's note. Only over a customer's tunnel.
+#CREATE TABLE IF NOT EXISTS template_ips (
+#    template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+#    cidr        TEXT NOT NULL,
+#    note        TEXT NOT NULL DEFAULT '',
+#    added_at    TEXT NOT NULL,
+#    PRIMARY KEY (template_id, cidr)
+#);
+#-- The two ends of the way they take between a relay and an exit: each
+#-- server's number and its key, sealed.
+#CREATE TABLE IF NOT EXISTS ip_way_ends (
+#    host        TEXT NOT NULL,
+#    side        TEXT NOT NULL,
+#    num         INTEGER NOT NULL,
+#    public_key  TEXT NOT NULL,
+#    private_key BLOB NOT NULL,
+#    PRIMARY KEY (host, side),
+#    UNIQUE (side, num)
+#);
+#
 #-- Host health, one row per sample per machine. Written every thirty seconds
 #-- by whatever reports it, and pruned to a day, which at that rate is a few
 #-- thousand rows per host - small enough to keep in the same database rather
@@ -6973,6 +7642,12 @@ exit 0
 #    ("users", "extra_devices", "INTEGER NOT NULL DEFAULT 0"),
 #    # An address that is a WireGuard config's, not one the customer typed.
 #    ("ips", "wg", "INTEGER NOT NULL DEFAULT 0"),
+#    # The addresses the config had in it when the customer last took it, so
+#    # they can be told when the template's have changed since.
+#    ("wg_devices", "routes", "TEXT"),
+#    # An L2TP account's own address, while L2TP carries everything
+#    # (ips.wg = 4): what counts, limits and lets it through goes by that.
+#    ("l2tp_accounts", "address", "TEXT"),
 #]
 #
 ## A WireGuard config and its address in ips go together, whichever goes
@@ -6992,6 +7667,8 @@ exit 0
 #    "CREATE TRIGGER IF NOT EXISTS l2tp_account_gone AFTER DELETE ON l2tp_accounts"
 #    " BEGIN DELETE FROM l2tp_sessions WHERE user_id = OLD.user_id;"
 #    " DELETE FROM ips WHERE wg = 3 AND user_id = OLD.user_id; END",
+#    "CREATE TRIGGER IF NOT EXISTS l2tp_address_gone AFTER DELETE ON l2tp_accounts"
+#    " BEGIN DELETE FROM ips WHERE wg = 4 AND user_id = OLD.user_id; END",
 #]
 #
 ## Indexes that have to exist whether the table was created by SCHEMA or grown
@@ -9517,7 +10194,8 @@ exit 0
 #    if not server or priv is None:
 #        return ""
 #    # Only the relay goes through the tunnel: its DNS, and the addresses its
-#    # DNS gives for the services it routes, which are its own.
+#    # DNS gives for the services it routes, which are its own - and the
+#    # addresses the customer's template lists.
 #    mtu, keep = wg_mtu(store), wg_keepalive(store)
 #    return ("[Interface]\n"
 #            "PrivateKey = %s\n"
@@ -9528,12 +10206,30 @@ exit 0
 #            "[Peer]\n"
 #            "PublicKey = %s\n"
 #            "Endpoint = %s:%d\n"
-#            "AllowedIPs = %s/32\n"
+#            "AllowedIPs = %s\n"
 #            "%s"
 #            % (priv.decode("ascii"), dev["address"], dev["relay"],
 #               "MTU = %d\n" % mtu if mtu else "", server,
-#               wg_endpoint_host(store, dev["relay"]), wg_port(store), dev["relay"],
+#               wg_endpoint_host(store, dev["relay"]), wg_port(store),
+#               ", ".join([dev["relay"] + "/32"] + wg_routes(store, dev)),
 #               "PersistentKeepalive = %d\n" % keep if keep else ""))
+#
+#
+#def wg_routes(store, dev):
+#    user = store.one("SELECT * FROM users WHERE id = ?", (dev["user_id"],))
+#    return ipway_routes(store, user, dev["relay"]) if user else []
+#
+#
+#def wg_taken(store, dev):
+#    """The customer has the config as it is now."""
+#    store.run("UPDATE wg_devices SET routes = ? WHERE id = ?",
+#              (" ".join(wg_routes(store, dev)), dev["id"]))
+#
+#
+#def wg_stale(store, dev):
+#    """Whether the template's addresses changed since they took it: the app
+#    keeps the old ones until the config is imported again."""
+#    return (dev["routes"] or "") != " ".join(wg_routes(store, dev))
 #
 #
 #def wg_self(store):
@@ -9584,6 +10280,7 @@ exit 0
 #                     "last": show_date(d["last_handshake"], cal, True)
 #                     if d["last_handshake"] else "",
 #                     "online": bool(d["last_handshake"] and d["last_handshake"] > recent),
+#                     "stale": wg_stale(store, d),
 #                     "blocked": d["blocked_day"] == day}
 #                    for d in devices]}
 #    view["room"] = len(view["relays"])
@@ -9616,6 +10313,7 @@ exit 0
 #    if not text:
 #        return refused("wg_not_ready", "کانفیگ هنوز آماده نیست؛ یک دقیقهٔ دیگر دوباره "
 #                                       "امتحان کنید")
+#    wg_taken(store, dev)
 #    qr = wg_qr_png(text)
 #    return {"ok": True, "id": dev["id"], "config": text, "file": wg_file_name(wg_name(store),
 #                                                                              dev["id"]),
@@ -10074,7 +10772,8 @@ exit 0
 #    bind = wg_bind(store)
 #    # A plan the admin took OpenVPN from: its customers' profiles are not the
 #    # relay's any more (ccd-exclusive refuses them), as L2TP's accounts.
-#    rows = [r for r in store.q("SELECT d.cn, d.address, d.address_tcp, d.user_id, u.plan_id"
+#    rows = [r for r in store.q("SELECT d.cn, d.address, d.address_tcp, d.user_id, u.plan_id,"
+#                               " u.template_id"
 #                               " FROM ovpn_devices d JOIN users u ON u.id = d.user_id"
 #                               " WHERE d.relay = ? ORDER BY d.id", (relay,))
 #            if ovpn_plan_allows(store, r)]
@@ -10083,9 +10782,14 @@ exit 0
 #        for r in store.q("SELECT i.user_id, i.ip FROM ips i JOIN ovpn_devices d"
 #                         " ON d.user_id = i.user_id WHERE d.relay = ? AND i.wg = 0", (relay,)):
 #            typed.setdefault(r["user_id"], set()).add(r["ip"])
+#    # The addresses of each customer's template, which the relay gives the
+#    # app as it connects: nothing to download again when they change.
+#    lists = ipway_lists(store) if ipway_ready(store, relay) else {}
 #    out = {"on": True, "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
 #           "relay": relay, "pki_hash": digest, "bind": bind,
-#           "clients": [dict({"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"]},
+#           "clients": [dict({"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"],
+#                             "routes": lists.get(ipway_template(store, r), [])
+#                             if lists else []},
 #                            **({"ips": sorted(typed.get(r["user_id"], ()))} if bind else {}))
 #                       for r in rows]}
 #    if store.setting("ovpn_pki:" + relay) != digest:
@@ -10167,6 +10871,40 @@ exit 0
 #    return l2tp_on(store) and (not l2tp_ipsec(store) or bool(l2tp_psk(store)))
 #
 #
+#def l2tp_through(store):
+#    """Whether L2TP carries all of a customer's internet through the relay -
+#    the admin's choice, off unless ticked - rather than only signing them in."""
+#    return l2tp_ready(store) and store.setting("l2tp_through") == "1"
+#
+#
+#def l2tp_addresses(store):
+#    """While it does, a fixed address for every account, registered in ips
+#    (ips.wg = 4): so what is counted, limited, let through and which template
+#    all go by it, as with a WireGuard config. Off, none has one."""
+#    if not l2tp_through(store):
+#        if store.one("SELECT 1 FROM ips WHERE wg = 4 LIMIT 1"):
+#            store.run("DELETE FROM ips WHERE wg = 4")
+#        return
+#    for a in store.q("SELECT a.user_id, a.address FROM l2tp_accounts a WHERE NOT EXISTS"
+#                     " (SELECT 1 FROM ips i WHERE i.user_id = a.user_id AND i.wg = 4"
+#                     "  AND i.ip = a.address)"):
+#        with store.lock:
+#            address = a["address"]
+#            if not address:
+#                taken = {r[0] for r in store.db.execute(
+#                    "SELECT address FROM l2tp_accounts WHERE address IS NOT NULL")}
+#                address = next((x for x in ("10.68.%d.%d" % (n // 256, n % 256)
+#                                            for n in range(2, 256 * 255)
+#                                            if n % 256 not in (0, 255)) if x not in taken), None)
+#                if address is None:
+#                    return
+#                store.db.execute("UPDATE l2tp_accounts SET address = ? WHERE user_id = ?",
+#                                 (address, a["user_id"]))
+#            store.db.execute("INSERT OR IGNORE INTO ips (user_id, ip, added_at, wg)"
+#                             " VALUES (?, ?, ?, 4)", (a["user_id"], address, now()))
+#            store.db.commit()
+#
+#
 #def l2tp_account(store, uid, create=True):
 #    """(name, password) of the customer's account, made the first time; None
 #    when there is none, or its password is sealed on another machine."""
@@ -10206,7 +10944,7 @@ exit 0
 #    live = {r["relay"]: r["ip"] for r in store.q(
 #        "SELECT relay, ip FROM l2tp_sessions WHERE user_id = ?", (user["id"],))}
 #    return {"on": True, "name": acct[0], "password": acct[1], "psk": l2tp_psk(store),
-#            "ipsec": l2tp_ipsec(store),
+#            "ipsec": l2tp_ipsec(store), "through": l2tp_through(store),
 #            "servers": [{"relay": r, "server": wg_server_label(store, r, relays, shown),
 #                         "note": server_note(store, user, r), "connected": live.get(r, "")}
 #                        for r in l2tp_relays_for(store, user, relays)],
@@ -10220,15 +10958,16 @@ exit 0
 #    the gate shows them why, as with WireGuard."""
 #    if not l2tp_ready(store) or not l2tp_relay_enabled(store, relay):
 #        return {"on": False}
-#    accounts = []
-#    for r in store.q("SELECT a.name, a.password, u.* FROM l2tp_accounts a JOIN users u"
+#    accounts, full = [], l2tp_through(store)
+#    for r in store.q("SELECT a.name, a.password, a.address, u.* FROM l2tp_accounts a JOIN users u"
 #                     " ON u.id = a.user_id WHERE u.status != 'suspended' ORDER BY a.user_id"):
 #        if not l2tp_plan_allows(store, r):
 #            continue
 #        pw = unseal(r["password"])
 #        if pw:
-#            accounts.append({"name": r["name"], "password": pw.decode("ascii")})
-#    return {"on": True, "ipsec": l2tp_ipsec(store), "psk": l2tp_psk(store),
+#            accounts.append(dict({"name": r["name"], "password": pw.decode("ascii")},
+#                                 **({"addr": r["address"]} if full and r["address"] else {})))
+#    return {"on": True, "ipsec": l2tp_ipsec(store), "psk": l2tp_psk(store), "through": full,
 #            "accounts": accounts}
 #
 #
@@ -10321,6 +11060,238 @@ exit 0
 #                store.db.execute("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 3",
 #                                 (r["user_id"], r["ip"]))
 #        store.db.commit()
+#
+#
+## ---------------------------------------------------- a template's addresses
+## IP addresses a template lists, for what connects straight to an address and
+## never asks a name: a customer's WireGuard and OpenVPN send just those to the
+## relay, which passes them to an exit over a WireGuard between the two servers
+## (smartdns-ipway, on both). The exit dials the relay. Each server has one
+## key, made here and kept sealed, and a number: a relay's is its address in
+## 10.69.0.0/16, an exit's is its port on every relay, IPWAY_PORT + number.
+#IPWAY_PORT = 51830
+#IPWAY_EXITS = 8
+#IPWAY_RELAYS = 250
+#IPWAY_MAX = 200              # lines in one template
+#IPWAY_WIDEST = 8             # the shortest prefix a line may have
+#IPWAY_MOST = 1 << 27         # addresses one template may cover
+#IPWAY_CLOSED = [ipaddress.ip_network(n) for n in (
+#    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+#    "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3")]
+#
+#
+#def ipway_line(text):
+#    """The networks one line names: an address, a range with a slash, or
+#    first-last. ValueError says what is wrong with it."""
+#    text = text.strip()
+#    try:
+#        if "-" in text:
+#            a, b = (ipaddress.IPv4Address(x.strip()) for x in text.split("-", 1))
+#            return list(ipaddress.summarize_address_range(a, b))
+#        return [ipaddress.IPv4Network(text, strict=False)]
+#    except (ValueError, TypeError):
+#        raise ValueError("«%s» آی‌پی یا رنج IPv4 درست نیست" % text[:40])
+#
+#
+#def ipway_parse(text, relays=()):
+#    """[(network, note)] of what the admin typed, one to a line with a note
+#    after it. ValueError, in the admin's words, for the first bad line."""
+#    out, seen = [], set()
+#    for line in (text or "").splitlines():
+#        line = line.split("#", 1)[0].strip() if line.strip().startswith("#") else line.strip()
+#        if not line:
+#            continue
+#        # "1.2.3.4 - 1.2.3.9 note": a range written with spaces round its dash.
+#        m = re.match(r"^([0-9.]+)\s*-\s*([0-9.]+)(?:\s+(.*))?$", line)
+#        what, note = ("%s-%s" % (m.group(1), m.group(2)), m.group(3) or "") if m \
+#            else (line.split(None, 1) + [""])[:2]
+#        for net in ipway_line(what):
+#            if net.prefixlen < IPWAY_WIDEST:
+#                raise ValueError("«%s» خیلی بزرگ است؛ بزرگ‌ترین رنج مجاز /%d است"
+#                                 % (what[:40], IPWAY_WIDEST))
+#            if any(net.overlaps(c) for c in IPWAY_CLOSED):
+#                raise ValueError("«%s» آی‌پی اینترنتی نیست (خصوصی یا رزروشده)" % what[:40])
+#            hit = next((r for r in relays if ipaddress.ip_address(r) in net), None)
+#            if hit:
+#                # The customer's tunnel itself goes to the relay.
+#                raise ValueError("«%s» آی‌پی رلهٔ خودتان (%s) را هم دارد؛ رنج کوچک‌تری بگذارید"
+#                                 % (what[:40], hit))
+#            if str(net) not in seen:
+#                seen.add(str(net))
+#                out.append((str(net), note.strip()[:60]))
+#    if len(out) > IPWAY_MAX:
+#        raise ValueError("هر قالب تا %d آی‌پی یا رنج می‌گیرد" % IPWAY_MAX)
+#    whole = ipaddress.collapse_addresses(ipaddress.ip_network(n) for n, _ in out)
+#    if sum(n.num_addresses for n in whole) > IPWAY_MOST:
+#        raise ValueError("مجموع این رنج‌ها خیلی بزرگ است؛ این بخش برای چند سرور مشخص است، "
+#                         "نه کل اینترنت")
+#    return out
+#
+#
+#def ipway_lists(store):
+#    """{template id: [network, ...]} of the templates that list any, each
+#    without overlaps."""
+#    out = {}
+#    for r in store.q("SELECT template_id, cidr FROM template_ips ORDER BY template_id, cidr"):
+#        out.setdefault(r["template_id"], []).append(ipaddress.ip_network(r["cidr"]))
+#    return {t: [str(n) for n in ipaddress.collapse_addresses(v)] for t, v in out.items()}
+#
+#
+#def ipway_template(store, user):
+#    """The template this customer is on: their own, or the default."""
+#    row = store.one("SELECT id FROM templates WHERE id = ?", (user["template_id"],)) \
+#        or store.one("SELECT id FROM templates WHERE is_default = 1")
+#    return row["id"] if row else 0
+#
+#
+#def ipway_ready(store, relay):
+#    """Whether this relay has carried them to an exit: until then no config
+#    names an address, or the customer's way to it would only be closed."""
+#    row = store.one("SELECT value FROM settings WHERE key = ?", ("ipway_ready:" + relay,))
+#    return bool(row and row["value"] == "1")
+#
+#
+#def ipway_routes(store, user, relay):
+#    """What this customer's tunnel to this relay carries beside the relay."""
+#    if not ipway_ready(store, relay):
+#        return []
+#    return ipway_lists(store).get(ipway_template(store, user), [])
+#
+#
+#def ipway_end(store, host, side):
+#    """This server's number and keys: (number, private, public) - made the
+#    first time, and made again when sealed on another machine. None when no
+#    number is left."""
+#    row = store.one("SELECT * FROM ip_way_ends WHERE host = ? AND side = ?", (host, side))
+#    if row:
+#        priv = unseal(row["private_key"])
+#        if priv:
+#            return row["num"], priv.decode("ascii"), row["public_key"]
+#        priv, pub = wg_keypair()
+#        store.run("UPDATE ip_way_ends SET public_key = ?, private_key = ? WHERE host = ?"
+#                  " AND side = ?", (pub, seal(priv.encode("ascii")), host, side))
+#        return row["num"], priv, pub
+#    priv, pub = wg_keypair()
+#    numbers = range(IPWAY_EXITS) if side == "exit" else range(1, IPWAY_RELAYS + 1)
+#    with store.lock:
+#        # Another thread may have made it since.
+#        if not store.db.execute("SELECT 1 FROM ip_way_ends WHERE host = ? AND side = ?",
+#                                (host, side)).fetchone():
+#            used = {r[0] for r in store.db.execute(
+#                "SELECT num FROM ip_way_ends WHERE side = ?", (side,))}
+#            num = next((n for n in numbers if n not in used), None)
+#            if num is None:
+#                return None
+#            store.db.execute("INSERT INTO ip_way_ends (host, side, num, public_key, private_key)"
+#                             " VALUES (?, ?, ?, ?, ?)",
+#                             (host, side, num, pub, seal(priv.encode("ascii"))))
+#            store.db.commit()
+#            return num, priv, pub
+#    return ipway_end(store, host, side)
+#
+#
+#def ipway_prune(store, relays, exits):
+#    """The numbers of servers no longer here, free again."""
+#    for r in store.q("SELECT host, side FROM ip_way_ends"):
+#        if r["host"] not in (exits if r["side"] == "exit" else relays):
+#            store.run("DELETE FROM ip_way_ends WHERE host = ? AND side = ?",
+#                      (r["host"], r["side"]))
+#
+#
+#def ipway_wanted(store):
+#    """The lists, while a customer has a tunnel to reach them by; else {}."""
+#    row = {r["key"]: r["value"] for r in store.q(
+#        "SELECT key, value FROM settings WHERE key IN ('wg_on', 'ovpn_on', 'l2tp_on',"
+#        " 'l2tp_through')")}
+#    if row.get("wg_on") == "1" or row.get("ovpn_on") == "1" \
+#            or (row.get("l2tp_on") == "1" and row.get("l2tp_through") == "1"):
+#        return ipway_lists(store)
+#    return {}
+#
+#
+#def ipway_relay_spec(store, relay, relays, nodes, main, by_ip, off):
+#    """What a relay's sync is told. `by_ip`: the active customers' addresses,
+#    as the allowed list has them; `off`: customers who are not this relay's."""
+#    out = {"role": "relay", "links": [], "lists": {}, "clients": {}, "custom": {},
+#           "order": [], "through": None}
+#    if relay not in relays or store.setting("single:" + relay) == "1":
+#        return out
+#    mine = {ip: v for ip, v in by_ip.items() if v["uid"] not in off
+#            and ip.startswith(("10.66.", "10.67.", "10.68."))}
+#    if l2tp_through(store) and l2tp_relay_enabled(store, relay):
+#        out["through"] = sorted(ip for ip in mine if ip.startswith("10.68."))
+#    lists, plan = ipway_wanted(store), relay_exits(store, relay, relays, nodes, main)
+#    if not lists or not plan:
+#        return out
+#    exits = plan["order"]
+#    ipway_prune(store, set(relays), {main} | set(nodes))
+#    me = ipway_end(store, relay, "relay")
+#    if not me:
+#        return out
+#    slots = {}
+#    for ip in exits:
+#        end = ipway_end(store, ip, "exit")
+#        if end:
+#            slots[ip] = end[0]
+#            out["links"].append({"slot": end[0], "peer": end[2], "port": IPWAY_PORT + end[0],
+#                                 "exit": ip})
+#    capped = set(plan["capped"] or ())
+#    out.update(
+#        addr="10.69.0.%d" % me[0], priv=me[1],
+#        lists={str(t): v for t, v in lists.items()},
+#        # Exits past their monthly cap only when nothing else answers.
+#        order=[slots[ip] for ip in sorted((e for e in exits if e in slots),
+#                                          key=lambda e: e in capped)],
+#        clients={ip: str(v["tid"]) for ip, v in mine.items() if v["tid"] in lists},
+#        custom={ip: slots[to] for ip, to in customer_exits(
+#            store, [main] + list(nodes), relay).items() if ip in mine and to in slots})
+#    return out
+#
+#
+#def ipway_exit_spec(store, host, relays, opener=None):
+#    """What an exit is told - the main one by the admin panel, a node by its
+#    sync. Only what the relays' answers have already made is read here."""
+#    out = {"role": "exit", "relays": [], "nets": []}
+#    lists = ipway_wanted(store)
+#    row = store.one("SELECT * FROM ip_way_ends WHERE host = ? AND side = 'exit'", (host,))
+#    if not lists or not row:
+#        return out
+#    priv = (opener or unseal)(row["private_key"])
+#    if not priv:
+#        return out
+#    every = ipaddress.collapse_addresses(
+#        ipaddress.ip_network(n) for v in lists.values() for n in v)
+#    ends = store.q("SELECT host, num, public_key FROM ip_way_ends WHERE side = 'relay'"
+#                   " ORDER BY num")
+#    out.update(addr="10.69.255.%d" % (row["num"] + 1), priv=priv.decode("ascii"),
+#               nets=[str(n) for n in every],
+#               relays=[{"ip": r["host"], "addr": "10.69.0.%d" % r["num"],
+#                        "pub": r["public_key"], "port": IPWAY_PORT + row["num"]}
+#                       for r in ends if r["host"] in relays])
+#    return out
+#
+#
+#def record_ipway_state(store, host, state):
+#    """What a server says of it: whether it is on, which exits a relay
+#    reaches, and what went wrong - for the admin panel. A relay that has
+#    reached one is ready from then on."""
+#    if not isinstance(state, dict):
+#        return
+#    links = {}
+#    if isinstance(state.get("links"), dict):
+#        hosts = {str(r["num"]): r["host"] for r in store.q(
+#            "SELECT host, num FROM ip_way_ends WHERE side = 'exit'")}
+#        for slot, age in list(state["links"].items())[:IPWAY_EXITS]:
+#            if str(slot) in hosts:
+#                links[hosts[str(slot)]] = isinstance(age, int) and 0 <= age < 180
+#    text = json.dumps({"on": bool(state.get("on")), "links": links,
+#                       "error": str(state.get("error") or "")[:300]},
+#                      ensure_ascii=False, sort_keys=True)
+#    if store.setting("ipway_state:" + host) != text:
+#        store.set_setting("ipway_state:" + host, text)
+#    if any(links.values()) and not ipway_ready(store, host):
+#        store.set_setting("ipway_ready:" + host, "1")
+#        log(INFO, "relay %s carries the templates' addresses to an exit" % host)
 #
 #
 ## ---------------------------------------------------------------- at rest
@@ -10508,7 +11479,7 @@ exit 0
 ## seal_existing - each is sealed as it is written.
 #SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
 #               ("ovpn_pki", "value"), ("l2tp_accounts", "password"),
-#               ("assistant_ai", "api_key"))
+#               ("assistant_ai", "api_key"), ("ip_way_ends", "private_key"))
 #
 #
 #def seal_existing(store):
@@ -13712,6 +14683,10 @@ exit 0
 #                record_l2tp_state(self.store, who, state)
 #            except Exception as e:
 #                log_exception("L2TP state not recorded: %r" % e)
+#            try:
+#                record_ipway_state(self.store, who, body.get("ipway_state"))
+#            except Exception as e:
+#                log_exception("the addresses' way not recorded: %r" % e)
 #            report = body.get("upstream")
 #            if isinstance(report, dict):
 #                text = json.dumps(report, ensure_ascii=False, sort_keys=True)[:2000]
@@ -13742,6 +14717,10 @@ exit 0
 #                    prune_usage(self.store)
 #                except Exception as e:
 #                    log_exception("usage prune failed: %r" % e)
+#            try:
+#                l2tp_addresses(self.store)
+#            except Exception as e:
+#                log_exception("L2TP addresses not given: %r" % e)
 #            by_ip, profiles = self.store.profiles(CATALOGUE, DEFAULT_TEMPLATE[0])
 #            # The label goes into the nftables element as a comment, so that
 #            # `smartdns-acl list` on the relay is readable without the
@@ -13765,6 +14744,13 @@ exit 0
 #            except Exception as e:
 #                doh = {}
 #                log_exception("DoH tokens not built: %r" % e)
+#            try:
+#                ip_way = ipway_relay_spec(self.store, who, self.relays, self.nodes,
+#                                          exit_self(), by_ip, off)
+#            except Exception as e:
+#                # None: the relay keeps what it has.
+#                ip_way = None
+#                log_exception("the addresses' way not built: %r" % e)
 #            return self.reply(200, {"allowed": allowed, "profiles": profiles,
 #                                    "extra_domains": extra, "doh": doh,
 #                                    # Names that leave from the relay itself (#20).
@@ -13846,6 +14832,9 @@ exit 0
 #                                    # relay's - none on a single machine.
 #                                    "wg": wg_spec(self.store, who)
 #                                    if who in self.relays else {"on": False},
+#                                    # The templates' IP addresses, for those
+#                                    # who reach it by a tunnel.
+#                                    "ip_way": ip_way,
 #                                    # OpenVPN, the same way.
 #                                    "ovpn": ovpn_spec(self.store, who)
 #                                    if who in self.relays else {"on": False},
@@ -14048,7 +15037,9 @@ exit 0
 #                    key = "node_tunnel_state:%s:%s" % (who, r_ip)
 #                    if self.store.setting(key) != ("1" if up else "0"):
 #                        self.store.set_setting(key, "1" if up else "0")
+#        record_ipway_state(self.store, who, body.get("ipway_state"))
 #        return 200, {"relays": list(self.relays),
+#                     "ip_way": ipway_exit_spec(self.store, who, self.relays),
 #                     "upstream": (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split(),
 #                     "resolver": resolver_spec(self.store),
 #                     # Where 443 and 80 moved to, on every exit.
@@ -16223,6 +17214,7 @@ exit 0
 #CONFIG = "/etc/smart-dns/sync.env"
 #ACL = "/usr/local/bin/smartdns-acl"
 #SHAPE = "/usr/local/bin/smartdns-shape"
+#IPWAY = "/usr/local/bin/smartdns-ipway"
 #INTERVAL = 30
 ## The customer-facing panel, and the only port it is ever served on. Outside
 ## the gated ports (53, 80, 443) on purpose: somebody whose address changed is
@@ -17250,6 +18242,22 @@ exit 0
 ## a plan, and re-running tc every thirty seconds for no reason would be thirty
 ## subprocesses a minute to arrive at the state already in the kernel.
 #SHAPED = None
+#SHAPED_ON = None
+#
+#
+#def tunnel_devices():
+#    """The customers' tunnels up now, each with the kernel's number for it: a
+#    limit is on the interface, so one made anew has none until it is put back."""
+#    out = []
+#    try:
+#        names = os.listdir("/sys/class/net")
+#    except OSError:
+#        return out
+#    for n in sorted(names):
+#        if n in ("wg0", "ovpn-udp", "ovpn-tcp") or (
+#                n.startswith("ppp") and os.path.exists(os.path.join(L2TP_RUN, n))):
+#            out.append((n, (read_text("/sys/class/net/%s/ifindex" % n) or "").strip()))
+#    return out
 #
 #
 #def apply_speeds(allowed):
@@ -17259,12 +18267,13 @@ exit 0
 #    the shaper's job is exactly "these are the limited ones" and an account
 #    going back to unlimited removes its class rather than setting it huge.
 #    """
-#    global SHAPED
+#    global SHAPED, SHAPED_ON
 #    wanted = sorted(
 #        ({"ip": a["ip"], "mark": int(a["uid"]), "kbps": int(a.get("kbps") or 0)}
 #         for a in allowed if a.get("uid") and int(a.get("kbps") or 0) > 0),
-#        key=lambda w: w["mark"])
-#    if wanted == SHAPED:
+#        key=lambda w: (w["mark"], w["ip"]))
+#    where = tunnel_devices() if wanted else []
+#    if wanted == SHAPED and where == SHAPED_ON:
 #        return
 #    if not os.path.exists(SHAPE):
 #        # An older relay that has not been upgraded yet. Say so once rather
@@ -17282,7 +18291,7 @@ exit 0
 #        return
 #    if r.stdout.strip():
 #        print(r.stdout.strip(), flush=True)
-#    SHAPED = wanted
+#    SHAPED, SHAPED_ON = wanted, where
 #
 #
 #AUTO_ENFORCE = "/etc/smart-dns/auto-enforce"
@@ -20134,6 +21143,8 @@ exit 0
 #    if BENCH_STATE["ms"]:
 #        payload["resolver_bench"] = {"at": int(BENCH_STATE["at"]), "ms": BENCH_STATE["ms"]}
 #    payload["version"] = installed_version()
+#    if IPWAY_STATE["report"] is not None:
+#        payload["ipway_state"] = IPWAY_STATE["report"]
 #    finished_upgrade = upgrade_result()
 #    if finished_upgrade:
 #        payload["upgrade_result"] = finished_upgrade
@@ -20185,6 +21196,12 @@ exit 0
 #        log_exception("unbound's settings not applied: %s" % e)
 #    # How fast each resolver answers this node, for the admin panel's card.
 #    maybe_bench(answer.get("bench"))
+#    try:
+#        # Its end of the way the templates' addresses take.
+#        apply_ipway(answer.get("ip_way"))
+#    except Exception as e:
+#        IPWAY_STATE["report"] = {"on": False, "error": str(e)[:300]}
+#        log_exception("the templates' addresses not applied: %s" % e)
 #    try:
 #        apply_relay_tunnels(answer.get("tunnels"))
 #    except Exception as e:
@@ -20717,13 +21734,75 @@ exit 0
 #        pass
 #
 #
+## ------------------------------------------------- the templates' addresses
+## IP addresses a template lists, taken from customers' tunnels to an exit:
+## smartdns-ipway does it, told here what the panel says. It is told again
+## every pass, the panel answering or not: which exit is up is seen here, and
+## the panel lives on one of them.
+#IPWAY_STATE = {"spec": None, "report": None}
+#
+#
+#def run_ipway(spec):
+#    r = subprocess.run([IPWAY, "apply"], input=json.dumps(spec), capture_output=True,
+#                       text=True, timeout=120)
+#    try:
+#        res = json.loads(r.stdout)
+#    except ValueError:
+#        res = {"on": False, "error": (r.stderr or "no answer").strip()[:300]}
+#    return res if isinstance(res, dict) else {"on": False}
+#
+#
+#def apply_ipway(raw):
+#    """Bring the addresses' way to what the panel says. None - a panel too
+#    old, or one that failed to say - leaves it as it is."""
+#    if raw is not None:
+#        IPWAY_STATE["spec"] = raw if isinstance(raw, dict) else None
+#    spec = IPWAY_STATE["spec"]
+#    if spec is None or is_single():
+#        return
+#    if not os.path.exists(IPWAY):
+#        IPWAY_STATE["report"] = {"on": False}
+#        return
+#    before = IPWAY_STATE["report"] or {}
+#    now_ = run_ipway(spec)
+#    if now_.get("error") and now_["error"] != before.get("error"):
+#        log(ERROR, "the templates' addresses: %s" % now_["error"])
+#    if now_.get("on") and now_.get("pick") != before.get("pick"):
+#        log(INFO, "the templates' addresses go by exit %s" % next(
+#            (l.get("exit") for l in spec.get("links") or []
+#             if l.get("slot") == now_["pick"]), "-"))
+#    IPWAY_STATE["report"] = now_
+#
+#
+#def ipway_through():
+#    """Whether it is up with L2TP carrying everything: only then may L2TP's
+#    own lock open."""
+#    rep = IPWAY_STATE["report"] or {}
+#    return bool(rep.get("on") and rep.get("through"))
+#
+#
+#def ip_ranges(raw):
+#    """The networks in a list from the panel, valid ones only."""
+#    out = []
+#    for v in raw if isinstance(raw, list) else []:
+#        try:
+#            n = ipaddress.IPv4Network(str(v))
+#        except ValueError:
+#            continue
+#        if n.prefixlen >= 8:
+#            out.append(n)
+#    return out
+#
+#
 ## ------------------------------------------------------------- WireGuard
 ## Split WireGuard: a customer's phone reaches this relay over WireGuard, from
 ## inside Iran, and through it only this relay - its DNS, and the services its
 ## DNS sends here, which go on through the tunnel to the exit as ever. Each
 ## config has an address of its own that the panel registers like any other,
 ## so the allowed list, the templates, the counters and the gate all treat it
-## the same. Nothing arriving on wg0 is forwarded anywhere: it is never a VPN.
+## the same. Nothing arriving on wg0 is forwarded anywhere but to an exit, and
+## there only to the addresses the customer's template lists (smartdns-ipway,
+## which checks each packet before this lock does): it is never a VPN.
 #WG_BIN = "/usr/bin/wg"
 #WG_IF = "wg0"
 #WG_ADDR = "10.66.0.1/16"
@@ -20769,8 +21848,8 @@ exit 0
 #            "table inet %s {\n%s"
 #            "    chain forward {\n"
 #            "        type filter hook forward priority -10 ; policy accept ;\n"
-#            "        iifname \"%s\" drop\n"
-#            "        oifname \"%s\" drop\n"
+#            "        iifname \"%s\" oifname != \"ddip*\" drop\n"
+#            "        oifname \"%s\" iifname != \"ddip*\" drop\n"
 #            "    }\n"
 #            "}\n" % (WG_TABLE, WG_TABLE, WG_TABLE, door, WG_IF, WG_IF))
 #
@@ -20953,7 +22032,8 @@ exit 0
 ## registers like any other (one per listener), so the allowed list, counters
 ## and gate treat them the same. The panel holds the CA and makes every
 ## certificate; a listener lets in only the profiles it is told of
-## (ccd-exclusive), and nothing arriving on its tun is forwarded anywhere.
+## (ccd-exclusive), and nothing arriving on its tun is forwarded anywhere but
+## to an exit, for the addresses the customer's template lists - as WireGuard.
 #OVPN_BIN = "/usr/sbin/openvpn"
 #OVPN_DIR = "/etc/openvpn/server"
 #OVPN_KEYS = os.path.join(OVPN_DIR, "smartdns")
@@ -20994,8 +22074,8 @@ exit 0
 #            "table inet %s {\n%s"
 #            "    chain forward {\n"
 #            "        type filter hook forward priority -10 ; policy accept ;\n"
-#            "        iifname \"ovpn-*\" drop\n"
-#            "        oifname \"ovpn-*\" drop\n"
+#            "        iifname \"ovpn-*\" oifname != \"ddip*\" drop\n"
+#            "        oifname \"ovpn-*\" iifname != \"ddip*\" drop\n"
 #            "    }\n"
 #            "}\n" % (OVPN_TABLE, OVPN_TABLE, OVPN_TABLE, door))
 #
@@ -21064,8 +22144,9 @@ exit 0
 #        if not isinstance(c, dict) or not OVPN_CN_RE.fullmatch(str(c.get("cn") or "")):
 #            continue
 #        pair = {p: str(c.get(p) or "") for p in ("udp", "tcp")}
+#        pair["routes"] = ip_ranges(c.get("routes"))
 #        if all(ovpn_in_net(pair[p], p) and pair[p].split(".")[3] not in ("0", "255")
-#               and pair[p] != ovpn_server_addr(p) for p in pair):
+#               and pair[p] != ovpn_server_addr(p) for p in ("udp", "tcp")):
 #            out[str(c["cn"])] = pair
 #    return out
 #
@@ -21131,13 +22212,16 @@ exit 0
 #
 #def ovpn_ccd(proto, clients):
 #    """One file for each profile this listener lets in, its fixed address in
-#    it; the rest removed. Returns the common names removed."""
+#    it and the addresses its customer's template lists - which the app is
+#    given as it connects; the rest removed. Returns the common names removed."""
 #    d = os.path.join(OVPN_DIR, "smartdns-ccd-" + proto)
 #    os.makedirs(d, mode=0o755, exist_ok=True)
 #    os.chmod(d, 0o755)
 #    for cn, pair in clients.items():
-#        write_if_changed(os.path.join(d, cn), "ifconfig-push %s %s\n" % (pair[proto], OVPN_MASK),
-#                         0o644)
+#        write_if_changed(os.path.join(d, cn), "ifconfig-push %s %s\n" % (
+#            pair[proto], OVPN_MASK) + "".join(
+#                "push \"route %s %s\"\n" % (n.network_address, n.netmask)
+#                for n in pair.get("routes") or ()), 0o644)
 #    gone = [n for n in os.listdir(d) if n not in clients]
 #    for n in gone:
 #        os.unlink(os.path.join(d, n))
@@ -21295,6 +22379,12 @@ exit 0
 ## arriving through the tunnel goes anywhere. One pre-shared key for the
 ## service (IPsec), a name and password for each customer (PPP), and one
 ## connection at a time for each name on this relay.
+##
+## Unless the admin ticks "through": then all of the customer's internet comes
+## down the tunnel - the addresses their template lists on to the exit, the
+## rest out of this relay (smartdns-ipway). Each account has an address of its
+## own for that, which the panel registers, so it is counted, limited and shut
+## like any other.
 #L2TP_SWANCTL = "/etc/swanctl/conf.d/smartdns-l2tp.conf"
 #L2TP_XL2TPD = "/etc/xl2tpd/xl2tpd.conf"
 #L2TP_PPP_OPTIONS = "/etc/ppp/options.smartdns-l2tp"
@@ -21314,10 +22404,33 @@ exit 0
 #L2TP_MARK = "# written by smartdns-sync"
 #
 #
-#def l2tp_nft_text(ipsec=True):
+## What a customer whose L2TP carries everything may ask of this relay: its
+## DNS and services, and the page that says why, when their plan has ended.
+#L2TP_OPEN = "53, 80, 443, 853, 1119, 4070, 5297-5299, 8853"
+#
+#
+#def l2tp_nft_text(ipsec=True, through=False):
 #    """L2TP only inside IPsec - unless the admin turned IPsec off - and
 #    nothing from the tunnel to anywhere, this relay included: the sign-in is
-#    all it is for."""
+#    all it is for. `through`: smartdns-ipway says what may pass, and here
+#    only the relay's own services are open."""
+#    if through:
+#        return ("%s: L2TP%s, carrying its customers' internet\n"
+#                "table inet %s\n"
+#                "delete table inet %s\n"
+#                "table inet %s {\n"
+#                "    chain input {\n"
+#                "        type filter hook input priority -15 ; policy accept ;\n"
+#                "%s"
+#                "        ip saddr %s iifname != \"ppp*\" drop\n"
+#                "        ip saddr %s meta l4proto { tcp, udp } th dport { %s } accept\n"
+#                "        ip saddr %s icmp type echo-request accept\n"
+#                "        ip saddr %s drop\n"
+#                "    }\n"
+#                "}\n" % (L2TP_MARK, " only inside IPsec" if ipsec else
+#                         " without IPsec, as the admin set", L2TP_TABLE, L2TP_TABLE, L2TP_TABLE,
+#                         "        udp dport 1701 meta ipsec missing drop\n" if ipsec else "",
+#                         L2TP_NET, L2TP_NET, L2TP_OPEN, L2TP_NET, L2TP_NET))
 #    return ("%s: L2TP%s, and nothing through it\n"
 #            "table inet %s\n"
 #            "delete table inet %s\n"
@@ -21372,20 +22485,23 @@ exit 0
 #            "}\n" % (L2TP_MARK, psk))
 #
 #
-#def l2tp_xl2tpd_text():
+#def l2tp_xl2tpd_text(through=False):
+#    """`through`: the address is the account's own, from chap-secrets."""
 #    return ("; written by smartdns-sync: L2TP, the sign-in for the DNS service\n"
 #            "[global]\n"
 #            "port = 1701\n"
 #            "\n"
 #            "[lns default]\n"
-#            "ip range = 10.68.0.2-10.68.255.254\n"
+#            "%s"
 #            "local ip = 10.68.0.1\n"
 #            "require chap = yes\n"
 #            "refuse pap = yes\n"
 #            "require authentication = yes\n"
 #            "name = %s\n"
 #            "pppoptfile = %s\n"
-#            "length bit = yes\n" % (L2TP_SERVER_NAME, L2TP_PPP_OPTIONS))
+#            "length bit = yes\n" % ("assign ip = no\n" if through else
+#                                    "ip range = 10.68.0.2-10.68.255.254\n",
+#                                    L2TP_SERVER_NAME, L2TP_PPP_OPTIONS))
 #
 #
 #def l2tp_ppp_text(relay):
@@ -21433,8 +22549,22 @@ exit 0
 #    return out
 #
 #
-#def l2tp_secrets_text(old, accounts):
-#    """chap-secrets with our accounts in it, the lines of anything else kept."""
+#def clean_l2tp_addresses(raw):
+#    """{name: its own address}, while L2TP carries everything."""
+#    out, seen = {}, set()
+#    for a in raw if isinstance(raw, list) else []:
+#        name, addr = str((a or {}).get("name") or ""), str((a or {}).get("addr") or "")
+#        if L2TP_NAME_RE.fullmatch(name) and is_ipv4(addr) and addr != "10.68.0.1" \
+#                and addr not in seen \
+#                and ipaddress.IPv4Address(addr) in ipaddress.ip_network(L2TP_NET):
+#            seen.add(addr)
+#            out[name] = addr
+#    return out
+#
+#
+#def l2tp_secrets_text(old, accounts, addresses=None):
+#    """chap-secrets with our accounts in it, the lines of anything else kept.
+#    `addresses`: each account only on its own; one without has no line."""
 #    keep = [l for l in (old or "").splitlines()
 #            if not l.endswith(" # smartdns-l2tp") and l != "# smartdns-l2tp accounts below"]
 #    while keep and not keep[-1].strip():
@@ -21443,8 +22573,10 @@ exit 0
 #        return "\n".join(keep) + "\n" if keep else ""
 #    lines = keep + ["", "# smartdns-l2tp accounts below"] if keep else \
 #        ["# smartdns-l2tp accounts below"]
-#    lines += ['"%s" %s "%s" * # smartdns-l2tp' % (n, L2TP_SERVER_NAME, accounts[n])
-#              for n in sorted(accounts)]
+#    lines += ['"%s" %s "%s" %s # smartdns-l2tp' % (
+#                  n, L2TP_SERVER_NAME, accounts[n],
+#                  "*" if addresses is None else addresses[n])
+#              for n in sorted(accounts) if addresses is None or n in addresses]
 #    return "\n".join(lines) + "\n"
 #
 #
@@ -21554,9 +22686,13 @@ exit 0
 #        return
 #    relay = CFG["SELF_IP"]
 #    accounts = clean_l2tp_accounts(raw.get("accounts"))
+#    # All of the customers' internet, once smartdns-ipway - run just before
+#    # this - is there to police it.
+#    through = raw.get("through") is True and ipway_through()
+#    addresses = clean_l2tp_addresses(raw.get("accounts")) if through else None
 #    # The lock first: without it, better no L2TP than one open to anything.
 #    os.makedirs(os.path.dirname(L2TP_NFT), exist_ok=True)
-#    if write_if_changed(L2TP_NFT, l2tp_nft_text(ipsec)) \
+#    if write_if_changed(L2TP_NFT, l2tp_nft_text(ipsec, through)) \
 #            or nft("list", "table", "inet", L2TP_TABLE).returncode:
 #        locked = nft("-f", L2TP_NFT)
 #        if locked.returncode:
@@ -21567,7 +22703,8 @@ exit 0
 #    for path, text, mode in ((L2TP_UP, L2TP_UP_TEXT, 0o755), (L2TP_DOWN, L2TP_DOWN_TEXT, 0o755)):
 #        os.makedirs(os.path.dirname(path), exist_ok=True)
 #        write_if_changed(path, text, mode)
-#    write_if_changed(L2TP_SECRETS, l2tp_secrets_text(read_text(L2TP_SECRETS), accounts), 0o600)
+#    write_if_changed(L2TP_SECRETS, l2tp_secrets_text(read_text(L2TP_SECRETS), accounts,
+#                                                     addresses), 0o600)
 #    errors = []
 #    if not ipsec:
 #        # Plain L2TP: no IPsec under it, so none running here either.
@@ -21587,7 +22724,7 @@ exit 0
 #            errors.append("IPsec: %s" % (loaded.stderr or loaded.stdout).strip()[:150])
 #        else:
 #            log(INFO, "L2TP: IPsec ready")
-#    l2tp_new = write_if_changed(L2TP_XL2TPD, l2tp_xl2tpd_text(), 0o644)
+#    l2tp_new = write_if_changed(L2TP_XL2TPD, l2tp_xl2tpd_text(through), 0o644)
 #    l2tp_new |= write_if_changed(L2TP_PPP_OPTIONS, l2tp_ppp_text(relay), 0o644)
 #    if l2tp_new or sh("systemctl", "is-active", "xl2tpd").returncode:
 #        sh("systemctl", "enable", "xl2tpd")
@@ -21597,6 +22734,10 @@ exit 0
 #        else:
 #            log(INFO, "L2TP on, %d account(s)" % len(accounts))
 #    L2TP_REPORT["accounts"] = set(accounts)
+#    if raw.get("through") is True and not through:
+#        errors.append("همهٔ اینترنت هنوز از رله رد نمی‌شود: %s" % (
+#            (IPWAY_STATE["report"] or {}).get("error")
+#            or "نصب‌کننده را یک بار دیگر روی رله اجرا کنید"))
 #    L2TP_REPORT["state"] = {"on": not errors, "error": "؛ ".join(errors),
 #                            "sessions": l2tp_police(accounts, l2tp_sessions())}
 #
@@ -21699,6 +22840,8 @@ exit 0
 #            except Exception as e:
 #                log(WARN, "WireGuard not read: %s" % e)
 #        payload["wg_state"] = WG_REPORT["state"]
+#    if IPWAY_STATE["report"] is not None:
+#        payload["ipway_state"] = IPWAY_STATE["report"]
 #    if OVPN_REPORT["state"] is not None:
 #        if OVPN_REPORT["state"].get("on"):
 #            try:
@@ -21865,6 +23008,12 @@ exit 0
 #    except Exception as e:
 #        log_exception("your own tunnel not checked: %s" % e)
 #    try:
+#        # Before the tunnels: L2TP opens its lock only once this is up.
+#        apply_ipway(answer.get("ip_way"))
+#    except Exception as e:
+#        IPWAY_STATE["report"] = {"on": False, "error": str(e)[:300]}
+#        log_exception("the templates' addresses not applied: %s" % e)
+#    try:
 #        apply_wg(answer.get("wg"))
 #    except Exception as e:
 #        WG_REPORT["state"] = {"on": False, "error": str(e)[:300]}
@@ -21993,6 +23142,12 @@ exit 0
 #            fails = 0
 #        except Exception as e:
 #            fails += 1
+#            try:
+#                # The exit that is down may be the one the panel is on: its
+#                # customers' addresses go by another meanwhile.
+#                apply_ipway(None)
+#            except Exception as why:
+#                log(WARN, "the templates' addresses not looked after: %s" % why)
 #            # Noisy for the first few, then quiet: if the exit is down for an
 #            # hour the journal should not be mostly this message. The allowlist
 #            # already in the kernel keeps working throughout - a sync outage
@@ -24723,6 +25878,9 @@ exit 0
 #        out.append("<p class='note' style='margin:2px 16px'><b>%s</b>%s: %s</p>"
 #                   % (html.escape(d.get("server") or d["address"]),
 #                      " — %s" % html.escape(d["note"]) if d.get("note") else "", wg_state(d)))
+#    if any(d.get("stale") for d in devices):
+#        out.append("<p class='note'><b>⚠️ کانفیگ شما به‌روزرسانی شده است.</b> کانفیگ تازه را "
+#                   "بگیرید و جای قبلی بگذارید تا همهٔ بازی‌ها و سرویس‌ها درست کار کنند.</p>")
 #    if wg.get("self") and wg.get("room"):
 #        # Every server still without one gets its config in the same go.
 #        out.append("<form method='post' action='/wg-new'><button>%s</button></form>"
@@ -24824,6 +25982,20 @@ exit 0
 #             "<p class='note'>اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود. "
 #             "DNS گوشی را مثل همیشه روی آدرس‌های DNS سرویس بگذارید.</p>")
 #
+## While L2TP carries everything, "send all traffic" is what makes it work.
+#L2TP_FULL_HELP = ("<h3>تنظیم</h3>"
+#                  "<p class='note'><b>آیفون:</b> Settings ← VPN ← Add VPN Configuration ← Type: "
+#                  "<b>L2TP</b>. اطلاعات بالا را بگذارید و <b>Send All Traffic را روشن کنید</b>."
+#                  "<br><b>مک:</b> System Settings ← VPN ← Add VPN ← L2TP over IPSec؛ در Options "
+#                  "«Send all traffic over VPN connection» را روشن کنید.<br>"
+#                  "<b>ویندوز:</b> Settings ← VPN ← Add؛ نوع L2TP/IPsec. تیک «Use default gateway "
+#                  "on remote network» را نگه دارید (خودش روشن است).<br>"
+#                  "<b>اندروید:</b> اندروید ۱۲ به بعد L2TP ندارد؛ از وایرگارد یا OpenVPN استفاده "
+#                  "کنید.</p>"
+#                  "<p class='note'>تا وقتی وصل هستید همهٔ اینترنت شما از این سرور رد می‌شود و "
+#                  "<b>همهٔ آن از حجم شما کم می‌شود</b>، نه فقط سرویس‌ها. این اتصال فیلترشکن "
+#                  "نیست. اگر قبلاً Send All Traffic را خاموش کرده بودید، الان روشنش کنید.</p>")
+#
 #L2TP_PLAIN_HELP = ("<h3>تنظیم</h3>"
 #                   "<p class='note'>این سرویس L2TP را <b>بدون IPsec و بدون کلید مشترک</b> می‌دهد: "
 #                   "نوع اتصال L2TP ساده است و Secret خالی می‌ماند. آیفون، مک و اندروید این حالت "
@@ -24838,7 +26010,11 @@ exit 0
 #    lt = info.get("l2tp") or {}
 #    if not lt.get("on"):
 #        return ""
-#    out = ["<details class='pw' id='l2tp'><summary>🔐 L2TP — ثبت خودکار آی‌پی</summary>",
+#    full = bool(lt.get("through"))
+#    out = ["<details class='pw' id='l2tp'><summary>🔐 L2TP</summary>",
+#           "<p class='note'>با L2TP به سرور وصل شوید: بدون نصب برنامه، همهٔ اینترنت شما از این "
+#           "سرور رد می‌شود و آی‌پی‌تان هم خودکار ثبت است. DNS را هم مثل همیشه تنظیم کنید.</p>"
+#           ] if full else ["<details class='pw' id='l2tp'><summary>🔐 L2TP — ثبت خودکار آی‌پی</summary>",
 #           "<p class='note'>آی‌پی اینترنتتان مدام عوض می‌شود؟ با L2TP به سرور وصل شوید: تا "
 #           "وقتی وصل هستید، آی‌پی فعلی‌تان خودکار برایتان ثبت است — حدود یک دقیقه بعد از "
 #           "وصل شدن. سرویس‌ها مثل همیشه از DNS می‌روند؛ L2TP فقط شما را می‌شناساند.</p>"]
@@ -24852,9 +26028,11 @@ exit 0
 #    out.append(copy_field(lt.get("password") or "", "Password — رمز"))
 #    if lt.get("psk"):
 #        out.append(copy_field(lt["psk"], "Secret — کلید مشترک (PSK)"))
-#        out.append(L2TP_HELP + "</details>")
+#        out.append((L2TP_FULL_HELP if full else L2TP_HELP) + "</details>")
 #    else:
-#        out.append(L2TP_PLAIN_HELP + "</details>")
+#        out.append((L2TP_FULL_HELP + "<p class='note'>این سرویس L2TP را بدون IPsec می‌دهد؛ آیفون "
+#                    "و مک وصل نمی‌شوند. از روتر، MikroTik یا ویندوز (با تنظیم رجیستری "
+#                    "ProhibitIpSec) وصل شوید.</p>" if full else L2TP_PLAIN_HELP) + "</details>")
 #    return "".join(out)
 #
 #
@@ -28186,6 +29364,27 @@ exit 0
 #                "CREATE TRIGGER IF NOT EXISTS l2tp_account_gone AFTER DELETE ON l2tp_accounts"
 #                " BEGIN DELETE FROM l2tp_sessions WHERE user_id = OLD.user_id;"
 #                " DELETE FROM ips WHERE wg = 3 AND user_id = OLD.user_id; END")
+#        # An address for each account while L2TP carries everything (ips.wg =
+#        # 4), and the addresses a WireGuard config had when it was taken.
+#        for table, col in (("l2tp_accounts", "address"), ("wg_devices", "routes")):
+#            if col not in {r[1] for r in self.db.execute("PRAGMA table_info(%s)" % table)}:
+#                self.db.execute("ALTER TABLE %s ADD COLUMN %s TEXT" % (table, col))
+#        if have:
+#            self.db.execute(
+#                "CREATE TRIGGER IF NOT EXISTS l2tp_address_gone AFTER DELETE ON l2tp_accounts"
+#                " BEGIN DELETE FROM ips WHERE wg = 4 AND user_id = OLD.user_id; END")
+#        # The IP addresses each template sends through the exit, and the two
+#        # ends of their way - the panel's too.
+#        self.db.execute(
+#            "CREATE TABLE IF NOT EXISTS template_ips ("
+#            " template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,"
+#            " cidr TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', added_at TEXT NOT NULL,"
+#            " PRIMARY KEY (template_id, cidr))")
+#        self.db.execute(
+#            "CREATE TABLE IF NOT EXISTS ip_way_ends ("
+#            " host TEXT NOT NULL, side TEXT NOT NULL, num INTEGER NOT NULL,"
+#            " public_key TEXT NOT NULL, private_key BLOB NOT NULL,"
+#            " PRIMARY KEY (host, side), UNIQUE (side, num))")
 #        # Plans bought to start when the running one ends - the panel's too.
 #        self.db.execute(
 #            "CREATE TABLE IF NOT EXISTS reserved_plans ("
@@ -29669,7 +30868,8 @@ exit 0
 ## Where the sealed keys are kept - counted with the pictures.
 #SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
 #               ("l2tp_accounts", "password"),
-#               ("ovpn_pki", "value"), ("assistant_ai", "api_key"))
+#               ("ovpn_pki", "value"), ("assistant_ai", "api_key"),
+#               ("ip_way_ends", "private_key"))
 #
 #
 ## ---------------------------------------------------------------- resolvers
@@ -30502,6 +31702,48 @@ exit 0
 #            ip, why or "the relay has its new setting - this end follows"))
 #
 #
+#SMARTDNS_IPWAY = "/usr/local/bin/smartdns-ipway"
+#IPWAY_TICK = {"at": 0.0, "off": False}
+#
+#
+#def ipway_tick():
+#    """This exit's end of the way the templates' IP addresses take, every
+#    half minute - a node's is its own sync's to keep."""
+#    if time.time() - IPWAY_TICK["at"] < 30:
+#        return
+#    IPWAY_TICK["at"] = time.time()
+#    if one_server() or not os.path.exists(SMARTDNS_IPWAY):
+#        return
+#    mod, me_ = panel_mod(), exit_address()
+#    spec = mod.ipway_exit_spec(STORE, me_, relay_list(), unseal)
+#    idle = not spec["relays"]
+#    if idle and IPWAY_TICK["off"]:
+#        return
+#    r = subprocess.run([SMARTDNS_IPWAY, "apply"], input=json.dumps(spec), capture_output=True,
+#                       text=True, timeout=120)
+#    try:
+#        state = json.loads(r.stdout)
+#    except ValueError:
+#        state = {"on": False, "error": (r.stderr or "").strip()[:300] or "no answer"}
+#    before = ipway_state(me_).get("error")
+#    if state.get("error") and state["error"] != before:
+#        log(ERROR, "the templates' addresses: %s" % state["error"])
+#    IPWAY_TICK["off"] = idle and not state.get("error")
+#    text = json.dumps({"on": bool(state.get("on")), "links": {},
+#                       "error": str(state.get("error") or "")[:300]},
+#                      ensure_ascii=False, sort_keys=True)
+#    if setting("ipway_state:" + me_) != text:
+#        put_setting("ipway_state:" + me_, text)
+#
+#
+#def ipway_state(host):
+#    try:
+#        state = json.loads(setting("ipway_state:" + host) or "{}")
+#    except ValueError:
+#        state = {}
+#    return state if isinstance(state, dict) else {}
+#
+#
 #def handover_loop():
 #    while True:
 #        time.sleep(5)
@@ -30509,6 +31751,10 @@ exit 0
 #            handover_tick()
 #        except Exception as e:
 #            log(WARN, "tunnel handover: %r" % e)
+#        try:
+#            ipway_tick()
+#        except Exception as e:
+#            log(WARN, "the templates' addresses: %r" % e)
 #        try:
 #            ct_auto_tick()
 #        except Exception as e:
@@ -37147,11 +38393,12 @@ exit 0
 #    if not server or priv is None:
 #        return ""
 #    mtu, keep = wg_mtu(), wg_keepalive()
+#    routes = panel_mod().wg_routes(STORE, dev)
 #    return ("[Interface]\nPrivateKey = %s\nAddress = %s/32\nDNS = %s\n%s\n"
-#            "[Peer]\nPublicKey = %s\nEndpoint = %s:%d\nAllowedIPs = %s/32\n%s"
+#            "[Peer]\nPublicKey = %s\nEndpoint = %s:%d\nAllowedIPs = %s\n%s"
 #            % (priv.decode("ascii"), dev["address"], dev["relay"],
 #               "MTU = %d\n" % mtu if mtu else "", server, wg_endpoint_host(dev["relay"]),
-#               wg_port(), dev["relay"], "PersistentKeepalive = %d\n" % keep if keep else ""))
+#               wg_port(), ", ".join([dev["relay"] + "/32"] + routes), "PersistentKeepalive = %d\n" % keep if keep else ""))
 #
 #
 #def wg_ready_relays():
@@ -37373,6 +38620,9 @@ exit 0
 #                  for r in wg_ready_relays()) if len(wg_ready_relays()) > 1 else "")]
 #    for d in devs:
 #        text = wg_config(d)
+#        if text and wg_setting("wg_self") == "0":
+#            # The customer cannot fetch it: it is copied from here for them.
+#            panel_mod().wg_taken(STORE, d)
 #        seen = (show_date(d["last_handshake"], True) if d["last_handshake"]
 #                else "هنوز وصل نشده")
 #        out.append(
@@ -37809,7 +39059,12 @@ exit 0
 #        "<form method='post' action='/%s/l2tp-save' class='settings'>"
 #        "<div class='set-group'><h3>کلی</h3>"
 #        "<label class='set-row'><span><b>روشن</b><small>L2TP روی رله‌های انتخاب‌شده"
-#        "</small></span><input type='checkbox' name='on' value='1'%s></label></div>"
+#        "</small></span><input type='checkbox' name='on' value='1'%s></label>"
+#        "<label class='set-row'><span><b>همهٔ اینترنت مشتری از رله برود</b><small>خاموش: L2TP "
+#        "فقط آی‌پی مشتری را ثبت می‌کند. روشن: هر چه مشتری در اینترنت باز کند از این رله رد "
+#        "می‌شود؛ حجم رله خیلی بیشتر مصرف می‌شود (هر گیگ دانلود، حدود دو گیگ ترافیک رله) و کارهای "
+#        "مشتری به اسم آی‌پی رلهٔ شما ثبت می‌شود</small></span>"
+#        "<input type='checkbox' name='through' value='1'%s></label></div>"
 #        "<div class='set-group'><h3>کلید مشترک (PSK)</h3>"
 #        "<label class='set-row'><span><b>IPsec با کلید مشترک</b><small>خاموش: اتصال بدون "
 #        "کلید و بدون رمزگذاری؛ آیفون و مک این حالت را ندارند</small></span>"
@@ -37831,6 +39086,11 @@ exit 0
 #        "یک دقیقه بعد از وصل شدن. قطع که کرد، آن آی‌پی هم برداشته می‌شود. برای کسی که آی‌پی‌اش "
 #        "مدام عوض می‌شود، دیگر ثبت دستی لازم نیست. خود سرویس‌ها مثل همیشه از DNS می‌روند و رله "
 #        "چیزی را از تونل L2TP جایی نمی‌برد.</p>"
+#        "<p class='muted'>با «همهٔ اینترنت مشتری از رله برود» برعکس می‌شود: Send All Traffic باید "
+#        "<b>روشن</b> باشد. آی‌پی‌های قالب مشتری از سرور خارج می‌روند و بقیه از اینترنت خود رله، پس "
+#        "فیلترشکن نیست. همه‌اش از حجم مشتری کم می‌شود، محدودیت سرعت دارد و با تمام شدن پلن بسته "
+#        "می‌شود. شبکهٔ داخلی سرور و پورت ۲۵ (ایمیل) بسته است. با عوض کردن این تیک، راهنمای مشتری "
+#        "در پنل و ربات هم عوض می‌شود؛ به مشتری‌های قبلی خبر بدهید تنظیم گوشی‌شان را عوض کنند.</p>"
 #        "<p class='muted'>بدون IPsec نام کاربری و رمز هنوز لازم است، ولی اتصال رمزگذاری "
 #        "نمی‌شود و آیفون و مک وصل نمی‌شوند؛ برای روتر، MikroTik و ویندوز (با تنظیم رجیستری "
 #        "ProhibitIpSec) است.</p>"
@@ -37840,7 +39100,8 @@ exit 0
 #        "تازه قبلی را قطع می‌کند. پورت‌های UDP ۵۰۰، ۴۵۰۰ و ۱۷۰۱ رله برای L2TP است. اگر آی‌پی "
 #        "مشتری به حساب دیگری ثبت باشد (مثلاً دو نفر پشت یک اینترنت)، برایش ثبت نمی‌شود.</p>"
 #        "</details></div>"
-#        % (p, " checked" if on else "", " checked" if ipsec else "",
+#        % (p, " checked" if on else "", " checked" if setting("l2tp_through") == "1" else "",
+#           " checked" if ipsec else "",
 #           html.escape(psk, quote=True),
 #           "".join(relay_rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
 #           " checked" if picked_plans is None else "", " checked" if picked_plans is not None
@@ -39551,6 +40812,7 @@ exit 0
 #    "devices-settings": "plans", "wallet-settings": "plans", "ref-settings": "plans",
 #    "template-new": "templates", "template-save": "templates", "template-delete": "templates",
 #    "template-rules": "templates", "template-blocklists": "templates",
+#    "template-ips": "templates",
 #    "domain-add": "templates", "domain-del": "templates", "blocked-add": "templates",
 #    "group-add": "templates", "group-save": "templates", "group-del": "templates",
 #    "blocked-del": "templates", "forward-add": "templates", "forward-del": "templates",
@@ -39611,6 +40873,7 @@ exit 0
 ## And inside those, what is set for every customer at once.
 #RESELLER_NEVER = {"domains", "discount-save", "discount-active", "discount-delete",
 #                  "devices-settings", "wallet-settings", "ref-settings", "domain-add",
+#                  "template-ips",       # out of the owner's servers, like a domain
 #                  "domain-del", "group-add", "group-save", "group-del", "blocked-add", "blocked-del", "forward-add", "forward-del",
 #                  # The bot page is their own bot; the API page is every key.
 #                  "api", "api-key-new", "api-key-revoke", "api-webhook-save",
@@ -41824,6 +43087,7 @@ exit 0
 #            text = wg_config(dev) if dev else ""
 #            if not text:
 #                return self.send("<h1>404</h1>", 404)
+#            panel_mod().wg_taken(STORE, dev)
 #            return self.send(text, 200, {
 #                "Content-Type": "text/plain; charset=utf-8",
 #                "Content-Disposition": "attachment; filename=%s" % wg_file_name(dev["id"])})
@@ -43023,8 +44287,8 @@ exit 0
 #                    "علامت خورده‌اند، حتی در این قالب هم مسیریابی نمی‌شوند. "
 #                    "برای روشن کردنشان یک قالب تازه بسازید و آنجا تیکشان بزنید."
 #                    "</p></div>"
-#                    % html.escape(t["name"])) + template_rules_card(t, p) \
-#                + template_lists_card(t, p)
+#                    % html.escape(t["name"])) + template_ips_card(t, p) \
+#                + template_rules_card(t, p) + template_lists_card(t, p)
 #
 #        groups = STORE.template_groups(t["id"])
 #        off = STORE.template_domains_off(t["id"])
@@ -43208,6 +44472,7 @@ exit 0
 #  });
 #})();
 #</script>""")
+#        out.append(template_ips_card(t, p))
 #        out.append(template_rules_card(t, p))
 #        out.append(template_lists_card(t, p))
 #        return "".join(out)
@@ -44776,6 +46041,26 @@ exit 0
 #                domain, "؛ جزو %s هم بود و دیگر از رله نمی‌رود" % "، ".join(also[:3])
 #                if also else ""))
 #
+#        if rest == "template-ips":
+#            tid = int(one("id")) if one("id").isdigit() else 0
+#            if not STORE.one("SELECT 1 FROM templates WHERE id = ?", (tid,)):
+#                return self.redirect("templates?m=!قالب پیدا نشد")
+#            try:
+#                rows = panel_mod().ipway_parse(one("ips"), relay_list())
+#            except ValueError as e:
+#                return self.redirect("templates?t=%d&m=!%s؛ چیزی ذخیره نشد" % (tid, e))
+#            before = {r["cidr"] for r in STORE.q(
+#                "SELECT cidr FROM template_ips WHERE template_id = ?", (tid,))}
+#            with STORE.lock:
+#                STORE.db.execute("DELETE FROM template_ips WHERE template_id = ?", (tid,))
+#                STORE.db.executemany(
+#                    "INSERT INTO template_ips (template_id, cidr, note, added_at)"
+#                    " VALUES (?, ?, ?, ?)", [(tid, c, n, now()) for c, n in rows])
+#                STORE.db.commit()
+#            return self.redirect("templates?t=%d&m=%s" % (tid, (
+#                "ذخیره شد؛ تا یک دقیقه دیگر روی سرورها اعمال می‌شود. مشتری‌های وایرگارد باید "
+#                "کانفیگ را دوباره بگیرند" if before != {c for c, _ in rows} else "ذخیره شد")))
+#
 #        if rest == "template-blocklists":
 #            tid = int(one("id") or 0)
 #            ids = [r["id"] for r in STORE.q("SELECT id FROM templates ORDER BY id")]
@@ -45104,6 +46389,7 @@ exit 0
 #                return back("!برای IPsec کلید مشترک بگذارید، یا IPsec را خاموش کنید")
 #            settings = {"l2tp_on": "1" if one("on") == "1" else "0",
 #                        "l2tp_ipsec": "1" if ipsec else "0", "l2tp_psk": psk,
+#                        "l2tp_through": "1" if one("through") == "1" else "0",
 #                        "l2tp_relays": "" if set(ticked) == set(known) else json.dumps(ticked),
 #                        "l2tp_plans": "" if one("plans_mode") != "some" else json.dumps(plans)}
 #            for key, value in settings.items():
@@ -46002,6 +47288,69 @@ exit 0
 #        out.append("<p class='muted'>حذف گروه دامنه‌های داخلش را هم پاک می‌کند.</p>")
 #    out.append("</div>")
 #    return "".join(out)
+#
+#
+#def ipway_line():
+#    """How the way the addresses take is doing, a line for each relay."""
+#    if one_server():
+#        return ("<p class='bad'>این سرور هم رله است و هم خارج؛ وایرگارد و OpenVPN اینجا نیستند، "
+#                "پس این لیست کاری نمی‌کند.</p>")
+#    if not (wg_on() or setting("ovpn_on") == "1"
+#            or (setting("l2tp_on") == "1" and setting("l2tp_through") == "1")):
+#        return ("<p class='bad'>وایرگارد و OpenVPN خاموش‌اند؛ تا یکی را از تنظیمات روشن نکنید، "
+#                "این لیست کاری نمی‌کند.</p>")
+#    here = ipway_state(exit_address())
+#    out = []
+#    if here.get("error"):
+#        out.append("<p class='bad'>سرور خارج: %s</p>" % html.escape(here["error"]))
+#    for r in relay_list():
+#        if setting("single:" + r) == "1":
+#            continue
+#        st, links = ipway_state(r), ipway_state(r).get("links") or {}
+#        up = [ip for ip, ok in links.items() if ok]
+#        out.append("<p style='margin:4px 0'>رله <code dir='ltr'>%s</code>: %s</p>" % (
+#            html.escape(r),
+#            "<span class='bad'>%s</span>" % html.escape(st["error"]) if st.get("error") else
+#            "<span class='pill ok'>وصل</span> به %s" % "، ".join(
+#                "<code dir='ltr'>%s</code>" % html.escape(x) for x in up) if up else
+#            "<span class='bad'>به هیچ سرور خارجی وصل نیست</span> — پورت UDP %d این رله باید باز "
+#            "باشد" % panel_mod().IPWAY_PORT if links else
+#            "<span class='muted'>در انتظار رله؛ اگر چند دقیقه همین ماند، نصب‌کنندهٔ همین نسخه را "
+#            "روی رله هم اجرا کنید</span>"))
+#    return "".join(out)
+#
+#
+#def template_ips_card(t, p):
+#    """A template's own page: the IP addresses its customers' tunnels send
+#    through the exit. The owner's to set - a reseller sees none of it."""
+#    if seller() is not None:
+#        return ""
+#    rows = STORE.q("SELECT cidr, note FROM template_ips WHERE template_id = ?"
+#                   " ORDER BY added_at, rowid", (t["id"],))
+#    text = "\n".join((r["cidr"][:-3] if r["cidr"].endswith("/32") else r["cidr"])
+#                     + ("  " + r["note"] if r["note"] else "") for r in rows)
+#    return ("<div class='card' id='ips'><h2>🧭 آی‌پی‌های این قالب%s</h2>"
+#            "<p class='muted'>برای بازی یا برنامه‌ای که مستقیم به آی‌پی وصل می‌شود و DNS رویش اثر "
+#            "ندارد. دستگاه مشتری فقط همین آی‌پی‌ها را از <b>وایرگارد</b> یا <b>OpenVPN</b> به رله "
+#            "می‌فرستد و از سرور خارج بیرون می‌روند؛ بقیهٔ اینترنتش مستقیم می‌ماند.</p>%s"
+#            "<form method='post' action='/%s/template-ips'>"
+#            "<input type='hidden' name='id' value='%d'>"
+#            "<label>هر خط یک آی‌پی یا رنج، و بعدش اگر خواستید یک یادداشت</label>"
+#            "<textarea name='ips' rows='%d' dir='ltr' spellcheck='false' "
+#            "placeholder='34.107.0.0/17  Creative servers'>%s</textarea>"
+#            "<div style='margin-top:10px'><button>ذخیره</button></div></form>"
+#            "<details class='help'><summary>راهنما</summary>"
+#            "<p class='muted'>شکل‌های درست: <code dir='ltr'>34.107.5.23</code>، "
+#            "<code dir='ltr'>34.107.0.0/17</code> یا <code dir='ltr'>34.107.5.1-34.107.5.90</code>. "
+#            "آی‌پی خصوصی، رنج بزرگ‌تر از /8 و رنجی که آی‌پی رلهٔ خودتان در آن است قبول نمی‌شود.</p>"
+#            "<p class='muted'>بعد از عوض کردن لیست، مشتری وایرگارد باید <b>کانفیگ را دوباره بگیرد</b> "
+#            "(در پنل و ربات به او گفته می‌شود) و مشتری OpenVPN یک بار قطع و وصل کند. PS5 و "
+#            "ایکس‌باکس خودشان وایرگارد ندارند؛ کانفیگ را روی روتر بگذارید.</p>"
+#            "<p class='muted'>این ترافیک از حجم مشتری کم می‌شود و محدودیت سرعتش هم رویش هست. هر "
+#            "آی‌پی دیگری بسته است تا کسی از آن فیلترشکن نسازد. روی L2TP فقط وقتی کار می‌کند که در "
+#            "تنظیمات L2TP «همهٔ اینترنت مشتری از رله برود» روشن باشد.</p></details></div>"
+#            % (" (%d)" % len(rows) if rows else "", ipway_line() if rows else "", p, t["id"],
+#               min(max(len(rows) + 2, 4), 16), html.escape(text)))
 #
 #
 #def template_rules_card(t, p):
@@ -50352,6 +51701,13 @@ exit 0
 #    "tunnel.bad": ("on, but carrying nothing - traffic goes straight to the exit",
 #                   "روشن است ولی چیزی رد نمی‌کند؛ ترافیک مستقیم به سرور خارج می‌رود"),
 #    "tunnel.off": ("set up, but switched off", "ساخته شده ولی خاموش است"),
+#    "ipway": ("Templates' IP addresses", "آی‌پی‌های قالب‌ها"),
+#    "ipway.ok": ("the way between the servers is up", "راه بین سرورها وصل است"),
+#    "ipway.full": ("L2TP customers' internet passes through", "اینترنت مشتری‌های L2TP رد می‌شود"),
+#    "ipway.bad": ("not connected - the relay's UDP ports 51830-51837 must be open",
+#                  "وصل نیست؛ پورت‌های UDP ۵۱۸۳۰ تا ۵۱۸۳۷ رله باید باز باشد"),
+#    "ipway.lock": ("its firewall is not loaded", "فایروالش بار نشده است"),
+#    "ipway.fwd": ("forwarding is off in the kernel", "عبور ترافیک در هستهٔ سرور خاموش است"),
 #    "cert": ("Certificate", "گواهی HTTPS"),
 #    "cert.ok": ("good for %(days)d more days", "تا %(days)d روز دیگر معتبر است"),
 #    "cert.warn": ("runs out in %(days)d days", "تا %(days)d روز دیگر تمام می‌شود"),
@@ -50593,6 +51949,33 @@ exit 0
 #                    fix=None if env.get("TUNNEL") == "custom" else ("restart", "smartdns-tunnel"))]
 #
 #
+#IPWAY = os.environ.get("SMARTDNS_IPWAY", "/usr/local/bin/smartdns-ipway")
+#
+#
+#def check_ipway(kind):
+#    """The way the templates' IP addresses take, on a server that has one."""
+#    if kind not in ("relay", "exit", "node") or not os.path.exists(IPWAY):
+#        return []
+#    try:
+#        state = json.loads(run(IPWAY, "status", "--json").stdout)
+#    except ValueError:
+#        return []
+#    if not state.get("on"):
+#        return []
+#    restart = ("restart", {"relay": "smartdns-sync", "exit": "smartdns-admin",
+#                           "node": "smartdns-node"}[kind])
+#    if not state.get("locked"):
+#        return [finding("bad", "ipway", "ipway.lock", fix=restart)]
+#    if not state.get("forwarding"):
+#        return [finding("bad", "ipway", "ipway.fwd", fix=restart)]
+#    ages = [a for peers in (state.get("links") or {}).values() for a in peers.values()]
+#    if not ages:
+#        return [finding("ok", "ipway", "ipway.full")]
+#    if any(a is not None and a < 180 for a in ages):
+#        return [finding("ok", "ipway", "ipway.ok")]
+#    return [finding("bad", "ipway", "ipway.bad")]
+#
+#
 #def cert_file():
 #    """(certificate, the name to renew it by) of this machine's panel."""
 #    path = env_file("admin.env").get("ADMIN_CERT", "")
@@ -50748,10 +52131,11 @@ exit 0
 #    return out
 #
 #
-#CHECKS = (check_services, check_dns, check_internet, check_path, check_tunnel, check_cert,
-#          check_servers, check_room, check_clock)
+#CHECKS = (check_services, check_dns, check_internet, check_path, check_tunnel, check_ipway,
+#          check_cert, check_servers, check_room, check_clock)
 #CHECK_NAMES = {check_services: "services", check_dns: "dns", check_internet: "internet",
-#               check_path: "path", check_tunnel: "tunnel", check_cert: "cert",
+#               check_path: "path", check_tunnel: "tunnel", check_ipway: "ipway",
+#               check_cert: "cert",
 #               check_servers: "db", check_room: "disk", check_clock: "clock"}
 #
 #
@@ -54546,6 +55930,18 @@ exit 0
 #             "remote network» را بردارید.\n"
 #             "اندروید ۱۲ به بعد L2TP ندارد.\n\n"
 #             "اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود.")
+## While the admin has L2TP carry everything.
+#L2TP_FULL_HELP = ("🔐 L2TP\n\n"
+#                  "بدون نصب برنامه، همهٔ اینترنت شما از این سرور رد می‌شود و آی‌پی‌تان هم خودکار "
+#                  "ثبت است. DNS را هم مثل همیشه تنظیم کنید.\n\n"
+#                  "آیفون: Settings ← VPN ← Add VPN Configuration ← Type: L2TP. اطلاعات پیام بعد "
+#                  "را بگذارید و Send All Traffic را روشن کنید.\n"
+#                  "ویندوز: نوع L2TP/IPsec؛ تیک «Use default gateway on remote network» را نگه "
+#                  "دارید.\n"
+#                  "اندروید ۱۲ به بعد L2TP ندارد.\n\n"
+#                  "تا وقتی وصل هستید همهٔ مصرف اینترنت از حجم شما کم می‌شود، نه فقط سرویس‌ها. "
+#                  "این اتصال فیلترشکن نیست. اگر قبلاً Send All Traffic را خاموش کرده بودید، الان "
+#                  "روشنش کنید.")
 #OVPN_HELP = ("🔒 OpenVPN\n\n"
 #             "یک راه دیگر کنار DNS و وایرگارد. برای هر سرور دو فایل: UDP و TCP.\n\n"
 #             "۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.\n"
@@ -54987,6 +56383,9 @@ exit 0
 #                                          "⛔ تا فردا قطع (آی‌پی زیاد)" if d.get("blocked") else
 #                                          "آخرین اتصال: %s" % d["last"] if d.get("last")
 #                                          else "هنوز وصل نشده"))
+#        if any(d.get("stale") for d in devices):
+#            lines += ["", "⚠️ کانفیگ شما به‌روزرسانی شده است. کانفیگ تازه را بگیرید و جای قبلی "
+#                      "بگذارید تا همهٔ بازی‌ها و سرویس‌ها درست کار کنند."]
 #        if wg.get("self") and wg.get("room"):
 #            # Every server still without one gets its config in the same go.
 #            rows.append([{"text": "📥 کانفیگ سرورهای تازه" if devices
@@ -55045,7 +56444,7 @@ exit 0
 #            res = self.panel.call("GET", "/users/%d/l2tp" % sender["id"])
 #        except ApiError as e:
 #            return self.say(chat, "⚠️ " + str(e))
-#        self.say(chat, self.t(L2TP_HELP))
+#        self.say(chat, self.t(L2TP_FULL_HELP if res.get("through") else L2TP_HELP))
 #        lines = []
 #        for s in res.get("servers") or []:
 #            lines.append("Server (%s): %s" % (s.get("server") or s["relay"], s["relay"]))
@@ -62161,6 +63560,7 @@ exit 0
 #"(جعبهٔ DNS امن پنل اینجا می‌آید)": "(the panel's secure DNS box goes here)",
 #"(خالی = همین بماند)": "(empty = keep it)",
 #"(خاموش)": "(off)",
+#"(در پنل و ربات به او گفته می‌شود) و مشتری OpenVPN یک بار قطع و وصل کند. PS5 و ایکس‌باکس خودشان وایرگارد ندارند؛ کانفیگ را روی روتر بگذارید.": "(their page and the bot tell them), and an OpenVPN customer disconnects and connects once. A PS5 or Xbox has no WireGuard of its own; put the config on the router.",
 #"(روشن)": "(on)",
 #"(صفحهٔ API)": "(the API page)",
 #"(فایل رسید عکس نبود؛ در پنل ببینید)": "(The receipt file was not a picture; see it in the panel)",
@@ -62175,6 +63575,7 @@ exit 0
 #") اشاره نمی‌کند؛ الان:": "); it points at:",
 #") با رمز بکاپش باز می‌شود.": ") opens with its backup password.",
 #") ثبت شده است": ")",
+#") را هم دارد؛ رنج کوچک‌تری بگذارید": ") in it; use a smaller range",
 #") روی این سرور نیست، ولی": ") is not on this server, but",
 #") کار کند": ") will do",
 #"). با رمز بکاپ باز می‌شود؛ برای بازگردانی در صفحهٔ «تنظیمات» بفرستیدش.": "). It opens with the backup password; to restore, upload it on the “Settings” page.",
@@ -62184,6 +63585,8 @@ exit 0
 #"+ پروفایل تازه": "+ New profile",
 #"+ کانفیگ تازه": "+ New config",
 #". Server، Account، Password و Secret را از بالا بگذارید و": ". Enter Server, Account, Password and Secret from above and",
+#". آی‌پی خصوصی، رنج بزرگ‌تر از /8 و رنجی که آی‌پی رلهٔ خودتان در آن است قبول نمی‌شود.": ". Private addresses, ranges wider than /8, and a range with your own relay's address in it are refused.",
+#". اطلاعات بالا را بگذارید و": ". Enter the details above and",
 #". اگر فایل را خودتان از همین سرویس نگرفته‌اید و این‌ها را نمی‌شناسید، بازنگردانید.": ". If you did not take this file from this service yourself and do not know these, do not restore it.",
 #". با موجودی کیف پول، پلن را از بخش «خرید یا تمدید» بدون رسید و فوری بخرید.": ". With your wallet balance, buy a plan instantly and with no receipt from “Buy or renew”.",
 #". جدول هر بار که صفحه را باز کنید تازه می‌شود؛ تا یک دقیقه طول می‌کشد اسم تازه برسد.": ". The table refreshes every time you open the page; a new name takes up to a minute to arrive.",
@@ -62289,12 +63692,15 @@ exit 0
 #"Secret — کلید مشترک (PSK)": "Secret — pre-shared key (PSK)",
 #"Security ← DNS over HTTPS ← Max Protection ← Custom، و آدرس DoH.": "Security ← DNS over HTTPS ← Max Protection ← Custom, and the DoH address.",
 #"Send All Traffic را خاموش کنید": "turn Send All Traffic off",
+#"Send All Traffic را روشن کنید": "turn Send All Traffic on",
+#"Settings ← VPN ← Add؛ نوع L2TP/IPsec. تیک «Use default gateway on remote network» را نگه دارید (خودش روشن است).": "Settings → VPN → Add; type L2TP/IPsec. Leave \"Use default gateway on remote network\" ticked (it is by default).",
 #"Settings ← VPN ← Add؛ نوع «L2TP/IPsec with pre-shared key»، Secret را در Pre-shared key بگذارید. بعد در Network Connections، Properties ← Networking ← IPv4 ← Advanced، تیک «Use default gateway on remote network» را بردارید.": "Settings ← VPN ← Add; type \"L2TP/IPsec with pre-shared key\", the Secret goes in Pre-shared key. Then in Network Connections, Properties ← Networking ← IPv4 ← Advanced, untick \"Use default gateway on remote network\".",
 #"Splash فقط روی wss و wssmux است، یا همراه یک رمزگذاری": "Splash is only on wss and wssmux, or with an encryption",
 #"Splash — اندازهٔ چند بستهٔ اول هر اتصال را می‌پوشاند (روی wss، یا همراه رمزگذاری)": "Splash - hides the sizes of each connection's first packets (on wss, or with an encryption)",
 #"Stripe فقط روی tcp و tcpmux است (و Sudoku، Ledger و Chameleon)؛ Tide خودش چند سوکت دارد": "Stripe is only on tcp and tcpmux (and Sudoku, Ledger and Chameleon); Tide has several sockets of its own",
 #"Stripe هر اتصال تونل را روی چند سوکت می‌برد؛ برای مسیری که هر اتصال را جدا کند می‌کند یا بسته گم می‌کند. فقط tcp و tcpmux (و Sudoku، Ledger و Chameleon). رمزگذاری و Splash و Stripe روی هر دو سر یکسان نوشته می‌شوند.": "Stripe carries each tunnel connection over several sockets; for a path that slows each connection on its own or loses packets. Only tcp and tcpmux (and Sudoku, Ledger and Chameleon). Encryption, Splash and Stripe are written the same at both ends.",
 #"System Settings ← VPN ← Add VPN ← L2TP over IPSec؛ در Options «Send all traffic over VPN connection» را خاموش کنید.": "System Settings ← VPN ← Add VPN ← L2TP over IPSec; in Options turn \"Send all traffic over VPN connection\" off.",
+#"System Settings ← VPN ← Add VPN ← L2TP over IPSec؛ در Options «Send all traffic over VPN connection» را روشن کنید.": "System Settings → VPN → Add VPN → L2TP over IPSec; under Options turn on \"Send all traffic over VPN connection\".",
 #"TCP و UDP": "TCP and UDP",
 #"TURBO — منابع بیشتر، سرعت بالا": "TURBO — more resources, high speed",
 #"Taboola و Outbrain": "Taboola and Outbrain",
@@ -62349,8 +63755,11 @@ exit 0
 #"· از کیف پول": "· from wallet",
 #"· توکن پوشانده شده است.": "· the token is hidden.",
 #"· دسترسی:": "· access:",
+#"» آی‌پی اینترنتی نیست (خصوصی یا رزروشده)": "\" is not an internet address (private or reserved)",
 #"» آی‌پی درستی نیست": "” is not a valid IP",
 #"» آی‌پی درستی نیست؛ مثل 1.1.1.1 یا 10.0.0.2#5353": "” is not a valid IP; like 1.1.1.1 or 10.0.0.2#5353",
+#"» آی‌پی رلهٔ خودتان (": "\" has your own relay's address (",
+#"» آی‌پی یا رنج IPv4 درست نیست": "\" is not a valid IPv4 address or range",
 #"» اسم خود سرویس است": "» is the service's own name",
 #"» اعمال شد": "” applied",
 #"» باطل شود؟ رباتی که با آن کار می‌کند فوراً قطع می‌شود.": "” be revoked? A bot using it is cut off at once.",
@@ -62358,6 +63767,7 @@ exit 0
 #"» جدا شود؟ بعد از آن بازیابی رمز با تلگرام کار نمی‌کند تا دوباره وصل کند.": "” be unlinked? After that, password recovery by Telegram will not work until they link again.",
 #"» جواب داد:": "” answered:",
 #"» حذف شود؟": "” be deleted?",
+#"» خیلی بزرگ است؛ بزرگ‌ترین رنج مجاز /": "\" is too wide; the widest range allowed is /",
 #"» در هیچ گروهی نیست؛ برای هیچ قالبی از رله نمی‌رود. برای فرستادنش از رله، آن را در «دامنه‌ها» اضافه کنید.": "» is in no group; it does not go through the relay for any template. To send it through the relay, add it under \"Domains\".",
 #"» در گروه": "» is in the group",
 #"» درست نیست": "” is not right",
@@ -62383,6 +63793,7 @@ exit 0
 #"، حساب و فروشگاه": ", account and store",
 #"، در انتظار پلن": ", waiting for a plan",
 #"، درگاه": ", port",
+#"، نه فقط سرویس‌ها. این اتصال فیلترشکن نیست. اگر قبلاً Send All Traffic را خاموش کرده بودید، الان روشنش کنید.": ", not only the services. This connection does not get around filtering. If you had turned Send All Traffic off before, turn it on now.",
 #"؛ www. هم:": "; www. too:",
 #"؛ این صفحه خودش تازه می‌شود": "; this page refreshes itself",
 #"؛ تا یک دقیقه دیگر روی همهٔ سرورها": "; on every server within a minute",
@@ -62393,6 +63804,7 @@ exit 0
 #"؛ مشتری‌هایش دوباره سرویس می‌گیرند": "; their customers get service again",
 #"؛ مشتری‌هایش سرویس ندارند": "; their customers have no service",
 #"؛ هر هفته به‌روز می‌شود و فقط یک‌جا روشن یا خاموش می‌شود": "; updated weekly, and turned on or off only as a whole",
+#"؛ چیزی ذخیره نشد": "; nothing was saved",
 #"؛ چیزی عوض نشد": "; nothing changed",
 #"؛ ۴۴۳ و ۸۰ آزاد است.": "; 443 and 80 are free.",
 #"آخرین": "Last",
@@ -62492,6 +63904,7 @@ exit 0
 #"آیفون و آیپد": "iPhone and iPad",
 #"آیفون:": "iPhone:",
 #"آیفون: Settings ← VPN ← Add VPN Configuration ← Type: L2TP. Server، Account، Password و Secret را از پیام بعد بگذارید و Send All Traffic را خاموش کنید.": "iPhone: Settings ← VPN ← Add VPN Configuration ← Type: L2TP. Enter Server, Account, Password and Secret from the next message and turn Send All Traffic off.",
+#"آیفون: Settings ← VPN ← Add VPN Configuration ← Type: L2TP. اطلاعات پیام بعد را بگذارید و Send All Traffic را روشن کنید.": "iPhone: Settings → VPN → Add VPN Configuration → Type: L2TP. Enter the details from the next message and turn Send All Traffic on.",
 #"آیفون: بعد از دانلود پروفایل، تنظیمات ← پروفایل دانلودشده ← نصب. اندروید: تنظیمات ← Private DNS ← نام میزبان، و نام DoT یک سرور. کروم و فایرفاکس: بخش DNS امن تنظیماتشان، و آدرس DoH یک سرور.": "iPhone: after downloading the profile, Settings → Profile Downloaded → Install. Android: Settings → Private DNS → hostname, and one server’s DoT name. Chrome and Firefox: the secure DNS part of their settings, and one server’s DoH address.",
 #"آیکون:": "Icon:",
 #"آی‌پی": "IP",
@@ -62528,6 +63941,7 @@ exit 0
 #"آی‌پی نامعتبر": "Invalid IP",
 #"آی‌پی نامعتبر است؛ آی‌پی عمومی اینترنت مشتری لازم است": "Invalid IP; the customer’s public internet IP is needed",
 #"آی‌پی هم‌زمان. هر دستگاه اضافه": "IPs at once. Each extra device is",
+#"آی‌پی یا رنج می‌گیرد": "addresses or ranges",
 #"آی‌پی یدکی": "spare address",
 #"آی‌پی یدکی باید یک IPv4 دیگرِ همان سرور باشد": "the spare address must be another IPv4 address of the same server",
 #"آی‌پی یدکی رلهٔ": "spare address of relay",
@@ -62677,6 +64091,7 @@ exit 0
 #"اندازه‌گیری نشد": "Could not be measured",
 #"اندروید": "Android",
 #"اندروید ۱۲ به بعد L2TP ندارد.": "Android 12 and later have no L2TP.",
+#"اندروید ۱۲ به بعد L2TP ندارد؛ از وایرگارد یا OpenVPN استفاده کنید.": "Android 12 and later has no L2TP; use WireGuard or OpenVPN.",
 #"اندروید ۱۲ به بعد L2TP ندارد؛ از وایرگارد یا ثبت آی‌پی استفاده کنید.": "Android 12 and later have no L2TP; use WireGuard or register your IP.",
 #"اندروید:": "Android:",
 #"انصراف": "Cancel",
@@ -62735,6 +64150,7 @@ exit 0
 #"این اسم خودش سایتی ندارد — فقط پسوند زیردامنه‌هاست، یا فقط به سایت دیگری هدایت می‌کند — و آزموده نشد؛ خود سرویس از دامنه‌های دیگرش کار می‌کند": "This name has no site of its own — it is only a suffix for subdomains, or only redirects to another site — and was not tested; the service works through its other domains",
 #"این بخش برای حساب شما باز نیست؛ اگر لازمش دارید، به مالک پنل بگویید.": "This part is not open to your account; if you need it, ask the panel’s owner.",
 #"این بکاپ رمزگذاری شده؛ رمزش را هم بنویسید": "This backup is encrypted; write its password too",
+#"این ترافیک از حجم مشتری کم می‌شود و محدودیت سرعتش هم رویش هست. هر آی‌پی دیگری بسته است تا کسی از آن فیلترشکن نسازد. روی L2TP فقط وقتی کار می‌کند که در تنظیمات L2TP «همهٔ اینترنت مشتری از رله برود» روشن باشد.": "This traffic comes off the customer's data and has their speed limit. Every other address is closed, so nobody can make a VPN of it. Over L2TP it works only while \"All of the customer's internet through the relay\" is on in the L2TP settings.",
 #"این ترنسپورت در حالت معکوس نیست": "Reverse has no such transport",
 #"این تغییرات اعمال شود؟": "Apply these changes?",
 #"این تلگرام به حساب دیگری وصل است؛ از همان ربات استفاده کنید": "This Telegram is linked to another account; use that bot",
@@ -62766,6 +64182,7 @@ exit 0
 #"این رسید قبلاً بررسی شده": "This receipt was already reviewed",
 #"این رسید مال مشتری‌های شما نیست": "This receipt is not from your customers",
 #"این رسید پیدا نشد": "Receipt not found",
+#"این رله باید باز باشد": "of this relay must be open",
 #"این رله در فهرست نیست": "This relay is not in the list",
 #"این رله دیگر به این سرور راه ندارد و مشتری‌هایی که DNS را رویش گذاشته‌اند قطع می‌شوند. ادامه؟": "This relay no longer has a way to this server and customers who set their DNS to it are cut off. Continue?",
 #"این رمز را برای مشتری بفرستید. فقط همین یک بار نشان داده می‌شود.": "Send this password to the customer. It is shown only this once.",
@@ -62777,11 +64194,13 @@ exit 0
 #"این سرور تک‌سرور است و رلهٔ جدایی ندارد.": "This is a single server and has no separate relay.",
 #"این سرور خارج در فهرست نیست": "This exit server is not in the list",
 #"این سرور در فهرست نیست": "This server is not in the list",
+#"این سرور هم رله است و هم خارج؛ وایرگارد و OpenVPN اینجا نیستند، پس این لیست کاری نمی‌کند.": "This server is relay and exit both; WireGuard and OpenVPN are not on it, so this list does nothing.",
 #"این سرور و بعد همهٔ رله‌ها، نودها و تک‌سرورها به نسخهٔ": "Upgrade this server, then every relay, node and single server, to",
 #"این سرور پیدا نشد.": "Server not found.",
 #"این سرور — پنل": "This server — panel",
 #"این سرور:": "This server:",
 #"این سرویس L2TP را": "This service gives L2TP",
+#"این سرویس L2TP را بدون IPsec می‌دهد؛ آیفون و مک وصل نمی‌شوند. از روتر، MikroTik یا ویندوز (با تنظیم رجیستری ProhibitIpSec) وصل شوید.": "This service gives L2TP without IPsec; iPhones and Macs cannot connect. Connect from a router, MikroTik or Windows (with the ProhibitIpSec registry setting).",
 #"این سرویس در فهرست نیست": "This service is not on the list",
 #"این صفحه را با همان اینترنتی باز کنید که می‌خواهید سرویس رویش کار کند.": "Open this page on the internet connection you want the service to work on.",
 #"این صفحه را رفرش نکنید: رفرش یک رمز تازهٔ دیگر می‌سازد.": "Do not refresh this page: a refresh makes another new password.",
@@ -62862,8 +64281,10 @@ exit 0
 #"ایکس‌باکس و گیم‌پس": "Xbox / Game Pass",
 #"ای‌فوتبال": "eFootball",
 #"با": "with",
+#"با L2TP به سرور وصل شوید: بدون نصب برنامه، همهٔ اینترنت شما از این سرور رد می‌شود و آی‌پی‌تان هم خودکار ثبت است. DNS را هم مثل همیشه تنظیم کنید.": "Connect to the server with L2TP: with no app to install, all of your internet goes through this server, and your address is registered by itself too. Set the DNS as always.",
 #"با root اجرا کنید؛ چیزی نمی‌پرسد": "run it as root; it asks nothing",
 #"با «دامنهٔ رله»، اگر آی‌پی رله عوض شود کانفیگ مشتری‌ها کار می‌کند - فقط رکورد دامنه را عوض کنید؛ رله‌ای که دامنه ندارد با آی‌پی می‌ماند. پورت و آدرس در کانفیگ‌های ساخته‌شده هم هست: بعد از عوض کردنشان، مشتری‌ها باید کانفیگ را دوباره بگیرند. MTU خالی یعنی پیش‌فرض اپ (۱۴۲۰)؛ اگر روی بعضی اینترنت‌ها سایت‌ها نیمه باز می‌شوند ۱۲۸۰ را امتحان کنید. Keepalive صفر یعنی خاموش. اینترنت موبایل گاهی آی‌پی را عوض می‌کند، پس سقف آی‌پی روزانه را کم نگیرید. کانفیگی که حذف خودکار شود، مشتری می‌تواند دوباره بگیرد. با «فقط روی آی‌پی‌های ثبت‌شده»، کانفیگ مثل DNS فقط از اینترنتی کار می‌کند که مشتری آی‌پی‌اش را ثبت کرده؛ کسی که کانفیگ را از کس دیگری گرفته وصل نمی‌شود، و آی‌پی مشتری‌ای که با کانفیگ دیگری وصل شود ۱۰ دقیقه از وایرگارد بسته می‌شود. خاموشش کنید تا کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند. همین تنظیم پروفایل‌های OpenVPN را هم به آی‌پی‌های ثبت‌شده می‌بندد.": "With the relay's domain, customers' configs keep working if the relay's IP changes - change only the domain's record; a relay without a domain stays on its IP. The port and address are in configs already made too: after changing them, customers must fetch their config again. An empty MTU is the app's default (1420); if sites half-load on some connections, try 1280. A keepalive of zero is off. Mobile internet sometimes changes address, so do not set the daily address limit low. A customer can get a config deleted for disuse again. With “only from registered addresses”, a config works, like the DNS, only on connections whose address the customer registered; somebody given a config by another does not connect, and a customer's address that connects with somebody else's config is kept off WireGuard for 10 minutes. Untick it for configs that work on any connection without registering. The same setting binds OpenVPN profiles to the registered addresses too.",
+#"با «همهٔ اینترنت مشتری از رله برود» برعکس می‌شود: Send All Traffic باید": "With \"All of the customer's internet through the relay\" it is the other way round: Send All Traffic must be",
 #"با اتصال به تلگرام، اگر رمز را فراموش کنید خودتان با یک کد بازیابی‌اش می‌کنید.": "With Telegram linked, if you forget your password you recover it yourself with a code.",
 #"با اجازهٔ خود مشتری؛ هر اسم یک ساعت بعد از آخرین بار پاک می‌شود. «مستقیم» یعنی از رله رد نشد؛ ستون «چرا» می‌گوید به خاطر قالبش است یا اسم در فهرست نیست.": "With the customer’s own permission; each name is deleted an hour after it was last seen. “Direct” means it did not go through the relay; the “Why” column says whether that is because of their template or because the name is not in the list.",
 #"با اولین ورود باید رمز خودش را انتخاب کند؛ بعد از آن این رمز دیگر کار نمی‌کند.": "On first sign-in they must choose their own password; after that this one no longer works.",
@@ -62896,6 +64317,7 @@ exit 0
 #"بازی‌ها و سرویس‌ها — ۷ روز": "Games and services — 7 days",
 #"بازی‌های Focus": "Focus Entertainment games",
 #"باشد": "",
+#"باشد. آی‌پی‌های قالب مشتری از سرور خارج می‌روند و بقیه از اینترنت خود رله، پس فیلترشکن نیست. همه‌اش از حجم مشتری کم می‌شود، محدودیت سرعت دارد و با تمام شدن پلن بسته می‌شود. شبکهٔ داخلی سرور و پورت ۲۵ (ایمیل) بسته است. با عوض کردن این تیک، راهنمای مشتری در پنل و ربات هم عوض می‌شود؛ به مشتری‌های قبلی خبر بدهید تنظیم گوشی‌شان را عوض کنند.": ". The addresses of the customer's template go out of the exit and the rest out of the relay's own internet, so it does not get around filtering. All of it comes off the customer's data, has their speed limit, and is closed when the plan ends. The server's internal network and port 25 (email) are closed. Changing this tick changes the customers' guide on their page and in the bot; tell the ones you already have to change their phone's setting.",
 #"باطل شده": "Revoked",
 #"باطل کردن": "Revoke",
 #"بافر ارسال": "Send buffer",
@@ -62920,6 +64342,7 @@ exit 0
 #"بدون دامنه: فقط DNS معمولی": "No domain: plain DNS only",
 #"بدون رمزگذاری": "No encryption",
 #"بدون محدودیت": "No limit",
+#"بدون نصب برنامه، همهٔ اینترنت شما از این سرور رد می‌شود و آی‌پی‌تان هم خودکار ثبت است. DNS را هم مثل همیشه تنظیم کنید.": "With no app to install, all of your internet goes through this server, and your address is registered by itself too. Set the DNS as always.",
 #"بدون هشدار": "no alerts",
 #"بدون پایان": "No end date",
 #"بدون پلن": "No plan",
@@ -62936,6 +64359,7 @@ exit 0
 #"برای استفاده از سرویس، وارد پنل مشتری شوید:": "To use the service, open your customer panel:",
 #"برای این سرور پروفایل OpenVPN دارید": "You already have an OpenVPN profile for this server",
 #"برای این سرور کانفیگ دارید": "You have a config for this server",
+#"برای بازی یا برنامه‌ای که مستقیم به آی‌پی وصل می‌شود و DNS رویش اثر ندارد. دستگاه مشتری فقط همین آی‌پی‌ها را از": "For a game or app that connects straight to an address, where DNS has no effect. The customer's device sends only these addresses to the relay, by",
 #"برای بکاپ یک رمز بگذارید": "Set a password for the backup",
 #"برای تست رایگان، اول حسابتان را به تلگرام وصل کنید": "For the free trial, first link your account to Telegram",
 #"برای حذف کانفیگ به پشتیبانی پیام بدهید": "Message support to delete a config",
@@ -63006,6 +64430,7 @@ exit 0
 #"بعد از افزودن، دستور یک‌خطی نصب در کارت همان سرور می‌آید: ۳۰ دقیقه اعتبار دارد، یک‌بار مصرف است و فقط از همان آی‌پی پذیرفته می‌شود.": "Once added, a one-line install command shows on that server's card: good for 30 minutes, once, and only from that IP.",
 #"بعد از جدا کردن، می‌توانید تلگرام تازه را وصل کنید.": "After unlinking, you can link a new Telegram.",
 #"بعد از دانلود: تنظیمات ← پروفایل دانلودشده ← نصب.": "After downloading: Settings ← Profile Downloaded ← Install.",
+#"بعد از عوض کردن لیست، مشتری وایرگارد باید": "After the list changes, a WireGuard customer has to",
 #"بعد از نصب هر دو سرور آزمایش می‌شود": "tested once both servers are installed",
 #"بعد از ۲۰ دقیقه از آپدیتش خبری نداده؛ بقیهٔ سرورها آپدیت نشدند. لاگ آن سرور را ببینید.": "has not reported on its upgrade after 20 minutes; the other servers were not upgraded. See that server’s log.",
 #"بعد از ۲۰ دقیقه جوابی نداد": "gave no answer after 20 minutes",
@@ -63024,11 +64449,13 @@ exit 0
 #"به تفکیک وضعیت": "by status",
 #"به تلگرام نرسیدیم:": "Could not reach Telegram:",
 #"به حالت قبل برگشت؛ تا یک دقیقه دیگر روی رله‌هاست": "Put back as it was; on the relays within a minute",
+#"به رله می‌فرستد و از سرور خارج بیرون می‌روند؛ بقیهٔ اینترنتش مستقیم می‌ماند.": ", and they go out of the exit; the rest of their internet stays direct.",
 #"به روی همه باز است": "is open to everyone",
 #"به سقف": "You have reached the limit of",
 #"به سقف ماهانه‌اش رسید": "reached its monthly cap",
 #"به نسخهٔ": "to version",
 #"به همهٔ": "To all",
+#"به هیچ سرور خارجی وصل نیست": "not connected to any exit",
 #"به پنل نمی‌رسید": "",
 #"به کارت زیر واریز کنید:": "to the card below:",
 #"به کیف پول شما اضافه می‌شود.": "is added to your wallet.",
@@ -63073,6 +64500,8 @@ exit 0
 #"تا": "until",
 #"تا آی‌پی ثبت نشود سرویس روی اینترنت شما کار نمی‌کند.": "Until an IP is registered, the service does not work on your internet.",
 #"تا حالا": "So far",
+#"تا وقتی وصل هستید همهٔ اینترنت شما از این سرور رد می‌شود و": "While you are connected all of your internet goes through this server, and",
+#"تا وقتی وصل هستید همهٔ مصرف اینترنت از حجم شما کم می‌شود، نه فقط سرویس‌ها. این اتصال فیلترشکن نیست. اگر قبلاً Send All Traffic را خاموش کرده بودید، الان روشنش کنید.": "While you are connected all of your internet use comes off your data, not only the services. This connection does not get around filtering. If you had turned Send All Traffic off before, turn it on now.",
 #"تا چند دقیقهٔ دیگر بکاپ و نصب‌کننده را می‌گیرد.": "It picks up the backup and installer within a few minutes.",
 #"تا یک دقیقه دیگر از": "Within a minute from",
 #"تا ۳ روز دیگر تمام می‌شود.": "run out within 3 days.",
@@ -63399,6 +64828,7 @@ exit 0
 #"خاموش — ایموجی معمولی": "Off - ordinary emoji",
 #"خاموش — رله مستقیم به سرور خارج وصل شود": "Off — the relay connects straight to the exit server",
 #"خاموش — مستقیم": "Off — direct",
+#"خاموش: L2TP فقط آی‌پی مشتری را ثبت می‌کند. روشن: هر چه مشتری در اینترنت باز کند از این رله رد می‌شود؛ حجم رله خیلی بیشتر مصرف می‌شود (هر گیگ دانلود، حدود دو گیگ ترافیک رله) و کارهای مشتری به اسم آی‌پی رلهٔ شما ثبت می‌شود": "Off: L2TP only registers the customer's address. On: everything the customer opens goes through this relay; it uses much more of the relay's traffic (about two gigabytes for each one downloaded), and what customers do is seen as coming from your relay's address",
 #"خاموش: اتصال بدون کلید و بدون رمزگذاری؛ آیفون و مک این حالت را ندارند": "Off: connect with no key and no encryption; iPhone and Mac have no such mode",
 #"خانه": "Home",
 #"خبر": "Message",
@@ -63485,6 +64915,7 @@ exit 0
 #"در انتظار بررسی است. رسید تازه جای آن را می‌گیرد.": "is waiting for review. A new receipt replaces it.",
 #"در انتظار خرید پلن": "Waiting for a plan",
 #"در انتظار رله": "waiting for the relay",
+#"در انتظار رله؛ اگر چند دقیقه همین ماند، نصب‌کنندهٔ همین نسخه را روی رله هم اجرا کنید": "waiting for the relay; if it stays like this for a few minutes, run this version's installer on the relay too",
 #"در انتظار فعال‌سازی": "Waiting for activation",
 #"در انتظار همگام‌سازی": "Waiting for sync",
 #"در انتظار پلن": "Waiting for a plan",
@@ -63657,6 +65088,7 @@ exit 0
 #"ذخیره": "Save",
 #"ذخیره شد": "Saved",
 #"ذخیره شد؛ بدون محدودیت زمانی": "Saved; no time limit",
+#"ذخیره شد؛ تا یک دقیقه دیگر روی سرورها اعمال می‌شود. مشتری‌های وایرگارد باید کانفیگ را دوباره بگیرند": "Saved; it takes effect on the servers within a minute. WireGuard customers have to get their config again",
 #"ذخیره شد؛ تا ۳۰ ثانیه دیگر روی رله‌ها اعمال می‌شود": "Saved; applied on the relays within 30 seconds",
 #"ذخیره شد؛ تونل‌های ما روی هر دو سر پاک شدند. پورت‌ها زیر همین رله‌اند — تونل خودتان را برقرار کنید؛ همین که داده رد شد، «تونل متصل است» می‌شود": "saved; our tunnels were removed on both ends. The ports are under this relay - set up your own tunnel; as soon as data goes through, it shows “Tunnel connected”",
 #"ذخیره شد؛ حالا بپرسید": "Saved; now ask",
@@ -64008,6 +65440,7 @@ exit 0
 #"سرور خارج دیگری که رله‌ها از آن بیرون می‌روند": "Another server abroad the relays go out through",
 #"سرور خارج رفت؛ ۴۴۳ و ۸۰ برای سرویس خودتان آزاد است. نودها ظرف یک دقیقه همین را می‌گیرند": "on the exit; 443 and 80 are free for your own service. Nodes take the same within a minute",
 #"سرور خارج — پنل": "Exit server — panel",
+#"سرور خارج:": "Exit:",
 #"سرور خارج: آزاد کردن ۴۴۳ و ۸۰": "Exit server: free 443 and 80",
 #"سرور داخل ایران که مشتری DNS را رویش می‌گذارد": "The server in Iran customers set as their DNS",
 #"سرور دیگر به نسخهٔ": "other servers to",
@@ -64097,6 +65530,7 @@ exit 0
 #"شمارهٔ کارتی که مشتری به آن واریز می‌کند": "The card number customers pay into",
 #"شمرده می‌شود:": "is counted:",
 #"شمسی (1405/07/07)": "Solar Hijri (1405/07/07)",
+#"شکل‌های درست:": "Accepted forms:",
 #"صدای بازی روی Vivox است و مستقیم می‌ماند": "The game’s voice is on Vivox and stays direct",
 #"صفحه پیدا نشد": "Page not found",
 #"صفحهٔ اول، برای کسی که وارد نشده": "The front page, for someone not signed in",
@@ -64356,6 +65790,7 @@ exit 0
 #"مثلاً مخصوص ایرانسل": "e.g. for Irancell",
 #"مثلاً گیمینگ ماهانه": "e.g. Gaming monthly",
 #"مثلاً: چرا فورتنایت برای ali بالا نمی‌آید؟": "For example: why does Fortnite not open for ali?",
+#"مجموع این رنج‌ها خیلی بزرگ است؛ این بخش برای چند سرور مشخص است، نه کل اینترنت": "These ranges are too large together; this is for a few particular servers, not the whole internet",
 #"محدودیت‌ها": "Limits",
 #"مدت": "Duration",
 #"مدت باید عدد درستِ روز باشد، از ۱ تا ۳۶۵۰": "The length must be a whole number of days, from 1 to 3650",
@@ -64554,6 +65989,7 @@ exit 0
 #"نصب پروفایل روی آیفون": "Install the profile on iPhone",
 #"نصب‌کننده": "Installer",
 #"نصب‌کننده این‌ها را دیگر روی سرور نمی‌پرسد؛ با دستور یک‌خطی همه‌اش با خودش می‌رود.": "The installer no longer asks these on the server; the one-line command carries them all.",
+#"نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "run the installer on the relay once more",
 #"نصب‌کننده گرفته نشد:": "The installer was not taken:",
 #"نصب‌کننده‌ای روی این سرور نگه داشته نشده": "No installer has been kept on this server",
 #"نفر": "people",
@@ -64603,6 +66039,7 @@ exit 0
 #"هر خرید": "every purchase",
 #"هر خرید و تمدیدش": "every purchase and renewal",
 #"هر خریدش": "every purchase",
+#"هر خط یک آی‌پی یا رنج، و بعدش اگر خواستید یک یادداشت": "One address or range on each line, and a note after it if you like",
 #"هر درگاه روی رله باز می‌شود و از تونل به همان درگاه روی سرور خارج می‌رود؛ با = مقصد دیگری بدهید (8080=80 یا 2096=1.2.3.4:443). درگاه‌هایی که خود سرویس روی رله دارد (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳ و…) را نمی‌شود گرفت. UDP فقط در حالت معکوس.": "Each port opens on the relay and goes through the tunnel to the same port on the server abroad; give another destination with = (8080=80 or 2096=1.2.3.4:443). The ports the service itself uses on the relay (53, 80, 443, 853, 8443 and so on) cannot be taken. UDP in reverse only.",
 #"هر ردیف یک تیک دارد: زدنش یعنی همهٔ دامنه‌های آن از رله می‌رود، از جمله دامنه‌هایی که بعداً اضافه شوند. کشو را باز کنید تا خود دامنه‌ها را ببینید و یکی‌یکی انتخاب کنید.": "Each row has one tick: ticking it means all its domains go through the relay, including domains added later. Open the drawer to see the domains themselves and pick them one by one.",
 #"هر رله از سرور خارجی که برایش انتخاب شده می‌رود؛ اگر آن سرور در دسترس نباشد، خودکار از بقیه می‌رود. مشتری‌ها و حجمشان بین همه مشترک است. سرور خارج تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، از ستون «سرور خارج» جدول رله‌ها رله‌هایی را که باید از آن بروند انتخاب کنید.": "Each relay goes out through the server abroad picked for it; if that one is down, through the others. Customers and their quota are shared by all. Add a new server abroad from the Add server card at the top; once it is connected, pick in the relays table's Exit column which relays go through it.",
@@ -64610,6 +66047,7 @@ exit 0
 #"هر رله یک در ورود مشتری‌هاست؛ همهٔ رله‌ها مشتری‌ها و حجم مشترک دارند. مشتری می‌تواند یکی را DNS اول و دیگری را DNS دوم بگذارد. رلهٔ تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، اگر تونل می‌خواهد، از ستون «تونل» روشنش کنید.": "Each relay is a way in for customers; all relays share customers and quota. A customer can set one as the first DNS and another as the second. Add a new relay from the Add server card at the top; once it is connected, turn its tunnel on from the Tunnel column if it needs one.",
 #"هر سرور نصب‌کننده را از همین پنل می‌گیرد، هشش را چک می‌کند و اجرایش می‌کند. سرور بعدی فقط وقتی شروع می‌شود که قبلی موفق شده باشد. اگر یکی خطا بدهد یا ۲۰ دقیقه جواب ندهد، کار متوقف می‌شود و هشدار می‌آید. نسخهٔ قدیمی‌تر هیچ‌وقت روی نسخهٔ جدیدتر نصب نمی‌شود.": "Each server takes the installer from this panel, checks its hash and runs it. The next server starts only after the previous one succeeded. If one fails or does not answer for 20 minutes, the job stops and you are alerted. An older version is never installed over a newer one.",
 #"هر سرویسی که با API نوع OpenAI (": "Any service with an OpenAI-style API (",
+#"هر قالب تا": "Each template takes up to",
 #"هر ماه شروع می‌شود": "starts every month",
 #"هر مشتری": "Per customer",
 #"هر مشتری فقط یک بار": "Each customer only once",
@@ -64649,7 +66087,10 @@ exit 0
 #"همه (": "All (",
 #"همه دست‌کم یک بار وصل شده‌اند.": "Everyone has connected at least once.",
 #"همه، از جمله سرویس‌هایی که بعداً اضافه شوند": "All, including services added later",
+#"همهٔ آن از حجم شما کم می‌شود": "all of it comes off your data",
 #"همهٔ ادمین‌ها": "All admins",
+#"همهٔ اینترنت مشتری از رله برود": "All of the customer's internet through the relay",
+#"همهٔ اینترنت هنوز از رله رد نمی‌شود:": "All of the internet does not go through the relay yet:",
 #"همهٔ این‌ها فقط روی اینترنتی کار می‌کنند که آی‌پی‌اش را ثبت کرده‌اید.": "All of these work only on the internet connection whose IP you registered.",
 #"همهٔ تاریخ‌ها این‌طور نشان داده می‌شوند، به وقت تهران: پنل ادمین، پنل مشتری و پیام‌های ربات.": "Every date is shown this way, in Tehran time: the admin panel, the customer panel and the bot’s messages.",
 #"همهٔ تیکت‌ها": "All tickets",
@@ -64743,6 +66184,7 @@ exit 0
 #"وایرگارد روی رله‌های انتخاب‌شده": "WireGuard on the chosen relays",
 #"وایرگارد هنوز روی هیچ رله‌ای آماده نیست؛ یک دقیقه بعد دوباره امتحان کنید": "WireGuard is not ready on any relay yet; try again in a minute",
 #"وایرگارد هنوز روی هیچ سروری آماده نیست؛ چند دقیقهٔ دیگر دوباره امتحان کنید": "WireGuard is not ready on any server yet; try again in a few minutes",
+#"وایرگارد و OpenVPN خاموش‌اند؛ تا یکی را از تنظیمات روشن نکنید، این لیست کاری نمی‌کند.": "WireGuard and OpenVPN are off; until you turn one on in the settings, this list does nothing.",
 #"وایرگارد کاربر": "Customer's WireGuard",
 #"وایرگارد:": "WireGuard:",
 #"وایلد ریفت": "Wild Rift",
@@ -64788,6 +66230,7 @@ exit 0
 #"ویرایش حساب این کاربر ←": "Edit this user’s account →",
 #"ویندوز ۱۱": "Windows 11",
 #"ویندوز:": "Windows:",
+#"ویندوز: نوع L2TP/IPsec؛ تیک «Use default gateway on remote network» را نگه دارید.": "Windows: type L2TP/IPsec; leave \"Use default gateway on remote network\" ticked.",
 #"ویندوز: نوع «L2TP/IPsec with pre-shared key»، و تیک «Use default gateway on remote network» را بردارید.": "Windows: type \"L2TP/IPsec with pre-shared key\", and untick \"Use default gateway on remote network\".",
 #"ویچر": "The Witcher",
 #"وی‌آرچت": "VRChat",
@@ -65003,7 +66446,9 @@ exit 0
 #"کامل": "Full",
 #"کامند اند کانکر": "Command and Conquer",
 #"کانفیگ": "configs",
+#"کانفیگ تازه را بگیرید و جای قبلی بگذارید تا همهٔ بازی‌ها و سرویس‌ها درست کار کنند.": "Get the new config and put it in place of the old, so that every game and service works.",
 #"کانفیگ حذف شد": "Config deleted",
+#"کانفیگ را دوباره بگیرد": "get the config again",
 #"کانفیگ مثل DNS فقط از اینترنت ثبت‌شدهٔ مشتری کار کند": "Like DNS, the config works only from the customer's registered connection",
 #"کانفیگ هنوز آماده نیست؛ یک دقیقهٔ دیگر دوباره امتحان کنید": "The config is not ready yet; try again in a minute",
 #"کانفیگ وایرگارد": "WireGuard config",
@@ -65143,6 +66588,7 @@ exit 0
 #"گیگابایت": "GB",
 #"گیگابایت به حجم شما اضافه شد": "GB were added to your allowance",
 #"گیگابایت، ۰=نامحدود": "GB, 0 = unlimited",
+#"یا": "or",
 #"یا آی‌پی دلخواه": "or a custom IP",
 #"یا آی‌پی را همین‌جا بفرستید.": "Or send the IP here.",
 #"یا تازه‌تر را دارند": "or newer",
@@ -65255,6 +66701,7 @@ exit 0
 #"— موجودی فعلی:": "— current balance:",
 #"— هر ۵ دقیقه تازه می‌شود. روی خود سرور:": "— refreshed every 5 minutes. On the server itself:",
 #"— هیچ —": "— none —",
+#"— پورت UDP": "— UDP port",
 #"— یک ساعت دیگر دوباره": "— again in an hour",
 #"… پنل چند ثانیه‌ای قطع می‌شود و بعد خودش بقیهٔ سرورها را آپدیت می‌کند.": "… the panel is down for a few seconds, then upgrades the other servers by itself.",
 #"‹ برگشت به ادمین‌ها": "‹ Back to admins",
@@ -65292,6 +66739,8 @@ exit 0
 #"⚠️ هنوز آی‌پی ثبت نکرده‌اید؛ اول «ثبت آی‌پی» را بزنید.": "⚠️ You have not registered an IP yet; tap “Register IP” first.",
 #"⚠️ پردازندهٔ": "⚠️ Processor of",
 #"⚠️ پروفایل فرستاده نشد؛ کمی بعد دوباره بزنید، یا از پنل وب بگیریدش.": "⚠️ The profile was not sent; press again in a little while, or get it from the web panel.",
+#"⚠️ کانفیگ شما به‌روزرسانی شده است.": "⚠️ Your config has been updated.",
+#"⚠️ کانفیگ شما به‌روزرسانی شده است. کانفیگ تازه را بگیرید و جای قبلی بگذارید تا همهٔ بازی‌ها و سرویس‌ها درست کار کنند.": "⚠️ Your config has been updated. Get the new one and put it in place of the old, so that every game and service works.",
 #"⚠️ کانفیگ فرستاده نشد؛ کمی بعد دوباره بزنید، یا از پنل وب بگیریدش.": "⚠️ The config was not sent; try again shortly, or get it from the web panel.",
 #"⚠️ گواهی HTTPS": "⚠️ HTTPS certificate",
 #"⚡ DNS over QUIC (DoQ) — برنامه‌ها و مودم‌هایی که دارند:": "⚡ DNS over QUIC (DoQ) — apps and routers that have it:",
@@ -65474,6 +66923,7 @@ exit 0
 #"🟢 تونل رد می‌کند": "🟢 The tunnel carries traffic",
 #"🤖 لینک ربات:": "🤖 Bot link:",
 #"🤖 پنل مدیریت": "🤖 Admin panel",
+#"🧭 آی‌پی‌های این قالب": "🧭 This template's IP addresses",
 #"🧾 رسید #": "🧾 Receipt #",
 #"🧾 رسید در انتظار:": "🧾 Receipts waiting:",
 #"🧾 رسیدها (": "🧾 Receipts (",

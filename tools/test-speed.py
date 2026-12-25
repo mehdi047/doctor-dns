@@ -194,12 +194,36 @@ print("the shaper refuses what it cannot mark")
 for bad, why in [([{"ip": "1.1.1.1", "mark": 0, "kbps": 100}], "mark 0"),
                  ([{"ip": "1.1.1.1", "mark": 65535, "kbps": 100}], "the default class"),
                  ([{"ip": "1.1.1.1", "mark": 2, "kbps": 1},
-                   {"ip": "198.51.100.2", "mark": 2, "kbps": 1}], "a repeated mark")]:
+                   {"ip": "198.51.100.2", "mark": 2, "kbps": 9}],
+                  "one mark with two speeds")]:
     try:
         shape.apply_wanted(bad)
         check("refuses %s" % why, False, "it was accepted")
     except SystemExit:
         check("refuses %s" % why, True)
+
+print("a customer with two addresses")
+ran.clear()
+shape.apply_wanted([{"ip": "198.51.100.1", "mark": 1, "kbps": 16000},
+                    {"ip": "10.66.0.2", "mark": 1, "kbps": 16000}])
+two = [" ".join(r) for r in ran]
+check("both are in the map, with the one mark",
+      any("198.51.100.1 : 1, 10.66.0.2 : 1" in f for f in two), "\n".join(two))
+check("and one class limits them", sum("class replace" in f and "1:101 " in f + " "
+                                       for f in two) == 1, "\n".join(two))
+
+print("the tunnels are shaped too")
+ran.clear()
+shape.tunnels = lambda: ["ovpn-udp", "wg0"]
+shape.apply_wanted([{"ip": "10.66.0.2", "mark": 1, "kbps": 16000}])
+on = {r[r.index("dev") + 1] for r in ran if r[:3] == ["tc", "class", "replace"]
+      and "1:101" in r}
+check("the same class on each of them", on == {"eth0", "wg0", "ovpn-udp"}, str(on))
+ran.clear()
+shape.apply_wanted([])
+check("and taken off each of them", {"eth0", "wg0", "ovpn-udp"} <= {
+    r[r.index("dev") + 1] for r in ran if "dev" in r}, str(ran))
+shape.tunnels = lambda: []
 
 print("no limits at all puts the interface back as the kernel had it")
 ran.clear()
