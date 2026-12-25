@@ -2617,26 +2617,11 @@ fi
 
 # ---------------------------------------------------------------- kernel
 # ------------------------------------------------------------------- swap
-# Off unless asked for: SWAP_GB=2 on the command line, or answer the prompt.
-# Worth having on a small box - nginx under a console download opens a lot of
-# connections at once, and being killed for it is worse than being slow - but
-# it is the operator's disk, so it is never created behind their back.
-HAVE_SWAP="$(free -m | awk '/Swap/{print $2}')"
-if [ -z "${SWAP_GB:-}" ] && [ -z "${ASSUME_YES:-}" ] && [ -z "$UPGRADE" ]; then
-    if [ "${HAVE_SWAP:-0}" = 0 ]; then
-        loud
-        printf '\n%sThis machine has no swap.%s\n\n' "$B" "$N"
-        prompt_ready; read -r -p "  create a swap file? size in GB, or enter to skip: " SWAP_GB 2>&3
-        quiet
-    else
-        # Say so rather than skipping in silence. An operator who expected a
-        # question and got nothing cannot tell "already handled" from "the
-        # installer forgot", and will go looking - which is exactly what
-        # happened the first time somebody ran this on a machine that had swap.
-        step "Swap"
-        info "already has ${HAVE_SWAP} MB - leaving it alone"
-    fi
-fi
+# Off, and not asked about: SWAP_GB=2 on the command line, or the admin panel's
+# quick setup, makes one. Worth having on a small box - nginx under a console
+# download opens a lot of connections at once, and being killed for it is worse
+# than being slow - but it is the operator's disk, so it is never created
+# behind their back.
 if [ -n "${SWAP_GB:-}" ] && [ "${SWAP_GB}" != 0 ]; then
     step "Swap file"
     case "$SWAP_GB" in
@@ -2667,32 +2652,23 @@ install_payload SYSCTL /etc/sysctl.d/99-smartdns-tuning.conf || true
 sysctl -p /etc/sysctl.d/99-smartdns-tuning.conf >/dev/null 2>&1 || true
 
 BBR_FILE=/etc/sysctl.d/99-smartdns-bbr.conf
-# Congestion control is machine-wide: it changes every connection on the box,
-# including services that have nothing to do with this one. So it is asked for
-# rather than assumed. On a non-interactive run the existing choice stands,
-# which means an upgrade never silently changes how a working server behaves.
+# Congestion control is machine-wide: it changes every connection on the box.
+# A new install turns BBR on, without asking - it paces by measured bandwidth
+# instead of backing off on loss, which is worth a great deal on this link.
+# ENABLE_BBR=no leaves it off. An upgrade, or a run that asks nothing, keeps
+# what the machine has, so a working server never silently changes.
 if [ -z "${ENABLE_BBR:-}" ]; then
+    ENABLE_BBR=yes
     if [ -n "${ASSUME_YES:-}" ] || [ -n "$UPGRADE" ]; then
-        # Keep whatever the machine is already doing. The running value matters
-        # as much as the file: earlier versions set bbr from the main tuning
-        # file, so on those machines there is no bbr file to find, and deciding
-        # by the file alone would leave the kernel on bbr now and drop it at
-        # the next reboot - a change nobody asked for, appearing days later.
-        if [ -f "$BBR_FILE" ] || \
-           [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = bbr ]; then
-            ENABLE_BBR=yes
-        else
+        # The running value matters as much as the file: earlier versions set
+        # bbr from the main tuning file, so on those machines there is no bbr
+        # file to find, and deciding by the file alone would leave the kernel
+        # on bbr now and drop it at the next reboot - a change nobody asked
+        # for, appearing days later.
+        if [ ! -f "$BBR_FILE" ] && \
+           [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" != bbr ]; then
             ENABLE_BBR=no
         fi
-    else
-        loud
-        printf '\n    %sBBR congestion control%s\n' "$B" "$N"
-        printf '    Paces by measured bandwidth instead of backing off on loss.\n'
-        printf '    On a %s ms link it is worth a great deal, but it affects every\n' "90"
-        printf '    connection on this machine, not only this service.\n\n'
-        prompt_ready; read -r -p "    enable BBR? [Y/n]: " answer 2>&3
-        case "$answer" in n|N|no) ENABLE_BBR=no ;; *) ENABLE_BBR=yes ;; esac
-        quiet
     fi
 fi
 case "$ENABLE_BBR" in
