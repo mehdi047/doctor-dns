@@ -325,13 +325,18 @@ game = admin.STORE.one("SELECT * FROM templates WHERE id = 2")
 page = Rec().domains()
 check("the domains page has them, and how each relay is doing",
       "34.107.5.0/24" in page and R1 in page and MAIN in page and "/ips-add'" in page)
-act("ips-add", ips="1.2.3.0/24 <b>x</b>\n1.2.4.4")
-check("added, with their notes, in no group", held()["1.2.3.0/24"] == (None, "<b>x</b>")
+act("ips-add", ips="1.2.3.0/24", note="<b>x</b>")
+act("ips-add", ips="1.2.4.4, 1.2.5.1 - 1.2.5.2  1.2.6.0/24")
+check("added, with a note, in no group", held()["1.2.3.0/24"] == (None, "<b>x</b>")
       and held()["1.2.4.4/32"] == (None, None), held())
+check("  several in one go, a range written with spaces among them",
+      {"1.2.5.1/32", "1.2.5.2/32", "1.2.6.0/24"} <= set(held()), held())
+for c in ("1.2.5.1/32", "1.2.5.2/32", "1.2.6.0/24"):
+    act("ips-del", cidr=c)
 page = Rec().domains()
 check("  shown as typed, safely", "&lt;b&gt;x" in page and "<b>x" not in page
       and "<code dir='ltr'>1.2.4.4</code>" in page)
-went, n = act("ips-add", ips="7.7.7.7\n10.0.0.1"), len(held())
+went, n = act("ips-add", ips="7.7.7.7 10.0.0.1"), len(held())
 check("one bad line: nothing is saved, and it says which",
       "10.0.0.1" in went and "7.7.7.7/32" not in held(), went)
 check("nothing typed, or a group that is not there", "!" in act("ips-add", ips="")
@@ -339,7 +344,7 @@ check("nothing typed, or a group that is not there", "!" in act("ips-add", ips="
 act("ips-add", ips="1.2.4.4", group="1")
 check("added again with a group: moved to it", held()["1.2.4.4/32"][0] == 1)
 check("  the same again: said to be there", "!" in act("ips-add", ips="1.2.4.4", group="1"))
-act("ips-add", ips="1.2.4.4 hey", group="1")
+act("ips-add", ips="1.2.4.4", note="hey", group="1")
 editor = Rec().template_editor(game)
 check("a template's page: a group's with its domains, the others at the foot",
       "name='d' value='1.2.4.4/32' checked" in editor and "name='c' value='1.2.3.0/24' checked"

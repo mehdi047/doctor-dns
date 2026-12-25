@@ -44533,12 +44533,7 @@ exit 0
 #            out.append("<table><tr><th>دامنه</th><th>گروه</th><th>یادداشت</th><th>افزوده</th>"
 #                       "<th></th></tr>")
 #            for r in rows:
-#                g = name.get(r["group_id"]) if "group_id" in r.keys() else None
-#                where = "<span class='muted'>—</span>"
-#                if g is not None:
-#                    uri = group_icon_uri(g)
-#                    where = (("<img class='logo' src='%s' alt=''>" % html.escape(uri) if uri else "")
-#                             + html.escape(g["name"]))
+#                where = group_cell(name.get(r["group_id"]) if "group_id" in r.keys() else None)
 #                out.append("<tr><td><code>%s</code></td><td>%s</td><td class='muted'>%s</td>"
 #                           "<td class='muted'>%s</td>"
 #                           "<td><form method='post' action='/%s/domain-del'>"
@@ -44552,7 +44547,7 @@ exit 0
 #                   "جداست، پس در هر قالب می‌شود تیکشان را برداشت. دامنه‌ای را که هست "
 #                   "دوباره با گروه دیگری اضافه کنید تا به آن گروه برود. به‌علاوهٔ %d "
 #                   "دامنه‌ای که با نصاب می‌آید.</p></div>" % shipped)
-#        out.append(custom_ips_card(p, groups))
+#        out.append(custom_ips_card(p, name, pick))
 #        out.append(blocked_card(p))
 #        out.append(forwards_card(p))
 #        return "".join(out)
@@ -46086,8 +46081,14 @@ exit 0
 #        if rest == "ips-add":
 #            have = {r["cidr"]: r["group_id"] for r in STORE.q(
 #                "SELECT cidr, group_id FROM custom_ips")}
+#            # Several in the one box, with a space or a comma between them, and
+#            # one note for them all; "a - b" is a range.
+#            typed = re.sub(r"\s*-\s*", "-", one("ips") or "")
+#            note = " ".join((one("note") or "").split())
 #            try:
-#                rows = panel_mod().ipway_parse(one("ips"), relay_list(), have)
+#                rows = panel_mod().ipway_parse(
+#                    "\n".join("%s %s" % (x, note) for x in re.split(r"[\s,،;]+", typed) if x),
+#                    relay_list(), have)
 #            except ValueError as e:
 #                return self.redirect("domains?m=!%s؛ چیزی ذخیره نشد" % e)
 #            if not rows:
@@ -47381,26 +47382,32 @@ exit 0
 #    return "".join(out)
 #
 #
-#def custom_ips_card(p, groups):
+#def group_cell(g):
+#    """An operator's group in a table: its icon and name, a dash for none."""
+#    if g is None:
+#        return "<span class='muted'>—</span>"
+#    uri = group_icon_uri(g)
+#    return (("<img class='logo' src='%s' alt=''>" % html.escape(uri) if uri else "")
+#            + html.escape(g["name"]))
+#
+#
+#def custom_ips_card(p, groups, pick):
 #    """The domains page's IP addresses: what a customer's tunnel sends through
-#    the exit beside the names. Ticked in the templates as the domains are."""
+#    the exit beside the names. Looks, and is ticked in the templates, as the
+#    domains are. `groups` by id; `pick`, the page's list of them."""
 #    rows = STORE.q("SELECT * FROM custom_ips ORDER BY added_at DESC, rowid DESC")
-#    name = {g["id"]: g["name"] for g in groups}
-#    pick = ""
-#    if groups:
-#        pick = ("<select name='group'><option value=''>بدون گروه</option>%s</select>"
-#                % "".join("<option value='%d'>%s</option>" % (g["id"], html.escape(g["name"]))
-#                          for g in groups))
-#    out = ["<div class='card' id='ips'><h2>🧭 آی‌پی‌های شما (%d)</h2>"
-#           "<p class='muted'>برای بازی یا برنامه‌ای که مستقیم به آی‌پی وصل می‌شود و DNS رویش اثر "
-#           "ندارد. دستگاه مشتری فقط همین آی‌پی‌ها را از <b>وایرگارد</b> یا <b>OpenVPN</b> به رله "
-#           "می‌فرستد و از سرور خارج بیرون می‌روند؛ بقیهٔ اینترنتش مستقیم می‌ماند.</p>%s"
-#           "<form method='post' action='/%s/ips-add' style='margin-bottom:14px'>"
-#           "<label>هر خط یک آی‌پی یا رنج، و بعدش اگر خواستید یک یادداشت</label>"
-#           "<textarea name='ips' rows='4' dir='ltr' spellcheck='false' style='width:100%%' "
-#           "placeholder='34.107.0.0/17  Creative servers'></textarea>"
-#           "<div class='row' style='margin-top:10px'>%s<button>افزودن</button></div></form>"
-#           % (len(rows), ipway_line() if rows else "", p, pick)]
+#    # A pasted list keeps a gap between its lines, which a one-line box drops.
+#    out = ["<div class='card' id='ips'><h2>آی‌پی‌های شما (%d)</h2>"
+#           "<form method='post' action='/%s/ips-add' class='row' style='margin-bottom:14px'>"
+#           "<input name='ips' placeholder='34.107.0.0/17' style='min-width:220px' "
+#           "autocomplete='off' spellcheck='false'>"
+#           "<input name='note' placeholder='یادداشت (اختیاری)'>%s"
+#           "<button>افزودن</button></form><script>"
+#           "document.querySelector('#ips input[name=ips]').addEventListener('paste',function(e){"
+#           "var t=(e.clipboardData||window.clipboardData).getData('text');"
+#           "if(/[\\r\\n]/.test(t)){e.preventDefault();"
+#           "this.setRangeText(t.trim().replace(/\\s+/g,' '),this.selectionStart,"
+#           "this.selectionEnd,'end')}})</script>" % (len(rows), p, pick)]
 #    if rows:
 #        out.append("<table><tr><th>آی‌پی</th><th>گروه</th><th>یادداشت</th><th>افزوده</th>"
 #                   "<th></th></tr>")
@@ -47409,24 +47416,16 @@ exit 0
 #                       "<td class='muted'>%s</td><td><form method='post' action='/%s/ips-del'>"
 #                       "<input type='hidden' name='cidr' value='%s'>"
 #                       "<button class='danger'>حذف</button></form></td></tr>"
-#                       % (html.escape(shown_net(r["cidr"])),
-#                          html.escape(name.get(r["group_id"]) or "—"),
+#                       % (html.escape(shown_net(r["cidr"])), group_cell(groups.get(r["group_id"])),
 #                          html.escape(r["note"] or ""), show_date(r["added_at"] or ""), p,
 #                          html.escape(r["cidr"])))
-#        out.append("</table>")
-#    out.append("<details class='help'><summary>راهنما</summary>"
-#               "<p class='muted'>شکل‌های درست: <code dir='ltr'>34.107.5.23</code>، "
-#               "<code dir='ltr'>34.107.0.0/17</code> یا <code dir='ltr'>34.107.5.1-34.107.5.90</code>. "
-#               "آی‌پی خصوصی، رنج بزرگ‌تر از /8 و رنجی که آی‌پی رلهٔ خودتان در آن است قبول نمی‌شود.</p>"
-#               "<p class='muted'>مثل دامنه‌ها در هر قالب تیک دارند: آی‌پی‌های گروه کنار دامنه‌های "
-#               "همان گروه، و بدون گروه‌ها پایین صفحهٔ قالب. قالب پیش‌فرض همه را دارد. آی‌پی‌ای را "
-#               "که هست دوباره با گروه دیگری اضافه کنید تا به آن گروه برود.</p>"
-#               "<p class='muted'>بعد از عوض کردن لیست، مشتری وایرگارد باید <b>کانفیگ را دوباره بگیرد</b> "
-#               "(در پنل و ربات به او گفته می‌شود) و مشتری OpenVPN یک بار قطع و وصل کند. PS5 و "
-#               "ایکس‌باکس خودشان وایرگارد ندارند؛ کانفیگ را روی روتر بگذارید.</p>"
-#               "<p class='muted'>این ترافیک از حجم مشتری کم می‌شود و محدودیت سرعتش هم رویش هست. هر "
-#               "آی‌پی دیگری بسته است تا کسی از آن فیلترشکن نسازد. روی L2TP فقط وقتی کار می‌کند که در "
-#               "تنظیمات L2TP «همهٔ اینترنت مشتری از رله برود» روشن باشد.</p></details></div>")
+#        out.append("</table>" + ipway_line())
+#    out.append("<p class='muted'>برای بازی یا برنامه‌ای که مستقیم به آی‌پی وصل می‌شود و DNS رویش "
+#               "اثر ندارد؛ فقط برای مشتری‌های وایرگارد و OpenVPN. یک آی‌پی، یک رنج مثل "
+#               "<bdi dir='ltr'>34.107.0.0/17</bdi> یا چندتا با فاصله بنویسید. گروه و تیک قالب‌ها مثل "
+#               "دامنه‌هاست. بعد از عوض کردن لیست، مشتری وایرگارد باید کانفیگ را دوباره بگیرد و "
+#               "مشتری OpenVPN یک بار قطع و وصل کند. روی L2TP فقط وقتی کار می‌کند که در تنظیماتش "
+#               "«همهٔ اینترنت مشتری از رله برود» روشن باشد.</p></div>")
 #    return "".join(out)
 #
 #
@@ -63645,7 +63644,6 @@ exit 0
 #"(جعبهٔ DNS امن پنل اینجا می‌آید)": "(the panel's secure DNS box goes here)",
 #"(خالی = همین بماند)": "(empty = keep it)",
 #"(خاموش)": "(off)",
-#"(در پنل و ربات به او گفته می‌شود) و مشتری OpenVPN یک بار قطع و وصل کند. PS5 و ایکس‌باکس خودشان وایرگارد ندارند؛ کانفیگ را روی روتر بگذارید.": "(their page and the bot tell them), and an OpenVPN customer disconnects and connects once. A PS5 or Xbox has no WireGuard of its own; put the config on the router.",
 #"(روشن)": "(on)",
 #"(صفحهٔ API)": "(the API page)",
 #"(فایل رسید عکس نبود؛ در پنل ببینید)": "(The receipt file was not a picture; see it in the panel)",
@@ -63670,7 +63668,6 @@ exit 0
 #"+ پروفایل تازه": "+ New profile",
 #"+ کانفیگ تازه": "+ New config",
 #". Server، Account، Password و Secret را از بالا بگذارید و": ". Enter Server, Account, Password and Secret from above and",
-#". آی‌پی خصوصی، رنج بزرگ‌تر از /8 و رنجی که آی‌پی رلهٔ خودتان در آن است قبول نمی‌شود.": ". Private addresses, ranges wider than /8, and a range with your own relay's address in it are refused.",
 #". اطلاعات بالا را بگذارید و": ". Enter the details above and",
 #". اگر فایل را خودتان از همین سرویس نگرفته‌اید و این‌ها را نمی‌شناسید، بازنگردانید.": ". If you did not take this file from this service yourself and do not know these, do not restore it.",
 #". با موجودی کیف پول، پلن را از بخش «خرید یا تمدید» بدون رسید و فوری بخرید.": ". With your wallet balance, buy a plan instantly and with no receipt from “Buy or renew”.",
@@ -64034,6 +64031,7 @@ exit 0
 #"آی‌پی:": "IP:",
 #"آی‌پی‌ها": "IPs",
 #"آی‌پی‌های ثبت‌شده": "Registered IPs",
+#"آی‌پی‌های شما (": "Your IP addresses (",
 #"آی‌پی‌های متصل": "Connected IPs",
 #"اتصال": "Connections",
 #"اتصال امن برقرار نشد": "A secure connection could not be made",
@@ -64237,7 +64235,6 @@ exit 0
 #"این اسم خودش سایتی ندارد — فقط پسوند زیردامنه‌هاست، یا فقط به سایت دیگری هدایت می‌کند — و آزموده نشد؛ خود سرویس از دامنه‌های دیگرش کار می‌کند": "This name has no site of its own — it is only a suffix for subdomains, or only redirects to another site — and was not tested; the service works through its other domains",
 #"این بخش برای حساب شما باز نیست؛ اگر لازمش دارید، به مالک پنل بگویید.": "This part is not open to your account; if you need it, ask the panel’s owner.",
 #"این بکاپ رمزگذاری شده؛ رمزش را هم بنویسید": "This backup is encrypted; write its password too",
-#"این ترافیک از حجم مشتری کم می‌شود و محدودیت سرعتش هم رویش هست. هر آی‌پی دیگری بسته است تا کسی از آن فیلترشکن نسازد. روی L2TP فقط وقتی کار می‌کند که در تنظیمات L2TP «همهٔ اینترنت مشتری از رله برود» روشن باشد.": "This traffic comes off the customer's data and has their speed limit. Every other address is closed, so nobody can make a VPN of it. Over L2TP it works only while \"All of the customer's internet through the relay\" is on in the L2TP settings.",
 #"این ترنسپورت در حالت معکوس نیست": "Reverse has no such transport",
 #"این تغییرات اعمال شود؟": "Apply these changes?",
 #"این تلگرام به حساب دیگری وصل است؛ از همان ربات استفاده کنید": "This Telegram is linked to another account; use that bot",
@@ -64446,7 +64443,7 @@ exit 0
 #"برای استفاده از سرویس، وارد پنل مشتری شوید:": "To use the service, open your customer panel:",
 #"برای این سرور پروفایل OpenVPN دارید": "You already have an OpenVPN profile for this server",
 #"برای این سرور کانفیگ دارید": "You have a config for this server",
-#"برای بازی یا برنامه‌ای که مستقیم به آی‌پی وصل می‌شود و DNS رویش اثر ندارد. دستگاه مشتری فقط همین آی‌پی‌ها را از": "For a game or app that connects straight to an address, where DNS has no effect. The customer's device sends only these addresses to the relay, by",
+#"برای بازی یا برنامه‌ای که مستقیم به آی‌پی وصل می‌شود و DNS رویش اثر ندارد؛ فقط برای مشتری‌های وایرگارد و OpenVPN. یک آی‌پی، یک رنج مثل": "For a game or an app that connects straight to an IP address, where DNS makes no difference; only for WireGuard and OpenVPN customers. Type an address, a range such as",
 #"برای بکاپ یک رمز بگذارید": "Set a password for the backup",
 #"برای تست رایگان، اول حسابتان را به تلگرام وصل کنید": "For the free trial, first link your account to Telegram",
 #"برای حذف کانفیگ به پشتیبانی پیام بدهید": "Message support to delete a config",
@@ -64517,7 +64514,6 @@ exit 0
 #"بعد از افزودن، دستور یک‌خطی نصب در کارت همان سرور می‌آید: ۳۰ دقیقه اعتبار دارد، یک‌بار مصرف است و فقط از همان آی‌پی پذیرفته می‌شود.": "Once added, a one-line install command shows on that server's card: good for 30 minutes, once, and only from that IP.",
 #"بعد از جدا کردن، می‌توانید تلگرام تازه را وصل کنید.": "After unlinking, you can link a new Telegram.",
 #"بعد از دانلود: تنظیمات ← پروفایل دانلودشده ← نصب.": "After downloading: Settings ← Profile Downloaded ← Install.",
-#"بعد از عوض کردن لیست، مشتری وایرگارد باید": "After the list changes, a WireGuard customer has to",
 #"بعد از نصب هر دو سرور آزمایش می‌شود": "tested once both servers are installed",
 #"بعد از ۲۰ دقیقه از آپدیتش خبری نداده؛ بقیهٔ سرورها آپدیت نشدند. لاگ آن سرور را ببینید.": "has not reported on its upgrade after 20 minutes; the other servers were not upgraded. See that server’s log.",
 #"بعد از ۲۰ دقیقه جوابی نداد": "gave no answer after 20 minutes",
@@ -64536,7 +64532,6 @@ exit 0
 #"به تفکیک وضعیت": "by status",
 #"به تلگرام نرسیدیم:": "Could not reach Telegram:",
 #"به حالت قبل برگشت؛ تا یک دقیقه دیگر روی رله‌هاست": "Put back as it was; on the relays within a minute",
-#"به رله می‌فرستد و از سرور خارج بیرون می‌روند؛ بقیهٔ اینترنتش مستقیم می‌ماند.": ", and they go out of the exit; the rest of their internet stays direct.",
 #"به روی همه باز است": "is open to everyone",
 #"به سقف": "You have reached the limit of",
 #"به سقف ماهانه‌اش رسید": "reached its monthly cap",
@@ -65619,7 +65614,6 @@ exit 0
 #"شمارهٔ کارتی که مشتری به آن واریز می‌کند": "The card number customers pay into",
 #"شمرده می‌شود:": "is counted:",
 #"شمسی (1405/07/07)": "Solar Hijri (1405/07/07)",
-#"شکل‌های درست:": "Accepted forms:",
 #"صدای بازی روی Vivox است و مستقیم می‌ماند": "The game’s voice is on Vivox and stays direct",
 #"صفحه پیدا نشد": "Page not found",
 #"صفحهٔ اول، برای کسی که وارد نشده": "The front page, for someone not signed in",
@@ -65873,7 +65867,6 @@ exit 0
 #"مثل Google زیرشبکهٔ پرسنده (ECS) را به سرویس‌ها می‌گوید؛ بازی‌های Tencent مثل PUBG Mobile با آن باز نمی‌شوند.": "Like Google, tells services the asker's subnet (ECS); Tencent games such as PUBG Mobile do not open with it.",
 #"مثل Google زیرشبکهٔ پرسنده (ECS) را به سرویس‌ها می‌گوید؛ بازی‌های Tencent مثل PUBG Mobile با آن باز نمی‌شوند. تبلیغ و ردیاب را هم می‌بندد، و بعضی بازی‌ها و فروشگاه‌ها به همان دامنه‌ها نیاز دارند.": "Like Google, tells services the asker's subnet (ECS); Tencent games such as PUBG Mobile do not open with it. It also blocks ads and trackers, and some games and stores need those same domains.",
 #"مثل pck، که با نام یک سایت مجاز شروع می‌شود — فقط L3": "as pck, opening with the name of a site the route lets through - L3 only",
-#"مثل دامنه‌ها در هر قالب تیک دارند: آی‌پی‌های گروه کنار دامنه‌های همان گروه، و بدون گروه‌ها پایین صفحهٔ قالب. قالب پیش‌فرض همه را دارد. آی‌پی‌ای را که هست دوباره با گروه دیگری اضافه کنید تا به آن گروه برود.": "They are ticked in each template as domains are: a group's addresses beside that group's domains, and the ones in no group at the foot of the template's page. The default template has them all. Add an address that is already there with another group to move it there.",
 #"مثل وایرگارد: گوشی مشتری با OpenVPN فقط به رلهٔ ایران وصل می‌شود و از راه آن فقط DNS و سرویس‌هایی که این سرویس باز می‌کند؛ بقیهٔ اینترنتش مستقیم است و رله چیزی را فوروارد نمی‌کند. هر مشتری برای هر رله یک پروفایل می‌گیرد، با دو فایل: UDP (سریع‌تر) و TCP (جایی که UDP بسته است). مصرف به حجم مشتری حساب می‌شود و با تمام شدن پلن یا حجم، مثل DNS بسته می‌شود.": "Like WireGuard: with OpenVPN the customer's phone connects only to the Iran relay, and through it only the DNS and the services this service opens; the rest of their internet goes direct and the relay forwards nothing. Each customer gets one profile per relay, with two files: UDP (faster) and TCP (where UDP is blocked). Usage counts against the customer's quota, and it stops like the DNS when the plan or quota runs out.",
 #"مثلاً 203.0.113.7": "e.g. 203.0.113.7",
 #"مثلاً api.example.com": "e.g. api.example.com",
@@ -66129,7 +66122,6 @@ exit 0
 #"هر خرید": "every purchase",
 #"هر خرید و تمدیدش": "every purchase and renewal",
 #"هر خریدش": "every purchase",
-#"هر خط یک آی‌پی یا رنج، و بعدش اگر خواستید یک یادداشت": "One address or range on each line, and a note after it if you like",
 #"هر درگاه روی رله باز می‌شود و از تونل به همان درگاه روی سرور خارج می‌رود؛ با = مقصد دیگری بدهید (8080=80 یا 2096=1.2.3.4:443). درگاه‌هایی که خود سرویس روی رله دارد (۵۳، ۸۰، ۴۴۳، ۸۵۳، ۸۴۴۳ و…) را نمی‌شود گرفت. UDP فقط در حالت معکوس.": "Each port opens on the relay and goes through the tunnel to the same port on the server abroad; give another destination with = (8080=80 or 2096=1.2.3.4:443). The ports the service itself uses on the relay (53, 80, 443, 853, 8443 and so on) cannot be taken. UDP in reverse only.",
 #"هر ردیف یک تیک دارد: زدنش یعنی همهٔ دامنه‌های آن از رله می‌رود، از جمله دامنه‌هایی که بعداً اضافه شوند. کشو را باز کنید تا خود دامنه‌ها را ببینید و یکی‌یکی انتخاب کنید.": "Each row has one tick: ticking it means all its domains go through the relay, including domains added later. Open the drawer to see the domains themselves and pick them one by one.",
 #"هر رله از سرور خارجی که برایش انتخاب شده می‌رود؛ اگر آن سرور در دسترس نباشد، خودکار از بقیه می‌رود. مشتری‌ها و حجمشان بین همه مشترک است. سرور خارج تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، از ستون «سرور خارج» جدول رله‌ها رله‌هایی را که باید از آن بروند انتخاب کنید.": "Each relay goes out through the server abroad picked for it; if that one is down, through the others. Customers and their quota are shared by all. Add a new server abroad from the Add server card at the top; once it is connected, pick in the relays table's Exit column which relays go through it.",
@@ -66537,7 +66529,6 @@ exit 0
 #"کانفیگ": "configs",
 #"کانفیگ تازه را بگیرید و جای قبلی بگذارید تا همهٔ بازی‌ها و سرویس‌ها درست کار کنند.": "Get the new config and put it in place of the old, so that every game and service works.",
 #"کانفیگ حذف شد": "Config deleted",
-#"کانفیگ را دوباره بگیرد": "get the config again",
 #"کانفیگ مثل DNS فقط از اینترنت ثبت‌شدهٔ مشتری کار کند": "Like DNS, the config works only from the customer's registered connection",
 #"کانفیگ هنوز آماده نیست؛ یک دقیقهٔ دیگر دوباره امتحان کنید": "The config is not ready yet; try again in a minute",
 #"کانفیگ وایرگارد": "WireGuard config",
@@ -66677,11 +66668,11 @@ exit 0
 #"گیگابایت": "GB",
 #"گیگابایت به حجم شما اضافه شد": "GB were added to your allowance",
 #"گیگابایت، ۰=نامحدود": "GB, 0 = unlimited",
-#"یا": "or",
 #"یا آی‌پی دلخواه": "or a custom IP",
 #"یا آی‌پی را همین‌جا بفرستید.": "Or send the IP here.",
 #"یا تازه‌تر را دارند": "or newer",
 #"یا لینک اتصال — گزینهٔ ۵ نصب‌کننده": "Or the join link - installer option 5",
+#"یا چندتا با فاصله بنویسید. گروه و تیک قالب‌ها مثل دامنه‌هاست. بعد از عوض کردن لیست، مشتری وایرگارد باید کانفیگ را دوباره بگیرد و مشتری OpenVPN یک بار قطع و وصل کند. روی L2TP فقط وقتی کار می‌کند که در تنظیماتش «همهٔ اینترنت مشتری از رله برود» روشن باشد.": "or several with a space between them. Groups and the templates' ticks work as they do for domains. After a change to the list, a WireGuard customer has to take the config again and an OpenVPN customer has to disconnect and connect once. Over L2TP it works only while \"All of a customer's internet goes through the relay\" is on in its settings.",
 #"یادآوری برای": "Reminder queued for",
 #"یادداشت": "Note",
 #"یادداشت (اختیاری)": "Note (optional)",
@@ -67012,7 +67003,6 @@ exit 0
 #"🟢 تونل رد می‌کند": "🟢 The tunnel carries traffic",
 #"🤖 لینک ربات:": "🤖 Bot link:",
 #"🤖 پنل مدیریت": "🤖 Admin panel",
-#"🧭 آی‌پی‌های شما (": "🧭 Your IP addresses (",
 #"🧾 رسید #": "🧾 Receipt #",
 #"🧾 رسید در انتظار:": "🧾 Receipts waiting:",
 #"🧾 رسیدها (": "🧾 Receipts (",

@@ -15589,12 +15589,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
             out.append("<table><tr><th>دامنه</th><th>گروه</th><th>یادداشت</th><th>افزوده</th>"
                        "<th></th></tr>")
             for r in rows:
-                g = name.get(r["group_id"]) if "group_id" in r.keys() else None
-                where = "<span class='muted'>—</span>"
-                if g is not None:
-                    uri = group_icon_uri(g)
-                    where = (("<img class='logo' src='%s' alt=''>" % html.escape(uri) if uri else "")
-                             + html.escape(g["name"]))
+                where = group_cell(name.get(r["group_id"]) if "group_id" in r.keys() else None)
                 out.append("<tr><td><code>%s</code></td><td>%s</td><td class='muted'>%s</td>"
                            "<td class='muted'>%s</td>"
                            "<td><form method='post' action='/%s/domain-del'>"
@@ -15608,7 +15603,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                    "جداست، پس در هر قالب می‌شود تیکشان را برداشت. دامنه‌ای را که هست "
                    "دوباره با گروه دیگری اضافه کنید تا به آن گروه برود. به‌علاوهٔ %d "
                    "دامنه‌ای که با نصاب می‌آید.</p></div>" % shipped)
-        out.append(custom_ips_card(p, groups))
+        out.append(custom_ips_card(p, name, pick))
         out.append(blocked_card(p))
         out.append(forwards_card(p))
         return "".join(out)
@@ -17142,8 +17137,14 @@ class Admin(http.server.BaseHTTPRequestHandler):
         if rest == "ips-add":
             have = {r["cidr"]: r["group_id"] for r in STORE.q(
                 "SELECT cidr, group_id FROM custom_ips")}
+            # Several in the one box, with a space or a comma between them, and
+            # one note for them all; "a - b" is a range.
+            typed = re.sub(r"\s*-\s*", "-", one("ips") or "")
+            note = " ".join((one("note") or "").split())
             try:
-                rows = panel_mod().ipway_parse(one("ips"), relay_list(), have)
+                rows = panel_mod().ipway_parse(
+                    "\n".join("%s %s" % (x, note) for x in re.split(r"[\s,،;]+", typed) if x),
+                    relay_list(), have)
             except ValueError as e:
                 return self.redirect("domains?m=!%s؛ چیزی ذخیره نشد" % e)
             if not rows:
@@ -18437,26 +18438,32 @@ def ipway_line():
     return "".join(out)
 
 
-def custom_ips_card(p, groups):
+def group_cell(g):
+    """An operator's group in a table: its icon and name, a dash for none."""
+    if g is None:
+        return "<span class='muted'>—</span>"
+    uri = group_icon_uri(g)
+    return (("<img class='logo' src='%s' alt=''>" % html.escape(uri) if uri else "")
+            + html.escape(g["name"]))
+
+
+def custom_ips_card(p, groups, pick):
     """The domains page's IP addresses: what a customer's tunnel sends through
-    the exit beside the names. Ticked in the templates as the domains are."""
+    the exit beside the names. Looks, and is ticked in the templates, as the
+    domains are. `groups` by id; `pick`, the page's list of them."""
     rows = STORE.q("SELECT * FROM custom_ips ORDER BY added_at DESC, rowid DESC")
-    name = {g["id"]: g["name"] for g in groups}
-    pick = ""
-    if groups:
-        pick = ("<select name='group'><option value=''>بدون گروه</option>%s</select>"
-                % "".join("<option value='%d'>%s</option>" % (g["id"], html.escape(g["name"]))
-                          for g in groups))
-    out = ["<div class='card' id='ips'><h2>🧭 آی‌پی‌های شما (%d)</h2>"
-           "<p class='muted'>برای بازی یا برنامه‌ای که مستقیم به آی‌پی وصل می‌شود و DNS رویش اثر "
-           "ندارد. دستگاه مشتری فقط همین آی‌پی‌ها را از <b>وایرگارد</b> یا <b>OpenVPN</b> به رله "
-           "می‌فرستد و از سرور خارج بیرون می‌روند؛ بقیهٔ اینترنتش مستقیم می‌ماند.</p>%s"
-           "<form method='post' action='/%s/ips-add' style='margin-bottom:14px'>"
-           "<label>هر خط یک آی‌پی یا رنج، و بعدش اگر خواستید یک یادداشت</label>"
-           "<textarea name='ips' rows='4' dir='ltr' spellcheck='false' style='width:100%%' "
-           "placeholder='34.107.0.0/17  Creative servers'></textarea>"
-           "<div class='row' style='margin-top:10px'>%s<button>افزودن</button></div></form>"
-           % (len(rows), ipway_line() if rows else "", p, pick)]
+    # A pasted list keeps a gap between its lines, which a one-line box drops.
+    out = ["<div class='card' id='ips'><h2>آی‌پی‌های شما (%d)</h2>"
+           "<form method='post' action='/%s/ips-add' class='row' style='margin-bottom:14px'>"
+           "<input name='ips' placeholder='34.107.0.0/17' style='min-width:220px' "
+           "autocomplete='off' spellcheck='false'>"
+           "<input name='note' placeholder='یادداشت (اختیاری)'>%s"
+           "<button>افزودن</button></form><script>"
+           "document.querySelector('#ips input[name=ips]').addEventListener('paste',function(e){"
+           "var t=(e.clipboardData||window.clipboardData).getData('text');"
+           "if(/[\\r\\n]/.test(t)){e.preventDefault();"
+           "this.setRangeText(t.trim().replace(/\\s+/g,' '),this.selectionStart,"
+           "this.selectionEnd,'end')}})</script>" % (len(rows), p, pick)]
     if rows:
         out.append("<table><tr><th>آی‌پی</th><th>گروه</th><th>یادداشت</th><th>افزوده</th>"
                    "<th></th></tr>")
@@ -18465,24 +18472,16 @@ def custom_ips_card(p, groups):
                        "<td class='muted'>%s</td><td><form method='post' action='/%s/ips-del'>"
                        "<input type='hidden' name='cidr' value='%s'>"
                        "<button class='danger'>حذف</button></form></td></tr>"
-                       % (html.escape(shown_net(r["cidr"])),
-                          html.escape(name.get(r["group_id"]) or "—"),
+                       % (html.escape(shown_net(r["cidr"])), group_cell(groups.get(r["group_id"])),
                           html.escape(r["note"] or ""), show_date(r["added_at"] or ""), p,
                           html.escape(r["cidr"])))
-        out.append("</table>")
-    out.append("<details class='help'><summary>راهنما</summary>"
-               "<p class='muted'>شکل‌های درست: <code dir='ltr'>34.107.5.23</code>، "
-               "<code dir='ltr'>34.107.0.0/17</code> یا <code dir='ltr'>34.107.5.1-34.107.5.90</code>. "
-               "آی‌پی خصوصی، رنج بزرگ‌تر از /8 و رنجی که آی‌پی رلهٔ خودتان در آن است قبول نمی‌شود.</p>"
-               "<p class='muted'>مثل دامنه‌ها در هر قالب تیک دارند: آی‌پی‌های گروه کنار دامنه‌های "
-               "همان گروه، و بدون گروه‌ها پایین صفحهٔ قالب. قالب پیش‌فرض همه را دارد. آی‌پی‌ای را "
-               "که هست دوباره با گروه دیگری اضافه کنید تا به آن گروه برود.</p>"
-               "<p class='muted'>بعد از عوض کردن لیست، مشتری وایرگارد باید <b>کانفیگ را دوباره بگیرد</b> "
-               "(در پنل و ربات به او گفته می‌شود) و مشتری OpenVPN یک بار قطع و وصل کند. PS5 و "
-               "ایکس‌باکس خودشان وایرگارد ندارند؛ کانفیگ را روی روتر بگذارید.</p>"
-               "<p class='muted'>این ترافیک از حجم مشتری کم می‌شود و محدودیت سرعتش هم رویش هست. هر "
-               "آی‌پی دیگری بسته است تا کسی از آن فیلترشکن نسازد. روی L2TP فقط وقتی کار می‌کند که در "
-               "تنظیمات L2TP «همهٔ اینترنت مشتری از رله برود» روشن باشد.</p></details></div>")
+        out.append("</table>" + ipway_line())
+    out.append("<p class='muted'>برای بازی یا برنامه‌ای که مستقیم به آی‌پی وصل می‌شود و DNS رویش "
+               "اثر ندارد؛ فقط برای مشتری‌های وایرگارد و OpenVPN. یک آی‌پی، یک رنج مثل "
+               "<bdi dir='ltr'>34.107.0.0/17</bdi> یا چندتا با فاصله بنویسید. گروه و تیک قالب‌ها مثل "
+               "دامنه‌هاست. بعد از عوض کردن لیست، مشتری وایرگارد باید کانفیگ را دوباره بگیرد و "
+               "مشتری OpenVPN یک بار قطع و وصل کند. روی L2TP فقط وقتی کار می‌کند که در تنظیماتش "
+               "«همهٔ اینترنت مشتری از رله برود» روشن باشد.</p></div>")
     return "".join(out)
 
 
