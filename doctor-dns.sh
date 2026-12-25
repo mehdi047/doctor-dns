@@ -4201,17 +4201,14 @@ exit 0
 ##    relay, by a program called epic-pin. A PS5 on that reached the lobby and
 ##    sat on "Finding server" for good, while the same console on another DNS
 ##    got a match. Epic's own changing addresses for all of it, and nothing
-##    pinned, put it in a match at once (December 2026). So: every zone the game
-##    asks for, whole, and never an address of our own choosing.
+##    pinned, put it in a match at once (December 2026). So: both of Epic's
+##    zones, whole, and never an address of our own choosing.
 ##
-##      ol.epicgames.com            account, party, friends, datarouter, fngw
-##      on.epicgames.com            discovery, content-service, ds, profile, tv
-##      ak.epicgames.com            the same account and data hosts, on Akamai
-##      game-social.epicgames.com   profile, postparty
-##      api, connect.epicgames.dev  Epic Online Services, the console's sign-in
-##
-##    Still routed on purpose: epicgames.com itself (www and store are 403 from
-##    Iran) and cdn2.unrealengine.com.
+##    That takes www and store.epicgames.com along, which refuse Iran on some
+##    lines. What was seen to work is all of it direct, so that is what ships;
+##    an operator who wants the store through the relay adds store.epicgames.com
+##    to their own domains, which outranks the zone. Fortnite's and Unreal's own
+##    sites and cdn2.unrealengine.com stay routed.
 ##
 ##    core.windows.net is a third kind again: routing it is *demonstrably* broken.
 ##    A ClientHello for any *.core.windows.net name arrives at the exit with the SNI
@@ -4235,12 +4232,8 @@ exit 0
 #server=/np.playstation.net/#
 #server=/np.dl.playstation.net/#
 #server=/stun.playstation.net/#
-#server=/ol.epicgames.com/#
-#server=/on.epicgames.com/#
-#server=/ak.epicgames.com/#
-#server=/game-social.epicgames.com/#
-#server=/api.epicgames.dev/#
-#server=/connect.epicgames.dev/#
+#server=/epicgames.com/#
+#server=/epicgames.dev/#
 #server=/core.windows.net/#
 #
 ## Logins that refuse an address other than the game's own: Rockstar sees the
@@ -57919,12 +57912,8 @@ exit 0
 #doubleclick.net
 #doubleclickbygoogle.com
 #download.01.org
-#download.epicgames.com
 #download.imunify360.com
 #download.virtualbox.org
-#download2.epicgames.com
-#download3.epicgames.com
-#download4.epicgames.com
 #draw.io
 #draytek.com
 #dropbox.com
@@ -57971,8 +57960,6 @@ exit 0
 #envato.market
 #envatousercontent.com
 #epicgames-download1.akamaized.net
-#epicgames.com
-#epicgames.dev
 #epicgames.net
 #epicgames.statuspage.io
 #epson.com
@@ -57998,7 +57985,6 @@ exit 0
 #faceit.com
 #facepunch.com
 #fallguys.com
-#fastly-download.epicgames.com
 #fatsharkgames.com
 #fbsbx.com
 #fcmobile.com
@@ -59094,11 +59080,9 @@ exit 0
 #      "groups": [
 #        {
 #          "key": "main",
-#          "label": "فروشگاه، لانچر و اکانت",
+#          "label": "سایت فورتنایت، راکت لیگ و آنریل",
 #          "domains": [
 #            "epicgames-download1.akamaized.net",
-#            "epicgames.com",
-#            "epicgames.dev",
 #            "epicgames.net",
 #            "epicgames.statuspage.io",
 #            "fab.com",
@@ -59114,14 +59098,16 @@ exit 0
 #        {
 #          "key": "download",
 #          "label": "دانلود بازی",
+#          "section": "downloads",
+#          "opt_in": true,
+#          "note": "پیش‌فرض با اینترنت خود مشتری دانلود می‌شود",
 #          "domains": [
 #            "download.epicgames.com",
 #            "download2.epicgames.com",
 #            "download3.epicgames.com",
 #            "download4.epicgames.com",
 #            "fastly-download.epicgames.com"
-#          ],
-#          "section": "downloads"
+#          ]
 #        }
 #      ],
 #      "section": "games"
@@ -61691,16 +61677,12 @@ exit 0
 #        },
 #        {
 #          "key": "epic",
-#          "label": "Epic Games — بک‌اند بازی",
+#          "label": "Epic Games — بازی، سایت و فروشگاه",
 #          "opt_in": true,
 #          "note": "روشن کردنش matchmaking فورتنایت را می‌شکند",
 #          "domains": [
-#            "ak.epicgames.com",
-#            "api.epicgames.dev",
-#            "connect.epicgames.dev",
-#            "game-social.epicgames.com",
-#            "ol.epicgames.com",
-#            "on.epicgames.com"
+#            "epicgames.com",
+#            "epicgames.dev"
 #          ]
 #        },
 #        {
@@ -63736,7 +63718,7 @@ exit 0
 #"ECO — کمترین مصرف CPU و رم، سرعت معمولی": "ECO — lowest CPU and RAM, standard speed",
 #"English / فارسی": "English / فارسی",
 #"Enlisted — سرورهای ورود": "Enlisted — login servers",
-#"Epic Games — بک‌اند بازی": "Epic Games — game back end",
+#"Epic Games — بازی، سایت و فروشگاه": "Epic Games — games, site and store",
 #"GB — بی‌سقف": "GB — no cap",
 #"GOG و itch.io": "GOG / itch.io",
 #"GTA Online — ورود Rockstar": "GTA Online — Rockstar sign-in",
@@ -65487,6 +65469,7 @@ exit 0
 #"ساعت‌های پرمصرف — ۷ روز اخیر": "Busiest hours — last 7 days",
 #"سال جاری، برای پانویس": "This year, for a footer",
 #"سایبرپانک ۲۰۷۷": "Cyberpunk 2077",
+#"سایت فورتنایت، راکت لیگ و آنریل": "Fortnite, Rocket League and Unreal sites",
 #"سایت و ساب": "Site and sub",
 #"سایت و مخزن": "Sites and repositories",
 #"سایتی ندارد": "has no site",
@@ -65721,7 +65704,6 @@ exit 0
 #"فروشگاه و انجمن": "Store and community",
 #"فروشگاه و لانچر. ورود و چت استیم مستقیم می‌ماند": "Store and launcher. Steam sign-in and chat stay direct",
 #"فروشگاه، اکانت و بازی آنلاین": "Store, account and online play",
-#"فروشگاه، لانچر و اکانت": "Store, launcher and account",
 #"فرگ‌پانک": "FragPunk",
 #"فعال": "Active",
 #"فعال در این روز": "Active this day",
@@ -66470,6 +66452,7 @@ exit 0
 #"پیشنهادهای قبلی (": "Earlier proposals (",
 #"پیشنهادی منتظر تصمیم شما نیست.": "No proposal is waiting for you.",
 #"پیش‌فرض": "default",
+#"پیش‌فرض با اینترنت خود مشتری دانلود می‌شود": "By default it downloads over the customer's own internet",
 #"پیش‌فرض خاموش —": "Off by default —",
 #"پیش‌فرض خاموش: روی بیشتر اپراتورها مستقیم بهتر کار می‌کند": "off by default: works better direct on most operators",
 #"پیش‌فرض خاموش: روی ۵۲۲۳ است، که رله نمی‌برد": "off by default: it is on 5223, which the relay does not carry",

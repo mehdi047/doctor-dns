@@ -331,12 +331,8 @@ dotnet.microsoft.com
 doubleclick.net
 doubleclickbygoogle.com
 download.01.org
-download.epicgames.com
 download.imunify360.com
 download.virtualbox.org
-download2.epicgames.com
-download3.epicgames.com
-download4.epicgames.com
 draw.io
 draytek.com
 dropbox.com
@@ -383,8 +379,6 @@ envato.com
 envato.market
 envatousercontent.com
 epicgames-download1.akamaized.net
-epicgames.com
-epicgames.dev
 epicgames.net
 epicgames.statuspage.io
 epson.com
@@ -410,7 +404,6 @@ fabric.io
 faceit.com
 facepunch.com
 fallguys.com
-fastly-download.epicgames.com
 fatsharkgames.com
 fbsbx.com
 fcmobile.com

@@ -54,6 +54,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Groups that exist so they can be seen and chosen, never so they can happen
 # by default.
 OPT_IN = {"bypass.ea", "bypass.playstation", "bypass.epic",
+          "epic.download",
           "bypass.azure", "pubgmobile.main"}
 
 EXPLICIT = {
@@ -68,7 +69,7 @@ EXPLICIT = {
     # the one matchmaking came from. They are in the catalogue so an operator
     # can see them and decide, and marked opt-in below so that deciding
     # nothing leaves them alone. The same zones as common/bypass.conf.
-    "bypass.epic": ["ak.epicgames.com", "api.epicgames.dev", "connect.epicgames.dev", "game-social.epicgames.com", "ol.epicgames.com", "on.epicgames.com"],
+    "bypass.epic": ["epicgames.com", "epicgames.dev"],
     # PUBG Mobile's own names on 443. They work direct on most lines, so they
     # are not in domains.txt - the shared list the default plan is served
     # from - and the group is opt-in: an operator ticks it in a template for
@@ -106,7 +107,7 @@ BRANDS = [
         ("download", "دانلود بازی", ["steamcontent"]),
     ]),
     ("epic", "Epic Games", [
-        ("main", "فروشگاه، لانچر و اکانت", ["epicgames", "unrealengine"]),
+        ("main", "سایت فورتنایت، راکت لیگ و آنریل", ["epicgames", "unrealengine"]),
         # Off unless an operator deliberately turns it on - see OPT_IN.
         ("backend", "بک‌اند بازی (matchmaking فورتنایت)", []),
     ]),

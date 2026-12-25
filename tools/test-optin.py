@@ -96,7 +96,7 @@ check("every locked name is in bypass.conf, for the main resolver",
 
 zones = groups["epic"]["domains"]
 check("Epic's group is the same zones the main resolver sends direct",
-      sorted(zones) == sorted(d for d in listed if re.search(r"epicgames\.(com|dev)$", d)),
+      sorted(zones) == sorted(d for d in listed if re.search(r"(^|\.)epicgames\.(com|dev)$", d)),
       str(zones))
 # What a PS5 asked for on its way into a match. Any of these routed, or pinned
 # to an address of our choosing, and it stays on "Finding server".
@@ -110,9 +110,14 @@ asked = ["account-public-service-prod.ol.epicgames.com", "party-service-prod.ol.
          "api.epicgames.dev", "connect.epicgames.dev"]
 out_of = [a for a in asked if not any(a == z or a.endswith("." + z) for z in zones)]
 check("and they cover every name the game asks for", not out_of, str(out_of))
-check("while the store and the site stay routed",
-      not any(n == z or n.endswith("." + z) for z in zones
-              for n in ("www.epicgames.com", "store.epicgames.com", "epicgames.com")))
+check("whole, the site and the store too, as on the servers it was seen to work on",
+      sorted(zones) == ["epicgames.com", "epicgames.dev"], str(zones))
+routed = [d for s in cat if s["key"] != "bypass" for g in s["groups"] if not g.get("opt_in")
+          for d in g["domains"]]
+check("nothing under them is routed by default",
+      not [d for d in routed if any(d == z or d.endswith("." + z) for z in zones)])
+check("while Fortnite's and Unreal's own sites still are",
+      {"fortnite.com", "unrealengine.com"} <= set(routed))
 here = os.path.join(HERE, "..")
 check("nothing pins an address any more",
       not os.path.exists(os.path.join(here, "templates", "epic-pin"))
@@ -133,7 +138,7 @@ bypass = set(store.bypass_for(default, cat))
 check("the default template does not route it",
       backend <= bypass, str(sorted(backend - bypass)[:2]))
 check("but the default still routes everything else",
-      "epicgames.com" not in bypass and "spotify.com" not in bypass,
+      "fortnite.com" not in bypass and "spotify.com" not in bypass,
       str(sorted(bypass - backend)[:3]))
 
 cur = store.run("INSERT INTO templates (name, is_default, created_at)"
@@ -240,7 +245,7 @@ def drawer(page, first_domain):
     return page[start:page.index("</details>", i)]
 
 
-back = drawer(html_out, sorted(backend)[0])
+back = drawer(html_out, "name='d' value='%s'" % sorted(backend)[0])
 check("the opt-in group's own box is not ticked",
       "name='g' value='bypass.epic' checked" not in back and
       "value='bypass.epic'" in back)

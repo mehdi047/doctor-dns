@@ -135,11 +135,9 @@
       "groups": [
         {
           "key": "main",
-          "label": "فروشگاه، لانچر و اکانت",
+          "label": "سایت فورتنایت، راکت لیگ و آنریل",
           "domains": [
             "epicgames-download1.akamaized.net",
-            "epicgames.com",
-            "epicgames.dev",
             "epicgames.net",
             "epicgames.statuspage.io",
             "fab.com",
@@ -155,14 +153,16 @@
         {
           "key": "download",
           "label": "دانلود بازی",
+          "section": "downloads",
+          "opt_in": true,
+          "note": "پیش‌فرض با اینترنت خود مشتری دانلود می‌شود",
           "domains": [
             "download.epicgames.com",
             "download2.epicgames.com",
             "download3.epicgames.com",
             "download4.epicgames.com",
             "fastly-download.epicgames.com"
-          ],
-          "section": "downloads"
+          ]
         }
       ],
       "section": "games"
@@ -2732,16 +2732,12 @@
         },
         {
           "key": "epic",
-          "label": "Epic Games — بک‌اند بازی",
+          "label": "Epic Games — بازی، سایت و فروشگاه",
           "opt_in": true,
           "note": "روشن کردنش matchmaking فورتنایت را می‌شکند",
           "domains": [
-            "ak.epicgames.com",
-            "api.epicgames.dev",
-            "connect.epicgames.dev",
-            "game-social.epicgames.com",
-            "ol.epicgames.com",
-            "on.epicgames.com"
+            "epicgames.com",
+            "epicgames.dev"
           ]
         },
         {
