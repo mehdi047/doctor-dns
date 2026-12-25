@@ -557,7 +557,7 @@ def main():
             return 0
         s = status()
         if not s["on"]:
-            print("off - no template lists an address")
+            print("off - no IP address is listed")
             return 0
         print("firewall: %s" % ("loaded" if s["locked"] else "NOT LOADED"))
         print("forwarding: %s" % ("on" if s["forwarding"] else "OFF"))

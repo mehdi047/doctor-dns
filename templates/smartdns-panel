@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS ips (
 
 -- WireGuard configs: a customer's phone reaching one relay over WireGuard,
 -- and through it only that relay - its DNS and the services it routes, and
--- the addresses the customer's template lists (template_ips). Each
+-- the addresses the customer's template has ticked (custom_ips). Each
 -- has a fixed address of its own, registered in ips beside the addresses
 -- customers type (ips.wg = 1), so templates, counters and the gate treat it
 -- like any other; the triggers below keep the two rows together. The private
@@ -590,14 +590,15 @@ CREATE TABLE IF NOT EXISTS forward_templates (
     PRIMARY KEY (domain, template_id)
 );
 
--- IP addresses a template sends through the exit, for what never asks a
--- name: a network and the admin's note. Only over a customer's tunnel.
-CREATE TABLE IF NOT EXISTS template_ips (
-    template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
-    cidr        TEXT NOT NULL,
-    note        TEXT NOT NULL DEFAULT '',
-    added_at    TEXT NOT NULL,
-    PRIMARY KEY (template_id, cidr)
+-- The operator's own IP addresses, sent through the exit for what never asks
+-- a name - only over a customer's tunnel. Beside custom_domains and ticked in
+-- a template the same way: by its group, or "custom" for one in none, less
+-- any switched off there (template_domains_off, by its network).
+CREATE TABLE IF NOT EXISTS custom_ips (
+    cidr     TEXT PRIMARY KEY,
+    note     TEXT,
+    added_at TEXT NOT NULL,
+    group_id INTEGER
 );
 -- The two ends of the way they take between a relay and an exit: each
 -- server's number and its key, sealed.
@@ -4348,8 +4349,8 @@ def l2tp_forget_relay(store, relay):
         store.db.commit()
 
 
-# ---------------------------------------------------- a template's addresses
-# IP addresses a template lists, for what connects straight to an address and
+# ---------------------------------------------------- the operator's addresses
+# IP addresses the operator adds beside their own domains, for what connects straight to an address and
 # never asks a name: a customer's WireGuard and OpenVPN send just those to the
 # relay, which passes them to an exit over a WireGuard between the two servers
 # (smartdns-ipway, on both). The exit dials the relay. Each server has one
@@ -4358,9 +4359,9 @@ def l2tp_forget_relay(store, relay):
 IPWAY_PORT = 51830
 IPWAY_EXITS = 8
 IPWAY_RELAYS = 250
-IPWAY_MAX = 200              # lines in one template
+IPWAY_MAX = 200              # of them in all
 IPWAY_WIDEST = 8             # the shortest prefix a line may have
-IPWAY_MOST = 1 << 27         # addresses one template may cover
+IPWAY_MOST = 1 << 27         # addresses they may cover together
 IPWAY_CLOSED = [ipaddress.ip_network(n) for n in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
     "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3")]
@@ -4379,9 +4380,10 @@ def ipway_line(text):
         raise ValueError("«%s» آی‌پی یا رنج IPv4 درست نیست" % text[:40])
 
 
-def ipway_parse(text, relays=()):
+def ipway_parse(text, relays=(), have=()):
     """[(network, note)] of what the admin typed, one to a line with a note
-    after it. ValueError, in the admin's words, for the first bad line."""
+    after it. `have`: the networks already there, for the limits on them all.
+    ValueError, in the admin's words, for the first bad line."""
     out, seen = [], set()
     for line in (text or "").splitlines():
         line = line.split("#", 1)[0].strip() if line.strip().startswith("#") else line.strip()
@@ -4405,9 +4407,10 @@ def ipway_parse(text, relays=()):
             if str(net) not in seen:
                 seen.add(str(net))
                 out.append((str(net), note.strip()[:60]))
-    if len(out) > IPWAY_MAX:
-        raise ValueError("هر قالب تا %d آی‌پی یا رنج می‌گیرد" % IPWAY_MAX)
-    whole = ipaddress.collapse_addresses(ipaddress.ip_network(n) for n, _ in out)
+    every = seen | set(have)
+    if len(every) > IPWAY_MAX:
+        raise ValueError("روی هم تا %d آی‌پی یا رنج می‌شود داشت" % IPWAY_MAX)
+    whole = ipaddress.collapse_addresses(ipaddress.ip_network(n) for n in every)
     if sum(n.num_addresses for n in whole) > IPWAY_MOST:
         raise ValueError("مجموع این رنج‌ها خیلی بزرگ است؛ این بخش برای چند سرور مشخص است، "
                          "نه کل اینترنت")
@@ -4415,12 +4418,18 @@ def ipway_parse(text, relays=()):
 
 
 def ipway_lists(store):
-    """{template id: [network, ...]} of the templates that list any, each
-    without overlaps."""
+    """{template id: [network, ...]} of the templates that have any, each
+    without overlaps - chosen as custom_for chooses the domains."""
+    rows = store.q("SELECT cidr, group_id FROM custom_ips ORDER BY cidr")
     out = {}
-    for r in store.q("SELECT template_id, cidr FROM template_ips ORDER BY template_id, cidr"):
-        out.setdefault(r["template_id"], []).append(ipaddress.ip_network(r["cidr"]))
-    return {t: [str(n) for n in ipaddress.collapse_addresses(v)] for t, v in out.items()}
+    for t in store.q("SELECT id, is_default FROM templates") if rows else ():
+        ticked, off = store.template_groups(t["id"]), store.template_domains_off(t["id"])
+        nets = [ipaddress.ip_network(r["cidr"]) for r in rows if t["is_default"] or (
+            ("custom" if r["group_id"] is None else "cg%d" % r["group_id"], "main") in ticked
+            and r["cidr"] not in off)]
+        if nets:
+            out[t["id"]] = [str(n) for n in ipaddress.collapse_addresses(nets)]
+    return out
 
 
 def ipway_template(store, user):

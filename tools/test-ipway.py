@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A template's own IP addresses, by the customers' tunnels to an exit.
+"""The operator's own IP addresses, by the customers' tunnels to an exit.
 
 What has to hold: the admin's list takes addresses, ranges and first-last with
 a note, and refuses private, huge and the relay's own; a WireGuard config
@@ -93,8 +93,29 @@ for uid, ip in ((1, "10.66.0.2"), (2, "10.66.0.3"), (3, "10.66.0.4")):
               (uid, R1, ip, pub, panel.seal(priv.encode()), now))
     store.run("INSERT INTO ips (user_id, ip, added_at, wg) VALUES (?, ?, ?, 1)", (uid, ip, now))
 for cidr in ("34.107.0.0/17", "34.107.5.0/24"):
-    store.run("INSERT INTO template_ips (template_id, cidr, note, added_at) VALUES (2, ?, '', ?)",
-              (cidr, now))
+    store.run("INSERT INTO custom_ips (cidr, added_at, group_id) VALUES (?, ?, 1)", (cidr, now))
+store.run("INSERT INTO custom_groups (id, name, created_at) VALUES (1, 'بازی', ?)", (now,))
+check("in a template only when its group is ticked; the default has them all",
+      panel.ipway_lists(store) == {1: ["34.107.0.0/17"]}, panel.ipway_lists(store))
+tick = lambda key: store.run("INSERT INTO template_services (template_id, service_key, group_key)"
+                             " VALUES (2, ?, 'main')", (key,))
+tick("cg1")
+store.run("INSERT INTO custom_ips (cidr, added_at) VALUES ('5.5.5.5/32', ?)", (now,))
+check("one in no group goes with the ungrouped domains",
+      panel.ipway_lists(store)[2] == ["34.107.0.0/17"])
+tick("custom")
+check("  and does once they are ticked",
+      panel.ipway_lists(store)[2] == ["5.5.5.5/32", "34.107.0.0/17"], panel.ipway_lists(store))
+off = lambda cidr: store.run("INSERT INTO template_domains_off (template_id, domain)"
+                             " VALUES (2, ?)", (cidr,))
+off("5.5.5.5/32")
+check("  unless switched off there, one at a time",
+      panel.ipway_lists(store)[2] == ["34.107.0.0/17"]
+      and "5.5.5.5/32" not in store.bypass_for(2, panel.live_catalogue(store, panel.CATALOGUE)))
+store.run("DELETE FROM custom_ips WHERE cidr = '5.5.5.5/32'")
+# From here on the default template has none, as a template of its own would.
+real_lists = panel.ipway_lists
+panel.ipway_lists = lambda s: {t: v for t, v in real_lists(s).items() if t != 1}
 relays, nodes = [R1, R2], [NODE]
 
 
@@ -153,7 +174,7 @@ if conf:
           "AllowedIPs = %s/32, 34.107.0.0/17" % R1 in conf, conf.split("[Peer]")[-1])
 panel.wg_taken(store, dev())
 check("taken: up to date", not panel.wg_stale(store, dev()))
-store.run("DELETE FROM template_ips WHERE cidr = '34.107.0.0/17'")
+store.run("DELETE FROM custom_ips WHERE cidr = '34.107.0.0/17'")
 check("the list changes: out of date again", panel.wg_stale(store, dev()))
 check("the page and the bot say so", 'd.get("stale")' in read("templates/smartdns-sync")
       and 'd.get("stale")' in read("examples/telegram-bot/bot.py")
@@ -277,19 +298,13 @@ admin.exit_address = lambda: MAIN
 admin.one_server = lambda: False
 admin.panel_mod = lambda: panel
 admin.seller = lambda: None
-t = admin.STORE.one("SELECT * FROM templates WHERE id = 2")
-card = admin.template_ips_card(t, "p")
-check("the card has the list, and how each relay is doing",
-      "34.107.5.0/24" in card and R1 in card and MAIN in card and "template-ips" in card)
-admin.seller = lambda: {"id": 5}
-check("a reseller sees none of it, and may not save it", admin.template_ips_card(t, "p") == ""
-      and "template-ips" in admin.RESELLER_NEVER)
-admin.seller = lambda: None
+panel.ipway_lists = real_lists
 
 
 class Rec:
-    """The admin's save, without a browser."""
+    """The admin's pages and saves, without a browser."""
     action, one = admin.Admin.action, staticmethod(admin.Admin.one)
+    domains, template_editor = admin.Admin.domains, admin.Admin.template_editor
 
     def redirect(self, path, headers=None):
         self.went = path
@@ -298,24 +313,61 @@ class Rec:
         return lambda *a, **kw: None
 
 
-def save(ips, tid="2"):
+def act(rest, **form):
     r = Rec()
-    r.action("template-ips", {"id": [tid], "ips": [ips]})
-    return r.went, [(x["cidr"], x["note"]) for x in admin.STORE.q(
-        "SELECT cidr, note FROM template_ips ORDER BY rowid")]
+    r.action(rest, {k: v if isinstance(v, list) else [v] for k, v in form.items()})
+    return r.went
 
 
-went, rows = save("34.107.0.0/17 <b>x</b>\n1.2.3.4")
-check("saved, in the order typed", rows == [("34.107.0.0/17", "<b>x</b>"), ("1.2.3.4/32", "")], rows)
-check("  and shown as typed, safely", "&lt;b&gt;x" in admin.template_ips_card(t, "p")
-      and "<b>x" not in admin.template_ips_card(t, "p"))
-went, rows = save("5.5.5.5\n10.0.0.1")
-check("one bad line: nothing changes, and it says which", "10.0.0.1" in went and len(rows) == 2, went)
-check("a template that is not there", "!" in save("5.5.5.5", "99")[0] and len(rows) == 2)
+held = lambda: {x["cidr"]: (x["group_id"], x["note"]) for x in admin.STORE.q(
+    "SELECT * FROM custom_ips")}
+game = admin.STORE.one("SELECT * FROM templates WHERE id = 2")
+page = Rec().domains()
+check("the domains page has them, and how each relay is doing",
+      "34.107.5.0/24" in page and R1 in page and MAIN in page and "/ips-add'" in page)
+act("ips-add", ips="1.2.3.0/24 <b>x</b>\n1.2.4.4")
+check("added, with their notes, in no group", held()["1.2.3.0/24"] == (None, "<b>x</b>")
+      and held()["1.2.4.4/32"] == (None, None), held())
+page = Rec().domains()
+check("  shown as typed, safely", "&lt;b&gt;x" in page and "<b>x" not in page
+      and "<code dir='ltr'>1.2.4.4</code>" in page)
+went, n = act("ips-add", ips="7.7.7.7\n10.0.0.1"), len(held())
+check("one bad line: nothing is saved, and it says which",
+      "10.0.0.1" in went and "7.7.7.7/32" not in held(), went)
+check("nothing typed, or a group that is not there", "!" in act("ips-add", ips="")
+      and "!" in act("ips-add", ips="7.7.7.7", group="99") and len(held()) == n)
+act("ips-add", ips="1.2.4.4", group="1")
+check("added again with a group: moved to it", held()["1.2.4.4/32"][0] == 1)
+check("  the same again: said to be there", "!" in act("ips-add", ips="1.2.4.4", group="1"))
+act("ips-add", ips="1.2.4.4 hey", group="1")
+editor = Rec().template_editor(game)
+check("a template's page: a group's with its domains, the others at the foot",
+      "name='d' value='1.2.4.4/32' checked" in editor and "name='c' value='1.2.3.0/24' checked"
+      in editor, "")
+act("template-rules", id="2")
+check("unticked at the foot: out of this template only",
+      "1.2.3.0/24" not in panel.ipway_lists(admin.STORE)[2]
+      and "1.2.3.0/24" in panel.ipway_lists(admin.STORE)[1])
+act("template-rules", id="2", c=["1.2.3.0/24"])
+check("  ticked: back", "1.2.3.0/24" in panel.ipway_lists(admin.STORE)[2])
+act("template-save", id="2", g=["cg1.main"], d=["34.107.5.0/24"])
+check("one of a group's unticked: only that one out",
+      panel.ipway_lists(admin.STORE)[2] == ["1.2.3.0/24", "34.107.5.0/24"],
+      panel.ipway_lists(admin.STORE))
+act("template-save", id="2", g=[], d=[])
+check("the group unticked: all of its out, the ungrouped as they were",
+      panel.ipway_lists(admin.STORE)[2] == ["1.2.3.0/24"])
+act("template-save", id="2", g=["cg1.main"], d=[])
+act("ips-del", cidr="1.2.3.0/24")
+check("deleted", "1.2.3.0/24" not in held() and "34.107.5.0/24" in held())
+act("group-del", id="1")
+check("a group deleted takes its addresses", held() == {} and not admin.STORE.one(
+    "SELECT 1 FROM template_domains_off"), held())
+check("a reseller may not change them", {"ips-add", "ips-del"} <= set(admin.RESELLER_NEVER))
+act("ips-add", ips="34.107.5.0/24")
 page = read("templates/smartdns-admin")
 check("L2TP's tick says what it costs", "name='through'" in page and "همهٔ اینترنت مشتری از رله برود"
       in page and '"l2tp_through": "1" if one("through") == "1" else "0"' in page)
-check("both templates' pages have the card", page.count("template_ips_card(t, p)") == 3, page.count("template_ips_card(t, p)"))
 fed = []
 
 
@@ -331,7 +383,7 @@ try:
     admin.ipway_tick()
     check("the main exit is kept up from here, every half minute",
           len(fed) == 1 and [r["ip"] for r in fed[0]["relays"]] == relays, fed)
-    admin.STORE.run("DELETE FROM template_ips")
+    admin.STORE.run("DELETE FROM custom_ips")
     for _ in range(3):
         admin.IPWAY_TICK["at"] = 0
         admin.ipway_tick()
@@ -339,11 +391,6 @@ try:
           len(fed) == 2 and fed[1]["relays"] == [], len(fed))
 finally:
     admin.subprocess.run = real
-admin.STORE.run("INSERT INTO template_ips (template_id, cidr, note, added_at)"
-                " VALUES (2, '1.2.3.0/24', '', ?)", (now,))
-admin.STORE.run("UPDATE users SET template_id = 1")
-admin.STORE.run("DELETE FROM templates WHERE id = 2")
-check("a template deleted takes its list", not admin.STORE.one("SELECT 1 FROM template_ips"))
 
 print("the health check")
 

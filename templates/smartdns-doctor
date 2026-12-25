@@ -59,7 +59,7 @@ TEXT = {
     "tunnel.bad": ("on, but carrying nothing - traffic goes straight to the exit",
                    "روشن است ولی چیزی رد نمی‌کند؛ ترافیک مستقیم به سرور خارج می‌رود"),
     "tunnel.off": ("set up, but switched off", "ساخته شده ولی خاموش است"),
-    "ipway": ("Templates' IP addresses", "آی‌پی‌های قالب‌ها"),
+    "ipway": ("IP addresses", "آی‌پی‌ها"),
     "ipway.ok": ("the way between the servers is up", "راه بین سرورها وصل است"),
     "ipway.full": ("L2TP customers' internet passes through", "اینترنت مشتری‌های L2TP رد می‌شود"),
     "ipway.bad": ("not connected - the relay's UDP ports 51830-51837 must be open",

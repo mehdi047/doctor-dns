@@ -119,7 +119,7 @@ usage() {
     line "proposals [...]" "what the assistant proposed: apply, reject, undo"
     head_ "Installation"
     line "tunnel [on|off|change]" "the tunnel between the relay and the exit"
-    line "ipway" "the way the templates' IP addresses take to the exit"
+    line "ipway" "the way your IP addresses take to the exit"
     line "cert <domain>" "get or renew a certificate"
     line "update" "install the latest version"
     line "uninstall" "remove doctor dns from this machine"
@@ -987,7 +987,7 @@ part_tunnel() {
         'Turn it on|d-dns tunnel on|run tunnel on' \
         '!Turn it off|traffic goes straight to the exit - d-dns tunnel off|confirmed "traffic goes straight to the exit from now on" tunnel off' \
         'Change it|transport, port, which end dials - d-dns tunnel change|run tunnel change' \
-        'The templates'"'"' IP addresses|is their way to the exit up? - d-dns ipway|run ipway'
+        'Your IP addresses|is their way to the exit up? - d-dns ipway|run ipway'
 }
 
 pick_backup() {

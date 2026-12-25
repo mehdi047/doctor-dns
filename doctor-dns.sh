@@ -6663,7 +6663,7 @@ exit 0
 #            return 0
 #        s = status()
 #        if not s["on"]:
-#            print("off - no template lists an address")
+#            print("off - no IP address is listed")
 #            return 0
 #        print("firewall: %s" % ("loaded" if s["locked"] else "NOT LOADED"))
 #        print("forwarding: %s" % ("on" if s["forwarding"] else "OFF"))
@@ -6821,7 +6821,7 @@ exit 0
 #
 #-- WireGuard configs: a customer's phone reaching one relay over WireGuard,
 #-- and through it only that relay - its DNS and the services it routes, and
-#-- the addresses the customer's template lists (template_ips). Each
+#-- the addresses the customer's template has ticked (custom_ips). Each
 #-- has a fixed address of its own, registered in ips beside the addresses
 #-- customers type (ips.wg = 1), so templates, counters and the gate treat it
 #-- like any other; the triggers below keep the two rows together. The private
@@ -7304,14 +7304,15 @@ exit 0
 #    PRIMARY KEY (domain, template_id)
 #);
 #
-#-- IP addresses a template sends through the exit, for what never asks a
-#-- name: a network and the admin's note. Only over a customer's tunnel.
-#CREATE TABLE IF NOT EXISTS template_ips (
-#    template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
-#    cidr        TEXT NOT NULL,
-#    note        TEXT NOT NULL DEFAULT '',
-#    added_at    TEXT NOT NULL,
-#    PRIMARY KEY (template_id, cidr)
+#-- The operator's own IP addresses, sent through the exit for what never asks
+#-- a name - only over a customer's tunnel. Beside custom_domains and ticked in
+#-- a template the same way: by its group, or "custom" for one in none, less
+#-- any switched off there (template_domains_off, by its network).
+#CREATE TABLE IF NOT EXISTS custom_ips (
+#    cidr     TEXT PRIMARY KEY,
+#    note     TEXT,
+#    added_at TEXT NOT NULL,
+#    group_id INTEGER
 #);
 #-- The two ends of the way they take between a relay and an exit: each
 #-- server's number and its key, sealed.
@@ -11062,8 +11063,8 @@ exit 0
 #        store.db.commit()
 #
 #
-## ---------------------------------------------------- a template's addresses
-## IP addresses a template lists, for what connects straight to an address and
+## ---------------------------------------------------- the operator's addresses
+## IP addresses the operator adds beside their own domains, for what connects straight to an address and
 ## never asks a name: a customer's WireGuard and OpenVPN send just those to the
 ## relay, which passes them to an exit over a WireGuard between the two servers
 ## (smartdns-ipway, on both). The exit dials the relay. Each server has one
@@ -11072,9 +11073,9 @@ exit 0
 #IPWAY_PORT = 51830
 #IPWAY_EXITS = 8
 #IPWAY_RELAYS = 250
-#IPWAY_MAX = 200              # lines in one template
+#IPWAY_MAX = 200              # of them in all
 #IPWAY_WIDEST = 8             # the shortest prefix a line may have
-#IPWAY_MOST = 1 << 27         # addresses one template may cover
+#IPWAY_MOST = 1 << 27         # addresses they may cover together
 #IPWAY_CLOSED = [ipaddress.ip_network(n) for n in (
 #    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
 #    "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3")]
@@ -11093,9 +11094,10 @@ exit 0
 #        raise ValueError("«%s» آی‌پی یا رنج IPv4 درست نیست" % text[:40])
 #
 #
-#def ipway_parse(text, relays=()):
+#def ipway_parse(text, relays=(), have=()):
 #    """[(network, note)] of what the admin typed, one to a line with a note
-#    after it. ValueError, in the admin's words, for the first bad line."""
+#    after it. `have`: the networks already there, for the limits on them all.
+#    ValueError, in the admin's words, for the first bad line."""
 #    out, seen = [], set()
 #    for line in (text or "").splitlines():
 #        line = line.split("#", 1)[0].strip() if line.strip().startswith("#") else line.strip()
@@ -11119,9 +11121,10 @@ exit 0
 #            if str(net) not in seen:
 #                seen.add(str(net))
 #                out.append((str(net), note.strip()[:60]))
-#    if len(out) > IPWAY_MAX:
-#        raise ValueError("هر قالب تا %d آی‌پی یا رنج می‌گیرد" % IPWAY_MAX)
-#    whole = ipaddress.collapse_addresses(ipaddress.ip_network(n) for n, _ in out)
+#    every = seen | set(have)
+#    if len(every) > IPWAY_MAX:
+#        raise ValueError("روی هم تا %d آی‌پی یا رنج می‌شود داشت" % IPWAY_MAX)
+#    whole = ipaddress.collapse_addresses(ipaddress.ip_network(n) for n in every)
 #    if sum(n.num_addresses for n in whole) > IPWAY_MOST:
 #        raise ValueError("مجموع این رنج‌ها خیلی بزرگ است؛ این بخش برای چند سرور مشخص است، "
 #                         "نه کل اینترنت")
@@ -11129,12 +11132,18 @@ exit 0
 #
 #
 #def ipway_lists(store):
-#    """{template id: [network, ...]} of the templates that list any, each
-#    without overlaps."""
+#    """{template id: [network, ...]} of the templates that have any, each
+#    without overlaps - chosen as custom_for chooses the domains."""
+#    rows = store.q("SELECT cidr, group_id FROM custom_ips ORDER BY cidr")
 #    out = {}
-#    for r in store.q("SELECT template_id, cidr FROM template_ips ORDER BY template_id, cidr"):
-#        out.setdefault(r["template_id"], []).append(ipaddress.ip_network(r["cidr"]))
-#    return {t: [str(n) for n in ipaddress.collapse_addresses(v)] for t, v in out.items()}
+#    for t in store.q("SELECT id, is_default FROM templates") if rows else ():
+#        ticked, off = store.template_groups(t["id"]), store.template_domains_off(t["id"])
+#        nets = [ipaddress.ip_network(r["cidr"]) for r in rows if t["is_default"] or (
+#            ("custom" if r["group_id"] is None else "cg%d" % r["group_id"], "main") in ticked
+#            and r["cidr"] not in off)]
+#        if nets:
+#            out[t["id"]] = [str(n) for n in ipaddress.collapse_addresses(nets)]
+#    return out
 #
 #
 #def ipway_template(store, user):
@@ -29393,13 +29402,11 @@ exit 0
 #            self.db.execute(
 #                "CREATE TRIGGER IF NOT EXISTS l2tp_address_gone AFTER DELETE ON l2tp_accounts"
 #                " BEGIN DELETE FROM ips WHERE wg = 4 AND user_id = OLD.user_id; END")
-#        # The IP addresses each template sends through the exit, and the two
-#        # ends of their way - the panel's too.
+#        # The operator's own IP addresses, and the two ends of their way to the
+#        # exit - the panel's too.
 #        self.db.execute(
-#            "CREATE TABLE IF NOT EXISTS template_ips ("
-#            " template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,"
-#            " cidr TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', added_at TEXT NOT NULL,"
-#            " PRIMARY KEY (template_id, cidr))")
+#            "CREATE TABLE IF NOT EXISTS custom_ips ("
+#            " cidr TEXT PRIMARY KEY, note TEXT, added_at TEXT NOT NULL, group_id INTEGER)")
 #        self.db.execute(
 #            "CREATE TABLE IF NOT EXISTS ip_way_ends ("
 #            " host TEXT NOT NULL, side TEXT NOT NULL, num INTEGER NOT NULL,"
@@ -35757,8 +35764,15 @@ exit 0
 #                    "group_id": grp["id"], "icon_uri": group_icon_uri(grp),
 #                    "groups": [{"key": "main", "label": grp["name"],
 #                                "domains": [r["domain"] for r in rows
-#                                            if r["group_id"] == grp["id"]]}]})
+#                                            if r["group_id"] == grp["id"]],
+#                                "ips": custom_ips(grp["id"])}]})
 #    return out
+#
+#
+#def custom_ips(group_id):
+#    """The operator's own IP addresses in this group, None for no group."""
+#    return [r["cidr"] for r in STORE.q(
+#        "SELECT cidr FROM custom_ips WHERE group_id IS ? ORDER BY cidr", (group_id,))]
 #
 #
 ## -------------------------------------------------------------------- logos
@@ -40832,7 +40846,7 @@ exit 0
 #    "devices-settings": "plans", "wallet-settings": "plans", "ref-settings": "plans",
 #    "template-new": "templates", "template-save": "templates", "template-delete": "templates",
 #    "template-rules": "templates", "template-blocklists": "templates",
-#    "template-ips": "templates",
+#    "ips-add": "templates", "ips-del": "templates",
 #    "domain-add": "templates", "domain-del": "templates", "blocked-add": "templates",
 #    "group-add": "templates", "group-save": "templates", "group-del": "templates",
 #    "blocked-del": "templates", "forward-add": "templates", "forward-del": "templates",
@@ -40893,7 +40907,7 @@ exit 0
 ## And inside those, what is set for every customer at once.
 #RESELLER_NEVER = {"domains", "discount-save", "discount-active", "discount-delete",
 #                  "devices-settings", "wallet-settings", "ref-settings", "domain-add",
-#                  "template-ips",       # out of the owner's servers, like a domain
+#                  "ips-add", "ips-del",  # out of the owner's servers, like a domain
 #                  "domain-del", "group-add", "group-save", "group-del", "blocked-add", "blocked-del", "forward-add", "forward-del",
 #                  # The bot page is their own bot; the API page is every key.
 #                  "api", "api-key-new", "api-key-revoke", "api-webhook-save",
@@ -44307,8 +44321,8 @@ exit 0
 #                    "علامت خورده‌اند، حتی در این قالب هم مسیریابی نمی‌شوند. "
 #                    "برای روشن کردنشان یک قالب تازه بسازید و آنجا تیکشان بزنید."
 #                    "</p></div>"
-#                    % html.escape(t["name"])) + template_ips_card(t, p) \
-#                + template_rules_card(t, p) + template_lists_card(t, p)
+#                    % html.escape(t["name"])) + template_rules_card(t, p) \
+#                + template_lists_card(t, p)
 #
 #        groups = STORE.template_groups(t["id"])
 #        off = STORE.template_domains_off(t["id"])
@@ -44348,18 +44362,19 @@ exit 0
 #                label += ("<span class='optin'>پیش‌فرض خاموش — %s</span>"
 #                          % html.escape(g.get("note") or
 #                                        "روشن کردنش چیزی را می‌شکند"))
-#            kept = [d for d in g["domains"] if d not in off]
+#            every = sorted(g["domains"]) + g.get("ips", [])
+#            kept = [d for d in every if d not in off]
 #            # Open the drawer when the operator has already been in here
 #            # picking domains, so their exceptions are visible rather than
 #            # hidden behind a summary that looks like every other one.
-#            partial = on and len(kept) != len(g["domains"])
+#            partial = on and len(kept) != len(every)
 #            # What a search matches on: the game names in both languages,
 #            # the group's own label, and every domain in it - so looking
 #            # for "terraria.org" finds the row it lives in.
 #            terms = " ".join(
 #                [svc["label"], g["label"]]
 #                + [x["name"] + " " + x["en"] for x in here]
-#                + g["domains"]).lower()
+#                + every).lower()
 #            out.append(
 #                "<details class='svc'%s%s data-name='%s'><summary>"
 #                "<label><input type='checkbox' name='g' value='%s'%s> %s</label>"
@@ -44371,7 +44386,7 @@ exit 0
 #                   " data-optin='1'" if g.get("opt_in") else "",
 #                   html.escape(terms),
 #                   html.escape(key), " checked" if on else "", label,
-#                   len(kept) if on else 0, len(g["domains"])))
+#                   len(kept) if on else 0, len(every)))
 #            # Only where it helps. On Steam's own row this would be the
 #            # other half of what fifty-nine games need - EA's zone, Riot's,
 #            # Rockstar's - which is every one of their rows repeated here.
@@ -44380,10 +44395,10 @@ exit 0
 #            if needs:
 #                out.append("<p class='alsoneed'>برای کار کردن، این‌ها هم باید "
 #                           "روشن باشند: %s</p>" % html.escape("، ".join(needs)))
-#            if not g["domains"]:
+#            if not every:
 #                out.append("<p class='muted'>دامنه‌ای ندارد.</p>")
 #            out.append("<div class='doms'>")
-#            for d in sorted(g["domains"]):
+#            for d in every:
 #                # A tick on this page means "routed". Inside a group that
 #                # is switched off nothing is routed, so nothing there is
 #                # ticked - otherwise the drawer contradicts the summary
@@ -44492,7 +44507,6 @@ exit 0
 #  });
 #})();
 #</script>""")
-#        out.append(template_ips_card(t, p))
 #        out.append(template_rules_card(t, p))
 #        out.append(template_lists_card(t, p))
 #        return "".join(out)
@@ -44538,6 +44552,7 @@ exit 0
 #                   "جداست، پس در هر قالب می‌شود تیکشان را برداشت. دامنه‌ای را که هست "
 #                   "دوباره با گروه دیگری اضافه کنید تا به آن گروه برود. به‌علاوهٔ %d "
 #                   "دامنه‌ای که با نصاب می‌آید.</p></div>" % shipped)
+#        out.append(custom_ips_card(p, groups))
 #        out.append(blocked_card(p))
 #        out.append(forwards_card(p))
 #        return "".join(out)
@@ -45898,6 +45913,7 @@ exit 0
 #                      " AND service_key != 'custom'", (tid,))
 #            STORE.run("DELETE FROM template_domains_off WHERE template_id = ?"
 #                      " AND domain NOT IN (SELECT domain FROM custom_domains"
+#                      " WHERE group_id IS NULL UNION SELECT cidr FROM custom_ips"
 #                      " WHERE group_id IS NULL)", (tid,))
 #            for svc in catalogue_now():
 #                if svc["key"] == "custom":
@@ -45916,8 +45932,9 @@ exit 0
 #                    # tick that routes nothing, which nobody means. It is what
 #                    # the form sends when the helper script is blocked, so
 #                    # read it the only way it makes sense: all of them.
-#                    picked = keep.intersection(g["domains"]) or set(g["domains"])
-#                    for d in g["domains"]:
+#                    every = g["domains"] + g.get("ips", [])
+#                    picked = keep.intersection(every) or set(every)
+#                    for d in every:
 #                        if d not in picked:
 #                            STORE.run("INSERT OR IGNORE INTO template_domains_off"
 #                                      " (template_id, domain) VALUES (?, ?)", (tid, d))
@@ -46031,10 +46048,15 @@ exit 0
 #                          (gid,))["n"]
 #            STORE.run("DELETE FROM template_domains_off WHERE domain IN"
 #                      " (SELECT domain FROM custom_domains WHERE group_id = ?)", (gid,))
+#            n += STORE.one("SELECT COUNT(*) AS n FROM custom_ips WHERE group_id = ?",
+#                           (gid,))["n"]
+#            STORE.run("DELETE FROM template_domains_off WHERE domain IN"
+#                      " (SELECT cidr FROM custom_ips WHERE group_id = ?)", (gid,))
+#            STORE.run("DELETE FROM custom_ips WHERE group_id = ?", (gid,))
 #            STORE.run("DELETE FROM custom_domains WHERE group_id = ?", (gid,))
 #            STORE.run("DELETE FROM template_services WHERE service_key = ?", ("cg%d" % gid,))
 #            STORE.run("DELETE FROM custom_groups WHERE id = ?", (gid,))
-#            return self.redirect("domains?m=گروه و %d دامنه‌اش پاک شد" % n)
+#            return self.redirect("domains?m=گروه و %d دامنه و آی‌پی داخلش پاک شد" % n)
 #
 #        if rest == "blocked-add":
 #            try:
@@ -46061,25 +46083,40 @@ exit 0
 #                domain, "؛ جزو %s هم بود و دیگر از رله نمی‌رود" % "، ".join(also[:3])
 #                if also else ""))
 #
-#        if rest == "template-ips":
-#            tid = int(one("id")) if one("id").isdigit() else 0
-#            if not STORE.one("SELECT 1 FROM templates WHERE id = ?", (tid,)):
-#                return self.redirect("templates?m=!قالب پیدا نشد")
+#        if rest == "ips-add":
+#            have = {r["cidr"]: r["group_id"] for r in STORE.q(
+#                "SELECT cidr, group_id FROM custom_ips")}
 #            try:
-#                rows = panel_mod().ipway_parse(one("ips"), relay_list())
+#                rows = panel_mod().ipway_parse(one("ips"), relay_list(), have)
 #            except ValueError as e:
-#                return self.redirect("templates?t=%d&m=!%s؛ چیزی ذخیره نشد" % (tid, e))
-#            before = {r["cidr"] for r in STORE.q(
-#                "SELECT cidr FROM template_ips WHERE template_id = ?", (tid,))}
+#                return self.redirect("domains?m=!%s؛ چیزی ذخیره نشد" % e)
+#            if not rows:
+#                return self.redirect("domains?m=!آی‌پی یا رنجی ننوشته‌اید")
+#            gid = None
+#            if (one("group") or "").strip():
+#                gid = int(one("group")) if one("group").isdigit() else 0
+#                if not STORE.one("SELECT 1 FROM custom_groups WHERE id = ?", (gid,)):
+#                    return self.redirect("domains?m=!گروه پیدا نشد")
+#            if all(c in have and have[c] == gid and not n for c, n in rows):
+#                return self.redirect("domains?m=!این آی‌پی‌ها از قبل هستند")
 #            with STORE.lock:
-#                STORE.db.execute("DELETE FROM template_ips WHERE template_id = ?", (tid,))
-#                STORE.db.executemany(
-#                    "INSERT INTO template_ips (template_id, cidr, note, added_at)"
-#                    " VALUES (?, ?, ?, ?)", [(tid, c, n, now()) for c, n in rows])
+#                for c, n in rows:
+#                    # Added again: to another group, or with another note.
+#                    STORE.db.execute(
+#                        "INSERT INTO custom_ips (cidr, note, added_at, group_id)"
+#                        " VALUES (?, ?, ?, ?) ON CONFLICT (cidr) DO UPDATE SET"
+#                        " group_id = excluded.group_id, note = COALESCE(excluded.note, note)",
+#                        (c, n or None, now(), gid))
 #                STORE.db.commit()
-#            return self.redirect("templates?t=%d&m=%s" % (tid, (
-#                "ذخیره شد؛ تا یک دقیقه دیگر روی سرورها اعمال می‌شود. مشتری‌های وایرگارد باید "
-#                "کانفیگ را دوباره بگیرند" if before != {c for c, _ in rows} else "ذخیره شد")))
+#            return self.redirect(
+#                "domains?m=ذخیره شد؛ تا یک دقیقه دیگر روی سرورها اعمال می‌شود. مشتری‌های "
+#                "وایرگارد باید کانفیگ را دوباره بگیرند")
+#
+#        if rest == "ips-del":
+#            STORE.run("DELETE FROM template_domains_off WHERE domain IN"
+#                      " (SELECT cidr FROM custom_ips WHERE cidr = ?)", (one("cidr"),))
+#            STORE.run("DELETE FROM custom_ips WHERE cidr = ?", (one("cidr"),))
+#            return self.redirect("domains?m=حذف شد")
 #
 #        if rest == "template-blocklists":
 #            tid = int(one("id") or 0)
@@ -46156,10 +46193,12 @@ exit 0
 #            # service list used to write. The default template routes them all.
 #            if not STORE.one("SELECT is_default FROM templates WHERE id = ?", (tid,))["is_default"]:
 #                custom = [r["domain"] for r in STORE.q(
-#                    "SELECT domain FROM custom_domains WHERE group_id IS NULL")]
+#                    "SELECT domain FROM custom_domains WHERE group_id IS NULL")] \
+#                    + custom_ips(None)
 #                ticked = set(params.get("c") or []) & set(custom)
 #                STORE.run("DELETE FROM template_domains_off WHERE template_id = ?"
 #                          " AND domain IN (SELECT domain FROM custom_domains"
+#                          " WHERE group_id IS NULL UNION SELECT cidr FROM custom_ips"
 #                          " WHERE group_id IS NULL)", (tid,))
 #                if ticked:
 #                    STORE.run("INSERT OR IGNORE INTO template_services"
@@ -47270,6 +47309,8 @@ exit 0
 #    for r in rows:
 #        gid = r["group_id"] if "group_id" in r.keys() else None
 #        count[gid] = count.get(gid, 0) + 1
+#    for r in STORE.q("SELECT group_id, count(*) n FROM custom_ips GROUP BY group_id"):
+#        count[r["group_id"]] = count.get(r["group_id"], 0) + r["n"]
 #    out = ["<div class='card'><h2>گروه‌های من</h2>"
 #           "<p class='muted'>دامنه‌های دلخواهتان را گروه کنید، مثلاً «سایت‌های دانشگاه». "
 #           "هر گروه در صفحهٔ قالب‌ها یک ردیف جدا با آیکون خودش است و یک تیک دارد. "
@@ -47280,7 +47321,7 @@ exit 0
 #           "<input type='file' name='icon' accept='.svg,.png,image/svg+xml,image/png'>"
 #           "<button>ساختن گروه</button></form>" % p]
 #    if groups:
-#        out.append("<table><tr><th>گروه</th><th>دامنه</th><th>اسم و آیکون تازه</th>"
+#        out.append("<table><tr><th>گروه</th><th>دامنه و آی‌پی</th><th>اسم و آیکون تازه</th>"
 #                   "<th></th></tr>")
 #        for g in groups:
 #            uri = group_icon_uri(g)
@@ -47296,7 +47337,7 @@ exit 0
 #                "<input type='file' name='icon' accept='.svg,.png,image/svg+xml,image/png'>"
 #                "%s<button>ذخیره</button></form></td>"
 #                "<td><form method='post' action='/%s/group-del' "
-#                "onsubmit=\"return confirm('این گروه و همهٔ %d دامنهٔ داخلش پاک شوند؟')\">"
+#                "onsubmit=\"return confirm('این گروه و همهٔ %d دامنه و آی‌پی داخلش پاک شوند؟')\">"
 #                "<input type='hidden' name='id' value='%d'>"
 #                "<button class='danger'>حذف</button></form></td></tr>"
 #                % (icon, html.escape(g["name"]), count.get(g["id"], 0), p, g["id"],
@@ -47305,7 +47346,7 @@ exit 0
 #                   "value='1'> بدون آیکون</label> " if uri else "",
 #                   p, count.get(g["id"], 0), g["id"]))
 #        out.append("</table>")
-#        out.append("<p class='muted'>حذف گروه دامنه‌های داخلش را هم پاک می‌کند.</p>")
+#        out.append("<p class='muted'>حذف گروه دامنه‌ها و آی‌پی‌های داخلش را هم پاک می‌کند.</p>")
 #    out.append("</div>")
 #    return "".join(out)
 #
@@ -47340,37 +47381,57 @@ exit 0
 #    return "".join(out)
 #
 #
-#def template_ips_card(t, p):
-#    """A template's own page: the IP addresses its customers' tunnels send
-#    through the exit. The owner's to set - a reseller sees none of it."""
-#    if seller() is not None:
-#        return ""
-#    rows = STORE.q("SELECT cidr, note FROM template_ips WHERE template_id = ?"
-#                   " ORDER BY added_at, rowid", (t["id"],))
-#    text = "\n".join((r["cidr"][:-3] if r["cidr"].endswith("/32") else r["cidr"])
-#                     + ("  " + r["note"] if r["note"] else "") for r in rows)
-#    return ("<div class='card' id='ips'><h2>🧭 آی‌پی‌های این قالب%s</h2>"
-#            "<p class='muted'>برای بازی یا برنامه‌ای که مستقیم به آی‌پی وصل می‌شود و DNS رویش اثر "
-#            "ندارد. دستگاه مشتری فقط همین آی‌پی‌ها را از <b>وایرگارد</b> یا <b>OpenVPN</b> به رله "
-#            "می‌فرستد و از سرور خارج بیرون می‌روند؛ بقیهٔ اینترنتش مستقیم می‌ماند.</p>%s"
-#            "<form method='post' action='/%s/template-ips'>"
-#            "<input type='hidden' name='id' value='%d'>"
-#            "<label>هر خط یک آی‌پی یا رنج، و بعدش اگر خواستید یک یادداشت</label>"
-#            "<textarea name='ips' rows='%d' dir='ltr' spellcheck='false' "
-#            "placeholder='34.107.0.0/17  Creative servers'>%s</textarea>"
-#            "<div style='margin-top:10px'><button>ذخیره</button></div></form>"
-#            "<details class='help'><summary>راهنما</summary>"
-#            "<p class='muted'>شکل‌های درست: <code dir='ltr'>34.107.5.23</code>، "
-#            "<code dir='ltr'>34.107.0.0/17</code> یا <code dir='ltr'>34.107.5.1-34.107.5.90</code>. "
-#            "آی‌پی خصوصی، رنج بزرگ‌تر از /8 و رنجی که آی‌پی رلهٔ خودتان در آن است قبول نمی‌شود.</p>"
-#            "<p class='muted'>بعد از عوض کردن لیست، مشتری وایرگارد باید <b>کانفیگ را دوباره بگیرد</b> "
-#            "(در پنل و ربات به او گفته می‌شود) و مشتری OpenVPN یک بار قطع و وصل کند. PS5 و "
-#            "ایکس‌باکس خودشان وایرگارد ندارند؛ کانفیگ را روی روتر بگذارید.</p>"
-#            "<p class='muted'>این ترافیک از حجم مشتری کم می‌شود و محدودیت سرعتش هم رویش هست. هر "
-#            "آی‌پی دیگری بسته است تا کسی از آن فیلترشکن نسازد. روی L2TP فقط وقتی کار می‌کند که در "
-#            "تنظیمات L2TP «همهٔ اینترنت مشتری از رله برود» روشن باشد.</p></details></div>"
-#            % (" (%d)" % len(rows) if rows else "", ipway_line() if rows else "", p, t["id"],
-#               min(max(len(rows) + 2, 4), 16), html.escape(text)))
+#def custom_ips_card(p, groups):
+#    """The domains page's IP addresses: what a customer's tunnel sends through
+#    the exit beside the names. Ticked in the templates as the domains are."""
+#    rows = STORE.q("SELECT * FROM custom_ips ORDER BY added_at DESC, rowid DESC")
+#    name = {g["id"]: g["name"] for g in groups}
+#    pick = ""
+#    if groups:
+#        pick = ("<select name='group'><option value=''>بدون گروه</option>%s</select>"
+#                % "".join("<option value='%d'>%s</option>" % (g["id"], html.escape(g["name"]))
+#                          for g in groups))
+#    out = ["<div class='card' id='ips'><h2>🧭 آی‌پی‌های شما (%d)</h2>"
+#           "<p class='muted'>برای بازی یا برنامه‌ای که مستقیم به آی‌پی وصل می‌شود و DNS رویش اثر "
+#           "ندارد. دستگاه مشتری فقط همین آی‌پی‌ها را از <b>وایرگارد</b> یا <b>OpenVPN</b> به رله "
+#           "می‌فرستد و از سرور خارج بیرون می‌روند؛ بقیهٔ اینترنتش مستقیم می‌ماند.</p>%s"
+#           "<form method='post' action='/%s/ips-add' style='margin-bottom:14px'>"
+#           "<label>هر خط یک آی‌پی یا رنج، و بعدش اگر خواستید یک یادداشت</label>"
+#           "<textarea name='ips' rows='4' dir='ltr' spellcheck='false' style='width:100%%' "
+#           "placeholder='34.107.0.0/17  Creative servers'></textarea>"
+#           "<div class='row' style='margin-top:10px'>%s<button>افزودن</button></div></form>"
+#           % (len(rows), ipway_line() if rows else "", p, pick)]
+#    if rows:
+#        out.append("<table><tr><th>آی‌پی</th><th>گروه</th><th>یادداشت</th><th>افزوده</th>"
+#                   "<th></th></tr>")
+#        for r in rows:
+#            out.append("<tr><td><code dir='ltr'>%s</code></td><td>%s</td><td class='muted'>%s</td>"
+#                       "<td class='muted'>%s</td><td><form method='post' action='/%s/ips-del'>"
+#                       "<input type='hidden' name='cidr' value='%s'>"
+#                       "<button class='danger'>حذف</button></form></td></tr>"
+#                       % (html.escape(shown_net(r["cidr"])),
+#                          html.escape(name.get(r["group_id"]) or "—"),
+#                          html.escape(r["note"] or ""), show_date(r["added_at"] or ""), p,
+#                          html.escape(r["cidr"])))
+#        out.append("</table>")
+#    out.append("<details class='help'><summary>راهنما</summary>"
+#               "<p class='muted'>شکل‌های درست: <code dir='ltr'>34.107.5.23</code>، "
+#               "<code dir='ltr'>34.107.0.0/17</code> یا <code dir='ltr'>34.107.5.1-34.107.5.90</code>. "
+#               "آی‌پی خصوصی، رنج بزرگ‌تر از /8 و رنجی که آی‌پی رلهٔ خودتان در آن است قبول نمی‌شود.</p>"
+#               "<p class='muted'>مثل دامنه‌ها در هر قالب تیک دارند: آی‌پی‌های گروه کنار دامنه‌های "
+#               "همان گروه، و بدون گروه‌ها پایین صفحهٔ قالب. قالب پیش‌فرض همه را دارد. آی‌پی‌ای را "
+#               "که هست دوباره با گروه دیگری اضافه کنید تا به آن گروه برود.</p>"
+#               "<p class='muted'>بعد از عوض کردن لیست، مشتری وایرگارد باید <b>کانفیگ را دوباره بگیرد</b> "
+#               "(در پنل و ربات به او گفته می‌شود) و مشتری OpenVPN یک بار قطع و وصل کند. PS5 و "
+#               "ایکس‌باکس خودشان وایرگارد ندارند؛ کانفیگ را روی روتر بگذارید.</p>"
+#               "<p class='muted'>این ترافیک از حجم مشتری کم می‌شود و محدودیت سرعتش هم رویش هست. هر "
+#               "آی‌پی دیگری بسته است تا کسی از آن فیلترشکن نسازد. روی L2TP فقط وقتی کار می‌کند که در "
+#               "تنظیمات L2TP «همهٔ اینترنت مشتری از رله برود» روشن باشد.</p></details></div>")
+#    return "".join(out)
+#
+#
+#def shown_net(cidr):
+#    return cidr[:-3] if cidr.endswith("/32") else cidr
 #
 #
 #def template_rules_card(t, p):
@@ -47384,7 +47445,8 @@ exit 0
 #        blocked = forwards = []
 #    # The ones in a group are that group's row, above.
 #    custom = [r["domain"] for r in STORE.q(
-#        "SELECT domain FROM custom_domains WHERE group_id IS NULL ORDER BY domain")]
+#        "SELECT domain FROM custom_domains WHERE group_id IS NULL ORDER BY domain")] \
+#        + custom_ips(None)
 #    out = ["<div class='card'><h2>دامنه‌های دلخواه، مسدودها و DNS جداگانهٔ این قالب</h2>"]
 #    if not blocked and not forwards and not custom:
 #        out.append("<p class='muted'>هنوز دامنهٔ دلخواه، مسدود یا DNS جداگانه‌ای نساخته‌اید؛ از "
@@ -47393,7 +47455,7 @@ exit 0
 #    out.append("<form method='post' action='/%s/template-rules'>"
 #               "<input type='hidden' name='id' value='%d'>" % (p, t["id"]))
 #    if custom:
-#        out.append("<h3 class='chart-h'>دامنه‌های دلخواه — از رله می‌روند</h3>")
+#        out.append("<h3 class='chart-h'>دامنه‌ها و آی‌پی‌های دلخواه — از رله می‌روند</h3>")
 #        if t["is_default"]:
 #            out += ["<label style='display:block;margin:4px 0'><input type='checkbox' checked "
 #                    "disabled> <code>%s</code></label>" % html.escape(d) for d in custom]
@@ -47403,7 +47465,7 @@ exit 0
 #            on = ("custom", "main") in STORE.template_groups(t["id"])
 #            off = STORE.template_domains_off(t["id"])
 #            out += ["<label style='display:block;margin:4px 0'><input type='checkbox' name='c' "
-#                    "value='%s'%s> <code>%s</code></label>"
+#                    "value='%s'%s> <code dir='ltr'>%s</code></label>"
 #                    % (html.escape(d), " checked" if on and d not in off else "",
 #                       html.escape(d)) for d in custom]
 #            out.append("<p class='muted'>دامنهٔ دلخواهی که بعداً اضافه کنید، در قالبی که "
@@ -50696,7 +50758,7 @@ exit 0
 #    line "proposals [...]" "what the assistant proposed: apply, reject, undo"
 #    head_ "Installation"
 #    line "tunnel [on|off|change]" "the tunnel between the relay and the exit"
-#    line "ipway" "the way the templates' IP addresses take to the exit"
+#    line "ipway" "the way your IP addresses take to the exit"
 #    line "cert <domain>" "get or renew a certificate"
 #    line "update" "install the latest version"
 #    line "uninstall" "remove doctor dns from this machine"
@@ -51564,7 +51626,7 @@ exit 0
 #        'Turn it on|d-dns tunnel on|run tunnel on' \
 #        '!Turn it off|traffic goes straight to the exit - d-dns tunnel off|confirmed "traffic goes straight to the exit from now on" tunnel off' \
 #        'Change it|transport, port, which end dials - d-dns tunnel change|run tunnel change' \
-#        'The templates'"'"' IP addresses|is their way to the exit up? - d-dns ipway|run ipway'
+#        'Your IP addresses|is their way to the exit up? - d-dns ipway|run ipway'
 #}
 #
 #pick_backup() {
@@ -51724,7 +51786,7 @@ exit 0
 #    "tunnel.bad": ("on, but carrying nothing - traffic goes straight to the exit",
 #                   "روشن است ولی چیزی رد نمی‌کند؛ ترافیک مستقیم به سرور خارج می‌رود"),
 #    "tunnel.off": ("set up, but switched off", "ساخته شده ولی خاموش است"),
-#    "ipway": ("Templates' IP addresses", "آی‌پی‌های قالب‌ها"),
+#    "ipway": ("IP addresses", "آی‌پی‌ها"),
 #    "ipway.ok": ("the way between the servers is up", "راه بین سرورها وصل است"),
 #    "ipway.full": ("L2TP customers' internet passes through", "اینترنت مشتری‌های L2TP رد می‌شود"),
 #    "ipway.bad": ("not connected - the relay's UDP ports 51830-51837 must be open",
@@ -63964,7 +64026,8 @@ exit 0
 #"آی‌پی نامعتبر": "Invalid IP",
 #"آی‌پی نامعتبر است؛ آی‌پی عمومی اینترنت مشتری لازم است": "Invalid IP; the customer’s public internet IP is needed",
 #"آی‌پی هم‌زمان. هر دستگاه اضافه": "IPs at once. Each extra device is",
-#"آی‌پی یا رنج می‌گیرد": "addresses or ranges",
+#"آی‌پی یا رنج می‌شود داشت": "addresses or ranges are allowed in all",
+#"آی‌پی یا رنجی ننوشته‌اید": "You have not typed an address or range",
 #"آی‌پی یدکی": "spare address",
 #"آی‌پی یدکی باید یک IPv4 دیگرِ همان سرور باشد": "the spare address must be another IPv4 address of the same server",
 #"آی‌پی یدکی رلهٔ": "spare address of relay",
@@ -64166,6 +64229,7 @@ exit 0
 #"این آی‌پی روی این حساب نیست": "This IP is not on this account",
 #"این آی‌پی عمومی نیست. آی‌پی اینترنت خود را بنویسید، نه آی‌پی داخل شبکهٔ خانه (مثل 192.168...)": "This IP is not public. Write your internet IP, not an IP inside your home network (like 192.168...)",
 #"این آی‌پی مال سرورهای خود سرویس است": "This IP belongs to the service’s own servers",
+#"این آی‌پی‌ها از قبل هستند": "These addresses are already there",
 #"این ادمین برای همیشه حذف شود؟": "Delete this admin for good?",
 #"این ادمین غیرفعال است": "This admin is disabled",
 #"این ادمین غیرفعال شود؟ دیگر نمی‌تواند وارد شود.": "Disable this admin? They will not be able to sign in.",
@@ -64797,7 +64861,7 @@ exit 0
 #"حذف همیشگی این کاربر": "Delete this user for good",
 #"حذف کاربر": "Delete user",
 #"حذف کانفیگی که چند روز وصل نشده": "Delete a config unused for this many days",
-#"حذف گروه دامنه‌های داخلش را هم پاک می‌کند.": "Deleting a group deletes the domains in it too.",
+#"حذف گروه دامنه‌ها و آی‌پی‌های داخلش را هم پاک می‌کند.": "Deleting a group deletes the domains and addresses in it too.",
 #"حساب": "Account",
 #"حساب اضافه شد": "accounts",
 #"حساب این مشتری ←": "This customer’s account →",
@@ -64900,6 +64964,9 @@ exit 0
 #"دامنه (DoH و DoT)": "Domain (DoH and DoT)",
 #"دامنه درست نیست": "The domain is not valid",
 #"دامنه درست نیست؛ مثل dns.example.ir بنویسید، بدون http": "The domain is not right; write it like dns.example.ir, without http",
+#"دامنه و آی‌پی": "Domains and addresses",
+#"دامنه و آی‌پی داخلش پاک شد": "domains and addresses in it were deleted",
+#"دامنه و آی‌پی داخلش پاک شوند؟": "domains and addresses in it?",
 #"دامنه: اول یک رکورد A بسازید که به آی‌پی همان سرور اشاره کند و پورت‌های ۸۰، ۴۴۳ و ۸۵۳ آن را باز کنید؛ بعد دامنه را این‌جا بنویسید و ذخیره کنید. سرور تا یک دقیقه خودش گواهی می‌گیرد و DoH و DoT را روی آن روشن می‌کند (چند دقیقه‌ای طول می‌کشد، و دانلود کنسول‌ها روی همان سرور حدود بیست ثانیه مکث می‌کند)؛ بعد به مشتری‌ها نشان داده می‌شود. اگر رکورد هنوز درست نباشد، همین‌جا گفته می‌شود و ربع ساعت بعد دوباره امتحان می‌شود.": "Domain: first make an A record pointing at that server’s IP and open its ports 80, 443 and 853; then write the domain here and save. Within a minute the server gets a certificate by itself and turns DoH and DoT on for it (it takes a few minutes, and console downloads on that server pause for about twenty seconds); then customers are shown it. If the record is not right yet, it says so here and tries again a quarter of an hour later.",
 #"دامنهٔ داخلش پاک شوند؟": "domains in it?",
 #"دامنهٔ دلخواهی که بعداً اضافه کنید، در قالبی که دست‌کم یکی از این‌ها تیک خورده، خودکار از رله می‌رود.": "A custom domain you add later goes through the relay automatically in a template where at least one of these is ticked.",
@@ -64911,9 +64978,9 @@ exit 0
 #"دامنه‌ای که با نصاب می‌آید.": "domains that come with the installer.",
 #"دامنه‌ها": "Domains",
 #"دامنه‌ها به حالت قبل برگردد؟": "Put the domains back as they were?",
+#"دامنه‌ها و آی‌پی‌های دلخواه — از رله می‌روند": "Your own domains and IP addresses — through the relay",
 #"دامنه‌های دلخواه ادمین": "the admin’s custom domains",
 #"دامنه‌های دلخواه شما": "Your custom domains",
-#"دامنه‌های دلخواه — از رله می‌روند": "Custom domains — go through the relay",
 #"دامنه‌های دلخواه، مسدودها و DNS جداگانهٔ این قالب": "This template’s custom domains, blocks and separate DNS",
 #"دامنه‌های دلخواهتان را گروه کنید، مثلاً «سایت‌های دانشگاه». هر گروه در صفحهٔ قالب‌ها یک ردیف جدا با آیکون خودش است و یک تیک دارد. آیکون: SVG تا ۱۶ کیلوبایت یا PNG تا ۶۴ کیلوبایت و ۵۱۲×۵۱۲.": "Put your own domains in groups, “university sites” say. Each group is a row of its own on the templates page, with its own icon and one tick. Icon: an SVG up to 16 KB, or a PNG up to 64 KB and 512×512.",
 #"دامنه‌های شما": "Your domains",
@@ -65372,6 +65439,7 @@ exit 0
 #"روی نام هر ادمین بزنید تا آمار و کارهایش را ببینید.": "Click an admin’s name to see their stats and actions.",
 #"روی نام هر سرور بزنید تا نمودارها و مشتری‌هایش را ببینید. مصرف مشتری‌های ثبت‌شده: روی رله از شمارندهٔ خود رله (همانی که حجم مشتری از آن کم می‌شود)، و روی سرور خارج از روی اینکه رله‌ها هر اتصال را از کدام سرور فرستاده‌اند. روز به وقت تهران.": "Click a server’s name to see its charts and customers. Registered customers’ usage: on a relay from the relay’s own counter (the one the customer’s quota comes off), and on the exit server from which server the relays sent each connection through. Days in Tehran time.",
 #"روی هر سرور بزنید تا نمودارهای خودش را ببینید. روز به وقت تهران.": "Click a server to see its own charts. Days in Tehran time.",
+#"روی هم تا": "Up to",
 #"روی همان اینترنت (مودم یا سیم‌کارت) یک سایت «آی‌پی من چیست» را باز کنید تا پیدایش کنید. مثال: 5.123.45.67": "On that same connection (router or SIM card) open a “what is my IP” website to find it. Example: 5.123.45.67",
 #"روی همان اینترنت‌هایی کار می‌کند که آی‌پی‌شان را ثبت کرده‌اید، مثل DNS.": "It works on the connections whose address you registered, as the DNS does.",
 #"روی پورت": "On port",
@@ -65807,6 +65875,7 @@ exit 0
 #"مثل Google زیرشبکهٔ پرسنده (ECS) را به سرویس‌ها می‌گوید؛ بازی‌های Tencent مثل PUBG Mobile با آن باز نمی‌شوند.": "Like Google, tells services the asker's subnet (ECS); Tencent games such as PUBG Mobile do not open with it.",
 #"مثل Google زیرشبکهٔ پرسنده (ECS) را به سرویس‌ها می‌گوید؛ بازی‌های Tencent مثل PUBG Mobile با آن باز نمی‌شوند. تبلیغ و ردیاب را هم می‌بندد، و بعضی بازی‌ها و فروشگاه‌ها به همان دامنه‌ها نیاز دارند.": "Like Google, tells services the asker's subnet (ECS); Tencent games such as PUBG Mobile do not open with it. It also blocks ads and trackers, and some games and stores need those same domains.",
 #"مثل pck، که با نام یک سایت مجاز شروع می‌شود — فقط L3": "as pck, opening with the name of a site the route lets through - L3 only",
+#"مثل دامنه‌ها در هر قالب تیک دارند: آی‌پی‌های گروه کنار دامنه‌های همان گروه، و بدون گروه‌ها پایین صفحهٔ قالب. قالب پیش‌فرض همه را دارد. آی‌پی‌ای را که هست دوباره با گروه دیگری اضافه کنید تا به آن گروه برود.": "They are ticked in each template as domains are: a group's addresses beside that group's domains, and the ones in no group at the foot of the template's page. The default template has them all. Add an address that is already there with another group to move it there.",
 #"مثل وایرگارد: گوشی مشتری با OpenVPN فقط به رلهٔ ایران وصل می‌شود و از راه آن فقط DNS و سرویس‌هایی که این سرویس باز می‌کند؛ بقیهٔ اینترنتش مستقیم است و رله چیزی را فوروارد نمی‌کند. هر مشتری برای هر رله یک پروفایل می‌گیرد، با دو فایل: UDP (سریع‌تر) و TCP (جایی که UDP بسته است). مصرف به حجم مشتری حساب می‌شود و با تمام شدن پلن یا حجم، مثل DNS بسته می‌شود.": "Like WireGuard: with OpenVPN the customer's phone connects only to the Iran relay, and through it only the DNS and the services this service opens; the rest of their internet goes direct and the relay forwards nothing. Each customer gets one profile per relay, with two files: UDP (faster) and TCP (where UDP is blocked). Usage counts against the customer's quota, and it stops like the DNS when the plan or quota runs out.",
 #"مثلاً 203.0.113.7": "e.g. 203.0.113.7",
 #"مثلاً api.example.com": "e.g. api.example.com",
@@ -66070,7 +66139,6 @@ exit 0
 #"هر رله یک در ورود مشتری‌هاست؛ همهٔ رله‌ها مشتری‌ها و حجم مشترک دارند. مشتری می‌تواند یکی را DNS اول و دیگری را DNS دوم بگذارد. رلهٔ تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، اگر تونل می‌خواهد، از ستون «تونل» روشنش کنید.": "Each relay is a way in for customers; all relays share customers and quota. A customer can set one as the first DNS and another as the second. Add a new relay from the Add server card at the top; once it is connected, turn its tunnel on from the Tunnel column if it needs one.",
 #"هر سرور نصب‌کننده را از همین پنل می‌گیرد، هشش را چک می‌کند و اجرایش می‌کند. سرور بعدی فقط وقتی شروع می‌شود که قبلی موفق شده باشد. اگر یکی خطا بدهد یا ۲۰ دقیقه جواب ندهد، کار متوقف می‌شود و هشدار می‌آید. نسخهٔ قدیمی‌تر هیچ‌وقت روی نسخهٔ جدیدتر نصب نمی‌شود.": "Each server takes the installer from this panel, checks its hash and runs it. The next server starts only after the previous one succeeded. If one fails or does not answer for 20 minutes, the job stops and you are alerted. An older version is never installed over a newer one.",
 #"هر سرویسی که با API نوع OpenAI (": "Any service with an OpenAI-style API (",
-#"هر قالب تا": "Each template takes up to",
 #"هر ماه شروع می‌شود": "starts every month",
 #"هر مشتری": "Per customer",
 #"هر مشتری فقط یک بار": "Each customer only once",
@@ -66946,7 +67014,7 @@ exit 0
 #"🟢 تونل رد می‌کند": "🟢 The tunnel carries traffic",
 #"🤖 لینک ربات:": "🤖 Bot link:",
 #"🤖 پنل مدیریت": "🤖 Admin panel",
-#"🧭 آی‌پی‌های این قالب": "🧭 This template's IP addresses",
+#"🧭 آی‌پی‌های شما (": "🧭 Your IP addresses (",
 #"🧾 رسید #": "🧾 Receipt #",
 #"🧾 رسید در انتظار:": "🧾 Receipts waiting:",
 #"🧾 رسیدها (": "🧾 Receipts (",
