@@ -207,6 +207,25 @@ sync.PANEL_ENV_HERE = admin.SYNC_ENV_HERE
 check("and in its own words on one", "از سرور" in sync.user_page("<p>✅ از رله</p>")
       and "رله" not in sync.user_page("<p>✅ از رله</p>"))
 
+print("a new machine, with nothing to clean up yet")
+# From 1.0.0 to 1.0.4 every single server's install stopped here: there is no
+# such table on a new machine, and nft's "no" ended the script (set -e).
+if BASH:
+    doors = os.path.join(tmp, "doors")
+    os.makedirs(doors)
+    harness = os.path.join(tmp, "doors.sh")
+    for role in ("single", "exit"):
+        with open(harness, "w", newline="\n", encoding="utf-8") as fh:
+            fh.write("set -Eeuo pipefail\nROLE=%s\nnote_file() { :; }\nnft() { return 1; }\n" % role)
+            fh.write(function("door_includes").replace("/etc/nginx", posix(doors)))
+            fh.write("door_includes\necho went on\n")
+        r = subprocess.run([BASH, harness], capture_output=True, text=True, timeout=60)
+        check("%s: the installer goes on where there is no port-sharing table" % role,
+              r.returncode == 0 and "went on" in r.stdout, (r.returncode, r.stderr))
+quiet = [l.strip() for l in LOGIC.splitlines()
+         if re.match(r"\s*\[ .* \] && .*(2>&1|2>/dev/null)\s*$", l) and "||" not in l]
+check("no other command that is allowed to fail ends the script", not quiet, quiet)
+
 shutil.rmtree(tmp, ignore_errors=True)
 print()
 print("%d FAILED: %s" % (len(fails), "; ".join(fails)) if fails else "all checks passed")

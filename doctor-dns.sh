@@ -67,7 +67,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # What this file is. Written to the machine once an install finishes, so the
 # next run can tell whether it is an upgrade, a re-run, or somebody about to
 # put an older version over a newer one by accident.
-VERSION="1.0.4"
+VERSION="1.0.5"
 
 # What this install did, so uninstall can undo exactly that and nothing more.
 # Without it, removal would be guesswork: whether dnsmasq was ours or already
@@ -337,7 +337,8 @@ listen [::]:80 default_server backlog=4096;
 ' \
             > /etc/nginx/smartdns-exit-http-default.conf
     fi
-    [ "$ROLE" = single ] && nft delete table ip smartdns_exitports >/dev/null 2>&1
+    # On a new machine there is no such table: that is not a failure.
+    if [ "$ROLE" = single ]; then nft delete table ip smartdns_exitports >/dev/null 2>&1 || true; fi
     for f in smartdns-share-tls.map smartdns-share-gate.map smartdns-share-http.conf; do
         [ -f "/etc/nginx/$f" ] && continue
         note_file "/etc/nginx/$f"
