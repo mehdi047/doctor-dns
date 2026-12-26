@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -940,6 +941,96 @@ def admins_log(who=""):
             (who, who))], "nothing yet")
 
 
+# --------------------------------------------------------- two-step sign-in
+def twofa_who(name):
+    """(id, name): the owner - 0 - unless another admin is named."""
+    if name in ("owner", A.owner_name()):
+        return 0, A.owner_name() or "owner"
+    row = seller(name)
+    return row["id"], row["username"]
+
+
+def twofa_done(what, name):
+    A.audit("terminal", "", what, "admin=%s" % name, "ok")
+
+
+def twofa_print_codes(codes):
+    print("\n Backup codes, each good once, for when the phone is lost.")
+    print(" %s\n" % bold("Write them down now; they are not shown again."))
+    for c in codes:
+        print("   " + c)
+
+
+def twofa_show(name="owner"):
+    rows = [(0, A.owner_name() or "owner")] + [
+        (a["id"], a["username"]) for a in A.STORE.q("SELECT id, username FROM admins ORDER BY id")]
+    if name != "owner":
+        rows = [twofa_who(name)]
+    out = []
+    for who, called in rows:
+        data = A.twofa_load(who)
+        out.append([called, "on" if data.get("on") else "off",
+                    len(data.get("codes") or []) if data.get("on") else "-",
+                    day(data.get("since"))])
+    table(["ADMIN", "2FA", "BACKUP CODES", "SINCE"], out)
+
+
+def twofa_turn_on(name="owner"):
+    who, name = twofa_who(name)
+    if A.twofa_on(who):
+        return print(" it is on for %s already" % name)
+    if not asking():
+        raise Stop("this shows a picture and asks for a code: run it in a terminal")
+    secret = A.twofa_begin(who)
+    print(" Scan this with Google Authenticator, Aegis or a similar app:\n")
+    qr = None
+    try:
+        qr = subprocess.run(["qrencode", "-t", "ANSIUTF8", "-m", "2"], timeout=20,
+                            input=A.twofa_uri(who, secret).encode("utf-8"), capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if qr is not None and qr.returncode == 0:
+        print(qr.stdout.decode("utf-8", "replace"))
+    print(" or type this key into it:  %s\n"
+          % bold(" ".join(secret[i:i + 4] for i in range(0, len(secret), 4))))
+    for _ in range(3):
+        print(" the 6 digits it shows (empty: stop): ", end="", flush=True)
+        code = sys.stdin.readline().strip()
+        if not code:
+            break
+        codes = A.twofa_finish(who, code)
+        if codes:
+            twofa_done("twofa-on", name)
+            print(" on for %s; every open sign-in of theirs was ended" % name)
+            return twofa_print_codes(codes)
+        print(" that is not it - is the phone's clock set by itself? This server's: %s UTC"
+              % datetime.now(timezone.utc).strftime("%H:%M:%S"))
+    A.twofa_save(who, None)
+    print(" nothing was changed; it is off")
+
+
+def twofa_turn_off(name="owner"):
+    who, name = twofa_who(name)
+    if not A.twofa_on(who):
+        return print(" it is off for %s already" % name)
+    if sure("turn it off for %s? The password alone signs in from then on." % name):
+        A.twofa_save(who, None)
+        twofa_done("twofa-off", name)
+        print(" off for %s" % name)
+
+
+def twofa_codes(name="owner"):
+    who, name = twofa_who(name)
+    if not A.twofa_on(who):
+        raise Stop("it is off for %s" % name)
+    if sure("new backup codes for %s? The old ones stop working." % name):
+        codes = A.twofa_renew(who)
+        if not codes:
+            raise Stop("what is kept for %s cannot be read; turn it off and on again" % name)
+        twofa_done("twofa-codes", name)
+        twofa_print_codes(codes)
+
+
 SWITCH = {"telegram-required": ("telegram-required", "on", "require_telegram", "0",
                                 "buying needs a connected Telegram"),
           "portal": ("portal-open", "on", "portal_open", "1",
@@ -1346,6 +1437,13 @@ COMMANDS = {
                           "delete %s? A reseller goes with all their customers."),
                    [("admin", "which admin", None)], "delete one"),
         "log": (admins_log, [("who", "", "")], "what the admins did"),
+    },
+    "2fa": {
+        "show": (twofa_show, [("admin", "", "owner")], "who signs in with a second step"),
+        "on": (twofa_turn_on, [("admin", "", "owner")],
+               "a code from a phone app after the password; you, unless another is named"),
+        "off": (twofa_turn_off, [("admin", "", "owner")], "the password alone - or the phone is lost"),
+        "codes": (twofa_codes, [("admin", "", "owner")], "new backup codes"),
     },
     "settings": {
         "show": (settings_show, [], "the main settings"),

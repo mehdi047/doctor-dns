@@ -110,6 +110,7 @@ usage() {
     line "admins [...]" "the other admins, and what was done"
     line "settings [set ...]" "DNS, Telegram, calendar, automatic backup"
     line "admin [...]" "the admin panel: address, port, path, password"
+    line "2fa [on|off|codes]" "a phone's code after the admin panel's password"
     line "bot-logs" "the Telegram bot's logs"
     line "backup [file]" "save the database"
     line "restore <file>" "put a saved database back"
@@ -129,7 +130,7 @@ usage() {
     printf '\n  Each of these has its own help: d-dns <command> -h\n\n'
 }
 
-COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin bot-logs backup restore ask ai assistant proposals tunnel ipway optimize cert update uninstall menu completion version help"
+COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin 2fa bot-logs backup restore ask ai assistant proposals tunnel ipway optimize cert update uninstall menu completion version help"
 completion() {
     cat <<EOF
 # bash completion for d-dns
@@ -161,6 +162,7 @@ _d_dns() {
             bot) words="show setup set on off test send" ;;
             stats) words="show" ;;
             admins) words="list off on delete log" ;;
+            2fa) words="show on off codes" ;;
             settings) words="show set backup-now" ;;
             restore) COMPREPLY=(\$(compgen -f -- "\$cur")); return ;;
         esac
@@ -509,6 +511,7 @@ do_vpn() { need exit; smartdns-manage vpn "$@"; }
 do_bot() { need exit; smartdns-manage bot "$@"; }
 do_stats() { need exit; smartdns-manage stats "$@"; }
 do_admins() { need exit; smartdns-manage admins "$@"; }
+do_2fa() { need exit; smartdns-manage 2fa "$@"; }
 do_settings() { need exit; smartdns-manage settings "$@"; }
 do_admin() { need exit; smartdns-access "$@"; }
 do_bot_logs() { need exit; smartdns-bot-logs "$@"; }
@@ -977,6 +980,11 @@ part_admin() {
         'Username|d-dns admin username <name>|asked "new username" admin username' \
         'Password|d-dns admin password|run admin password' \
         '!New path and password at once|d-dns admin rotate|confirmed "the old address and password stop working" admin rotate' \
+        'Two-step sign-in: who has it|d-dns 2fa|run 2fa show' \
+        'Turn your two-step sign-in on|a code from a phone app - d-dns 2fa on|run 2fa on' \
+        '!Turn your two-step sign-in off|the phone is lost? this too - d-dns 2fa off|run 2fa off' \
+        'New backup codes|for two-step sign-in - d-dns 2fa codes|run 2fa codes' \
+        '!Turn it off for another admin|their phone is lost - d-dns 2fa off <admin>|on_one admins "Which admin?" 2fa off' \
         'The other admins|and resellers - d-dns admins|run admins list' \
         '!Turn an admin off|d-dns admins off|on_one admins "Which admin?" admins off' \
         'Turn an admin on|d-dns admins on|on_one admins "Which admin?" admins on' \

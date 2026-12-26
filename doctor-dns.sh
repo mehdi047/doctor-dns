@@ -12028,7 +12028,8 @@ exit 0
 ## seal_existing - each is sealed as it is written.
 #SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
 #               ("ovpn_pki", "value"), ("l2tp_accounts", "password"),
-#               ("assistant_ai", "api_key"), ("ip_way_ends", "private_key"))
+#               ("assistant_ai", "api_key"), ("ip_way_ends", "private_key"),
+#               ("admin_twofa", "data"))
 #
 #
 #def seal_existing(store):
@@ -30182,6 +30183,9 @@ exit 0
 #    warned         INTEGER NOT NULL DEFAULT 0,
 #    created_at     TEXT NOT NULL
 #)""")
+#        # Their two-step sign-in, sealed; the owner's is not here.
+#        self.db.execute("CREATE TABLE IF NOT EXISTS admin_twofa ("
+#                        " admin_id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
 #        have = {r[1] for r in self.db.execute("PRAGMA table_info(admin_sessions)")}
 #        for col in ("admin_id", "view_as"):
 #            if col not in have:
@@ -31786,7 +31790,7 @@ exit 0
 #SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
 #               ("l2tp_accounts", "password"),
 #               ("ovpn_pki", "value"), ("assistant_ai", "api_key"),
-#               ("ip_way_ends", "private_key"))
+#               ("ip_way_ends", "private_key"), ("admin_twofa", "data"))
 #
 #
 ## ---------------------------------------------------------------- resolvers
@@ -37752,7 +37756,8 @@ exit 0
 #             "site": "image",
 #             "wireguard": "shield", "openvpn": "lock", "l2tp": "key",
 #             "settings": "settings", "logs": "list", "diagnose": "activity", "stats": "chart",
-#             "admins": "user-cog", "audit": "activity", "me": "user", "assistant": "sparkles"}
+#             "admins": "user-cog", "audit": "activity", "me": "user", "twofa": "shield",
+#             "assistant": "sparkles"}
 #
 #
 #ICON_PATHS["copy"] = ("<rect x='9' y='9' width='13' height='13' rx='2'/>"
@@ -41871,7 +41876,7 @@ exit 0
 #                  ("templates", "قالب‌ها و دامنه‌ها"), ("bot", "ربات"),
 #                  ("nodes", "نود و سرورها"), ("settings", "تنظیمات"),
 #                  ("logs", "لاگ و عیب‌یابی"), ("stats", "آمار و گزارش"))
-#PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
+#PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "twofa": ANYONE, "users": "users",
 #                "users-rows": "users", "wg": "users", "wireguard": "settings",
 #                "ovpn": "users", "openvpn": "settings", "l2tp": "settings",
 #                "wallet": "users", "usage": "users", "receipts": "receipts",
@@ -41918,7 +41923,9 @@ exit 0
 #    "proposal-apply": OWNER, "proposal-reject": OWNER, "proposal-undo": OWNER,
 #    "ai-save": OWNER, "ai-use": OWNER, "ai-del": OWNER, "chat-ask": OWNER, "chat-stop": OWNER,
 #    "chat-new": OWNER,
-#    "check-run": OWNER, "check-fix": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
+#    "check-run": OWNER, "check-fix": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE,
+#    "twofa-start": ANYONE, "twofa-on": ANYONE, "twofa-off": ANYONE, "twofa-codes": ANYONE,
+#    "twofa-cancel": ANYONE}
 ## Everything else - the owner's password, the panel's address, backups and
 ## restoring them, the standby, upgrading from GitHub, the admins - is the
 ## owner's alone.
@@ -42844,6 +42851,7 @@ exit 0
 #        except OSError:
 #            pass
 #    STORE.run("DELETE FROM admin_sessions WHERE admin_id = ? OR view_as = ?", (aid, aid))
+#    twofa_save(aid, None)
 #    customers = [r["id"] for r in STORE.q("SELECT id FROM users WHERE owner_admin = ?", (aid,))]
 #    for uid in customers:
 #        STORE.delete_user(uid)
@@ -42910,9 +42918,314 @@ exit 0
 #              "<input type='hidden' name='id' value='%d'><button class='del'>حذف همیشگی"
 #              "</button></form>"
 #              % (p, html.escape(json.dumps(ask, ensure_ascii=False), quote=True), row["id"]))
+#    if twofa_on(row["id"]):
+#        toggle += ("<form method='post' action='/%s/admin-twofa-off' onsubmit='return confirm(%s)'>"
+#                   "<input type='hidden' name='id' value='%d'><button class='ghost'>برداشتن ورود "
+#                   "دو مرحله‌ای</button></form>"
+#                   % (p, html.escape(json.dumps(
+#                       "ورود دو مرحله‌ای این ادمین برداشته شود؟ از این به بعد فقط با رمز وارد "
+#                       "می‌شود؛ برای وقتی است که گوشی‌اش گم شده.", ensure_ascii=False),
+#                       quote=True), row["id"]))
 #    return ("<div class='row' style='margin-top:14px'>%s%s</div>%s"
 #            % (toggle, delete, "<p class='bad'>این ادمین غیرفعال است%s.</p>"
 #               % ("؛ مشتری‌هایش سرویس ندارند" if seller else "") if row.get("disabled") else ""))
+#
+#
+## ------------------------------------------------------- two-step sign-in
+## A second thing to know after the password: the six digits an app such as
+## Google Authenticator shows (TOTP, RFC 6238), or one of the backup codes
+## given when it was turned on. Each admin's own choice, off until they turn it
+## on. The owner's is kept beside the owner's password, on this machine and in
+## no backup, so putting a database back neither turns it off nor locks them
+## out; another admin's is in the database with their password, sealed.
+#TWOFA_STEP = 30
+#TWOFA_PENDING = 600         # how long the picture waits for its first code
+#TWOFA_CODES = 8
+#TWOFA_LOCK = threading.RLock()
+#
+#
+#def twofa_file():
+#    return os.path.join(os.path.dirname(CONFIG), "admin-2fa.json")
+#
+#
+#def twofa_load(who):
+#    """What is kept for an admin - `who` their id, 0 the owner. {} for none;
+#    one that cannot be read is on with no code that fits, never off."""
+#    try:
+#        if who:
+#            row = STORE.one("SELECT data FROM admin_twofa WHERE admin_id = ?", (who,))
+#            if row is None:
+#                return {}
+#            data = json.loads(unseal(row["data"]) or b"")
+#        else:
+#            with open(twofa_file(), encoding="utf-8") as fh:
+#                data = json.load(fh)
+#        return data if isinstance(data, dict) else {"on": True}
+#    except FileNotFoundError:
+#        return {}
+#    except (OSError, ValueError, TypeError) as e:
+#        log(ERROR, "two-step sign-in of admin %s not readable: %s" % (who or "owner", e))
+#        return {"on": True}
+#
+#
+#def twofa_save(who, data):
+#    """Kept, or with nothing in it, gone."""
+#    if who:
+#        if data:
+#            STORE.run("INSERT INTO admin_twofa (admin_id, data) VALUES (?, ?)"
+#                      " ON CONFLICT(admin_id) DO UPDATE SET data = excluded.data",
+#                      (who, seal(json.dumps(data).encode("utf-8"))))
+#        else:
+#            STORE.run("DELETE FROM admin_twofa WHERE admin_id = ?", (who,))
+#        return
+#    path = twofa_file()
+#    if not data:
+#        if os.path.exists(path):
+#            os.unlink(path)
+#        return
+#    tmp = path + ".tmp"
+#    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w",
+#                   encoding="utf-8") as fh:
+#        json.dump(data, fh)
+#        fh.flush()
+#        os.fsync(fh.fileno())
+#    os.replace(tmp, path)
+#
+#
+#def twofa_on(who):
+#    return bool(twofa_load(who).get("on"))
+#
+#
+#def totp(secret, step):
+#    """The six digits of one half minute."""
+#    mac = hmac.new(base64.b32decode(secret), struct.pack(">Q", step), hashlib.sha1).digest()
+#    at = mac[-1] & 15
+#    return "%06d" % ((struct.unpack(">I", mac[at:at + 4])[0] & 0x7fffffff) % 1000000)
+#
+#
+#def twofa_typed(code):
+#    """The digits typed, however: spaces, dashes, Persian ones."""
+#    return re.sub(r"[\s-]", "", str(code or "").translate(EN_DIGITS))
+#
+#
+#def totp_step(secret, code, after):
+#    """The half minute this code is of - now, the one before or the one after,
+#    for a clock a little off - and later than `after`, the last one used: a
+#    code read over a shoulder does not work again. None when it is of none."""
+#    here, found = int(time.time()) // TWOFA_STEP, None
+#    for step in (here - 1, here, here + 1):
+#        if hmac.compare_digest(totp(secret, step), code) and step > after:
+#            found = step
+#    return found
+#
+#
+#def twofa_check(who, code):
+#    """Whether this code lets them in; it is used up by it."""
+#    code = twofa_typed(code)
+#    if not re.fullmatch(r"[0-9]{6}|[0-9]{12}", code):
+#        return False
+#    with TWOFA_LOCK:
+#        data = twofa_load(who)
+#        if not data.get("on") or not data.get("secret"):
+#            return False
+#        if len(code) == 6:
+#            step = totp_step(data["secret"], code, data.get("step") or 0)
+#            if step is None:
+#                return False
+#            data["step"] = step
+#        else:
+#            digest = hash_password(code, data["salt"])
+#            left = [c for c in data.get("codes") or [] if not hmac.compare_digest(c, digest)]
+#            if len(left) == len(data.get("codes") or []):
+#                return False
+#            data["codes"] = left
+#            log(WARN, "a backup code of admin %s was used, %d left" % (who or "owner", len(left)))
+#        twofa_save(who, data)
+#        return True
+#
+#
+#def twofa_begin(who):
+#    """A new secret, waiting for the first code from the app before it counts."""
+#    with TWOFA_LOCK:
+#        if twofa_on(who):
+#            return None
+#        secret = base64.b32encode(secrets.token_bytes(20)).decode("ascii")
+#        twofa_save(who, {"pending": secret, "asked": int(time.time())})
+#        return secret
+#
+#
+#def twofa_waiting(who):
+#    """The secret waiting for its first code, or None."""
+#    data = twofa_load(who)
+#    if data.get("on") or not data.get("pending") \
+#            or not 0 <= time.time() - (data.get("asked") or 0) <= TWOFA_PENDING:
+#        return None
+#    return data["pending"]
+#
+#
+#def twofa_new_codes(data):
+#    """Backup codes, each good once: shown now, kept only as hashes."""
+#    codes = ["%012d" % secrets.randbelow(10 ** 12) for _ in range(TWOFA_CODES)]
+#    data["salt"] = secrets.token_hex(16)
+#    data["codes"] = [hash_password(c, data["salt"]) for c in codes]
+#    return ["%s-%s-%s" % (c[:4], c[4:8], c[8:]) for c in codes]
+#
+#
+#def twofa_finish(who, code, keep=""):
+#    """The first code: right, it is on from now, every other sign-in of
+#    theirs is ended (`keep`: the one asking), and the backup codes are given.
+#    None when the code is not right."""
+#    with TWOFA_LOCK:
+#        secret = twofa_waiting(who)
+#        code = twofa_typed(code)
+#        step = totp_step(secret, code, 0) if secret and re.fullmatch(r"[0-9]{6}", code) else None
+#        if step is None:
+#            return None
+#        data = {"on": True, "secret": secret, "step": step, "since": now()}
+#        codes = twofa_new_codes(data)
+#        twofa_save(who, data)
+#    STORE.run("DELETE FROM admin_sessions WHERE COALESCE(admin_id, 0) = ? AND token != ?",
+#              (who, keep))
+#    return codes
+#
+#
+#def twofa_renew(who):
+#    """New backup codes in place of the old ones, or None while it is off."""
+#    with TWOFA_LOCK:
+#        data = twofa_load(who)
+#        if not data.get("on") or not data.get("secret"):
+#            return None
+#        codes = twofa_new_codes(data)
+#        twofa_save(who, data)
+#        return codes
+#
+#
+#def twofa_uri(who, secret, host=""):
+#    """What the picture says to the app."""
+#    if who:
+#        row = STORE.one("SELECT username FROM admins WHERE id = ?", (who,))
+#        name = row["username"] if row else str(who)
+#    else:
+#        name = owner_name() or "owner"
+#    host = re.sub(r":\d+$", "", host or "")
+#    q = urllib.parse.quote
+#    return "otpauth://totp/%s:%s?secret=%s&issuer=%s" % (
+#        q("doctor dns"), q(name + ("@" + host if host else "")), secret, q("doctor dns"))
+#
+#
+#def twofa_card(p):
+#    """On the owner's settings and every admin's own page: on or off, and the
+#    way to its page."""
+#    on = twofa_on(me()["id"] if me() else 0)
+#    return ("<div class='card'><h2>ورود دو مرحله‌ای (2FA)</h2><p>وضعیت: %s</p>"
+#            "<p class='muted'>بعد از رمز، کد ۶ رقمی اپ گوشی هم پرسیده می‌شود؛ رمز لو برود هم کسی "
+#            "وارد نمی‌شود.</p><p><a class='btn ghost' href='/%s/twofa'>%s</a></p></div>"
+#            % ("<span class='ok'>روشن</span>" if on else "<span class='muted'>خاموش</span>", p,
+#               "تنظیم" if on else "روشن کردن"))
+#
+#
+#def twofa_codes_html(p, codes):
+#    return ("<div class='card'><h2>کدهای پشتیبان</h2>"
+#            "<p><b>همین حالا جای امنی یادداشتشان کنید؛ دیگر نشان داده نمی‌شوند.</b></p>"
+#            "<p class='muted'>اگر گوشی گم شد، به جای کد اپ یکی از این‌ها را بزنید. هر کدام فقط "
+#            "یک بار کار می‌کند.</p><pre dir='ltr'>%s</pre>"
+#            "<div class='row'><button type='button' class='ghost' data-copy='%s'>کپی</button>"
+#            "<a class='btn' href='/%s/twofa'>یادداشت کردم</a></div></div>"
+#            % ("\n".join(codes), "&#10;".join(codes), p))
+#
+#
+#def twofa_page(p, host=""):
+#    """Turning it on, step by step, and once on: new backup codes, or off."""
+#    if getattr(REQ, "viewing", None) is not None:
+#        return ("<div class='card'><h2>ورود دو مرحله‌ای (2FA)</h2><p class='muted'>این صفحه مال "
+#                "خود ادمین است.</p></div>")
+#    who = me()["id"] if me() else 0
+#    data = twofa_load(who)
+#    code = ("<input name='code' dir='ltr' inputmode='numeric' autocomplete='one-time-code' "
+#            "maxlength='16' required placeholder='%s'>")
+#    if data.get("on"):
+#        return ("<div class='card'><h2>ورود دو مرحله‌ای (2FA)</h2>"
+#                "<p>وضعیت: <span class='ok'>روشن</span> <small class='muted'>از %s</small></p>"
+#                "<p>کدهای پشتیبان مانده: <b>%d</b></p>"
+#                "<h3 class='chart-h'>کدهای پشتیبان تازه</h3>"
+#                "<form method='post' action='/%s/twofa-codes' class='row'>%s"
+#                "<button class='ghost'>ساختن</button></form>"
+#                "<p class='muted'>کدهای قبلی دیگر کار نمی‌کنند.</p>"
+#                "<h3 class='chart-h'>خاموش کردن</h3>"
+#                "<form method='post' action='/%s/twofa-off' class='row'>%s"
+#                "<button class='del'>خاموش کن</button></form></div>"
+#                % (show_date(data["since"], True) if data.get("since") else "—",
+#                   len(data.get("codes") or []), p, code % "کد اپ یا کد پشتیبان",
+#                   p, code % "کد اپ یا کد پشتیبان"))
+#    secret = twofa_waiting(who)
+#    if secret:
+#        qr = panel_mod().wg_qr_png(twofa_uri(who, secret, host))
+#        key = " ".join(secret[i:i + 4] for i in range(0, len(secret), 4))
+#        return ("<div class='card'><h2>روشن کردن ورود دو مرحله‌ای</h2>"
+#                "<p>۱. در گوشی یکی از اپ‌های Google Authenticator، Aegis یا مانند آن‌ها را باز کنید "
+#                "و این تصویر را اسکن کنید.</p>%s"
+#                "<p class='muted'>یا این کلید را دستی در اپ وارد کنید:</p>"
+#                "<p><code dir='ltr'>%s</code> <button type='button' class='ghost small' "
+#                "data-copy='%s'>کپی</button></p>"
+#                "<p>۲. کد ۶ رقمی اپ را این‌جا بزنید:</p>"
+#                "<form method='post' action='/%s/twofa-on' class='row'>%s<button>روشن کن</button>"
+#                "</form><form method='post' action='/%s/twofa-cancel'><button class='ghost'>"
+#                "انصراف</button></form>"
+#                "<p class='muted'>ساعت سرور الان: %s. اگر کد قبول نشد، ساعت گوشی را روی خودکار "
+#                "بگذارید. این تصویر ۱۰ دقیقه اعتبار دارد.</p></div>"
+#                % ("<p><img alt='QR' style='width:220px;max-width:100%%;border-radius:12px'"
+#                   " src='data:image/png;base64,%s'></p>"
+#                   % base64.b64encode(qr).decode("ascii") if qr else "",
+#                   key, secret, p, code % "123456", p, show_date(now(), True)))
+#    return ("<div class='card'><h2>ورود دو مرحله‌ای (2FA)</h2>"
+#            "<p>وضعیت: <span class='muted'>خاموش</span></p>"
+#            "<p>با روشن کردنش، بعد از رمز یک کد ۶ رقمی هم پرسیده می‌شود که هر ۳۰ ثانیه در اپ گوشی "
+#            "شما عوض می‌شود. اینترنت گوشی لازم نیست.</p>"
+#            "<form method='post' action='/%s/twofa-start' class='row'>"
+#            "<input name='current' type='password' autocomplete='current-password' required "
+#            "placeholder='رمز فعلی پنل'><button>شروع</button></form>"
+#            "<p class='muted'>%s</p></div>"
+#            % (p, "گوشی و کدهای پشتیبان هر دو گم شوند، مالک سرور این را می‌زند: "
+#               "<code dir='ltr'>sudo d-dns 2fa off</code>" if not who else
+#               "گوشی و کدهای پشتیبان هر دو گم شوند، مالک پنل می‌تواند خاموشش کند."))
+#
+#
+#def twofa_action(self, rest, one):
+#    """The buttons of that page."""
+#    who, p = (me()["id"] if me() else 0), CFG["ADMIN_PATH"]
+#    back = lambda m: self.redirect("twofa?m=" + m)
+#    if rest == "twofa-cancel":
+#        with TWOFA_LOCK:
+#            if not twofa_on(who):
+#                twofa_save(who, None)
+#        return back("انجام نشد؛ ورود دو مرحله‌ای خاموش است")
+#    # The same limit as signing in: a session left open somewhere is not to
+#    # be a way to guess the password or a code.
+#    if not take_try("2fa:%d" % who, ""):
+#        return back("!تلاش‌های ناموفق زیاد. چند دقیقه صبر کنید.")
+#    if rest == "twofa-start":
+#        row = me()
+#        salt, want = ((row["password_salt"], row["password_hash"]) if row
+#                      else (CFG["ADMIN_SALT"], CFG["ADMIN_HASH"]))
+#        if not hmac.compare_digest(hash_password(one("current"), salt), want):
+#            return back("!رمز فعلی درست نیست")
+#        forget_tries("2fa:%d" % who, "")
+#        return self.redirect("twofa") if twofa_begin(who) else back("!از قبل روشن است")
+#    if rest == "twofa-on":
+#        codes = twofa_finish(who, one("code"), token_key(self.session_token()))
+#        if codes is None:
+#            return back("!کد درست نبود. ساعت گوشی را روی خودکار بگذارید و کد تازه را بزنید")
+#    elif not twofa_check(who, one("code")):
+#        return back("!کد درست نبود یا قبلاً استفاده شده؛ کد بعدی اپ را بزنید")
+#    forget_tries("2fa:%d" % who, "")
+#    if rest == "twofa-off":
+#        twofa_save(who, None)
+#        return back("ورود دو مرحله‌ای خاموش شد")
+#    if rest == "twofa-codes":
+#        codes = twofa_renew(who)
+#    return self.send(page("ورود دو مرحله‌ای", twofa_codes_html(p, codes), CFG, "twofa",
+#                          "ورود دو مرحله‌ای روشن شد؛ از بقیهٔ دستگاه‌ها بیرون آمدید"
+#                          if rest == "twofa-on" else "کدهای تازه ساخته شد"))
 #
 #
 #def me_card(p):
@@ -42920,7 +43233,7 @@ exit 0
 #    row = me()
 #    if row is None:
 #        return ("<div class='card'><h2>حساب من</h2><p>شما مالک این پنل هستید: <code>%s</code>"
-#                "</p></div>" % html.escape(owner_name() or "—"))
+#                "</p></div>" % html.escape(owner_name() or "—")) + twofa_card(p)
 #    labels = dict(ADMIN_SECTIONS)
 #    return (seller_card(p, row) + seller_notes_card(p, row) if row["own_only"] else "") + (
 #            "<div class='card'><h2>حساب من — %s</h2><p class='muted'>دسترسی: %s</p>"
@@ -42932,7 +43245,7 @@ exit 0
 #               html.escape("، ".join(labels[k] for k in ADMIN_SECTIONS_ORDER
 #                                    if k in admin_perms(row)
 #                                    and (not row["own_only"] or k in RESELLER_SECTIONS))
-#                               or "—"), p))
+#                               or "—"), p)) + twofa_card(p)
 #
 #
 #def page(title, body, cfg, active="", msg=None, msg_kind="good"):
@@ -43022,6 +43335,7 @@ exit 0
 #    "logs": "لاگ سرویس‌ها و رله‌ها",
 #    "admins": "ادمین‌ها و فروشنده‌ها و دسترسی هر کدام",
 #    "me": "حساب و رمز شما",
+#    "twofa": "کد گوشی، بعد از رمز",
 #    "site": "نام، لوگو و قالب HTML صفحهٔ فروش و صفحهٔ ساب",
 #}
 #
@@ -43042,6 +43356,9 @@ exit 0
 #spellcheck="false" autofocus style="width:100%%"></div>
 #<div class="f"><label>رمز عبور</label>
 #<input type="password" name="password" autocomplete="current-password" style="width:100%%"></div>
+#<div class="f"><label>کد دو مرحله‌ای <small class="muted">(اگر روشن کرده‌اید)</small></label>
+#<input name="code" autocomplete="one-time-code" inputmode="numeric" dir="ltr" maxlength="16"
+#style="width:100%%"></div>
 #<button type="submit" style="width:100%%">ورود</button></form></div>
 #</div>%s</div></body></html>""" % (THEME_HEAD,
 #                                   font_face("/" + cfg["ADMIN_PATH"]) + CSS,
@@ -44265,6 +44582,15 @@ exit 0
 #                    who = None
 #                elif row and is_admins:
 #                    who = row["id"]
+#            # The second step, asked of nobody but who gave the right
+#            # password - and never said to be what was missing.
+#            half = False
+#            if who is not False and twofa_on(who or 0):
+#                key = "2fa:%d" % (who or 0)
+#                if take_try(key, "") and twofa_check(who or 0, self.one(params, "code")):
+#                    forget_tries(key, "")
+#                else:
+#                    who, half = False, True
 #            if who is not False:
 #                token = secrets.token_urlsafe(32)
 #                STORE.run(
@@ -44289,8 +44615,8 @@ exit 0
 #                log(WARN, "admin login failed from %s (%d lately)"
 #                    % (where, len(ATTEMPTS.get(where, []))))
 #                audit(name[:64] or "?", self.client_address[0], "login", "", "fail",
-#                      "نام کاربری یا رمز اشتباه")
-#            return self.send(login_page(CFG, "نام کاربری یا رمز اشتباه است."))
+#                      "رمز درست بود، کد دو مرحله‌ای نه" if half else "نام کاربری یا رمز اشتباه")
+#            return self.send(login_page(CFG, "نام کاربری، رمز یا کد دو مرحله‌ای اشتباه است."))
 #        # What was done, before doing it - so an action that then fails is
 #        # still on the record, next to the error it caused.
 #        self._action = rest
@@ -44367,6 +44693,8 @@ exit 0
 #                 "openvpn": ("OpenVPN", lambda: ovpn_admin_page(CFG["ADMIN_PATH"])),
 #                 "l2tp": ("L2TP", lambda: l2tp_admin_page(CFG["ADMIN_PATH"])),
 #                 "admins": ("ادمین‌ها", self.admins_page),
+#                 "twofa": ("ورود دو مرحله‌ای", lambda: twofa_page(
+#                     CFG["ADMIN_PATH"], self.headers.get("Host", ""))),
 #                 "me": ("حساب من", lambda: me_card(CFG["ADMIN_PATH"]))}
 #        if rest not in pages:
 #            return self.lost()
@@ -45652,6 +45980,7 @@ exit 0
 #        out.append(backup_card(p))
 #        if is_owner():
 #            out.append(idle_card(p))
+#            out.append(twofa_card(p))
 #        out.append(local_names_card(p))
 #        out.append(github_card(p))
 #        out.append(public_dns_card(p))
@@ -46545,6 +46874,18 @@ exit 0
 #            STORE.run("UPDATE admin_sessions SET view_as = NULL WHERE token = ?",
 #                      (token_key(self.session_token()),))
 #            return self.redirect("admins")
+#
+#        if rest in ("twofa-start", "twofa-on", "twofa-off", "twofa-codes", "twofa-cancel"):
+#            return twofa_action(self, rest, one)
+#
+#        if rest == "admin-twofa-off":
+#            aid = int(one("id")) if one("id").isdigit() else 0
+#            row = STORE.one("SELECT username FROM admins WHERE id = ?", (aid,))
+#            if not row:
+#                return self.redirect("admins?m=!این ادمین پیدا نشد")
+#            twofa_save(aid, None)
+#            return self.redirect("admins?id=%d&m=ورود دو مرحله‌ای %s خاموش شد" % (
+#                aid, row["username"]))
 #
 #        if rest == "me-password":
 #            row = me()
@@ -51868,6 +52209,7 @@ exit 0
 #    line "admins [...]" "the other admins, and what was done"
 #    line "settings [set ...]" "DNS, Telegram, calendar, automatic backup"
 #    line "admin [...]" "the admin panel: address, port, path, password"
+#    line "2fa [on|off|codes]" "a phone's code after the admin panel's password"
 #    line "bot-logs" "the Telegram bot's logs"
 #    line "backup [file]" "save the database"
 #    line "restore <file>" "put a saved database back"
@@ -51887,7 +52229,7 @@ exit 0
 #    printf '\n  Each of these has its own help: d-dns <command> -h\n\n'
 #}
 #
-#COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin bot-logs backup restore ask ai assistant proposals tunnel ipway optimize cert update uninstall menu completion version help"
+#COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin 2fa bot-logs backup restore ask ai assistant proposals tunnel ipway optimize cert update uninstall menu completion version help"
 #completion() {
 #    cat <<EOF
 ## bash completion for d-dns
@@ -51919,6 +52261,7 @@ exit 0
 #            bot) words="show setup set on off test send" ;;
 #            stats) words="show" ;;
 #            admins) words="list off on delete log" ;;
+#            2fa) words="show on off codes" ;;
 #            settings) words="show set backup-now" ;;
 #            restore) COMPREPLY=(\$(compgen -f -- "\$cur")); return ;;
 #        esac
@@ -52267,6 +52610,7 @@ exit 0
 #do_bot() { need exit; smartdns-manage bot "$@"; }
 #do_stats() { need exit; smartdns-manage stats "$@"; }
 #do_admins() { need exit; smartdns-manage admins "$@"; }
+#do_2fa() { need exit; smartdns-manage 2fa "$@"; }
 #do_settings() { need exit; smartdns-manage settings "$@"; }
 #do_admin() { need exit; smartdns-access "$@"; }
 #do_bot_logs() { need exit; smartdns-bot-logs "$@"; }
@@ -52735,6 +53079,11 @@ exit 0
 #        'Username|d-dns admin username <name>|asked "new username" admin username' \
 #        'Password|d-dns admin password|run admin password' \
 #        '!New path and password at once|d-dns admin rotate|confirmed "the old address and password stop working" admin rotate' \
+#        'Two-step sign-in: who has it|d-dns 2fa|run 2fa show' \
+#        'Turn your two-step sign-in on|a code from a phone app - d-dns 2fa on|run 2fa on' \
+#        '!Turn your two-step sign-in off|the phone is lost? this too - d-dns 2fa off|run 2fa off' \
+#        'New backup codes|for two-step sign-in - d-dns 2fa codes|run 2fa codes' \
+#        '!Turn it off for another admin|their phone is lost - d-dns 2fa off <admin>|on_one admins "Which admin?" 2fa off' \
 #        'The other admins|and resellers - d-dns admins|run admins list' \
 #        '!Turn an admin off|d-dns admins off|on_one admins "Which admin?" admins off' \
 #        'Turn an admin on|d-dns admins on|on_one admins "Which admin?" admins on' \
@@ -54650,6 +54999,7 @@ exit 0
 #import json
 #import os
 #import re
+#import subprocess
 #import sys
 #from datetime import datetime, timedelta, timezone
 #
@@ -55574,6 +55924,96 @@ exit 0
 #            (who, who))], "nothing yet")
 #
 #
+## --------------------------------------------------------- two-step sign-in
+#def twofa_who(name):
+#    """(id, name): the owner - 0 - unless another admin is named."""
+#    if name in ("owner", A.owner_name()):
+#        return 0, A.owner_name() or "owner"
+#    row = seller(name)
+#    return row["id"], row["username"]
+#
+#
+#def twofa_done(what, name):
+#    A.audit("terminal", "", what, "admin=%s" % name, "ok")
+#
+#
+#def twofa_print_codes(codes):
+#    print("\n Backup codes, each good once, for when the phone is lost.")
+#    print(" %s\n" % bold("Write them down now; they are not shown again."))
+#    for c in codes:
+#        print("   " + c)
+#
+#
+#def twofa_show(name="owner"):
+#    rows = [(0, A.owner_name() or "owner")] + [
+#        (a["id"], a["username"]) for a in A.STORE.q("SELECT id, username FROM admins ORDER BY id")]
+#    if name != "owner":
+#        rows = [twofa_who(name)]
+#    out = []
+#    for who, called in rows:
+#        data = A.twofa_load(who)
+#        out.append([called, "on" if data.get("on") else "off",
+#                    len(data.get("codes") or []) if data.get("on") else "-",
+#                    day(data.get("since"))])
+#    table(["ADMIN", "2FA", "BACKUP CODES", "SINCE"], out)
+#
+#
+#def twofa_turn_on(name="owner"):
+#    who, name = twofa_who(name)
+#    if A.twofa_on(who):
+#        return print(" it is on for %s already" % name)
+#    if not asking():
+#        raise Stop("this shows a picture and asks for a code: run it in a terminal")
+#    secret = A.twofa_begin(who)
+#    print(" Scan this with Google Authenticator, Aegis or a similar app:\n")
+#    qr = None
+#    try:
+#        qr = subprocess.run(["qrencode", "-t", "ANSIUTF8", "-m", "2"], timeout=20,
+#                            input=A.twofa_uri(who, secret).encode("utf-8"), capture_output=True)
+#    except (OSError, subprocess.SubprocessError):
+#        pass
+#    if qr is not None and qr.returncode == 0:
+#        print(qr.stdout.decode("utf-8", "replace"))
+#    print(" or type this key into it:  %s\n"
+#          % bold(" ".join(secret[i:i + 4] for i in range(0, len(secret), 4))))
+#    for _ in range(3):
+#        print(" the 6 digits it shows (empty: stop): ", end="", flush=True)
+#        code = sys.stdin.readline().strip()
+#        if not code:
+#            break
+#        codes = A.twofa_finish(who, code)
+#        if codes:
+#            twofa_done("twofa-on", name)
+#            print(" on for %s; every open sign-in of theirs was ended" % name)
+#            return twofa_print_codes(codes)
+#        print(" that is not it - is the phone's clock set by itself? This server's: %s UTC"
+#              % datetime.now(timezone.utc).strftime("%H:%M:%S"))
+#    A.twofa_save(who, None)
+#    print(" nothing was changed; it is off")
+#
+#
+#def twofa_turn_off(name="owner"):
+#    who, name = twofa_who(name)
+#    if not A.twofa_on(who):
+#        return print(" it is off for %s already" % name)
+#    if sure("turn it off for %s? The password alone signs in from then on." % name):
+#        A.twofa_save(who, None)
+#        twofa_done("twofa-off", name)
+#        print(" off for %s" % name)
+#
+#
+#def twofa_codes(name="owner"):
+#    who, name = twofa_who(name)
+#    if not A.twofa_on(who):
+#        raise Stop("it is off for %s" % name)
+#    if sure("new backup codes for %s? The old ones stop working." % name):
+#        codes = A.twofa_renew(who)
+#        if not codes:
+#            raise Stop("what is kept for %s cannot be read; turn it off and on again" % name)
+#        twofa_done("twofa-codes", name)
+#        twofa_print_codes(codes)
+#
+#
 #SWITCH = {"telegram-required": ("telegram-required", "on", "require_telegram", "0",
 #                                "buying needs a connected Telegram"),
 #          "portal": ("portal-open", "on", "portal_open", "1",
@@ -55980,6 +56420,13 @@ exit 0
 #                          "delete %s? A reseller goes with all their customers."),
 #                   [("admin", "which admin", None)], "delete one"),
 #        "log": (admins_log, [("who", "", "")], "what the admins did"),
+#    },
+#    "2fa": {
+#        "show": (twofa_show, [("admin", "", "owner")], "who signs in with a second step"),
+#        "on": (twofa_turn_on, [("admin", "", "owner")],
+#               "a code from a phone app after the password; you, unless another is named"),
+#        "off": (twofa_turn_off, [("admin", "", "owner")], "the password alone - or the phone is lost"),
+#        "codes": (twofa_codes, [("admin", "", "owner")], "new backup codes"),
 #    },
 #    "settings": {
 #        "show": (settings_show, [], "the main settings"),
@@ -64764,6 +65211,7 @@ exit 0
 #__BEGIN_I18N_EN__
 #{
 #"(اختیاری)": "(optional)",
+#"(اگر روشن کرده‌اید)": "(if you turned it on)",
 #"(با": "(with",
 #"(بعد از تمام شدن پلن فعلی خودکار فعال می‌شود)": "(starts by itself when the current plan ends)",
 #"(جعبهٔ DNS امن پنل اینجا می‌آید)": "(the panel's secure DNS box goes here)",
@@ -64795,6 +65243,7 @@ exit 0
 #". Server، Account، Password و Secret را از بالا بگذارید و": ". Enter Server, Account, Password and Secret from above and",
 #". اطلاعات بالا را بگذارید و": ". Enter the details above and",
 #". اگر فایل را خودتان از همین سرویس نگرفته‌اید و این‌ها را نمی‌شناسید، بازنگردانید.": ". If you did not take this file from this service yourself and do not know these, do not restore it.",
+#". اگر کد قبول نشد، ساعت گوشی را روی خودکار بگذارید. این تصویر ۱۰ دقیقه اعتبار دارد.": ". If the code is refused, set the phone's clock to automatic. This picture is good for 10 minutes.",
 #". با موجودی کیف پول، پلن را از بخش «خرید یا تمدید» بدون رسید و فوری بخرید.": ". With your wallet balance, buy a plan instantly and with no receipt from “Buy or renew”.",
 #". جدول هر بار که صفحه را باز کنید تازه می‌شود؛ تا یک دقیقه طول می‌کشد اسم تازه برسد.": ". The table refreshes every time you open the page; a new name takes up to a minute to arrive.",
 #". رله‌ها ظرف یک دقیقه خودشان امتحان و اعمال می‌کنند": ". The relays try it and apply it themselves within a minute",
@@ -65220,6 +65669,7 @@ exit 0
 #"از قبل در سرویس": "is already in the service",
 #"از قبل در فهرست است": "is already in the list",
 #"از قبل رلهٔ این سرور است": "is already a relay of this server",
+#"از قبل روشن است": "It is on already",
 #"از قبل مسدود است": "is already blocked",
 #"از مسیر مشتری": "along the customer’s path",
 #"از مسیر مشتری —": "along the customer’s path —",
@@ -65305,6 +65755,7 @@ exit 0
 #"انجام نشد": "Not done",
 #"انجام نشد و دامنه‌ها به حالت قبل برگشت:": "It failed, and the domains were put back as they were:",
 #"انجام نشد:": "Not done:",
+#"انجام نشد؛ ورود دو مرحله‌ای خاموش است": "Not done; two-step sign-in is off",
 #"اندازه‌گیری": "Measure",
 #"اندازه‌گیری دوباره": "Measure again",
 #"اندازه‌گیری شروع شد؛ تا یک دقیقه دیگر صفحه را تازه کنید": "Measuring started; refresh this page in a minute",
@@ -65347,6 +65798,7 @@ exit 0
 #"اگر سرویس کلید نمی‌خواهد خالی بگذارید": "Leave it empty if the service wants no key",
 #"اگر نمی‌دانید خالی بگذارید؛ بعد از ذخیرهٔ کلید، فهرست مدل‌ها همین‌جا می‌آید. مدل باید بتواند از ابزار استفاده کند.": "Not sure? Leave it empty; once the key is saved, the models are listed here. It has to be a model that can use tools.",
 #"اگر کانال بنویسید، هر مشتری اول باید عضو آن شود تا ربات برایش کار کند. ربات را در کانال": "With a channel here, every customer has to join it before the bot works for them. Make the bot an",
+#"اگر گوشی گم شد، به جای کد اپ یکی از این‌ها را بزنید. هر کدام فقط یک بار کار می‌کند.": "If the phone is lost, type one of these in place of the app's code. Each works only once.",
 #"ایج آو امپایرز": "Age of Empires",
 #"ایران": "Iran",
 #"ایموجی پرمیوم": "Premium emoji",
@@ -65425,6 +65877,7 @@ exit 0
 #"این صفحه را با همان اینترنتی باز کنید که می‌خواهید سرویس رویش کار کند.": "Open this page on the internet connection you want the service to work on.",
 #"این صفحه را رفرش نکنید: رفرش یک رمز تازهٔ دیگر می‌سازد.": "Do not refresh this page: a refresh makes another new password.",
 #"این صفحه را رفرش نکنید: رفرش یک کلید تازهٔ دیگر می‌سازد.": "Do not refresh this page: a refresh makes another new key.",
+#"این صفحه مال خود ادمین است.": "This page is the admin's own.",
 #"این صفحه هنوز قالب ندارد؛ پنل صفحهٔ خودش را نشان می‌دهد.": "This page has no template yet; the panel shows its own.",
 #"این عکس روی این سرور باز نمی‌شود": "This picture cannot be opened on this server",
 #"این عکس پیدا نشد": "Picture not found",
@@ -65516,6 +65969,7 @@ exit 0
 #"با تأیید، پلنی که مشتری انتخاب کرده خودکار روی حسابش می‌نشیند: قالب، حجم، مدت و سرعتش. رسیدِ بدون پلن فقط ثبت می‌شود و سهمیه و زمان را خودتان در صفحهٔ کاربران می‌گذارید. عکس رسید بعد از تصمیم پاک می‌شود.": "On approval, the plan the customer chose is put on their account automatically: its template, quota, length and speed. A receipt without a plan is only recorded, and you set the quota and time yourself on the users page. The receipt picture is deleted after the decision.",
 #"با دعوت:": "Invited by:",
 #"با رمز موقت وارد شده‌اید. برای ادامه یک رمز تازه بگذارید؛ بعد از آن رمز موقت دیگر کار نمی‌کند.": "You signed in with a temporary password. To continue, set a new password; after that the temporary one no longer works.",
+#"با روشن کردنش، بعد از رمز یک کد ۶ رقمی هم پرسیده می‌شود که هر ۳۰ ثانیه در اپ گوشی شما عوض می‌شود. اینترنت گوشی لازم نیست.": "With it on, a 6-digit code is asked for after the password; it changes every 30 seconds in an app on your phone. The phone needs no internet.",
 #"با مصرف هفتهٔ اخیر، حجم باقی‌مانده حدود": "At last week’s usage, the quota left is about",
 #"با مصرف هفتهٔ اخیر، حجم تا پایان دوره کافی است.": "At last week’s usage, the quota is enough until the end of the period.",
 #"بار": "times",
@@ -65616,6 +66070,7 @@ exit 0
 #"برداشتن از دامنه‌های شما (دیگر از سرور خارج نمی‌رود):": "Take off your domains (no longer goes through the exit):",
 #"برداشتن از فهرست": "Remove from list",
 #"برداشتن لوگو": "Remove the logo",
+#"برداشتن ورود دو مرحله‌ای": "Remove two-step sign-in",
 #"برداشته شد": "Removed",
 #"برداشته شد:": "Removed:",
 #"برده شوند؟": "?",
@@ -65654,6 +66109,7 @@ exit 0
 #"بعد از افزودن، دستور یک‌خطی نصب در کارت همان سرور می‌آید: ۳۰ دقیقه اعتبار دارد، یک‌بار مصرف است و فقط از همان آی‌پی پذیرفته می‌شود.": "Once added, a one-line install command shows on that server's card: good for 30 minutes, once, and only from that IP.",
 #"بعد از جدا کردن، می‌توانید تلگرام تازه را وصل کنید.": "After unlinking, you can link a new Telegram.",
 #"بعد از دانلود: تنظیمات ← پروفایل دانلودشده ← نصب.": "After downloading: Settings ← Profile Downloaded ← Install.",
+#"بعد از رمز، کد ۶ رقمی اپ گوشی هم پرسیده می‌شود؛ رمز لو برود هم کسی وارد نمی‌شود.": "After the password, a 6-digit code from a phone app is asked for too; a leaked password alone lets nobody in.",
 #"بعد از نصب هر دو سرور آزمایش می‌شود": "tested once both servers are installed",
 #"بعد از ۲۰ دقیقه از آپدیتش خبری نداده؛ بقیهٔ سرورها آپدیت نشدند. لاگ آن سرور را ببینید.": "has not reported on its upgrade after 20 minutes; the other servers were not upgraded. See that server’s log.",
 #"بعد از ۲۰ دقیقه جوابی نداد": "gave no answer after 20 minutes",
@@ -66047,11 +66503,13 @@ exit 0
 #"خاموش": "Off",
 #"خاموش است. اگر مشتری مشکلی دارد، از او بخواهید در پنل خودش «گزارش DNS برای پشتیبانی» را روشن کند و همان سرویس را دوباره باز کند؛ بعد این‌جا دیده می‌شود. زنده دیدن در همان لحظه:": "is off. If a customer has a problem, ask them to turn on “DNS report for support” in their own panel and open that same service again; it then shows here. Watching live, right now:",
 #"خاموش است: فقط آی‌پی‌هایی که مشتری‌ها ثبت کرده‌اند سرویس می‌گیرند.": "Off: only the IPs customers registered get the service.",
+#"خاموش شد": "is off",
 #"خاموش شد؛ تا یک دقیقه دیگر مستقیم وصل می‌شود": "turned off; it connects directly within a minute",
 #"خاموش شد؛ رله تا یک دقیقه دیگر مستقیم وصل می‌شود": "turned off; the relay connects directly within a minute",
 #"خاموش کردن": "Turn off",
 #"خاموش کردن DNS عمومی": "Turn public DNS off",
 #"خاموش کردن و پاک کردن": "Turn off and clear",
+#"خاموش کن": "Turn off",
 #"خاموش یا نصب‌نشده — نصب‌کننده را دوباره اجرا کنید": "off or not installed - run the installer again",
 #"خاموش — آی‌پی خود رله": "off — the relay's own address",
 #"خاموش — ایموجی معمولی": "Off - ordinary emoji",
@@ -66479,6 +66937,7 @@ exit 0
 #"رمز تازه ساخته شود؟ اتصال فعلی این مشتری قطع می‌شود و باید رمز تازه را در گوشی بگذارد.": "Make a new password? This customer's current connection ends and they have to put the new password on their phone.",
 #"رمز تازه نباید همان رمز موقت باشد": "The new password must not be the temporary one",
 #"رمز خودتان را انتخاب کنید": "Choose your own password",
+#"رمز درست بود، کد دو مرحله‌ای نه": "The password was right, the two-step code was not",
 #"رمز درست نیست، یا این فایل بکاپ پنل نیست": "The password is wrong, or this file is not a panel backup",
 #"رمز دست‌کم ۸ نویسه باشد": "The password must be at least 8 characters",
 #"رمز ذخیره نمی‌شود، فقط هشش. با تغییر آن همهٔ نشست‌های دیگر بسته می‌شوند.": "The password is not stored, only its hash. Changing it closes every other session.",
@@ -66494,6 +66953,7 @@ exit 0
 #"رمز فعلی": "Current password",
 #"رمز فعلی حساب": "Current account password",
 #"رمز فعلی درست نیست": "The current password is not correct",
+#"رمز فعلی پنل": "The panel's current password",
 #"رمز موقت": "Temporary password",
 #"رمز موقت «": "Temporary password “",
 #"رمز گذاشته شده؛ خالی بگذارید تا بماند": "A password is set; leave it empty to keep it",
@@ -66545,6 +67005,7 @@ exit 0
 #"روشن کردن DNS عمومی": "Turn public DNS on",
 #"روشن کردن برای یک ساعت": "Turn on for an hour",
 #"روشن کردن تونل": "Switch the tunnel on",
+#"روشن کردن ورود دو مرحله‌ای": "Turn two-step sign-in on",
 #"روشن کردنش matchmaking فورتنایت را می‌شکند": "turning it on breaks Fortnite matchmaking",
 #"روشن کردنش این اتصال‌ها را قطع می‌کند — SNI در مسیر مخدوش می‌شود": "turning it on cuts these connections — SNI gets garbled on the way",
 #"روشن کردنش بازی‌های EA را از سرور جدا می‌کند — این‌ها روی ۴۴۳ نیستند": "turning it on cuts EA games off from their servers — these are not on 443",
@@ -66556,6 +67017,7 @@ exit 0
 #"روشن کردنش چت و دوستان لیگ و والورانت را قطع می‌کند — این‌ها روی ۵۲۲۲ و ۵۲۲۳ و ۲۰۹۹ هستند و رله فقط ۸۰ و ۴۴۳ را می‌برد. اگر روزی این پورت‌ها روی رله باز شوند، این گروه می‌تواند روشن شود": "turning it on cuts League and Valorant chat and friends — these are on 5222, 5223 and 2099 and the relay only carries 80 and 443. If those ports are ever opened on the relay, this group can be turned on",
 #"روشن کردنش چیزی را می‌شکند": "turning it on breaks something",
 #"روشن کردنش کالاف و وارزون را از سرور جدا می‌کند — این‌ها روی ۴۴۳ نیستند": "turning it on cuts CoD and Warzone off from their servers — these are not on 443",
+#"روشن کن": "Turn on",
 #"روشن — ایموجی‌های متحرک در پیام‌ها و روی دکمه‌ها": "On - animated emoji in messages and on buttons",
 #"روشن: کسی که پلنش تمام شده، آی‌پی‌اش ثبت نیست یا عوض شده، هر سایتی باز کند پنل مشتری برایش باز می‌شود. خاموش: اینترنتش از راه رله فقط کار نمی‌کند و صفحه‌ای خودش باز نمی‌شود؛ اگر خودش آدرس پنل مشتری را باز کند، هنوز وارد می‌شود. برای همهٔ سرورها، تا یک دقیقه دیگر.": "On: someone whose plan ended, whose IP is not registered or has changed, gets the customer panel whatever site they open. Off: their internet simply does not work through the relay and no page opens by itself; if they open the customer panel's address themselves, they still get in. For every server, within a minute.",
 #"روش‌های «پورت‌ها» فقط معکوس‌اند. icmp و تونل‌های کرنلی که مستقیم می‌روند درگاه نمی‌خواهند؛ درگاه پایین برای بقیه است.": "The “ports” methods are reverse only. icmp and kernel tunnels run direct take no port; the port below is for the rest.",
@@ -66630,6 +67092,7 @@ exit 0
 #"ساعت": "Hour",
 #"ساعت دوباره ورود لازم است. به‌روز شدن خودکار صفحهٔ خانه کار حساب نمی‌شود.": "hours signing in again is required. The home page refreshing itself does not count as activity.",
 #"ساعت دیگر دوباره امتحان کنید": "hours, try again",
+#"ساعت سرور الان:": "The server's clock now:",
 #"ساعت پیش": "hours ago",
 #"ساعت یک بار گیت‌هاب doctor-dns را چک می‌کند. با زدن دکمه، نصب‌کننده از خود ریلیز دانلود می‌شود و فقط وقتی نصب می‌شود که هشش با هشی که گیت‌هاب منتشر کرده یکی باشد. اول همین سرور آپدیت می‌شود و بعد بقیهٔ سرورها یکی‌یکی. نسخهٔ قدیمی‌تر هیچ‌وقت نصب نمی‌شود.": "hours the panel checks doctor-dns on GitHub. With the button, the installer is downloaded from the release itself and installed only when its hash matches the one GitHub published. This server is upgraded first, then the others one by one. An older version is never installed.",
 #"ساعت‌های پرمصرف": "Busiest hours",
@@ -67182,11 +67645,11 @@ exit 0
 #"نام کاربری یا آی‌پی (خالی = همه)": "Username or IP (empty = all)",
 #"نام کاربری یا آی‌پی درست نیست": "The username or IP is not valid",
 #"نام کاربری یا رمز اشتباه": "Wrong username or password",
-#"نام کاربری یا رمز اشتباه است.": "Wrong username or password.",
 #"نام کاربری یا رمز درست نیست": "The username or password is not correct",
 #"نام کاربری ۳ تا ۳۲ حرف انگلیسی کوچک، عدد، . - _ است": "A username is 3 to 32 lower-case English letters, digits, . - _",
 #"نام کاربری ۳ تا ۳۲ حرف انگلیسی، عدد، نقطه، خط تیره یا زیرخط باشد": "The username must be 3 to 32 English letters, digits, dots, dashes or underscores",
 #"نام کاربری:": "Username:",
+#"نام کاربری، رمز یا کد دو مرحله‌ای اشتباه است.": "The username, password or two-step code is wrong.",
 #"نام، لوگو و قالب HTML صفحهٔ فروش و صفحهٔ ساب": "Name, logo and the HTML of the sales page and the sub page",
 #"نامحدود": "Unlimited",
 #"نامعلوم": "Unknown",
@@ -67347,6 +67810,7 @@ exit 0
 #"همین الان": "Just now",
 #"همین حالا ببند": "Close it now",
 #"همین حالا بفرست": "Send now",
+#"همین حالا جای امنی یادداشتشان کنید؛ دیگر نشان داده نمی‌شوند.": "Write them down somewhere safe now; they are not shown again.",
 #"همین حالا:": "Right now:",
 #"همین رمز برای «سرور پشتیبان» هم لازم است؛ فایل‌های بکاپ با آن رمزگذاری می‌شوند. جایی جدا نگهش دارید.": "The standby server needs this same password; backup files are encrypted with it. Keep it somewhere safe.",
 #"همین سرور پنل —": "This panel's server -",
@@ -67434,6 +67898,11 @@ exit 0
 #"ورود": "Sign in",
 #"ورود با L2TP: تا مشتری وصل است، آی‌پی‌اش خودکار ثبت است": "Sign-in with L2TP: while the customer is connected, their IP is registered automatically",
 #"ورود به حساب": "Sign in to your account",
+#"ورود دو مرحله‌ای": "Two-step sign-in",
+#"ورود دو مرحله‌ای (2FA)": "Two-step sign-in (2FA)",
+#"ورود دو مرحله‌ای این ادمین برداشته شود؟ از این به بعد فقط با رمز وارد می‌شود؛ برای وقتی است که گوشی‌اش گم شده.": "Remove this admin's two-step sign-in? From now on the password alone signs them in; this is for when their phone is lost.",
+#"ورود دو مرحله‌ای خاموش شد": "Two-step sign-in is off",
+#"ورود دو مرحله‌ای روشن شد؛ از بقیهٔ دستگاه‌ها بیرون آمدید": "Two-step sign-in is on; you were signed out of your other devices",
 #"ورود و ثبت آی‌پی": "Sign in and register IP",
 #"ورودش از حساب PSN می‌گذرد، پس پلی‌استیشن هم لازم است": "signs in through the PSN account, so PlayStation is needed too",
 #"ورودی unbound": "unbound's door",
@@ -67708,17 +68177,22 @@ exit 0
 #"کد": "Code",
 #"کد اتصال درست نیست": "The link code is not correct",
 #"کد اتصال منقضی شده؛ یکی تازه بگیرید": "The link code has expired; get a new one",
+#"کد اپ یا کد پشتیبان": "App code or backup code",
 #"کد بازیابی رمز پنل:": "Panel password recovery code:",
 #"کد تازه": "New code",
 #"کد تخفیف": "Discount code",
 #"کد تخفیف «": "Discount code “",
 #"کد تخفیف حذف شد": "Discount code deleted",
 #"کد تخفیف را بنویسید:": "Write the discount code:",
+#"کد درست نبود یا قبلاً استفاده شده؛ کد بعدی اپ را بزنید": "The code was wrong or already used; type the app's next one",
+#"کد درست نبود. ساعت گوشی را روی خودکار بگذارید و کد تازه را بزنید": "The code was wrong. Set the phone's clock to automatic and type a fresh code",
 #"کد درست نیست یا منقضی شده": "The code is not correct or has expired",
+#"کد دو مرحله‌ای": "Two-step code",
 #"کد را وارد کنید": "Enter the code",
 #"کد زیاد گرفته‌اید؛ کمی بعد دوباره": "You have asked for many codes; try again a little later",
 #"کد شش‌رقمی‌ای که در تلگرام گرفتید، و رمز تازه.": "The six-digit code you got in Telegram, and a new password.",
 #"کد نرسید؟": "No code?",
+#"کد گوشی، بعد از رمز": "A phone's code, after the password",
 #"کد ۳ تا ۳۲ حرف انگلیسی یا عدد است (و - _)": "A code is 3 to 32 English letters or digits (and - _)",
 #"کدام رله‌ها به هر مشتری به‌عنوان DNS اول و دوم نشان داده شوند، از ستون «DNS» صفحهٔ کاربران.": "Which relays each customer is shown as DNS 1 and DNS 2 is set in the “DNS” column of the users page.",
 #"کدام سر شروع کند:": "which end starts it:",
@@ -67726,6 +68200,11 @@ exit 0
 #"کدام سرور بیشترین فشار را دارد؟": "Which server is under the most load?",
 #"کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند": "Which services open from the server abroad and through each relay",
 #"کدام کاربرها؟": "Which customers?",
+#"کدهای تازه ساخته شد": "New codes were made",
+#"کدهای قبلی دیگر کار نمی‌کنند.": "The old codes stop working.",
+#"کدهای پشتیبان": "Backup codes",
+#"کدهای پشتیبان تازه": "New backup codes",
+#"کدهای پشتیبان مانده:": "Backup codes left:",
 #"کدی با این نام هست": "A code with this name exists",
 #"کسی با «": "Nobody found for “",
 #"کسی که در کیف پولش پول دارد یا رسیدش منتظر تأیید است پاک نمی‌شود": "Nobody with money in their wallet or a receipt waiting for approval is deleted",
@@ -67818,6 +68297,8 @@ exit 0
 #"گواهی نامعتبر — جواب از جای دیگری آمد": "Invalid certificate — the answer came from somewhere else",
 #"گواهی‌ها هنوز نرسیده‌اند": "The certificates have not arrived yet",
 #"گوشی مشتری با وایرگارد فقط به رلهٔ ایران وصل می‌شود و از راه آن فقط DNS و سرویس‌هایی که این سرویس باز می‌کند؛ بقیهٔ اینترنتش مستقیم است و رله چیزی را فوروارد نمی‌کند، پس VPN نیست. هر مشتری برای هر رله یک کانفیگ می‌گیرد، مثل یک آدرس DNS برای هر رله. کانفیگ‌ها را از «کاربران ← 📱 دستگاه‌ها» بسازید.": "With WireGuard a customer's phone reaches only the relay in Iran, and through it only DNS and the services this service opens; the rest of their internet goes direct, and the relay forwards nothing, so it is not a VPN. Each customer gets one config for each relay, as one DNS address for each relay. Make configs from Users → 📱 Devices.",
+#"گوشی و کدهای پشتیبان هر دو گم شوند، مالک سرور این را می‌زند:": "If the phone and the backup codes are both lost, the server's owner runs this:",
+#"گوشی و کدهای پشتیبان هر دو گم شوند، مالک پنل می‌تواند خاموشش کند.": "If the phone and the backup codes are both lost, the panel's owner can turn it off.",
 #"گوشی و گجت": "Phones and gadgets",
 #"گیت‌هاب جواب درستی نداد:": "GitHub did not answer properly:",
 #"گیرنده‌ها را انتخاب کنید": "Choose the recipients",
@@ -67832,6 +68313,7 @@ exit 0
 #"گیگابایت، ۰=نامحدود": "GB, 0 = unlimited",
 #"یا آی‌پی دلخواه": "or a custom IP",
 #"یا آی‌پی را همین‌جا بفرستید.": "Or send the IP here.",
+#"یا این کلید را دستی در اپ وارد کنید:": "Or type this key into the app by hand:",
 #"یا تازه‌تر را دارند": "or newer",
 #"یا لینک اتصال — گزینهٔ ۵ نصب‌کننده": "Or the join link - installer option 5",
 #"یا چندتا با فاصله بنویسید. گروه و تیک قالب‌ها مثل دامنه‌هاست. بعد از عوض کردن لیست، مشتری وایرگارد باید کانفیگ را دوباره بگیرد و مشتری OpenVPN یک بار قطع و وصل کند. روی L2TP فقط وقتی کار می‌کند که در تنظیماتش «همهٔ اینترنت مشتری از رله برود» روشن باشد.": "or several with a space between them. Groups and the templates' ticks work as they do for domains. After a change to the list, a WireGuard customer has to take the config again and an OpenVPN customer has to disconnect and connect once. Over L2TP it works only while \"All of a customer's internet goes through the relay\" is on in its settings.",
@@ -67839,6 +68321,7 @@ exit 0
 #"یادداشت": "Note",
 #"یادداشت (اختیاری)": "Note (optional)",
 #"یادداشت نسخه": "release notes",
+#"یادداشت کردم": "I wrote them down",
 #"یوبی‌سافت کانکت": "Ubisoft Connect",
 #"یورو تراک": "Euro Truck Simulator",
 #"یک آی‌پی دیگرِ همان سرور رله، برای وقتی آی‌پی اصلی فیلتر شده: DNS روی آن هم جواب می‌دهد، دامنه‌ها با آن جواب داده می‌شوند و در پنل و ربات به مشتری‌ها به‌عنوان آدرس DNS نشان داده می‌شود. خالی بگذارید تا به آی‌پی خود رله برگردد.": "Another address of the same relay server, for when its main one is filtered: DNS answers on it too, names are answered with it, and the panel and the bot give it to customers as their DNS address. Leave it empty to go back to the relay's own address.",
@@ -67877,6 +68360,7 @@ exit 0
 #"۱. برنامهٔ": "1. Install the",
 #"۱. برنامهٔ OpenVPN Connect را از App Store یا Google Play نصب کنید.": "1. Install OpenVPN Connect from the App Store or Google Play.",
 #"۱. برنامهٔ WireGuard را از App Store یا Google Play نصب کنید.": "1. Install the WireGuard app from the App Store or Google Play.",
+#"۱. در گوشی یکی از اپ‌های Google Authenticator، Aegis یا مانند آن‌ها را باز کنید و این تصویر را اسکن کنید.": "1. On your phone, open Google Authenticator, Aegis or a similar app and scan this picture.",
 #"۱۰ دقیقه (فقط با آی‌پی‌ها)": "10 minutes (only with IP addresses)",
 #"۱۰ مشتری پرمصرف — ۳۰ روز": "Top 10 customers by usage — 30 days",
 #"۱۰ پیشنهاد منتظر تصمیم است؛ اول به آن‌ها رسیدگی شود": "10 proposals are waiting for a decision; deal with those first",
@@ -67889,6 +68373,7 @@ exit 0
 #"۲. در برنامه + را بزنید و QR کد را اسکن کنید؛ یا فایل کانفیگ را دانلود کنید و در برنامه «Import from file» / «Create from file» را بزنید.": "2. In the app tap + and scan the QR code; or download the config file and choose “Import from file” / “Create from file” in the app.",
 #"۲. فایل UDP را با OpenVPN Connect باز کنید (Import)؛ اگر وصل نشد، فایل TCP را.": "2. Open the UDP file with OpenVPN Connect (Import); if it does not connect, the TCP file.",
 #"۲. فایل UDP را دانلود کنید و با OpenVPN Connect باز کنید (Import). اگر وصل نشد، فایل TCP را امتحان کنید.": "2. Download the UDP file and open it with OpenVPN Connect (Import). If it does not connect, try the TCP file.",
+#"۲. کد ۶ رقمی اپ را این‌جا بزنید:": "2. Type the app's 6-digit code here:",
 #"۲۰۰ خط آخر": "Last 200 lines",
 #"۳ تا ۳۲ حرف انگلیسی کوچک، عدد، . - _": "3 to 32 lower-case English letters, digits, . - _",
 #"۳ تا ۳۲ حرف انگلیسی کوچک، عدد، نقطه، خط تیره یا زیرخط. از روی سرور هم:": "3 to 32 lower-case English letters, digits, dots, dashes or underscores. From the server too:",

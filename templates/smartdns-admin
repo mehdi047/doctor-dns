@@ -353,6 +353,9 @@ class Store:
     warned         INTEGER NOT NULL DEFAULT 0,
     created_at     TEXT NOT NULL
 )""")
+        # Their two-step sign-in, sealed; the owner's is not here.
+        self.db.execute("CREATE TABLE IF NOT EXISTS admin_twofa ("
+                        " admin_id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
         have = {r[1] for r in self.db.execute("PRAGMA table_info(admin_sessions)")}
         for col in ("admin_id", "view_as"):
             if col not in have:
@@ -1957,7 +1960,7 @@ SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_b
 SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
                ("l2tp_accounts", "password"),
                ("ovpn_pki", "value"), ("assistant_ai", "api_key"),
-               ("ip_way_ends", "private_key"))
+               ("ip_way_ends", "private_key"), ("admin_twofa", "data"))
 
 
 # ---------------------------------------------------------------- resolvers
@@ -7923,7 +7926,8 @@ NAV_ICONS = {"": "home", "users": "users", "receipts": "receipt", "tickets": "ti
              "site": "image",
              "wireguard": "shield", "openvpn": "lock", "l2tp": "key",
              "settings": "settings", "logs": "list", "diagnose": "activity", "stats": "chart",
-             "admins": "user-cog", "audit": "activity", "me": "user", "assistant": "sparkles"}
+             "admins": "user-cog", "audit": "activity", "me": "user", "twofa": "shield",
+             "assistant": "sparkles"}
 
 
 ICON_PATHS["copy"] = ("<rect x='9' y='9' width='13' height='13' rx='2'/>"
@@ -12042,7 +12046,7 @@ ADMIN_SECTIONS = (("users", "کاربران"), ("receipts", "رسیدها و ک�
                   ("templates", "قالب‌ها و دامنه‌ها"), ("bot", "ربات"),
                   ("nodes", "نود و سرورها"), ("settings", "تنظیمات"),
                   ("logs", "لاگ و عیب‌یابی"), ("stats", "آمار و گزارش"))
-PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "users": "users",
+PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "twofa": ANYONE, "users": "users",
                 "users-rows": "users", "wg": "users", "wireguard": "settings",
                 "ovpn": "users", "openvpn": "settings", "l2tp": "settings",
                 "wallet": "users", "usage": "users", "receipts": "receipts",
@@ -12089,7 +12093,9 @@ ACTION_SECTION = {
     "proposal-apply": OWNER, "proposal-reject": OWNER, "proposal-undo": OWNER,
     "ai-save": OWNER, "ai-use": OWNER, "ai-del": OWNER, "chat-ask": OWNER, "chat-stop": OWNER,
     "chat-new": OWNER,
-    "check-run": OWNER, "check-fix": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE}
+    "check-run": OWNER, "check-fix": OWNER, "users-view": ANYONE, "me-password": ANYONE, "view-as-stop": ANYONE,
+    "twofa-start": ANYONE, "twofa-on": ANYONE, "twofa-off": ANYONE, "twofa-codes": ANYONE,
+    "twofa-cancel": ANYONE}
 # Everything else - the owner's password, the panel's address, backups and
 # restoring them, the standby, upgrading from GitHub, the admins - is the
 # owner's alone.
@@ -13015,6 +13021,7 @@ def delete_admin_and_all(row):
         except OSError:
             pass
     STORE.run("DELETE FROM admin_sessions WHERE admin_id = ? OR view_as = ?", (aid, aid))
+    twofa_save(aid, None)
     customers = [r["id"] for r in STORE.q("SELECT id FROM users WHERE owner_admin = ?", (aid,))]
     for uid in customers:
         STORE.delete_user(uid)
@@ -13081,9 +13088,314 @@ def admin_danger_buttons(p, row):
               "<input type='hidden' name='id' value='%d'><button class='del'>حذف همیشگی"
               "</button></form>"
               % (p, html.escape(json.dumps(ask, ensure_ascii=False), quote=True), row["id"]))
+    if twofa_on(row["id"]):
+        toggle += ("<form method='post' action='/%s/admin-twofa-off' onsubmit='return confirm(%s)'>"
+                   "<input type='hidden' name='id' value='%d'><button class='ghost'>برداشتن ورود "
+                   "دو مرحله‌ای</button></form>"
+                   % (p, html.escape(json.dumps(
+                       "ورود دو مرحله‌ای این ادمین برداشته شود؟ از این به بعد فقط با رمز وارد "
+                       "می‌شود؛ برای وقتی است که گوشی‌اش گم شده.", ensure_ascii=False),
+                       quote=True), row["id"]))
     return ("<div class='row' style='margin-top:14px'>%s%s</div>%s"
             % (toggle, delete, "<p class='bad'>این ادمین غیرفعال است%s.</p>"
                % ("؛ مشتری‌هایش سرویس ندارند" if seller else "") if row.get("disabled") else ""))
+
+
+# ------------------------------------------------------- two-step sign-in
+# A second thing to know after the password: the six digits an app such as
+# Google Authenticator shows (TOTP, RFC 6238), or one of the backup codes
+# given when it was turned on. Each admin's own choice, off until they turn it
+# on. The owner's is kept beside the owner's password, on this machine and in
+# no backup, so putting a database back neither turns it off nor locks them
+# out; another admin's is in the database with their password, sealed.
+TWOFA_STEP = 30
+TWOFA_PENDING = 600         # how long the picture waits for its first code
+TWOFA_CODES = 8
+TWOFA_LOCK = threading.RLock()
+
+
+def twofa_file():
+    return os.path.join(os.path.dirname(CONFIG), "admin-2fa.json")
+
+
+def twofa_load(who):
+    """What is kept for an admin - `who` their id, 0 the owner. {} for none;
+    one that cannot be read is on with no code that fits, never off."""
+    try:
+        if who:
+            row = STORE.one("SELECT data FROM admin_twofa WHERE admin_id = ?", (who,))
+            if row is None:
+                return {}
+            data = json.loads(unseal(row["data"]) or b"")
+        else:
+            with open(twofa_file(), encoding="utf-8") as fh:
+                data = json.load(fh)
+        return data if isinstance(data, dict) else {"on": True}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, TypeError) as e:
+        log(ERROR, "two-step sign-in of admin %s not readable: %s" % (who or "owner", e))
+        return {"on": True}
+
+
+def twofa_save(who, data):
+    """Kept, or with nothing in it, gone."""
+    if who:
+        if data:
+            STORE.run("INSERT INTO admin_twofa (admin_id, data) VALUES (?, ?)"
+                      " ON CONFLICT(admin_id) DO UPDATE SET data = excluded.data",
+                      (who, seal(json.dumps(data).encode("utf-8"))))
+        else:
+            STORE.run("DELETE FROM admin_twofa WHERE admin_id = ?", (who,))
+        return
+    path = twofa_file()
+    if not data:
+        if os.path.exists(path):
+            os.unlink(path)
+        return
+    tmp = path + ".tmp"
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w",
+                   encoding="utf-8") as fh:
+        json.dump(data, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def twofa_on(who):
+    return bool(twofa_load(who).get("on"))
+
+
+def totp(secret, step):
+    """The six digits of one half minute."""
+    mac = hmac.new(base64.b32decode(secret), struct.pack(">Q", step), hashlib.sha1).digest()
+    at = mac[-1] & 15
+    return "%06d" % ((struct.unpack(">I", mac[at:at + 4])[0] & 0x7fffffff) % 1000000)
+
+
+def twofa_typed(code):
+    """The digits typed, however: spaces, dashes, Persian ones."""
+    return re.sub(r"[\s-]", "", str(code or "").translate(EN_DIGITS))
+
+
+def totp_step(secret, code, after):
+    """The half minute this code is of - now, the one before or the one after,
+    for a clock a little off - and later than `after`, the last one used: a
+    code read over a shoulder does not work again. None when it is of none."""
+    here, found = int(time.time()) // TWOFA_STEP, None
+    for step in (here - 1, here, here + 1):
+        if hmac.compare_digest(totp(secret, step), code) and step > after:
+            found = step
+    return found
+
+
+def twofa_check(who, code):
+    """Whether this code lets them in; it is used up by it."""
+    code = twofa_typed(code)
+    if not re.fullmatch(r"[0-9]{6}|[0-9]{12}", code):
+        return False
+    with TWOFA_LOCK:
+        data = twofa_load(who)
+        if not data.get("on") or not data.get("secret"):
+            return False
+        if len(code) == 6:
+            step = totp_step(data["secret"], code, data.get("step") or 0)
+            if step is None:
+                return False
+            data["step"] = step
+        else:
+            digest = hash_password(code, data["salt"])
+            left = [c for c in data.get("codes") or [] if not hmac.compare_digest(c, digest)]
+            if len(left) == len(data.get("codes") or []):
+                return False
+            data["codes"] = left
+            log(WARN, "a backup code of admin %s was used, %d left" % (who or "owner", len(left)))
+        twofa_save(who, data)
+        return True
+
+
+def twofa_begin(who):
+    """A new secret, waiting for the first code from the app before it counts."""
+    with TWOFA_LOCK:
+        if twofa_on(who):
+            return None
+        secret = base64.b32encode(secrets.token_bytes(20)).decode("ascii")
+        twofa_save(who, {"pending": secret, "asked": int(time.time())})
+        return secret
+
+
+def twofa_waiting(who):
+    """The secret waiting for its first code, or None."""
+    data = twofa_load(who)
+    if data.get("on") or not data.get("pending") \
+            or not 0 <= time.time() - (data.get("asked") or 0) <= TWOFA_PENDING:
+        return None
+    return data["pending"]
+
+
+def twofa_new_codes(data):
+    """Backup codes, each good once: shown now, kept only as hashes."""
+    codes = ["%012d" % secrets.randbelow(10 ** 12) for _ in range(TWOFA_CODES)]
+    data["salt"] = secrets.token_hex(16)
+    data["codes"] = [hash_password(c, data["salt"]) for c in codes]
+    return ["%s-%s-%s" % (c[:4], c[4:8], c[8:]) for c in codes]
+
+
+def twofa_finish(who, code, keep=""):
+    """The first code: right, it is on from now, every other sign-in of
+    theirs is ended (`keep`: the one asking), and the backup codes are given.
+    None when the code is not right."""
+    with TWOFA_LOCK:
+        secret = twofa_waiting(who)
+        code = twofa_typed(code)
+        step = totp_step(secret, code, 0) if secret and re.fullmatch(r"[0-9]{6}", code) else None
+        if step is None:
+            return None
+        data = {"on": True, "secret": secret, "step": step, "since": now()}
+        codes = twofa_new_codes(data)
+        twofa_save(who, data)
+    STORE.run("DELETE FROM admin_sessions WHERE COALESCE(admin_id, 0) = ? AND token != ?",
+              (who, keep))
+    return codes
+
+
+def twofa_renew(who):
+    """New backup codes in place of the old ones, or None while it is off."""
+    with TWOFA_LOCK:
+        data = twofa_load(who)
+        if not data.get("on") or not data.get("secret"):
+            return None
+        codes = twofa_new_codes(data)
+        twofa_save(who, data)
+        return codes
+
+
+def twofa_uri(who, secret, host=""):
+    """What the picture says to the app."""
+    if who:
+        row = STORE.one("SELECT username FROM admins WHERE id = ?", (who,))
+        name = row["username"] if row else str(who)
+    else:
+        name = owner_name() or "owner"
+    host = re.sub(r":\d+$", "", host or "")
+    q = urllib.parse.quote
+    return "otpauth://totp/%s:%s?secret=%s&issuer=%s" % (
+        q("doctor dns"), q(name + ("@" + host if host else "")), secret, q("doctor dns"))
+
+
+def twofa_card(p):
+    """On the owner's settings and every admin's own page: on or off, and the
+    way to its page."""
+    on = twofa_on(me()["id"] if me() else 0)
+    return ("<div class='card'><h2>ورود دو مرحله‌ای (2FA)</h2><p>وضعیت: %s</p>"
+            "<p class='muted'>بعد از رمز، کد ۶ رقمی اپ گوشی هم پرسیده می‌شود؛ رمز لو برود هم کسی "
+            "وارد نمی‌شود.</p><p><a class='btn ghost' href='/%s/twofa'>%s</a></p></div>"
+            % ("<span class='ok'>روشن</span>" if on else "<span class='muted'>خاموش</span>", p,
+               "تنظیم" if on else "روشن کردن"))
+
+
+def twofa_codes_html(p, codes):
+    return ("<div class='card'><h2>کدهای پشتیبان</h2>"
+            "<p><b>همین حالا جای امنی یادداشتشان کنید؛ دیگر نشان داده نمی‌شوند.</b></p>"
+            "<p class='muted'>اگر گوشی گم شد، به جای کد اپ یکی از این‌ها را بزنید. هر کدام فقط "
+            "یک بار کار می‌کند.</p><pre dir='ltr'>%s</pre>"
+            "<div class='row'><button type='button' class='ghost' data-copy='%s'>کپی</button>"
+            "<a class='btn' href='/%s/twofa'>یادداشت کردم</a></div></div>"
+            % ("\n".join(codes), "&#10;".join(codes), p))
+
+
+def twofa_page(p, host=""):
+    """Turning it on, step by step, and once on: new backup codes, or off."""
+    if getattr(REQ, "viewing", None) is not None:
+        return ("<div class='card'><h2>ورود دو مرحله‌ای (2FA)</h2><p class='muted'>این صفحه مال "
+                "خود ادمین است.</p></div>")
+    who = me()["id"] if me() else 0
+    data = twofa_load(who)
+    code = ("<input name='code' dir='ltr' inputmode='numeric' autocomplete='one-time-code' "
+            "maxlength='16' required placeholder='%s'>")
+    if data.get("on"):
+        return ("<div class='card'><h2>ورود دو مرحله‌ای (2FA)</h2>"
+                "<p>وضعیت: <span class='ok'>روشن</span> <small class='muted'>از %s</small></p>"
+                "<p>کدهای پشتیبان مانده: <b>%d</b></p>"
+                "<h3 class='chart-h'>کدهای پشتیبان تازه</h3>"
+                "<form method='post' action='/%s/twofa-codes' class='row'>%s"
+                "<button class='ghost'>ساختن</button></form>"
+                "<p class='muted'>کدهای قبلی دیگر کار نمی‌کنند.</p>"
+                "<h3 class='chart-h'>خاموش کردن</h3>"
+                "<form method='post' action='/%s/twofa-off' class='row'>%s"
+                "<button class='del'>خاموش کن</button></form></div>"
+                % (show_date(data["since"], True) if data.get("since") else "—",
+                   len(data.get("codes") or []), p, code % "کد اپ یا کد پشتیبان",
+                   p, code % "کد اپ یا کد پشتیبان"))
+    secret = twofa_waiting(who)
+    if secret:
+        qr = panel_mod().wg_qr_png(twofa_uri(who, secret, host))
+        key = " ".join(secret[i:i + 4] for i in range(0, len(secret), 4))
+        return ("<div class='card'><h2>روشن کردن ورود دو مرحله‌ای</h2>"
+                "<p>۱. در گوشی یکی از اپ‌های Google Authenticator، Aegis یا مانند آن‌ها را باز کنید "
+                "و این تصویر را اسکن کنید.</p>%s"
+                "<p class='muted'>یا این کلید را دستی در اپ وارد کنید:</p>"
+                "<p><code dir='ltr'>%s</code> <button type='button' class='ghost small' "
+                "data-copy='%s'>کپی</button></p>"
+                "<p>۲. کد ۶ رقمی اپ را این‌جا بزنید:</p>"
+                "<form method='post' action='/%s/twofa-on' class='row'>%s<button>روشن کن</button>"
+                "</form><form method='post' action='/%s/twofa-cancel'><button class='ghost'>"
+                "انصراف</button></form>"
+                "<p class='muted'>ساعت سرور الان: %s. اگر کد قبول نشد، ساعت گوشی را روی خودکار "
+                "بگذارید. این تصویر ۱۰ دقیقه اعتبار دارد.</p></div>"
+                % ("<p><img alt='QR' style='width:220px;max-width:100%%;border-radius:12px'"
+                   " src='data:image/png;base64,%s'></p>"
+                   % base64.b64encode(qr).decode("ascii") if qr else "",
+                   key, secret, p, code % "123456", p, show_date(now(), True)))
+    return ("<div class='card'><h2>ورود دو مرحله‌ای (2FA)</h2>"
+            "<p>وضعیت: <span class='muted'>خاموش</span></p>"
+            "<p>با روشن کردنش، بعد از رمز یک کد ۶ رقمی هم پرسیده می‌شود که هر ۳۰ ثانیه در اپ گوشی "
+            "شما عوض می‌شود. اینترنت گوشی لازم نیست.</p>"
+            "<form method='post' action='/%s/twofa-start' class='row'>"
+            "<input name='current' type='password' autocomplete='current-password' required "
+            "placeholder='رمز فعلی پنل'><button>شروع</button></form>"
+            "<p class='muted'>%s</p></div>"
+            % (p, "گوشی و کدهای پشتیبان هر دو گم شوند، مالک سرور این را می‌زند: "
+               "<code dir='ltr'>sudo d-dns 2fa off</code>" if not who else
+               "گوشی و کدهای پشتیبان هر دو گم شوند، مالک پنل می‌تواند خاموشش کند."))
+
+
+def twofa_action(self, rest, one):
+    """The buttons of that page."""
+    who, p = (me()["id"] if me() else 0), CFG["ADMIN_PATH"]
+    back = lambda m: self.redirect("twofa?m=" + m)
+    if rest == "twofa-cancel":
+        with TWOFA_LOCK:
+            if not twofa_on(who):
+                twofa_save(who, None)
+        return back("انجام نشد؛ ورود دو مرحله‌ای خاموش است")
+    # The same limit as signing in: a session left open somewhere is not to
+    # be a way to guess the password or a code.
+    if not take_try("2fa:%d" % who, ""):
+        return back("!تلاش‌های ناموفق زیاد. چند دقیقه صبر کنید.")
+    if rest == "twofa-start":
+        row = me()
+        salt, want = ((row["password_salt"], row["password_hash"]) if row
+                      else (CFG["ADMIN_SALT"], CFG["ADMIN_HASH"]))
+        if not hmac.compare_digest(hash_password(one("current"), salt), want):
+            return back("!رمز فعلی درست نیست")
+        forget_tries("2fa:%d" % who, "")
+        return self.redirect("twofa") if twofa_begin(who) else back("!از قبل روشن است")
+    if rest == "twofa-on":
+        codes = twofa_finish(who, one("code"), token_key(self.session_token()))
+        if codes is None:
+            return back("!کد درست نبود. ساعت گوشی را روی خودکار بگذارید و کد تازه را بزنید")
+    elif not twofa_check(who, one("code")):
+        return back("!کد درست نبود یا قبلاً استفاده شده؛ کد بعدی اپ را بزنید")
+    forget_tries("2fa:%d" % who, "")
+    if rest == "twofa-off":
+        twofa_save(who, None)
+        return back("ورود دو مرحله‌ای خاموش شد")
+    if rest == "twofa-codes":
+        codes = twofa_renew(who)
+    return self.send(page("ورود دو مرحله‌ای", twofa_codes_html(p, codes), CFG, "twofa",
+                          "ورود دو مرحله‌ای روشن شد؛ از بقیهٔ دستگاه‌ها بیرون آمدید"
+                          if rest == "twofa-on" else "کدهای تازه ساخته شد"))
 
 
 def me_card(p):
@@ -13091,7 +13403,7 @@ def me_card(p):
     row = me()
     if row is None:
         return ("<div class='card'><h2>حساب من</h2><p>شما مالک این پنل هستید: <code>%s</code>"
-                "</p></div>" % html.escape(owner_name() or "—"))
+                "</p></div>" % html.escape(owner_name() or "—")) + twofa_card(p)
     labels = dict(ADMIN_SECTIONS)
     return (seller_card(p, row) + seller_notes_card(p, row) if row["own_only"] else "") + (
             "<div class='card'><h2>حساب من — %s</h2><p class='muted'>دسترسی: %s</p>"
@@ -13103,7 +13415,7 @@ def me_card(p):
                html.escape("، ".join(labels[k] for k in ADMIN_SECTIONS_ORDER
                                     if k in admin_perms(row)
                                     and (not row["own_only"] or k in RESELLER_SECTIONS))
-                               or "—"), p))
+                               or "—"), p)) + twofa_card(p)
 
 
 def page(title, body, cfg, active="", msg=None, msg_kind="good"):
@@ -13193,6 +13505,7 @@ PAGE_SUBTITLES = {
     "logs": "لاگ سرویس‌ها و رله‌ها",
     "admins": "ادمین‌ها و فروشنده‌ها و دسترسی هر کدام",
     "me": "حساب و رمز شما",
+    "twofa": "کد گوشی، بعد از رمز",
     "site": "نام، لوگو و قالب HTML صفحهٔ فروش و صفحهٔ ساب",
 }
 
@@ -13213,6 +13526,9 @@ def login_page(cfg, error=None):
 spellcheck="false" autofocus style="width:100%%"></div>
 <div class="f"><label>رمز عبور</label>
 <input type="password" name="password" autocomplete="current-password" style="width:100%%"></div>
+<div class="f"><label>کد دو مرحله‌ای <small class="muted">(اگر روشن کرده‌اید)</small></label>
+<input name="code" autocomplete="one-time-code" inputmode="numeric" dir="ltr" maxlength="16"
+style="width:100%%"></div>
 <button type="submit" style="width:100%%">ورود</button></form></div>
 </div>%s</div></body></html>""" % (THEME_HEAD,
                                    font_face("/" + cfg["ADMIN_PATH"]) + CSS,
@@ -14436,6 +14752,15 @@ class Admin(http.server.BaseHTTPRequestHandler):
                     who = None
                 elif row and is_admins:
                     who = row["id"]
+            # The second step, asked of nobody but who gave the right
+            # password - and never said to be what was missing.
+            half = False
+            if who is not False and twofa_on(who or 0):
+                key = "2fa:%d" % (who or 0)
+                if take_try(key, "") and twofa_check(who or 0, self.one(params, "code")):
+                    forget_tries(key, "")
+                else:
+                    who, half = False, True
             if who is not False:
                 token = secrets.token_urlsafe(32)
                 STORE.run(
@@ -14460,8 +14785,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 log(WARN, "admin login failed from %s (%d lately)"
                     % (where, len(ATTEMPTS.get(where, []))))
                 audit(name[:64] or "?", self.client_address[0], "login", "", "fail",
-                      "نام کاربری یا رمز اشتباه")
-            return self.send(login_page(CFG, "نام کاربری یا رمز اشتباه است."))
+                      "رمز درست بود، کد دو مرحله‌ای نه" if half else "نام کاربری یا رمز اشتباه")
+            return self.send(login_page(CFG, "نام کاربری، رمز یا کد دو مرحله‌ای اشتباه است."))
         # What was done, before doing it - so an action that then fails is
         # still on the record, next to the error it caused.
         self._action = rest
@@ -14538,6 +14863,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
                  "openvpn": ("OpenVPN", lambda: ovpn_admin_page(CFG["ADMIN_PATH"])),
                  "l2tp": ("L2TP", lambda: l2tp_admin_page(CFG["ADMIN_PATH"])),
                  "admins": ("ادمین‌ها", self.admins_page),
+                 "twofa": ("ورود دو مرحله‌ای", lambda: twofa_page(
+                     CFG["ADMIN_PATH"], self.headers.get("Host", ""))),
                  "me": ("حساب من", lambda: me_card(CFG["ADMIN_PATH"]))}
         if rest not in pages:
             return self.lost()
@@ -15823,6 +16150,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
         out.append(backup_card(p))
         if is_owner():
             out.append(idle_card(p))
+            out.append(twofa_card(p))
         out.append(local_names_card(p))
         out.append(github_card(p))
         out.append(public_dns_card(p))
@@ -16716,6 +17044,18 @@ class Admin(http.server.BaseHTTPRequestHandler):
             STORE.run("UPDATE admin_sessions SET view_as = NULL WHERE token = ?",
                       (token_key(self.session_token()),))
             return self.redirect("admins")
+
+        if rest in ("twofa-start", "twofa-on", "twofa-off", "twofa-codes", "twofa-cancel"):
+            return twofa_action(self, rest, one)
+
+        if rest == "admin-twofa-off":
+            aid = int(one("id")) if one("id").isdigit() else 0
+            row = STORE.one("SELECT username FROM admins WHERE id = ?", (aid,))
+            if not row:
+                return self.redirect("admins?m=!این ادمین پیدا نشد")
+            twofa_save(aid, None)
+            return self.redirect("admins?id=%d&m=ورود دو مرحله‌ای %s خاموش شد" % (
+                aid, row["username"]))
 
         if rest == "me-password":
             row = me()

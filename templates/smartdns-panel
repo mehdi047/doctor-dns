@@ -4813,7 +4813,8 @@ SEALED_COLUMNS = (("transactions", "receipt_blob"), ("ticket_messages", "image_b
 # seal_existing - each is sealed as it is written.
 SEALED_KEYS = (("wg_devices", "private_key"), ("ovpn_devices", "private_key"),
                ("ovpn_pki", "value"), ("l2tp_accounts", "password"),
-               ("assistant_ai", "api_key"), ("ip_way_ends", "private_key"))
+               ("assistant_ai", "api_key"), ("ip_way_ends", "private_key"),
+               ("admin_twofa", "data"))
 
 
 def seal_existing(store):

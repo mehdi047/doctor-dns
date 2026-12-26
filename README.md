@@ -571,6 +571,7 @@ smartdns-access port 9443        # move it, if a firewall is in the way
 smartdns-access path [new]       # change the secret path, or roll a fresh one
 smartdns-access password [new]   # set a new one; the old is not recoverable
 smartdns-access rotate           # new path and new password at once
+sudo d-dns 2fa on                # two-step sign-in, off until you want it; also: off, codes, show
 ```
 
 Of those three, only the password is authentication. The port keeps the panel
