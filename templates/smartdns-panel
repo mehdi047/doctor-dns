@@ -3353,9 +3353,44 @@ def wg_file_name(name, device_id):
     return "%s%s.conf" % (name[:max(1, 15 - len(tail))], tail)
 
 
+# What the admin may set as each VPN's MTU. Not set, each stays with what it
+# always had: the app's own for WireGuard and OpenVPN, 1280 for L2TP.
+VPN_MTU = {"wg": (1280, 1500), "ovpn": (1280, 1500), "l2tp": (1200, 1460)}
+
+
+def vpn_mtu(store, kind):
+    raw = (store.setting(kind + "_mtu") or "").strip()
+    low, high = VPN_MTU[kind]
+    return int(raw) if raw.isdigit() and low <= int(raw) <= high else None
+
+
+def clean_vpn_dns(text):
+    """The DNS addresses the admin typed, one or two of them - [] for none,
+    None when something there is not an address a phone could ask."""
+    out = []
+    for word in re.split(r"[\s,،]+", str(text or "").strip()):
+        if not word:
+            continue
+        try:
+            ip = ipaddress.IPv4Address(word)
+        except ValueError:
+            return None
+        if ip.is_multicast or ip.is_loopback or ip.is_unspecified or ip.is_reserved \
+                or ip.is_link_local:
+            return None
+        if word not in out:
+            out.append(word)
+    return out if len(out) <= 2 else None
+
+
+def vpn_dns(store, kind):
+    """The DNS a VPN gives its customers in place of the relay's own, which
+    is what they get while the admin set none."""
+    return clean_vpn_dns(store.setting(kind + "_dns")) or []
+
+
 def wg_mtu(store):
-    raw = (store.setting("wg_mtu") or "").strip()
-    return int(raw) if raw.isdigit() and 1280 <= int(raw) <= 1500 else None
+    return vpn_mtu(store, "wg")
 
 
 def wg_keepalive(store):
@@ -3495,7 +3530,8 @@ def wg_config(store, device_id):
             "Endpoint = %s:%d\n"
             "AllowedIPs = %s\n"
             "%s"
-            % (priv.decode("ascii"), dev["address"], dev["relay"],
+            % (priv.decode("ascii"), dev["address"],
+               ", ".join(vpn_dns(store, "wg") or [dev["relay"]]),
                "MTU = %d\n" % mtu if mtu else "", server,
                wg_endpoint_host(store, dev["relay"]), wg_port(store),
                ", ".join([dev["relay"] + "/32"] + wg_routes(store, dev)),
@@ -3935,7 +3971,7 @@ def ovpn_config(store, dev, proto):
     made here - the listener off, or the key sealed on another machine."""
     port = ovpn_port(store, proto)
     pki = ovpn_pki(store, create=False)
-    key = unseal(dev["private_key"])
+    key, mtu = unseal(dev["private_key"]), vpn_mtu(store, "ovpn")
     if not port or not pki or key is None:
         return ""
     return ("# doctor dns - OpenVPN %s\n"
@@ -3950,10 +3986,11 @@ def ovpn_config(store, dev, proto):
             "remote-cert-tls server\n"
             "verify-x509-name %s name\n"
             "verb 3\n"
+            "%s"
             "<ca>\n%s</ca>\n<cert>\n%s</cert>\n<key>\n%s</key>\n<tls-crypt>\n%s</tls-crypt>\n"
             % (proto.upper(), "udp" if proto == "udp" else "tcp-client",
                ovpn_endpoint_host(store, dev["relay"]), port, OVPN_SERVER_CN,
-               pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
+               "tun-mtu %d\n" % mtu if mtu else "", pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
 
 
 def ovpn_plan_allows(store, user):
@@ -4074,6 +4111,7 @@ def ovpn_spec(store, relay):
     lists = ipway_lists(store) if ipway_ready(store, relay) else {}
     out = {"on": True, "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
            "relay": relay, "pki_hash": digest, "bind": bind,
+           "mtu": vpn_mtu(store, "ovpn"), "dns": vpn_dns(store, "ovpn"),
            "clients": [dict({"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"],
                              "routes": lists.get(ipway_template(store, r), [])
                              if lists else []},
@@ -4255,6 +4293,7 @@ def l2tp_spec(store, relay):
             accounts.append(dict({"name": r["name"], "password": pw.decode("ascii")},
                                  **({"addr": r["address"]} if full and r["address"] else {})))
     return {"on": True, "ipsec": l2tp_ipsec(store), "psk": l2tp_psk(store), "through": full,
+            "mtu": vpn_mtu(store, "l2tp"), "dns": vpn_dns(store, "l2tp"),
             "accounts": accounts}
 
 

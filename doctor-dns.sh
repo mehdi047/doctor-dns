@@ -10568,9 +10568,44 @@ exit 0
 #    return "%s%s.conf" % (name[:max(1, 15 - len(tail))], tail)
 #
 #
+## What the admin may set as each VPN's MTU. Not set, each stays with what it
+## always had: the app's own for WireGuard and OpenVPN, 1280 for L2TP.
+#VPN_MTU = {"wg": (1280, 1500), "ovpn": (1280, 1500), "l2tp": (1200, 1460)}
+#
+#
+#def vpn_mtu(store, kind):
+#    raw = (store.setting(kind + "_mtu") or "").strip()
+#    low, high = VPN_MTU[kind]
+#    return int(raw) if raw.isdigit() and low <= int(raw) <= high else None
+#
+#
+#def clean_vpn_dns(text):
+#    """The DNS addresses the admin typed, one or two of them - [] for none,
+#    None when something there is not an address a phone could ask."""
+#    out = []
+#    for word in re.split(r"[\s,،]+", str(text or "").strip()):
+#        if not word:
+#            continue
+#        try:
+#            ip = ipaddress.IPv4Address(word)
+#        except ValueError:
+#            return None
+#        if ip.is_multicast or ip.is_loopback or ip.is_unspecified or ip.is_reserved \
+#                or ip.is_link_local:
+#            return None
+#        if word not in out:
+#            out.append(word)
+#    return out if len(out) <= 2 else None
+#
+#
+#def vpn_dns(store, kind):
+#    """The DNS a VPN gives its customers in place of the relay's own, which
+#    is what they get while the admin set none."""
+#    return clean_vpn_dns(store.setting(kind + "_dns")) or []
+#
+#
 #def wg_mtu(store):
-#    raw = (store.setting("wg_mtu") or "").strip()
-#    return int(raw) if raw.isdigit() and 1280 <= int(raw) <= 1500 else None
+#    return vpn_mtu(store, "wg")
 #
 #
 #def wg_keepalive(store):
@@ -10710,7 +10745,8 @@ exit 0
 #            "Endpoint = %s:%d\n"
 #            "AllowedIPs = %s\n"
 #            "%s"
-#            % (priv.decode("ascii"), dev["address"], dev["relay"],
+#            % (priv.decode("ascii"), dev["address"],
+#               ", ".join(vpn_dns(store, "wg") or [dev["relay"]]),
 #               "MTU = %d\n" % mtu if mtu else "", server,
 #               wg_endpoint_host(store, dev["relay"]), wg_port(store),
 #               ", ".join([dev["relay"] + "/32"] + wg_routes(store, dev)),
@@ -11150,7 +11186,7 @@ exit 0
 #    made here - the listener off, or the key sealed on another machine."""
 #    port = ovpn_port(store, proto)
 #    pki = ovpn_pki(store, create=False)
-#    key = unseal(dev["private_key"])
+#    key, mtu = unseal(dev["private_key"]), vpn_mtu(store, "ovpn")
 #    if not port or not pki or key is None:
 #        return ""
 #    return ("# doctor dns - OpenVPN %s\n"
@@ -11165,10 +11201,11 @@ exit 0
 #            "remote-cert-tls server\n"
 #            "verify-x509-name %s name\n"
 #            "verb 3\n"
+#            "%s"
 #            "<ca>\n%s</ca>\n<cert>\n%s</cert>\n<key>\n%s</key>\n<tls-crypt>\n%s</tls-crypt>\n"
 #            % (proto.upper(), "udp" if proto == "udp" else "tcp-client",
 #               ovpn_endpoint_host(store, dev["relay"]), port, OVPN_SERVER_CN,
-#               pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
+#               "tun-mtu %d\n" % mtu if mtu else "", pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
 #
 #
 #def ovpn_plan_allows(store, user):
@@ -11289,6 +11326,7 @@ exit 0
 #    lists = ipway_lists(store) if ipway_ready(store, relay) else {}
 #    out = {"on": True, "udp": ovpn_port(store, "udp"), "tcp": ovpn_port(store, "tcp"),
 #           "relay": relay, "pki_hash": digest, "bind": bind,
+#           "mtu": vpn_mtu(store, "ovpn"), "dns": vpn_dns(store, "ovpn"),
 #           "clients": [dict({"cn": r["cn"], "udp": r["address"], "tcp": r["address_tcp"],
 #                             "routes": lists.get(ipway_template(store, r), [])
 #                             if lists else []},
@@ -11470,6 +11508,7 @@ exit 0
 #            accounts.append(dict({"name": r["name"], "password": pw.decode("ascii")},
 #                                 **({"addr": r["address"]} if full and r["address"] else {})))
 #    return {"on": True, "ipsec": l2tp_ipsec(store), "psk": l2tp_psk(store), "through": full,
+#            "mtu": vpn_mtu(store, "l2tp"), "dns": vpn_dns(store, "l2tp"),
 #            "accounts": accounts}
 #
 #
@@ -22924,7 +22963,18 @@ exit 0
 #    return out
 #
 #
-#def ovpn_conf_text(proto, port, relay):
+#def vpn_choice(raw, low, high):
+#    """The admin's own MTU and DNS for a VPN, as the panel sent them: None
+#    and [] while they set none, or from a panel too old to say."""
+#    mtu, dns = raw.get("mtu"), raw.get("dns")
+#    return (mtu if type(mtu) is int and low <= mtu <= high else None,
+#            [d for d in (dns if isinstance(dns, list) else [])
+#             if isinstance(d, str) and is_ipv4(d)][:2])
+#
+#
+#def ovpn_conf_text(proto, port, relay, mtu=None, dns=()):
+#    """`mtu`: this end's, and pushed to the apps that take it (2.6 on); the
+#    older ones have it in their profile."""
 #    unit, tun, net = OVPN_SIDES[proto]
 #    return ("# written by smartdns-sync: OpenVPN (%s) to this relay and nothing else\n"
 #            "port %d\n"
@@ -22943,7 +22993,7 @@ exit 0
 #            "client-config-dir %s/smartdns-ccd-%s\n"
 #            "ccd-exclusive\n"
 #            "push \"route %s 255.255.255.255\"\n"
-#            "push \"dhcp-option DNS %s\"\n"
+#            "%s%s"
 #            "keepalive 10 60\n"
 #            "persist-key\n"
 #            "persist-tun\n"
@@ -22954,7 +23004,9 @@ exit 0
 #            "%s"
 #            % (proto.upper(), port, "udp" if proto == "udp" else "tcp-server", tun, net,
 #               OVPN_MASK, OVPN_KEYS, OVPN_KEYS, OVPN_KEYS, OVPN_KEYS, OVPN_DIR, proto,
-#               relay, relay, unit, "explicit-exit-notify 1\n" if proto == "udp" else ""))
+#               relay, "".join("push \"dhcp-option DNS %s\"\n" % d for d in dns or [relay]),
+#               "tun-mtu %d\npush \"tun-mtu %d\"\n" % (mtu, mtu) if mtu else "",
+#               unit, "explicit-exit-notify 1\n" if proto == "udp" else ""))
 #
 #
 #def ovpn_have_pki():
@@ -23147,6 +23199,7 @@ exit 0
 #    clients = clean_ovpn_clients(raw.get("clients"))
 #    bind = bool(raw.get("bind"))
 #    peer_ips = ovpn_peer_ips(raw.get("clients")) if bind else {}
+#    mtu, dns = vpn_choice(raw, 1280, 1500)
 #    ok = set().union(*peer_ips.values()) if peer_ips else set()
 #    wanted = {}
 #    for proto in OVPN_SIDES:
@@ -23183,7 +23236,7 @@ exit 0
 #        ports[proto] = port
 #        gone = ovpn_ccd(proto, clients)
 #        conf = os.path.join(OVPN_DIR, OVPN_SIDES[proto][0] + ".conf")
-#        changed = write_if_changed(conf, ovpn_conf_text(proto, port, relay), 0o644)
+#        changed = write_if_changed(conf, ovpn_conf_text(proto, port, relay, mtu, dns), 0o644)
 #        running = ovpn_unit(proto, "is-active").returncode == 0
 #        if changed or new_pki or not running:
 #            ovpn_unit(proto, "enable")
@@ -23341,7 +23394,7 @@ exit 0
 #                                    L2TP_SERVER_NAME, L2TP_PPP_OPTIONS))
 #
 #
-#def l2tp_ppp_text(relay):
+#def l2tp_ppp_text(relay, mtu=None, dns=()):
 #    return ("# written by smartdns-sync: PPP for L2TP\n"
 #            "require-mschap-v2\n"
 #            "refuse-pap\n"
@@ -23349,13 +23402,14 @@ exit 0
 #            "noccp\n"
 #            "nodefaultroute\n"
 #            "noproxyarp\n"
-#            "ms-dns %s\n"
-#            "mtu 1280\n"
-#            "mru 1280\n"
+#            "%s"
+#            "mtu %d\n"
+#            "mru %d\n"
 #            "lcp-echo-interval 30\n"
 #            "lcp-echo-failure 4\n"
 #            "ip-up-script %s\n"
-#            "ip-down-script %s\n" % (relay, L2TP_UP, L2TP_DOWN))
+#            "ip-down-script %s\n" % ("".join("ms-dns %s\n" % d for d in dns or [relay]),
+#                                         mtu or 1280, mtu or 1280, L2TP_UP, L2TP_DOWN))
 #
 #
 ## pppd runs these with the interface, the peer's address and - from xl2tpd
@@ -23562,7 +23616,7 @@ exit 0
 #        else:
 #            log(INFO, "L2TP: IPsec ready")
 #    l2tp_new = write_if_changed(L2TP_XL2TPD, l2tp_xl2tpd_text(through), 0o644)
-#    l2tp_new |= write_if_changed(L2TP_PPP_OPTIONS, l2tp_ppp_text(relay), 0o644)
+#    l2tp_new |= write_if_changed(L2TP_PPP_OPTIONS, l2tp_ppp_text(relay, *vpn_choice(raw, 1200, 1460)), 0o644)
 #    if l2tp_new or sh("systemctl", "is-active", "xl2tpd").returncode:
 #        sh("systemctl", "enable", "xl2tpd")
 #        done = sh("systemctl", "restart", "xl2tpd")
@@ -39242,8 +39296,35 @@ exit 0
 #
 #
 #def wg_mtu():
-#    raw = wg_setting("wg_mtu").strip()
-#    return int(raw) if raw.isdigit() and 1280 <= int(raw) <= 1500 else None
+#    return panel_mod().vpn_mtu(STORE, "wg")
+#
+#
+#def vpn_dns_row(kind):
+#    """The DNS row of a VPN's settings; empty is the relay's own."""
+#    return ("<label class='set-row'><span>DNS<small>خالی یعنی DNS خود رله (پیشنهادی). یک یا دو "
+#            "آی‌پی، با ویرگول. با DNS دیگر، سرویس‌هایی که این سرویس باز می‌کند از راه DNS باز "
+#            "نمی‌شوند</small></span><input name='dns' value='%s' size='24' dir='ltr'"
+#            " placeholder='پیش‌فرض' maxlength='40'></label>"
+#            % html.escape(setting(kind + "_dns"), quote=True))
+#
+#
+#def vpn_net_form(kind, mtu, dns):
+#    """The MTU and DNS typed on a VPN's page: what to save, and what is wrong
+#    with them, if anything."""
+#    low, high = panel_mod().VPN_MTU[kind]
+#    if mtu and not (mtu.isdigit() and low <= int(mtu) <= high):
+#        return {}, ("!MTU عددی از ۱۲۰۰ تا ۱۴۶۰ است؛ خالی یعنی پیش‌فرض" if kind == "l2tp"
+#                    else "!MTU عددی از ۱۲۸۰ تا ۱۵۰۰ است؛ خالی یعنی پیش‌فرض")
+#    ips = panel_mod().clean_vpn_dns(dns)
+#    if ips is None:
+#        return {}, "!DNS یک یا دو آی‌پی است، با ویرگول؛ خالی یعنی DNS خود رله"
+#    return {kind + "_mtu": mtu, kind + "_dns": ", ".join(ips)}, ""
+#
+#
+#VPN_NET_HELP = (
+#    "<p class='muted'>MTU و DNS: خالی بمانند، همه‌چیز پیش‌فرض است. اگر روی بعضی اینترنت‌ها "
+#    "صفحه‌ها نیمه باز می‌شوند MTU کمتر را امتحان کنید. با عوض کردنشان، اتصال‌های الان یک بار "
+#    "قطع و وصل می‌شوند.</p>")
 #
 #
 #def wg_keepalive():
@@ -39271,7 +39352,8 @@ exit 0
 #    routes = panel_mod().wg_routes(STORE, dev)
 #    return ("[Interface]\nPrivateKey = %s\nAddress = %s/32\nDNS = %s\n%s\n"
 #            "[Peer]\nPublicKey = %s\nEndpoint = %s:%d\nAllowedIPs = %s\n%s"
-#            % (priv.decode("ascii"), dev["address"], dev["relay"],
+#            % (priv.decode("ascii"), dev["address"],
+#               ", ".join(panel_mod().vpn_dns(STORE, "wg") or [dev["relay"]]),
 #               "MTU = %d\n" % mtu if mtu else "", server, wg_endpoint_host(dev["relay"]),
 #               wg_port(), ", ".join([dev["relay"] + "/32"] + routes), "PersistentKeepalive = %d\n" % keep if keep else ""))
 #
@@ -39510,7 +39592,7 @@ exit 0
 #        "<input name='port' value='%d' size='6' dir='ltr' inputmode='numeric'></label>"
 #        "<label class='set-row'><span>MTU<small>خالی یعنی پیش‌فرض اپ (۱۴۲۰)</small></span>"
 #        "<input name='mtu' value='%s' size='6' dir='ltr' placeholder='پیش‌فرض'"
-#        " inputmode='numeric'></label>"
+#        " inputmode='numeric'></label>%s"
 #        "<label class='set-row'><span>Keepalive<small>ثانیه؛ صفر یعنی خاموش</small></span>"
 #        "<input name='keepalive' value='%d' size='4' dir='ltr' inputmode='numeric'></label>"
 #        "</div>"
@@ -39539,7 +39621,9 @@ exit 0
 #        "را ثبت کرده؛ کسی که کانفیگ را از کس دیگری گرفته وصل نمی‌شود، و آی‌پی مشتری‌ای "
 #        "که با کانفیگ دیگری وصل شود ۱۰ دقیقه از وایرگارد بسته می‌شود. خاموشش کنید تا "
 #        "کانفیگ روی هر اینترنتی و بدون ثبت آی‌پی کار کند. "
-#        "همین تنظیم پروفایل‌های OpenVPN را هم به آی‌پی‌های ثبت‌شده می‌بندد.</p></details></div>"
+#        "همین تنظیم پروفایل‌های OpenVPN را هم به آی‌پی‌های ثبت‌شده می‌بندد.</p>"
+#        "<p class='muted'>MTU و DNS داخل کانفیگ‌اند: بعد از عوض کردنشان، مشتری باید کانفیگ را "
+#        "دوباره بگیرد؛ کانفیگ‌های قبلی با همان مقدار قبلی کار می‌کنند.</p></details></div>"
 #        % (p, " checked" if on else "", " checked" if wg_setting("wg_self") != "0" else "",
 #           " checked" if wg_setting("wg_bind_ip") != "0" else "",
 #           "".join(relay_rows) or
@@ -39548,7 +39632,7 @@ exit 0
 #           " checked" if picked_plans is not None else "", plan_rows,
 #           html.escape(wg_name(), quote=True),
 #           " checked" if endpoint != "domain" else "", " checked" if endpoint == "domain" else "",
-#           wg_port(), html.escape(wg_setting("wg_mtu").strip()), wg_keepalive(),
+#           wg_port(), html.escape(wg_setting("wg_mtu").strip()), vpn_dns_row("wg"), wg_keepalive(),
 #           html.escape(wg_setting("wg_ips_per_day").strip()),
 #           html.escape(wg_setting("wg_unused_days").strip())))
 #    rows = STORE.q("SELECT d.*, u.username, u.phone, u.telegram_id FROM wg_devices d"
@@ -39826,7 +39910,7 @@ exit 0
 #    made here - the listener off, or the key sealed on another machine."""
 #    port = ovpn_port(store, proto)
 #    pki = ovpn_pki(store, create=False)
-#    key = unseal(dev["private_key"])
+#    key, mtu = unseal(dev["private_key"]), panel_mod().vpn_mtu(store, "ovpn")
 #    if not port or not pki or key is None:
 #        return ""
 #    return ("# doctor dns - OpenVPN %s\n"
@@ -39841,10 +39925,11 @@ exit 0
 #            "remote-cert-tls server\n"
 #            "verify-x509-name %s name\n"
 #            "verb 3\n"
+#            "%s"
 #            "<ca>\n%s</ca>\n<cert>\n%s</cert>\n<key>\n%s</key>\n<tls-crypt>\n%s</tls-crypt>\n"
 #            % (proto.upper(), "udp" if proto == "udp" else "tcp-client",
 #               ovpn_endpoint_host(store, dev["relay"]), port, OVPN_SERVER_CN,
-#               pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
+#               "tun-mtu %d\n" % mtu if mtu else "", pki["ca"], dev["cert"], key.decode("ascii"), pki["tc"]))
 #
 #
 #def ovpn_ready_relays():
@@ -39941,7 +40026,10 @@ exit 0
 #        "<div class='set-row'><span>آدرس سرور در پروفایل</span><div class='seg'>"
 #        "<label><input type='radio' name='endpoint' value='ip'%s>آی‌پی رله</label>"
 #        "<label><input type='radio' name='endpoint' value='domain'%s>دامنهٔ رله</label>"
-#        "</div></div></div>"
+#        "</div></div>"
+#        "<label class='set-row'><span>MTU<small>خالی یعنی پیش‌فرض (۱۵۰۰)؛ از ۱۲۸۰ تا ۱۵۰۰"
+#        "</small></span><input name='mtu' value='%s' size='6' dir='ltr' placeholder='پیش‌فرض'"
+#        " inputmode='numeric'></label>%s</div>"
 #        "<div class='set-save'><button>ذخیره</button></div></form>"
 #        "<details class='help'><summary>راهنما</summary>"
 #        "<p class='muted'>مثل وایرگارد: گوشی مشتری با OpenVPN فقط به رلهٔ ایران وصل می‌شود و "
@@ -39953,13 +40041,14 @@ exit 0
 #        "۲۰۰۰۰ تا ۲۰۹۹۹ و پورت‌های تونل) را نمی‌شود گرفت. UDP و TCP می‌توانند یک عدد "
 #        "باشند. پورت و آدرس در پروفایل‌های ساخته‌شده هم هست: بعد از عوض کردنشان، "
 #        "مشتری‌ها باید فایل را دوباره بگیرند. پروفایل‌ها را مشتری خودش از پنل یا ربات "
-#        "می‌گیرد، یا شما از «کاربران ← 📱 دستگاه‌ها».</p></details></div>"
+#        "می‌گیرد، یا شما از «کاربران ← 📱 دستگاه‌ها».</p>%s</details></div>"
 #        % (p, " checked" if on else "",
 #           "".join(rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
 #           " checked" if picked_plans is None else "", " checked" if picked_plans is not None else "",
 #           plan_rows,
 #           ovpn_port(STORE, "udp"), ovpn_port(STORE, "tcp"),
-#           " checked" if endpoint != "domain" else "", " checked" if endpoint == "domain" else ""))
+#           " checked" if endpoint != "domain" else "", " checked" if endpoint == "domain" else "",
+#           html.escape(setting("ovpn_mtu"), quote=True), vpn_dns_row("ovpn"), VPN_NET_HELP))
 #    devs = STORE.q("SELECT d.*, u.username, u.phone, u.telegram_id FROM ovpn_devices d"
 #                   " JOIN users u ON u.id = d.user_id"
 #                   " ORDER BY d.last_seen IS NULL, d.last_seen DESC, d.id DESC LIMIT 200")
@@ -40056,6 +40145,10 @@ exit 0
 #        "نشانه‌هایی مثل ! @ # * - . ؛ یکی برای همهٔ مشتری‌ها. عوضش کنید، همه باید کلید تازه "
 #        "را در گوشی بگذارند</small></span><input name='psk' value='%s' size='24' dir='ltr' "
 #        "maxlength='64' autocomplete='off'></label></div>"
+#        "<div class='set-group'><h3>اتصال</h3>"
+#        "<label class='set-row'><span>MTU<small>خالی یعنی پیش‌فرض (۱۲۸۰)؛ از ۱۲۰۰ تا ۱۴۶۰"
+#        "</small></span><input name='mtu' value='%s' size='6' dir='ltr' placeholder='پیش‌فرض'"
+#        " inputmode='numeric'></label>%s</div>"
 #        "<div class='set-group'><h3>رله‌هایی که L2TP دارند</h3>"
 #        "<div class='set-list'>%s</div></div>"
 #        "<div class='set-group'><h3>پلن‌هایی که L2TP دارند</h3>"
@@ -40081,14 +40174,15 @@ exit 0
 #        "Gateway شبکهٔ دور» (ویندوز) خاموش باشد، وگرنه بقیهٔ اینترنت مشتری قطع می‌شود. "
 #        "اندروید ۱۲ به بعد L2TP ندارد. هر حساب روی هر رله یک اتصال هم‌زمان دارد؛ اتصال "
 #        "تازه قبلی را قطع می‌کند. پورت‌های UDP ۵۰۰، ۴۵۰۰ و ۱۷۰۱ رله برای L2TP است. اگر آی‌پی "
-#        "مشتری به حساب دیگری ثبت باشد (مثلاً دو نفر پشت یک اینترنت)، برایش ثبت نمی‌شود.</p>"
+#        "مشتری به حساب دیگری ثبت باشد (مثلاً دو نفر پشت یک اینترنت)، برایش ثبت نمی‌شود.</p>%s"
 #        "</details></div>"
 #        % (p, " checked" if on else "", " checked" if setting("l2tp_through") == "1" else "",
 #           " checked" if ipsec else "",
 #           html.escape(psk, quote=True),
+#           html.escape(setting("l2tp_mtu"), quote=True), vpn_dns_row("l2tp"),
 #           "".join(relay_rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
 #           " checked" if picked_plans is None else "", " checked" if picked_plans is not None
-#           else "", plan_rows))
+#           else "", plan_rows, VPN_NET_HELP))
 #    rows = STORE.q("SELECT a.*, u.username, u.phone, u.telegram_id,"
 #                   " (SELECT group_concat(s.relay || ' ' || s.ip, ', ') FROM l2tp_sessions s"
 #                   "  WHERE s.user_id = a.user_id) live"
@@ -47381,8 +47475,9 @@ exit 0
 #            for key, what in (("ips", "سقف آی‌پی روزانه"), ("unused", "روزهای حذف خودکار")):
 #                if vals[key] and not vals[key].isdigit():
 #                    return back("!%s را با عدد بنویسید؛ خالی یعنی خاموش" % what)
-#            if vals["mtu"] and not (vals["mtu"].isdigit() and 1280 <= int(vals["mtu"]) <= 1500):
-#                return back("!MTU عددی از ۱۲۸۰ تا ۱۵۰۰ است؛ خالی یعنی پیش‌فرض")
+#            net, bad = vpn_net_form("wg", vals["mtu"], one("dns"))
+#            if bad:
+#                return back(bad)
 #            if not (vals["keepalive"].isdigit() and int(vals["keepalive"]) <= 120):
 #                return back("!Keepalive عددی از ۰ تا ۱۲۰ ثانیه است")
 #            if not WG_NAME_RE.fullmatch(vals["name"]):
@@ -47392,10 +47487,11 @@ exit 0
 #            plan_ids = {str(r["id"]) for r in STORE.q("SELECT id FROM plans")}
 #            plans = [x for x in params.get("plan", []) if x in plan_ids]
 #            settings = {
+#                **net,
 #                "wg_on": "1" if one("on") == "1" else "0", "wg_port": vals["port"],
 #                "wg_self": "1" if one("self") == "1" else "0",
 #                "wg_bind_ip": "1" if one("bind") == "1" else "0",
-#                "wg_ips_per_day": vals["ips"], "wg_mtu": vals["mtu"],
+#                "wg_ips_per_day": vals["ips"],
 #                "wg_keepalive": vals["keepalive"], "wg_unused_days": vals["unused"],
 #                "wg_name": vals["name"],
 #                "wg_endpoint": "domain" if one("endpoint") == "domain" else "ip",
@@ -47422,9 +47518,12 @@ exit 0
 #                ports[proto] = str(int(raw))
 #            if ports["udp"] == "0" and ports["tcp"] == "0":
 #                return back("!دست‌کم یکی از UDP و TCP باید پورت داشته باشد")
+#            net, bad = vpn_net_form("ovpn", one("mtu").strip(), one("dns"))
+#            if bad:
+#                return back(bad)
 #            known = relay_list()
 #            ticked = [r for r in params.get("relay", []) if r in known]
-#            settings = {"ovpn_on": "1" if one("on") == "1" else "0",
+#            settings = {**net, "ovpn_on": "1" if one("on") == "1" else "0",
 #                        "ovpn_udp": ports["udp"], "ovpn_tcp": ports["tcp"],
 #                        "ovpn_endpoint": "domain" if one("endpoint") == "domain" else "ip",
 #                        "ovpn_relays": "" if set(ticked) == set(known) else json.dumps(ticked),
@@ -47450,7 +47549,10 @@ exit 0
 #                            " ! @ # * - . ؛ بدون فاصله و گیومه")
 #            if one("on") == "1" and ipsec and not psk:
 #                return back("!برای IPsec کلید مشترک بگذارید، یا IPsec را خاموش کنید")
-#            settings = {"l2tp_on": "1" if one("on") == "1" else "0",
+#            net, bad = vpn_net_form("l2tp", one("mtu").strip(), one("dns"))
+#            if bad:
+#                return back(bad)
+#            settings = {**net, "l2tp_on": "1" if one("on") == "1" else "0",
 #                        "l2tp_ipsec": "1" if ipsec else "0", "l2tp_psk": psk,
 #                        "l2tp_through": "1" if one("through") == "1" else "0",
 #                        "l2tp_relays": "" if set(ticked) == set(known) else json.dumps(ticked),
@@ -55163,6 +55265,7 @@ exit 0
 ## What each can be told: the form's field, and what it is.
 #VPN_FIELDS = {
 #    "wireguard": {"port": ("port", "UDP port"), "mtu": ("mtu", "1280 to 1500, or off for the usual"),
+#                  "dns": ("dns", "one or two addresses with a comma, or off for the relay's own"),
 #                  "keepalive": ("keepalive", "seconds, 0 to 120"),
 #                  "name": ("name", "the tunnel's name in the customer's app"),
 #                  "ips-per-day": ("ips", "addresses one config may connect from in a day, or off"),
@@ -55171,8 +55274,12 @@ exit 0
 #                  "self": ("self", "customers make their own configs: on or off"),
 #                  "bind": ("bind", "register the address they connect from: on or off")},
 #    "openvpn": {"udp": ("udp", "UDP port, or off"), "tcp": ("tcp", "TCP port, or off"),
+#                "mtu": ("mtu", "1280 to 1500, or off for the usual"),
+#                "dns": ("dns", "one or two addresses with a comma, or off for the relay's own"),
 #                "endpoint": ("endpoint", "profiles name the relay by: ip or domain")},
 #    "l2tp": {"ipsec": ("ipsec", "on or off"),
+#             "mtu": ("mtu", "1200 to 1460, or off for the usual 1280"),
+#             "dns": ("dns", "one or two addresses with a comma, or off for the relay's own"),
 #             "key": ("psk", "the shared key of IPsec; asked for, never shown while typed")}}
 #
 #
@@ -55194,9 +55301,10 @@ exit 0
 #    form = {"on": s(key + "_on"),
 #            "relay": [r for r in A.relay_list() if relays is None or r in relays],
 #            "plan": [str(p["id"]) for p in vpn_plans()] if plans is None else plans,
-#            "plans_mode": "all" if plans is None else "some"}
+#            "plans_mode": "all" if plans is None else "some",
+#            "mtu": s(key + "_mtu").strip(), "dns": s(key + "_dns")}
 #    if name == "wireguard":
-#        form.update(port=A.wg_port(), ips=s("wg_ips_per_day").strip(), mtu=s("wg_mtu").strip(),
+#        form.update(port=A.wg_port(), ips=s("wg_ips_per_day").strip(),
 #                    keepalive=A.wg_keepalive(), unused=s("wg_unused_days").strip(), name=A.wg_name(),
 #                    endpoint=s("wg_endpoint") or "ip",
 #                    self="0" if s("wg_self") == "0" else "1", bind="0" if s("wg_bind_ip") == "0" else "1")
@@ -55204,7 +55312,8 @@ exit 0
 #        form.update(udp=A.ovpn_port(A.STORE, "udp"), tcp=A.ovpn_port(A.STORE, "tcp"),
 #                    endpoint=s("ovpn_endpoint") or "ip")
 #    else:
-#        form.update(ipsec="0" if s("l2tp_ipsec") == "0" else "1", psk=s("l2tp_psk"))
+#        form.update(ipsec="0" if s("l2tp_ipsec") == "0" else "1", psk=s("l2tp_psk"),
+#                    through="1" if s("l2tp_through") == "1" else "0")
 #    return form
 #
 #
@@ -55237,6 +55346,8 @@ exit 0
 #        return "set" if v else "not set"
 #    if field in ("self", "bind", "ipsec"):
 #        return "on" if v == "1" else "off"
+#    if field in ("mtu", "dns") and not v:
+#        return "the usual" if field == "mtu" else "the relay's own"
 #    return str(v) if v not in ("", 0) else "off"
 #
 #
@@ -55285,6 +55396,8 @@ exit 0
 #    elif field == "endpoint":
 #        if value not in ("ip", "domain"):
 #            raise Stop("ip or domain")
+#    elif field == "dns":
+#        value = "" if value == "off" else value
 #    elif field != "name":
 #        value = "" if value == "off" else number(value, field)
 #        value = "0" if not value and field in ("udp", "tcp", "keepalive") else value
@@ -64738,6 +64851,7 @@ exit 0
 #"DNS قالب‌ها": "Templates’ DNS",
 #"DNS و همگام‌سازی": "DNS and sync",
 #"DNS پشتیبان": "Backup DNS",
+#"DNS یک یا دو آی‌پی است، با ویرگول؛ خالی یعنی DNS خود رله": "DNS is one or two IP addresses with a comma; empty means the relay's own DNS",
 #"DNSهای این مشتری ذخیره شد": "This customer’s DNS servers saved",
 #"DoH (آیفون، ویندوز، مرورگر):": "DoH (iPhone, Windows, browser):",
 #"DoQ (برنامه‌ها و مودم‌هایی که دارند):": "DoQ (apps and routers that have it):",
@@ -64765,7 +64879,10 @@ exit 0
 #"L2TP خاموش شد": "L2TP turned off",
 #"L2TP روشن است ولی کلید مشترک ندارد؛ تا کلید نگذارید یا IPsec را خاموش نکنید، روی رله‌ها روشن نمی‌شود.": "L2TP is on but has no pre-shared key; until you set a key or turn IPsec off, it does not come on on the relays.",
 #"L2TP روی رله‌های انتخاب‌شده": "L2TP on the chosen relays",
+#"MTU عددی از ۱۲۰۰ تا ۱۴۶۰ است؛ خالی یعنی پیش‌فرض": "The MTU is a number from 1200 to 1460; empty means the default",
 #"MTU عددی از ۱۲۸۰ تا ۱۵۰۰ است؛ خالی یعنی پیش‌فرض": "The MTU is a number from 1280 to 1500; empty means the default",
+#"MTU و DNS داخل کانفیگ‌اند: بعد از عوض کردنشان، مشتری باید کانفیگ را دوباره بگیرد؛ کانفیگ‌های قبلی با همان مقدار قبلی کار می‌کنند.": "MTU and DNS are inside the config: after changing them the customer has to get the config again; the ones given before keep working with the old values.",
+#"MTU و DNS: خالی بمانند، همه‌چیز پیش‌فرض است. اگر روی بعضی اینترنت‌ها صفحه‌ها نیمه باز می‌شوند MTU کمتر را امتحان کنید. با عوض کردنشان، اتصال‌های الان یک بار قطع و وصل می‌شوند.": "MTU and DNS: left empty, everything is at its default. If pages open only halfway on some connections, try a smaller MTU. Changing them drops the connections there are now once, and they connect again.",
 #"OpenVPN خاموش است یا کلید روی این سرور باز نمی‌شود.": "OpenVPN is off, or the key cannot be opened on this server.",
 #"OpenVPN خاموش است؛ اول در تب OpenVPN روشنش کنید": "OpenVPN is off; turn it on in the OpenVPN tab first",
 #"OpenVPN خاموش شد": "OpenVPN turned off",
@@ -65923,6 +66040,9 @@ exit 0
 #"خالی = فروخته نمی‌شود": "Empty = not sold",
 #"خالی = همین سرور پنل (": "empty = this panel's server (",
 #"خالی است": "is empty",
+#"خالی یعنی DNS خود رله (پیشنهادی). یک یا دو آی‌پی، با ویرگول. با DNS دیگر، سرویس‌هایی که این سرویس باز می‌کند از راه DNS باز نمی‌شوند": "Empty means the relay's own DNS (recommended). One or two IP addresses with a comma. With another DNS, the services this one opens do not open by DNS",
+#"خالی یعنی پیش‌فرض (۱۲۸۰)؛ از ۱۲۰۰ تا ۱۴۶۰": "Empty means the default (1280); 1200 to 1460",
+#"خالی یعنی پیش‌فرض (۱۵۰۰)؛ از ۱۲۸۰ تا ۱۵۰۰": "Empty means the default (1500); 1280 to 1500",
 #"خالی یعنی پیش‌فرض اپ (۱۴۲۰)": "Empty means the app's default (1420)",
 #"خاموش": "Off",
 #"خاموش است. اگر مشتری مشکلی دارد، از او بخواهید در پنل خودش «گزارش DNS برای پشتیبانی» را روشن کند و همان سرویس را دوباره باز کند؛ بعد این‌جا دیده می‌شود. زنده دیدن در همان لحظه:": "is off. If a customer has a problem, ask them to turn on “DNS report for support” in their own panel and open that same service again; it then shows here. Watching live, right now:",

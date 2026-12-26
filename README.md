@@ -830,6 +830,7 @@ sudo d-dns routes info x.com     # what happens to a domain, and why
 sudo d-dns stats 30              # customers, traffic, services, money
 sudo d-dns templates on Games steam netflix    # what a template opens; off to leave direct
 sudo d-dns vpn set wireguard port 51820        # also: vpn show, allow, deny, relay-on
+sudo d-dns vpn set openvpn mtu 1300            # and dns, for all three VPNs; off is the default
 sudo d-dns bot setup             # the Telegram bot, step by step
 sudo d-dns settings              # also: admins
 ```

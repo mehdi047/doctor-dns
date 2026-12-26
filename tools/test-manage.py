@@ -370,7 +370,7 @@ refused("a port that is taken", "vpn set openvpn udp 51999")
 refused("a port that is a word", "vpn set openvpn udp high", "number")
 refused("both of OpenVPN's off", "vpn set openvpn udp off", "") if do("vpn set openvpn tcp off")[0] == 0 else check("tcp off", False)
 check("  one is left", admin.ovpn_port(S, "tcp") == 0 and admin.ovpn_port(S, "udp") == 1194)
-refused("a setting that is not one", "vpn set openvpn mtu 3", "udp")
+refused("a setting that is not one", "vpn set openvpn colour 3", "udp")
 S.run("INSERT INTO plans (name, template_id, days, created_at) VALUES ('Silver', 1, 30, ?)", (now(),))
 ids = {r["name"]: str(r["id"]) for r in S.q("SELECT * FROM plans")}
 good("every plan", "vpn allow openvpn all")

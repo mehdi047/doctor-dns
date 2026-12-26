@@ -631,6 +631,7 @@ SOLD = {"wireguard": "wg_devices", "openvpn": "ovpn_devices", "l2tp": "l2tp_acco
 # What each can be told: the form's field, and what it is.
 VPN_FIELDS = {
     "wireguard": {"port": ("port", "UDP port"), "mtu": ("mtu", "1280 to 1500, or off for the usual"),
+                  "dns": ("dns", "one or two addresses with a comma, or off for the relay's own"),
                   "keepalive": ("keepalive", "seconds, 0 to 120"),
                   "name": ("name", "the tunnel's name in the customer's app"),
                   "ips-per-day": ("ips", "addresses one config may connect from in a day, or off"),
@@ -639,8 +640,12 @@ VPN_FIELDS = {
                   "self": ("self", "customers make their own configs: on or off"),
                   "bind": ("bind", "register the address they connect from: on or off")},
     "openvpn": {"udp": ("udp", "UDP port, or off"), "tcp": ("tcp", "TCP port, or off"),
+                "mtu": ("mtu", "1280 to 1500, or off for the usual"),
+                "dns": ("dns", "one or two addresses with a comma, or off for the relay's own"),
                 "endpoint": ("endpoint", "profiles name the relay by: ip or domain")},
     "l2tp": {"ipsec": ("ipsec", "on or off"),
+             "mtu": ("mtu", "1200 to 1460, or off for the usual 1280"),
+             "dns": ("dns", "one or two addresses with a comma, or off for the relay's own"),
              "key": ("psk", "the shared key of IPsec; asked for, never shown while typed")}}
 
 
@@ -662,9 +667,10 @@ def vpn_form(name):
     form = {"on": s(key + "_on"),
             "relay": [r for r in A.relay_list() if relays is None or r in relays],
             "plan": [str(p["id"]) for p in vpn_plans()] if plans is None else plans,
-            "plans_mode": "all" if plans is None else "some"}
+            "plans_mode": "all" if plans is None else "some",
+            "mtu": s(key + "_mtu").strip(), "dns": s(key + "_dns")}
     if name == "wireguard":
-        form.update(port=A.wg_port(), ips=s("wg_ips_per_day").strip(), mtu=s("wg_mtu").strip(),
+        form.update(port=A.wg_port(), ips=s("wg_ips_per_day").strip(),
                     keepalive=A.wg_keepalive(), unused=s("wg_unused_days").strip(), name=A.wg_name(),
                     endpoint=s("wg_endpoint") or "ip",
                     self="0" if s("wg_self") == "0" else "1", bind="0" if s("wg_bind_ip") == "0" else "1")
@@ -672,7 +678,8 @@ def vpn_form(name):
         form.update(udp=A.ovpn_port(A.STORE, "udp"), tcp=A.ovpn_port(A.STORE, "tcp"),
                     endpoint=s("ovpn_endpoint") or "ip")
     else:
-        form.update(ipsec="0" if s("l2tp_ipsec") == "0" else "1", psk=s("l2tp_psk"))
+        form.update(ipsec="0" if s("l2tp_ipsec") == "0" else "1", psk=s("l2tp_psk"),
+                    through="1" if s("l2tp_through") == "1" else "0")
     return form
 
 
@@ -705,6 +712,8 @@ def vpn_value(name, field, form):
         return "set" if v else "not set"
     if field in ("self", "bind", "ipsec"):
         return "on" if v == "1" else "off"
+    if field in ("mtu", "dns") and not v:
+        return "the usual" if field == "mtu" else "the relay's own"
     return str(v) if v not in ("", 0) else "off"
 
 
@@ -753,6 +762,8 @@ def vpn_set(name, field, value):
     elif field == "endpoint":
         if value not in ("ip", "domain"):
             raise Stop("ip or domain")
+    elif field == "dns":
+        value = "" if value == "off" else value
     elif field != "name":
         value = "" if value == "off" else number(value, field)
         value = "0" if not value and field in ("udp", "tcp", "keepalive") else value

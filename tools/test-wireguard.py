@@ -54,6 +54,7 @@ def load(path, mod):
 panel = load("templates/smartdns-panel", "panel")
 sync = load("templates/smartdns-sync", "sync")
 admin = load("templates/smartdns-admin", "admin")
+admin.panel_mod = lambda: panel
 panel.log = sync.log = admin.log = lambda *a: None
 
 RELAY, OTHER = "198.51.100.1", "198.51.100.2"

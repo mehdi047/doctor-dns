@@ -508,6 +508,7 @@ sudo d-dns routes info x.com     # با یک دامنه چه می‌شود، و 
 sudo d-dns stats 30              # مشتری‌ها، ترافیک، سرویس‌ها، درآمد
 sudo d-dns templates on Games steam netflix    # سرویس‌های یک قالب؛ off یعنی مستقیم
 sudo d-dns vpn set wireguard port 51820        # همین‌طور: vpn show، allow، deny، relay-on
+sudo d-dns vpn set openvpn mtu 1300            # همین‌طور dns؛ برای هر سه VPN، off یعنی پیش‌فرض
 sudo d-dns bot setup             # راه‌اندازی ربات تلگرام، قدم‌به‌قدم
 sudo d-dns settings              # همین‌طور: admins
 ```

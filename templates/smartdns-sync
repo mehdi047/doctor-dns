@@ -5177,7 +5177,18 @@ def clean_ovpn_clients(raw):
     return out
 
 
-def ovpn_conf_text(proto, port, relay):
+def vpn_choice(raw, low, high):
+    """The admin's own MTU and DNS for a VPN, as the panel sent them: None
+    and [] while they set none, or from a panel too old to say."""
+    mtu, dns = raw.get("mtu"), raw.get("dns")
+    return (mtu if type(mtu) is int and low <= mtu <= high else None,
+            [d for d in (dns if isinstance(dns, list) else [])
+             if isinstance(d, str) and is_ipv4(d)][:2])
+
+
+def ovpn_conf_text(proto, port, relay, mtu=None, dns=()):
+    """`mtu`: this end's, and pushed to the apps that take it (2.6 on); the
+    older ones have it in their profile."""
     unit, tun, net = OVPN_SIDES[proto]
     return ("# written by smartdns-sync: OpenVPN (%s) to this relay and nothing else\n"
             "port %d\n"
@@ -5196,7 +5207,7 @@ def ovpn_conf_text(proto, port, relay):
             "client-config-dir %s/smartdns-ccd-%s\n"
             "ccd-exclusive\n"
             "push \"route %s 255.255.255.255\"\n"
-            "push \"dhcp-option DNS %s\"\n"
+            "%s%s"
             "keepalive 10 60\n"
             "persist-key\n"
             "persist-tun\n"
@@ -5207,7 +5218,9 @@ def ovpn_conf_text(proto, port, relay):
             "%s"
             % (proto.upper(), port, "udp" if proto == "udp" else "tcp-server", tun, net,
                OVPN_MASK, OVPN_KEYS, OVPN_KEYS, OVPN_KEYS, OVPN_KEYS, OVPN_DIR, proto,
-               relay, relay, unit, "explicit-exit-notify 1\n" if proto == "udp" else ""))
+               relay, "".join("push \"dhcp-option DNS %s\"\n" % d for d in dns or [relay]),
+               "tun-mtu %d\npush \"tun-mtu %d\"\n" % (mtu, mtu) if mtu else "",
+               unit, "explicit-exit-notify 1\n" if proto == "udp" else ""))
 
 
 def ovpn_have_pki():
@@ -5400,6 +5413,7 @@ def apply_ovpn(raw):
     clients = clean_ovpn_clients(raw.get("clients"))
     bind = bool(raw.get("bind"))
     peer_ips = ovpn_peer_ips(raw.get("clients")) if bind else {}
+    mtu, dns = vpn_choice(raw, 1280, 1500)
     ok = set().union(*peer_ips.values()) if peer_ips else set()
     wanted = {}
     for proto in OVPN_SIDES:
@@ -5436,7 +5450,7 @@ def apply_ovpn(raw):
         ports[proto] = port
         gone = ovpn_ccd(proto, clients)
         conf = os.path.join(OVPN_DIR, OVPN_SIDES[proto][0] + ".conf")
-        changed = write_if_changed(conf, ovpn_conf_text(proto, port, relay), 0o644)
+        changed = write_if_changed(conf, ovpn_conf_text(proto, port, relay, mtu, dns), 0o644)
         running = ovpn_unit(proto, "is-active").returncode == 0
         if changed or new_pki or not running:
             ovpn_unit(proto, "enable")
@@ -5594,7 +5608,7 @@ def l2tp_xl2tpd_text(through=False):
                                     L2TP_SERVER_NAME, L2TP_PPP_OPTIONS))
 
 
-def l2tp_ppp_text(relay):
+def l2tp_ppp_text(relay, mtu=None, dns=()):
     return ("# written by smartdns-sync: PPP for L2TP\n"
             "require-mschap-v2\n"
             "refuse-pap\n"
@@ -5602,13 +5616,14 @@ def l2tp_ppp_text(relay):
             "noccp\n"
             "nodefaultroute\n"
             "noproxyarp\n"
-            "ms-dns %s\n"
-            "mtu 1280\n"
-            "mru 1280\n"
+            "%s"
+            "mtu %d\n"
+            "mru %d\n"
             "lcp-echo-interval 30\n"
             "lcp-echo-failure 4\n"
             "ip-up-script %s\n"
-            "ip-down-script %s\n" % (relay, L2TP_UP, L2TP_DOWN))
+            "ip-down-script %s\n" % ("".join("ms-dns %s\n" % d for d in dns or [relay]),
+                                         mtu or 1280, mtu or 1280, L2TP_UP, L2TP_DOWN))
 
 
 # pppd runs these with the interface, the peer's address and - from xl2tpd
@@ -5815,7 +5830,7 @@ def apply_l2tp(raw):
         else:
             log(INFO, "L2TP: IPsec ready")
     l2tp_new = write_if_changed(L2TP_XL2TPD, l2tp_xl2tpd_text(through), 0o644)
-    l2tp_new |= write_if_changed(L2TP_PPP_OPTIONS, l2tp_ppp_text(relay), 0o644)
+    l2tp_new |= write_if_changed(L2TP_PPP_OPTIONS, l2tp_ppp_text(relay, *vpn_choice(raw, 1200, 1460)), 0o644)
     if l2tp_new or sh("systemctl", "is-active", "xl2tpd").returncode:
         sh("systemctl", "enable", "xl2tpd")
         done = sh("systemctl", "restart", "xl2tpd")
