@@ -337,7 +337,8 @@ listen [::]:80 default_server backlog=4096;
 ' \
             > /etc/nginx/smartdns-exit-http-default.conf
     fi
-    [ "$ROLE" = single ] && nft delete table ip smartdns_exitports >/dev/null 2>&1
+    # On a new machine there is no such table: that is not a failure.
+    if [ "$ROLE" = single ]; then nft delete table ip smartdns_exitports >/dev/null 2>&1 || true; fi
     for f in smartdns-share-tls.map smartdns-share-gate.map smartdns-share-http.conf; do
         [ -f "/etc/nginx/$f" ] && continue
         note_file "/etc/nginx/$f"
