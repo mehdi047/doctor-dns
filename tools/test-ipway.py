@@ -153,6 +153,30 @@ check("no private key goes to the other end",
 check("the keys are counted among the sealed", ("ip_way_ends", "private_key") in panel.SEALED_KEYS
       and ("ip_way_ends", "private_key") in admin.SEALED_KEYS)
 
+print("the addresses the program comes with")
+kept_cat, kept_rows = panel.CATALOGUE, store.q("SELECT * FROM custom_ips")
+shipped = [g for s in json.loads(read("domains/services.json"))["services"] for g in s["groups"] if g.get("ips")]
+check("every range of theirs is one an admin could have typed", shipped and all(
+    [c for c, _ in panel.ipway_parse("\n".join(g["ips"]), [R1])] == g["ips"] for g in shipped))
+panel.CATALOGUE = [{"key": "steam", "groups": [
+    {"key": "main", "domains": ["steam.example"]},
+    {"key": "cs2", "domains": [], "ips": ["155.133.226.0/24", "162.254.196.0/24"]},
+    {"key": "rare", "domains": [], "ips": ["9.9.9.0/24"], "opt_in": True}]}]
+store.run("DELETE FROM custom_ips")
+store.run("DELETE FROM template_services WHERE service_key = 'steam'")
+check("the default template has them, but what is off until asked for",
+      real_lists(store) == {1: ["155.133.226.0/24", "162.254.196.0/24"]}, real_lists(store))
+store.run("INSERT INTO template_services (template_id, service_key, group_key) VALUES (2, 'steam', 'cs2')")
+store.run("INSERT INTO template_domains_off (template_id, domain) VALUES (2, '162.254.196.0/24')")
+check("another only when ticked, without what was taken out",
+      real_lists(store)[2] == ["155.133.226.0/24"], real_lists(store))
+store.run("DELETE FROM template_services WHERE service_key = 'steam'")
+store.run("DELETE FROM template_domains_off WHERE domain = '162.254.196.0/24'")
+panel.CATALOGUE = kept_cat
+for r in kept_rows:
+    store.run("INSERT INTO custom_ips (cidr, note, added_at, group_id) VALUES (?, ?, ?, ?)",
+              (r["cidr"], r["note"], r["added_at"], r["group_id"]))
+
 print("the customer's config")
 dev = lambda uid=2: store.one("SELECT * FROM wg_devices WHERE user_id = ?", (uid,))
 check("no way up yet: nothing named, nothing out of date",

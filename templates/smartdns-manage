@@ -475,6 +475,11 @@ def templates_list():
     print("\n " + grey("what one opens:  d-dns templates services <template>"))
 
 
+def members(g):
+    """A group's domains, and its IP addresses: ticked one by one alike."""
+    return g["domains"] + g.get("ips", [])
+
+
 def groups_of(t):
     """What the panel's page of this template has: (service, group, whether it
     goes through the exit, its domains that do)."""
@@ -483,7 +488,7 @@ def groups_of(t):
     for svc in A.catalogue_now():
         for g in svc["groups"]:
             on = (svc["key"], g["key"]) in have and not g.get("locked")
-            out.append((svc, g, on, [d for d in g["domains"] if d not in off] if on else []))
+            out.append((svc, g, on, [d for d in members(g) if d not in off] if on else []))
     return out
 
 
@@ -496,7 +501,7 @@ def templates_services(ident, word=""):
     t = template(ident)
     rows = [["on" if on else "never" if g.get("locked") else "off", group_name(svc, g),
              "%s.%s" % (svc["key"], g["key"]) if len(svc["groups"]) > 1 else svc["key"],
-             "%d of %d" % (len(live), len(g["domains"]))] for svc, g, on, live in groups_of(t)]
+             "%d of %d" % (len(live), len(members(g)))] for svc, g, on, live in groups_of(t)]
     rows = [r for r in rows if word.lower() in " ".join(r[1:3]).lower()]
     print(" %s\n" % bold(plain(t["name"])))
     table(["", "SERVICE", "CALLED", "DOMAINS"], rows, "no such service")
@@ -515,7 +520,7 @@ def templates_switch(ident, words, on):
     for word in words.lower().split():
         named = [(s, g) for s, g, _, _ in rows if word == s["key"] or word == "%s.%s" % (s["key"], g["key"])]
         kind = [(s, g) for s, g, _, _ in rows if word == "all" or word == g.get("section", s.get("section"))]
-        single = [(s, g) for s, g, _, _ in rows if word in g["domains"]]
+        single = [(s, g) for s, g, _, _ in rows if word in members(g)]
         if not (named or kind or single):
             raise Stop("no such service, kind or domain: %s" % word[:60])
         for s, g in named or kind or single:
@@ -533,7 +538,7 @@ def templates_switch(ident, words, on):
                 if not sure("%s: %s. Go ahead?" % (group_name(s, g), english(g.get("note", "")))):
                     return
             if named or kind:
-                live[at] = set(g["domains"]) if on else None
+                live[at] = set(members(g)) if on else None
             else:
                 left_ = (live[at] or set()) | {word} if on else (live[at] or set()) - {word}
                 live[at] = left_ or None
@@ -1499,9 +1504,9 @@ def picks(kind, of=""):
     mark = lambda on, s: "[%s] %s" % ("x" if on else " ", s)
     if kind == "services":
         return [("%s.%s" % (s["key"], g["key"]), mark(on, group_name(s, g)), "%s%s" % (
-                 "%d of %d domains" % (len(live), len(g["domains"])) if on else "direct",
+                 "%d of %d domains" % (len(live), len(members(g))) if on else "direct",
                  " - " + english(g["note"]) if g.get("note") else ""))
-                for s, g, on, live in groups_of(template(of)) if g["domains"] and not g.get("locked")]
+                for s, g, on, live in groups_of(template(of)) if members(g) and not g.get("locked")]
     if kind == "own_templates":
         return [(t["id"], t["name"] + theirs(t), "")
                 for t in q("SELECT * FROM templates WHERE is_default = 0 ORDER BY id")]

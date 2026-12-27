@@ -11865,16 +11865,35 @@ exit 0
 #    return out
 #
 #
+#SHIPPED = []
+#
+#
+#def shipped_ips():
+#    """[(service, group, its addresses, off until asked for)] of the
+#    catalogue: games whose servers are reached by address, their ranges known.
+#    The admin panel, which loads this file for its functions, has no CATALOGUE
+#    here."""
+#    if not CATALOGUE and not SHIPPED:
+#        SHIPPED.append(load_catalogue())
+#    return [(svc["key"], g["key"], g["ips"], bool(g.get("opt_in")))
+#            for svc in CATALOGUE or SHIPPED[0] for g in svc["groups"]
+#            if g.get("ips") and not g.get("locked") and "group_id" not in svc]
+#
+#
 #def ipway_lists(store):
 #    """{template id: [network, ...]} of the templates that have any, each
-#    without overlaps - chosen as custom_for chooses the domains."""
-#    rows = store.q("SELECT cidr, group_id FROM custom_ips ORDER BY cidr")
+#    without overlaps - chosen as custom_for chooses the domains, and the
+#    catalogue's own as routed_for does."""
+#    rows, ours = store.q("SELECT cidr, group_id FROM custom_ips ORDER BY cidr"), shipped_ips()
 #    out = {}
-#    for t in store.q("SELECT id, is_default FROM templates") if rows else ():
+#    for t in store.q("SELECT id, is_default FROM templates") if rows or ours else ():
 #        ticked, off = store.template_groups(t["id"]), store.template_domains_off(t["id"])
 #        nets = [ipaddress.ip_network(r["cidr"]) for r in rows if t["is_default"] or (
 #            ("custom" if r["group_id"] is None else "cg%d" % r["group_id"], "main") in ticked
 #            and r["cidr"] not in off)]
+#        for svc, grp, ips, opt_in in ours:
+#            if not opt_in if t["is_default"] else (svc, grp) in ticked:
+#                nets += [ipaddress.ip_network(c) for c in ips if t["is_default"] or c not in off]
 #        if nets:
 #            out[t["id"]] = [str(n) for n in ipaddress.collapse_addresses(nets)]
 #    return out
@@ -56295,6 +56314,11 @@ exit 0
 #    print("\n " + grey("what one opens:  d-dns templates services <template>"))
 #
 #
+#def members(g):
+#    """A group's domains, and its IP addresses: ticked one by one alike."""
+#    return g["domains"] + g.get("ips", [])
+#
+#
 #def groups_of(t):
 #    """What the panel's page of this template has: (service, group, whether it
 #    goes through the exit, its domains that do)."""
@@ -56303,7 +56327,7 @@ exit 0
 #    for svc in A.catalogue_now():
 #        for g in svc["groups"]:
 #            on = (svc["key"], g["key"]) in have and not g.get("locked")
-#            out.append((svc, g, on, [d for d in g["domains"] if d not in off] if on else []))
+#            out.append((svc, g, on, [d for d in members(g) if d not in off] if on else []))
 #    return out
 #
 #
@@ -56316,7 +56340,7 @@ exit 0
 #    t = template(ident)
 #    rows = [["on" if on else "never" if g.get("locked") else "off", group_name(svc, g),
 #             "%s.%s" % (svc["key"], g["key"]) if len(svc["groups"]) > 1 else svc["key"],
-#             "%d of %d" % (len(live), len(g["domains"]))] for svc, g, on, live in groups_of(t)]
+#             "%d of %d" % (len(live), len(members(g)))] for svc, g, on, live in groups_of(t)]
 #    rows = [r for r in rows if word.lower() in " ".join(r[1:3]).lower()]
 #    print(" %s\n" % bold(plain(t["name"])))
 #    table(["", "SERVICE", "CALLED", "DOMAINS"], rows, "no such service")
@@ -56335,7 +56359,7 @@ exit 0
 #    for word in words.lower().split():
 #        named = [(s, g) for s, g, _, _ in rows if word == s["key"] or word == "%s.%s" % (s["key"], g["key"])]
 #        kind = [(s, g) for s, g, _, _ in rows if word == "all" or word == g.get("section", s.get("section"))]
-#        single = [(s, g) for s, g, _, _ in rows if word in g["domains"]]
+#        single = [(s, g) for s, g, _, _ in rows if word in members(g)]
 #        if not (named or kind or single):
 #            raise Stop("no such service, kind or domain: %s" % word[:60])
 #        for s, g in named or kind or single:
@@ -56353,7 +56377,7 @@ exit 0
 #                if not sure("%s: %s. Go ahead?" % (group_name(s, g), english(g.get("note", "")))):
 #                    return
 #            if named or kind:
-#                live[at] = set(g["domains"]) if on else None
+#                live[at] = set(members(g)) if on else None
 #            else:
 #                left_ = (live[at] or set()) | {word} if on else (live[at] or set()) - {word}
 #                live[at] = left_ or None
@@ -57319,9 +57343,9 @@ exit 0
 #    mark = lambda on, s: "[%s] %s" % ("x" if on else " ", s)
 #    if kind == "services":
 #        return [("%s.%s" % (s["key"], g["key"]), mark(on, group_name(s, g)), "%s%s" % (
-#                 "%d of %d domains" % (len(live), len(g["domains"])) if on else "direct",
+#                 "%d of %d domains" % (len(live), len(members(g))) if on else "direct",
 #                 " - " + english(g["note"]) if g.get("note") else ""))
-#                for s, g, on, live in groups_of(template(of)) if g["domains"] and not g.get("locked")]
+#                for s, g, on, live in groups_of(template(of)) if members(g) and not g.get("locked")]
 #    if kind == "own_templates":
 #        return [(t["id"], t["name"] + theirs(t), "")
 #                for t in q("SELECT * FROM templates WHERE is_default = 0 ORDER BY id")]
@@ -61533,6 +61557,26 @@ exit 0
 #            "steamusercontent.com"
 #          ],
 #          "section": "downloads"
+#        },
+#        {
+#          "key": "cs2",
+#          "label": "کانتر ۲ — سرورهای اروپا (آی‌پی، با وایرگارد یا OpenVPN)",
+#          "domains": [],
+#          "ips": [
+#            "146.66.155.0/24",
+#            "152.233.52.0/24",
+#            "155.133.226.0/24",
+#            "155.133.230.0/24",
+#            "155.133.246.0/24",
+#            "155.133.248.0/24",
+#            "155.133.252.0/24",
+#            "162.254.196.0/24",
+#            "162.254.197.0/24",
+#            "162.254.198.0/24",
+#            "185.25.182.0/24",
+#            "212.102.63.0/24",
+#            "89.222.108.0/24"
+#          ]
 #        }
 #      ],
 #      "section": "games"
@@ -69049,6 +69093,7 @@ exit 0
 #"کال آو دیوتی": "Call of Duty",
 #"کامل": "Full",
 #"کامند اند کانکر": "Command and Conquer",
+#"کانتر ۲ — سرورهای اروپا (آی‌پی، با وایرگارد یا OpenVPN)": "Counter-Strike 2 — Europe's servers (IP, by WireGuard or OpenVPN)",
 #"کانفیگ": "configs",
 #"کانفیگ تازه را بگیرید و جای قبلی بگذارید تا همهٔ بازی‌ها و سرویس‌ها درست کار کنند.": "Get the new config and put it in place of the old, so that every game and service works.",
 #"کانفیگ حذف شد": "Config deleted",

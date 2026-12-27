@@ -84,8 +84,12 @@ check("every game says who it is, in both languages",
 missing = sorted({ref for g in games for ref in g["needs"] if ref not in groups})
 check("every group a game needs exists in the catalogue", not missing, str(missing))
 reachable = {ref for g in games for ref in g["needs"]}
+# One of IP addresses alone is a help to WireGuard customers, not a need: a
+# game named by it would be missing for everybody whose template lacks it.
+by_ip = {"%s/%s" % (s_["key"], g["key"]) for s_ in services for g in s_["groups"]
+         if g.get("ips") and not g["domains"]}
 orphan = sorted(k for k in groups if k.split("/")[0] in game_section
-                and k not in reachable)
+                and k not in reachable and k not in by_ip)
 check("no group of a game service is unreachable from the list", not orphan,
       str(orphan))
 check("a game needs at least one group",

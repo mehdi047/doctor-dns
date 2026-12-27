@@ -4456,16 +4456,35 @@ def ipway_parse(text, relays=(), have=()):
     return out
 
 
+SHIPPED = []
+
+
+def shipped_ips():
+    """[(service, group, its addresses, off until asked for)] of the
+    catalogue: games whose servers are reached by address, their ranges known.
+    The admin panel, which loads this file for its functions, has no CATALOGUE
+    here."""
+    if not CATALOGUE and not SHIPPED:
+        SHIPPED.append(load_catalogue())
+    return [(svc["key"], g["key"], g["ips"], bool(g.get("opt_in")))
+            for svc in CATALOGUE or SHIPPED[0] for g in svc["groups"]
+            if g.get("ips") and not g.get("locked") and "group_id" not in svc]
+
+
 def ipway_lists(store):
     """{template id: [network, ...]} of the templates that have any, each
-    without overlaps - chosen as custom_for chooses the domains."""
-    rows = store.q("SELECT cidr, group_id FROM custom_ips ORDER BY cidr")
+    without overlaps - chosen as custom_for chooses the domains, and the
+    catalogue's own as routed_for does."""
+    rows, ours = store.q("SELECT cidr, group_id FROM custom_ips ORDER BY cidr"), shipped_ips()
     out = {}
-    for t in store.q("SELECT id, is_default FROM templates") if rows else ():
+    for t in store.q("SELECT id, is_default FROM templates") if rows or ours else ():
         ticked, off = store.template_groups(t["id"]), store.template_domains_off(t["id"])
         nets = [ipaddress.ip_network(r["cidr"]) for r in rows if t["is_default"] or (
             ("custom" if r["group_id"] is None else "cg%d" % r["group_id"], "main") in ticked
             and r["cidr"] not in off)]
+        for svc, grp, ips, opt_in in ours:
+            if not opt_in if t["is_default"] else (svc, grp) in ticked:
+                nets += [ipaddress.ip_network(c) for c in ips if t["is_default"] or c not in off]
         if nets:
             out[t["id"]] = [str(n) for n in ipaddress.collapse_addresses(nets)]
     return out
