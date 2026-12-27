@@ -222,6 +222,7 @@ cohere.com
 coinbase.com
 colab.google
 colab.research.google.com
+collections.dds.microsoft.com
 conan.io
 conanexiles.com
 conda-forge.org
@@ -356,7 +357,6 @@ easebar.com
 easports.com
 easyanticheat.net
 edge.blizzard.com
-edgesuite.net
 editorx.com
 edx.org
 elastic.co

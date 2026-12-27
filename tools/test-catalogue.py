@@ -105,6 +105,22 @@ too_broad = ("amazonaws.com", "microsoft.com", "google.com", "youtube.com",
 taken = [d for d in too_broad if d in routed]
 check("the whole-platform parents were left out on purpose", not taken, str(taken))
 
+# A whole CDN filed under one service takes other services' downloads along:
+# edgesuite.net sat under the Xbox's store, so its game downloads - which go
+# by assets1.xboxlive.com.edgesuite.net too - used the relay with the
+# downloads tick off.
+cdns = ("edgesuite.net", "edgekey.net", "akamai.net", "akamaiedge.net", "akamaihd.net",
+        "akamaized.net", "akadns.net", "trafficmanager.net", "azureedge.net", "fastly.net",
+        "fastlylb.net", "llnwd.net", "delivery.microsoft.com", "globalcdn.co")
+whole = [(d, where[d]) for d in cdns if d in routed]
+check("no service holds a whole CDN, other services' downloads and all", not whole, str(whole))
+for d in [x for s in cat["services"] for g in s["groups"] if g.get("section") == "downloads"
+          for x in g["domains"]]:
+    alias = [r for r in routed if any(under("%s.%s" % (d, c), r) for c in cdns)]
+    if alias:
+        check("%s is routed by no name of its CDN's" % d, False, str(alias))
+check("the Xbox home's collections are in", where.get("collections.dds.microsoft.com") == "xbox/online")
+
 groups = {s["key"]: s for s in cat["services"]}
 heavy = [("linux", "download"), ("storage", "main")]
 light = [k for k, g in heavy

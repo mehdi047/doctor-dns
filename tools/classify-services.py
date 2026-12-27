@@ -98,7 +98,7 @@ BRANDS = [
     ]),
     ("xbox", "Xbox", [
         ("online", "فروشگاه، اکانت و بازی آنلاین",
-         ["xbox", "gamepass", "mp.microsoft", "edgesuite"]),
+         ["xbox", "gamepass", "mp.microsoft"]),
         ("download", "دانلود بازی", []),
     ]),
     ("nintendo", "Nintendo", [("main", "همه", ["nintendo"])]),
