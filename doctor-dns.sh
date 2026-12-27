@@ -6195,6 +6195,7 @@ exit 0
 #usage: smartdns-ipway apply    read the wanted state as JSON on stdin
 #       smartdns-ipway status   what is in force, and whether it is connected
 #       smartdns-ipway off      take all of it away
+#       smartdns-ipway tune     on an exit: find the port with the shortest way
 #       smartdns-ipway trace    open one customer's whole internet for a while and
 #                               count where it goes - JSON on stdin, see trace()
 #       smartdns-ipway traced   what it has counted
@@ -6230,6 +6231,7 @@ exit 0
 #import ipaddress
 #import json
 #import os
+#import random
 #import re
 #import subprocess
 #import sys
@@ -6257,6 +6259,17 @@ exit 0
 #TRACE_FWD = os.environ.get("SMARTDNS_TRACE_FWD", "/run/smartdns-trace.fwd")
 #FRESH = 180                   # a live link shakes hands every two minutes
 #KEEPALIVE = 20
+## Between two servers there are often several ways, and the routers pick one by
+## the ports of a connection: from one exit the same relay was 65 ms away on
+## some ports and 76 on most. The exit chooses its port, so it tries a few.
+#TUNE_FILE = "tune.json"
+#TUNE_PORTS = (61000, 64999)   # above what the kernel hands out by itself
+#TUNE_TRIES = 24
+#TUNE_GAIN = 3.0               # ms; less is not worth moving for
+#TUNE_EVERY = 6 * 3600         # looked at again, when nobody is using it
+#TUNE_LATEST = 24 * 3600       # and by then even so
+#TUNE_AGAIN = 600              # after a try that no relay answered
+#TUNE_QUIET = 20000            # bytes in three seconds: less is nobody playing
 #KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
 ## Where no customer's packet may go, whatever a list says.
 #PRIVATE = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
@@ -6443,7 +6456,16 @@ exit 0
 #        # WireGuard and OpenVPN see to that themselves.
 #        text.append("        iifname \"ppp*\" ip saddr %s fib saddr . iif oif missing drop\n"
 #                    "        iifname \"ppp*\" ip saddr %s jump choose\n" % (L2TP_NET, L2TP_NET))
+#    # An exit's ping is answered by the way it came: tune, below, times it.
+#    for l in spec["links"]:
+#        text.append("        iifname \"ddip%d\" icmp type echo-request ct mark set 0x%x\n"
+#                    % (l["slot"], MARK + l["slot"] + 1))
 #    text.append("    }\n")
+#    if spec["links"]:
+#        text.append("    chain answer {\n"
+#                    "        type route hook output priority -150 ; policy accept ;\n"
+#                    "        ip saddr %s ip daddr %s icmp type echo-reply meta mark set ct mark\n"
+#                    "    }\n" % (spec["addr"], LINK_NET))
 #    text.append("    chain forward {\n"
 #                "        type filter hook forward priority -20 ; policy accept ;\n"
 #                "        oifname \"ddip*\" ip saddr { %s } meta mark & 0xffff00 == 0x%x"
@@ -6628,11 +6650,124 @@ exit 0
 #            % (spec["priv"], l["port"], l["peer"]))
 #
 #
-#def exit_conf(spec):
-#    return "[Interface]\nPrivateKey = %s\n" % spec["priv"] + "".join(
+#def exit_conf(spec, port=None):
+#    return "[Interface]\nPrivateKey = %s\n%s" % (
+#        spec["priv"], "ListenPort = %d\n" % port if port else "") + "".join(
 #        "\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/32\nEndpoint = %s:%d\n"
 #        "PersistentKeepalive = %d\n" % (r["pub"], r["addr"], r["ip"], r["port"], KEEPALIVE)
 #        for r in sorted(spec["relays"], key=lambda r: r["addr"]))
+#
+#
+## ------------------------------------------------- the port with the short way
+#def tuned():
+#    """{"port", "ms", "at"} as tune left it, or {}."""
+#    try:
+#        got = json.loads(read(os.path.join(DIR, TUNE_FILE)) or "{}")
+#        return got if isinstance(got, dict) and (got.get("port") is None
+#                                                 or port_of(got["port"])) else {}
+#    except ValueError:
+#        return {}
+#
+#
+#def tune_due(got, now):
+#    return not 0 <= now - got.get("at", 0) < got.get("wait", TUNE_EVERY)
+#
+#
+#def ping_min(addrs, count, gap):
+#    """The shortest answer of each, added up; None when one lost any."""
+#    ps = [subprocess.Popen(["ping", "-n", "-q", "-I", EXIT_IF, "-c", str(count), "-i", str(gap),
+#                            "-W", "1", a], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+#                           text=True) for a in addrs]
+#    total = 0.0
+#    for p in ps:
+#        said = p.communicate()[0]
+#        m = re.search(r"= ([\d.]+)/", said)
+#        if total is not None:
+#            total = total + float(m.group(1)) if m and " %d received" % count in said else None
+#    return total
+#
+#
+#def set_port(port):
+#    return run("wg", "set", EXIT_IF, "listen-port", str(port)).returncode == 0
+#
+#
+#def carried():
+#    return sum(int(x) for line in run("wg", "show", EXIT_IF, "transfer").stdout.splitlines()
+#               for x in line.split()[1:] if x.isdigit())
+#
+#
+#def tune(force=False):
+#    """Try a few ports on the live interface and keep the one with the
+#    shortest way to the relays. A move loses nothing: the relay follows the
+#    exit's next packet. The time is written last, so one cut short is done
+#    again."""
+#    import fcntl
+#    if EXIT_IF not in ours_up():
+#        return {"tuned": False, "why": "not an exit with a way to a relay"}
+#    fd = os.open(DIR, os.O_RDONLY)
+#    try:
+#        try:
+#            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+#        except OSError:
+#            return {"tuned": False, "why": "already trying"}
+#        got = tuned()
+#        if not force and not tune_due(got, time.time()):
+#            return {"tuned": False, "why": "not yet"}
+#        if not force and "at" in got and got.get("port") and time.time() - got["at"] < TUNE_LATEST:
+#            before = carried()
+#            time.sleep(3)
+#            if carried() - before > TUNE_QUIET:
+#                return {"tuned": False, "why": "in use"}
+#
+#        def keep(port, ms, wait=TUNE_EVERY):
+#            if EXIT_IF not in ours_up():
+#                return {"tuned": False, "why": "taken away meanwhile"}
+#            write(os.path.join(DIR, TUNE_FILE), json.dumps(
+#                {"port": port, "ms": ms, "at": int(time.time()), "wait": wait}), 0o600)
+#            return {"tuned": True, "port": port, "ms": ms}
+#
+#        seen = handshakes(EXIT_IF)
+#        addrs = [line.split()[1].split("/")[0] for line in
+#                 run("wg", "show", EXIT_IF, "allowed-ips").stdout.splitlines()
+#                 if len(line.split()) == 2 and alive(seen.get(line.split()[0]))]
+#        old = run("wg", "show", EXIT_IF, "listen-port").stdout.strip()
+#        now = ping_min(addrs, 10, 0.2) if addrs and old.isdigit() else None
+#        if now is None:
+#            # A relay of an older version does not answer; one just started
+#            # soon will.
+#            keep(got.get("port"), got.get("ms"), TUNE_AGAIN)
+#            return {"tuned": False, "why": "no answer"}
+#        if not force and got.get("port") == int(old) and got.get("ms") \
+#                and now < got["ms"] + TUNE_GAIN * len(addrs):
+#            return keep(int(old), now)
+#        tried = []
+#        try:
+#            for port in random.sample(range(TUNE_PORTS[0], TUNE_PORTS[1] + 1), TUNE_TRIES):
+#                if set_port(port):
+#                    time.sleep(0.1)
+#                    ms = ping_min(addrs, 4, 0.2)
+#                    if ms is not None and ms < now - TUNE_GAIN * len(addrs):
+#                        tried.append((ms, port))
+#            for ms, port in sorted(tried)[:3]:
+#                # Looked at for longer: a short way that loses packets is no good.
+#                if set_port(port):
+#                    ms = ping_min(addrs, 20, 0.2)
+#                    if ms is not None and ms < now - TUNE_GAIN * len(addrs):
+#                        old = str(port)
+#                        return keep(port, ms)
+#        finally:
+#            set_port(old)
+#        return keep(int(old), now)
+#    finally:
+#        os.close(fd)
+#
+#
+#def tune_later():
+#    """Start it beside us: apply has the admin panel waiting."""
+#    if tune_due(tuned(), time.time()):
+#        subprocess.Popen([sys.executable, os.path.abspath(__file__), "tune", "--due"],
+#                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+#                         stderr=subprocess.DEVNULL, start_new_session=True)
 #
 #
 #def pick_slot(order, up):
@@ -6675,10 +6810,19 @@ exit 0
 #    for name in ours_up():
 #        if name != EXIT_IF:
 #            link_down(name)
-#    link_up(EXIT_IF, exit_conf(spec), spec["addr"], [(str(LINK_NET),)])
+#    try:
+#        link_up(EXIT_IF, exit_conf(spec, tuned().get("port")), spec["addr"], [(str(LINK_NET),)])
+#    except RuntimeError:
+#        if not tuned().get("port"):
+#            raise
+#        # Something else has the port by now: any other, and tuned again.
+#        os.unlink(os.path.join(DIR, TUNE_FILE))
+#        link_up(EXIT_IF, exit_conf(spec), spec["addr"], [(str(LINK_NET),)])
 #    turn_on_forwarding()
 #    iptables_let(True)
 #    seen = handshakes(EXIT_IF)
+#    if any(alive(a) for a in seen.values()):
+#        tune_later()
 #    return {"on": True, "relays": {r["ip"]: seen.get(r["pub"]) for r in spec["relays"]}}
 #
 #
@@ -6698,7 +6842,8 @@ exit 0
 #        os.unlink(SYSCTL)
 #        if read(TRACE_FWD) is None:
 #            run("sysctl", "-qw", "net.ipv4.ip_forward=0")
-#    for path in (os.path.join(NFT_D, NFT_NAME), os.path.join(DIR, NFT_NAME)):
+#    for path in (os.path.join(NFT_D, NFT_NAME), os.path.join(DIR, NFT_NAME),
+#                 os.path.join(DIR, TUNE_FILE)):
 #        if os.path.exists(path):
 #            os.unlink(path)
 #    run("nft", "delete", "table", "inet", TABLE)
@@ -6919,6 +7064,11 @@ exit 0
 #            for key, age in peers.items():
 #                print("%-6s %s...  %s" % (name, key[:8], "connected, %ds ago" % age
 #                                          if alive(age) else "NOT CONNECTED"))
+#        if EXIT_IF in s["links"] and tuned().get("ms") and tuned().get("port"):
+#            print("port %d, the shortest way found: %.0f ms" % (tuned()["port"], tuned()["ms"]))
+#        return 0
+#    if verb == "tune":
+#        print(json.dumps(tune(force="--due" not in sys.argv)))
 #        return 0
 #    if verb == "off":
 #        untrace()

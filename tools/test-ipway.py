@@ -271,7 +271,7 @@ check("the first exit that answers, or the first", way.pick_slot([1, 0], {0}) ==
       and way.pick_slot([1, 0], set()) == 1 and way.pick_slot([], set()) is None)
 text = way.relay_nft(clean, "eth0", 1, True)
 check("only a listed address of the customer's own template is marked",
-      "ip saddr @c2 ip daddr @n2 meta mark set 0xdd0002" in text and text.count("mark set") == 2)
+      "ip saddr @c2 ip daddr @n2 meta mark set 0xdd0002" in text and text.count("meta mark set 0x") == 2)
 check("  the rest is dropped both ways", 'oifname "ddip*" drop' in text
       and 'iifname "ddip*" drop' in text and 'iifname "eth0" oifname "eth0" drop' in text)
 check("  L2TP is nowhere in it unless ticked", "ppp" not in text)
@@ -422,6 +422,87 @@ for state, level in (({"on": False}, None),
     finally:
         doctor.subprocess.run = real
     check("%s: %s" % (state, level), level in json.dumps(out) if level else out == [], out)
+
+print("the port with the shortest way")
+way.DIR = tempfile.mkdtemp()
+way.EXIT_IF = "ddip"
+state = {"port": 50000, "asked": [], "ms": {}, "bytes": 0, "add": 0}
+
+
+def fake_run(*a, **k):
+    out = ""
+    if a[:2] == ("wg", "set"):
+        state["port"] = int(a[-1])
+    elif a[-1] == "listen-port":
+        out = str(state["port"])
+    elif a[-1] == "allowed-ips":
+        out = "K1\t10.69.0.1/32\nK2\t10.69.0.2/32\n"
+    elif a[-1] == "transfer":
+        state["bytes"] += state["add"]
+        out = "K1\t%d\t0\n" % state["bytes"]
+    return type("R", (), {"returncode": 0, "stdout": out, "stderr": ""})
+
+
+def fake_ping(addrs, count, gap):
+    state["asked"].append((state["port"], tuple(addrs)))
+    return state["ms"].get(state["port"], state["far"])
+
+
+sys.modules.setdefault("fcntl", type(sys)("fcntl"))
+kept = way.run, way.ping_min, way.time.sleep, way.ours_up, way.handshakes, way.random.sample
+way.run, way.ping_min, way.time.sleep = fake_run, fake_ping, lambda s: None
+way.ours_up, way.handshakes = lambda: ["ddip"], lambda n: {"K1": 5, "K2": None}
+way.random.sample = lambda r, n: list(r)[:n]
+opened = way.os.open
+way.os.open = lambda p, *a: opened(p, *a) if os.path.isfile(p) or p.endswith(".new") else opened(os.devnull, os.O_RDONLY)
+f = sys.modules["fcntl"]
+if not hasattr(f, "flock") or os.name != "posix":
+    f.LOCK_EX = f.LOCK_NB = 0
+    f.flock = lambda *a: None
+state.update(far=76.0, ms={61005: 65.0, 61009: 70.0})
+got = way.tune()
+check("the first time it tries some and keeps the best", got.get("port") == 61005 and state["port"] == 61005, got)
+check("  timing only relays that are connected", {a for _, a in state["asked"]} == {("10.69.0.1",)})
+check("  its config names it from then on", "ListenPort = 61005" in way.exit_conf(
+    {"priv": "k", "relays": []}, way.tuned()["port"]) and "ListenPort" not in way.exit_conf({"priv": "k", "relays": []}))
+check("  not again before its time", way.tune().get("why") == "not yet")
+
+
+def later(seconds, **more):
+    g = dict(way.tuned(), **more)
+    g["at"] = int(way.time.time()) - seconds
+    way.write(os.path.join(way.DIR, way.TUNE_FILE), json.dumps(g), 0o600)
+    state["asked"] = []
+
+
+later(7 * 3600)
+state["add"] = 10 ** 6
+check("while somebody plays it is left alone", way.tune().get("why") == "in use" and not state["asked"])
+state["add"] = 0
+check("when nobody does, one look at the port it has is enough while that is as good",
+      way.tune().get("tuned") and len(state["asked"]) == 1, state["asked"])
+later(7 * 3600)
+state["ms"] = {61002: 66.0}
+got = way.tune()
+check("the way got longer: another is found", got.get("port") == 61002 and state["port"] == 61002, got)
+later(25 * 3600)
+state.update(add=10 ** 6, ms={})
+got = way.tune()
+check("in use for a day, it is done all the same; nothing better, it stays as it was",
+      got.get("port") == 61002 and state["port"] == 61002 and len(state["asked"]) > 10, got)
+later(7 * 3600)
+state.update(add=0, far=None)
+got = way.tune()
+check("a relay that does not answer changes nothing, and is asked again soon",
+      got.get("why") == "no answer" and state["port"] == 61002 and way.tuned()["port"] == 61002
+      and way.tuned()["wait"] == way.TUNE_AGAIN, (got, way.tuned()))
+way.run, way.ping_min, way.time.sleep, way.ours_up, way.handshakes, way.random.sample = kept
+way.os.open = opened
+rel = way.relay_nft({"lists": {"3": ["34.107.0.0/17"]}, "clients": {}, "custom": {}, "through": None,
+                     "links": [{"slot": 0}, {"slot": 1}], "addr": "10.69.0.1"}, "eth0", 0, False)
+check("the relay answers each exit's ping by the way it came", all(
+    'iifname "ddip%d" icmp type echo-request ct mark set 0x%x' % (n, way.MARK + n + 1) in rel for n in (0, 1))
+    and "icmp type echo-reply meta mark set ct mark" in rel)
 
 print("installed and removed")
 logic = read("tools/installer-logic.sh")

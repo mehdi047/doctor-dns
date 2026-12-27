@@ -5,7 +5,7 @@ Network namespaces on one Linux machine, nothing of the machine's own touched.
 Needs root, wireguard-tools, nftables and iproute2; anywhere else it says so
 and passes. What has to hold: a customer reaches an address their template
 lists, by the exit, and nothing else; nothing once their plan has ended; the
-other exit when the first is down; L2TP carrying everything reaches a listed
+other exit when the first is down; the exit finds the port with the shortest way; L2TP carrying everything reaches a listed
 address by the exit and the rest by the relay, and no private address, port 25
 or other customer; counted; and `off` leaves nothing.
 """
@@ -197,6 +197,35 @@ try:
     check("nobody on the internet uses the relay or an exit as a router",
           all('iifname "wan" oifname "wan" drop' in
               sh("nft list table inet smartdns_ipway", ns).stdout for ns in (R, E)))
+
+    print("the port with the shortest way")
+    # Between the two, odd ports of the exit's are near and even ones far.
+    far = sh("tc qdisc add dev to-%(r)s root handle 1: prio bands 3 priomap 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+             " && tc qdisc add dev to-%(r)s parent 1:2 handle 20: netem delay 40ms"
+             " && tc filter add dev to-%(r)s parent 1: protocol ip u32 match ip protocol 17 0xff"
+             " match ip sport 1 0x0001 flowid 1:1" % {"r": R[-1]}, I, ok=True)
+    if far.returncode:
+        print("  skipped: no netem here - %s" % far.stderr.strip())
+    else:
+        # Applying it started one by itself: that one first.
+        for _ in range(40):
+            if ipway(E, "tune --due").get("why") != "already trying":
+                break
+            time.sleep(1)
+        sh("wg set ddip listen-port 60002", E)
+        got = ipway(E, "tune")
+        check("it is found", got.get("tuned") and got["port"] % 2 == 1 and got["ms"] < 20, got)
+        here = lambda: int(sh("wg show ddip listen-port", E).stdout)
+        check("and used", here() == got["port"], here())
+        check("the customer is still carried", ping(C, GAME, "10.66.0.2"))
+        ipway(E, "apply", exits[E])
+        check("applied again, it stays", here() == got["port"], here())
+        sh("ip link del ddip", E)
+        ipway(E, "apply", exits[E])
+        check("started again, it is back", here() == got["port"], here())
+        check("asked again soon, nothing is tried", ipway(E, "tune --due").get("why") == "not yet")
+        time.sleep(3)
+        check("and it carries", ping(C, GAME, "10.66.0.2") or ping(C, GAME, "10.66.0.2"))
 
     print("L2TP carrying everything")
     check("a listed address goes by the exit",
