@@ -330,14 +330,16 @@ exitng = read("templates", "exit-nginx.conf")
 check("the relays are allowed into every block that listens outward",
       exitng.count("allow 127.0.0.1;") == 4 and exitng.count("include /etc/nginx/smartdns-relays.conf;") == 4)
 check("and Spotify's access point is where 4070 goes",
-      "listen 4070;" in exitng and "proxy_pass ap.spotify.com:4070;" in exitng)
+      "listen 4070;" in exitng and "proxy_pass $spotify_out;" in exitng
+      and "default  ap.spotify.com:4070;" in exitng)
 check("and Battle.net's 1119: the sign-in by its TLS name, Blizzard's names only",
       "listen 1119;" in exitng and "proxy_pass $blizzard_upstream;" in exitng
       and "\\.(battle\\.net|blizzard\\.com)$  $ssl_preread_server_name:1119;" in exitng
       and 'default  "";' in exitng)
 check("  the version check, which is plain HTTP, by its Host on a loopback server",
       '""       127.0.0.1:18119;' in exitng and "listen 127.0.0.1:18119;" in exitng
-      and "proxy_pass http://$host:1119$request_uri;" in exitng
+      and "proxy_pass http://$patch_out$request_uri;" in exitng
+      and "default  $host:1119;" in exitng
       and "listen 127.0.0.1:18119 default_server;" in exitng)
 for m in re.finditer(r"include /etc/nginx/smartdns-relays\.conf;(.*?)deny all;", exitng, re.S):
     check("  loopback sits between the relay and the deny", "allow 127.0.0.1;" in m.group(1))

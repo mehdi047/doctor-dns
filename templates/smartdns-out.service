@@ -1,0 +1,20 @@
+[Unit]
+Description=doctor-dns way out through a SOCKS5 proxy
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/smart-dns/out-proxy.json
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/smartdns-out
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+RuntimeDirectory=smartdns-out
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

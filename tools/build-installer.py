@@ -71,6 +71,8 @@ PAYLOADS = [
     ("D_DNS", "templates/d-dns"),
     ("SMARTDNS_DOCTOR", "templates/smartdns-doctor"),
     ("SMARTDNS_ASSISTANT", "templates/smartdns-assistant"),
+    ("SMARTDNS_OUT", "templates/smartdns-out"),
+    ("SMARTDNS_OUT_SERVICE", "templates/smartdns-out.service"),
     ("SMARTDNS_MANAGE", "templates/smartdns-manage"),
     ("SMARTDNS_API_GUARD", "templates/smartdns-api-guard"),
     ("OPERATORS", "templates/smartdns-operators"),

@@ -6648,6 +6648,181 @@ TUNING_WORDS = {"min_ttl": "کمترین TTL", "max_ttl": "بیشترین TTL",
 SHARE_NAME_RE = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 
 
+# ------------------------------------------------- the way out through SOCKS5
+# For a server that cannot reach the outside itself - one in Iran, with a
+# tunnel of the operator's own: smartdns-out carries what nginx opens
+# through their proxy. The settings are this machine's, in a
+# file of root's and in no backup.
+OUT_BIN = "/usr/local/bin/smartdns-out"
+OUT_UNIT = "smartdns-out"
+OUT_STATE = "/run/smartdns-out/state.json"
+OUT_NOTE = "# The way out through SOCKS5 - kept by the admin panel.\n"
+OUT_MAPS = {
+    "/etc/nginx/smartdns-out-tls.map": "~. 127.0.0.1:18121;\n",
+    "/etc/nginx/smartdns-out-http.map": "~. 127.0.0.1:18122;\n",
+    "/etc/nginx/smartdns-out-patch.map": "~. 127.0.0.1:18123;\n",
+    "/etc/nginx/smartdns-out-blizzard.map":
+        "~^[a-z0-9.-]+\\.(battle\\.net|blizzard\\.com)$ 127.0.0.1:18123;\n",
+    "/etc/nginx/smartdns-out-spotify.map": "4070 127.0.0.1:18124;\n"}
+OUT_WHY = {
+    "unreachable": "به این آدرس و پورت وصل نشد؛ تونل روشن است؟",
+    "not-socks": "روی این پورت SOCKS5 نیست",
+    "auth": "نام کاربری یا رمز SOCKS5 را قبول نکرد",
+    "refused": "SOCKS5 جواب داد ولی سایت را باز نکرد؛ سرور آن طرف اینترنت دارد؟",
+    "closed": "SOCKS5 اتصال را بست؛ آن طرف تونل را ببینید",
+    "timeout": "SOCKS5 جواب نداد",
+    "settings": "آدرس یا پورت درست نیست"}
+OUT_LOCK = threading.Lock()
+
+
+def out_file():
+    return os.path.join(os.path.dirname(CONFIG), "out-proxy.json")
+
+
+def out_proxy():
+    """The proxy's settings, {} when there is none."""
+    try:
+        with open(out_file(), encoding="utf-8") as fh:
+            conf = json.load(fh)
+        return conf if isinstance(conf, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def out_test(conf):
+    """{"ok", "ms", "why"} of one try through it."""
+    try:
+        r = subprocess.run(["python3", OUT_BIN, "--test"], input=json.dumps(conf),
+                           capture_output=True, text=True, timeout=45)
+        return json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        log(WARN, "SOCKS5 not tried: %s" % e)
+        return {"ok": False, "ms": 0, "why": "timeout"}
+
+
+def out_state():
+    """How the proxy was a moment ago, by the program that uses it."""
+    try:
+        with open(OUT_STATE, encoding="utf-8") as fh:
+            got = json.load(fh)
+        return got if time.time() - got["at"] < 300 else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def out_maps(on):
+    """nginx sent through it, or back to opening things itself; checked by
+    nginx -t and put back if refused. "" or why not."""
+    old, want = {}, {}
+    for path, line in OUT_MAPS.items():
+        want[path] = OUT_NOTE + (line if on else "")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                old[path] = fh.read()
+        except OSError:
+            old[path] = None
+    if old == want:
+        return ""
+
+    def write(texts):
+        for path, text in texts.items():
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(OUT_NOTE if text is None else text)
+    write(want)
+    test = subprocess.run(["nginx", "-t"], capture_output=True, text=True, timeout=30)
+    if test.returncode != 0:
+        write(old)
+        return "nginx نپذیرفت: %s" % test.stderr.strip()[-200:]
+    subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, timeout=60)
+    return ""
+
+
+def out_apply(conf):
+    """These settings from now; {} for none. "" or why not. The helper is up
+    before nginx is sent to it, and nginx back before it stops."""
+    with OUT_LOCK:
+        if conf:
+            tmp = out_file() + ".tmp"
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w",
+                           encoding="utf-8") as fh:
+                json.dump(conf, fh)
+            os.replace(tmp, out_file())
+            systemctl("enable", OUT_UNIT)
+            if not systemctl("restart", OUT_UNIT):
+                return "سرویس smartdns-out روشن نشد؛ صفحهٔ لاگ را ببینید"
+            return out_maps(True)
+        why = out_maps(False)
+        if why:
+            return why
+        systemctl("disable", "--now", OUT_UNIT)
+        if os.path.exists(out_file()):
+            os.unlink(out_file())
+        return ""
+
+
+def out_card(p):
+    """The owner's: this server's way out through a proxy of theirs."""
+    conf, state = out_proxy(), out_state()
+    if not conf:
+        now_ = "<span class='muted'>خاموش</span>"
+    elif state is None:
+        now_ = "<span class='warn'>روشن؛ هنوز امتحان نشده</span>"
+    elif state.get("ok"):
+        now_ = "<span class='ok'>وصل است</span> <small class='muted'>%d ms</small>" % state["ms"]
+    else:
+        now_ = ("<span class='bad'>قطع است</span> <small>%s</small>"
+                % html.escape(OUT_WHY.get(state.get("why"), OUT_WHY["timeout"])))
+    q = lambda key: html.escape(str(conf.get(key) or ""), quote=True)
+    return (
+        "<div class='card' id='out'><h2>خروج از SOCKS5</h2><p>وضعیت: %s</p>"
+        "<p class='muted'>برای وقتی که این سرور خودش به بیرون راه ندارد، مثلاً پنل فقط روی سرور "
+        "ایران نصب است و خودتان با تونل دیگری یک SOCKS5 از سرور خارج آورده‌اید. "
+        "سایت‌ها و بازی‌های مشتری‌ها که از این سرور رد می‌شوند از آن بیرون می‌روند؛ ربات "
+        "تلگرام و بکاپش نه.</p>"
+        "<form method='post' action='/%s/out-save' autocomplete='off'><div class='row'>"
+        "<div class='f'><label>آدرس</label><input name='host' dir='ltr' required value='%s' "
+        "placeholder='127.0.0.1'></div>"
+        "<div class='f'><label>پورت</label><input name='port' dir='ltr' type='number' min='1' "
+        "max='65535' required value='%s' placeholder='2097'></div>"
+        "<div class='f'><label>نام کاربری (اگر دارد)</label><input name='user' dir='ltr' "
+        "value='%s'></div>"
+        "<div class='f'><label>رمز%s</label><input name='pass' type='password' dir='ltr' "
+        "autocomplete='new-password'></div></div>"
+        "<div class='row' style='margin-top:10px'><button>امتحان و ذخیره</button>%s</div></form>"
+        "<p class='muted'>اول امتحان می‌شود و فقط اگر جواب بدهد ذخیره می‌شود. اگر بعداً قطع شد، "
+        "ترافیک مستقیم نمی‌رود؛ می‌ایستد تا SOCKS5 برگردد و این‌جا «قطع است» می‌نویسد.</p>"
+        "<p class='muted'>فقط TCP رد می‌شود، نه UDP. «آی‌پی‌های شما» برای مشتری‌های وایرگارد و "
+        "OpenVPN هم از این راه نمی‌روند.</p></div>"
+        % (now_, p, q("host"), q("port"), q("user"),
+           " (خالی = همین بماند)" if conf.get("password") else "",
+           "<button class='ghost' formaction='/%s/out-off' formnovalidate onclick=\"return "
+           "confirm('خروج از SOCKS5 خاموش شود؟ ترافیک از خود این سرور می‌رود.')\">خاموش کن"
+           "</button>" % p if conf else ""))
+
+
+def out_save(one):
+    """(whether it was saved, what to say) for the card's form."""
+    old = out_proxy()
+    port = one("port").strip().translate(MONEY_DIGITS)
+    host = one("host").strip().strip("[]")
+    if not re.fullmatch(r"[A-Za-z0-9.:_-]{1,253}", host) or not port.isdigit() \
+            or not 0 < int(port) < 65536:
+        return False, "آدرس یا پورت درست نیست"
+    conf = {"host": host, "port": int(port), "user": one("user").strip(),
+            "password": one("pass")}
+    # The password kept is for the proxy it was given for, nobody else's.
+    if not conf["password"] and conf["user"] \
+            and all(conf[k] == old.get(k) for k in ("host", "port", "user")):
+        conf["password"] = old.get("password") or ""
+    got = out_test(conf)
+    if not got.get("ok"):
+        return False, "ذخیره نشد: " + OUT_WHY.get(got.get("why"), OUT_WHY["timeout"])
+    why = out_apply(conf)
+    if why:
+        return False, why
+    return True, "وصل شد و ذخیره شد"
+
+
 def exit_ports():
     """Where the exit's 443 and 80 are: (https, http)."""
     out = []
@@ -12089,7 +12264,7 @@ ACTION_SECTION = {
     "exit-ports": "settings", "port-shares": "settings", "alert-silent": "nodes",
     "doh-name": "settings",
     "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "watch-stop": "logs", "diagnose-start": "logs", "domain-test": "logs",
-    "local-names": "settings", "admin-idle": OWNER,
+    "local-names": "settings", "admin-idle": OWNER, "out-save": OWNER, "out-off": OWNER,
     "proposal-apply": OWNER, "proposal-reject": OWNER, "proposal-undo": OWNER,
     "ai-save": OWNER, "ai-use": OWNER, "ai-del": OWNER, "chat-ask": OWNER, "chat-stop": OWNER,
     "chat-new": OWNER,
@@ -16200,6 +16375,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
                       "تا وقتی نباشد این قانون اعمال نمی‌شود تا کسی گیر نیفتد.</p>"))
 
         out.append(upstream_card())
+        if is_owner():
+            out.append(out_card(p))
         out.append(doh_name_card(p))
         if not one_server():
             out.append(ports_card(p))
@@ -16275,6 +16452,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
         if os.path.exists("/etc/systemd/system/smartdns-operators.timer"):
             units.append(("smartdns-operators", "لیست اپراتورها — سرور خارج"))
         units.append(("nginx", "nginx — سرور خارج"))
+        if out_proxy():
+            units.append((OUT_UNIT, "خروج از SOCKS5"))
         if os.path.exists("/etc/unbound/unbound.conf.d/smartdns.conf"):
             units.append(("unbound", "DNS خود سرورها (unbound) — سرور خارج"))
         for unit, label in units:
@@ -17852,6 +18031,15 @@ class Admin(http.server.BaseHTTPRequestHandler):
 
         if rest == "restore":
             return self.take_upload()
+
+        if rest == "out-save":
+            ok, said = out_save(one)
+            return self.redirect("settings?m=%s%s" % ("" if ok else "!", said))
+
+        if rest == "out-off":
+            why = out_apply({})
+            return self.redirect("settings?m=%s" % (
+                "!" + why if why else "خروج از SOCKS5 خاموش شد"))
 
         if rest == "admin-idle":
             raw = one("minutes").strip().translate(MONEY_DIGITS)

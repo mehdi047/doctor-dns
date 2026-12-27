@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""smartdns-out - this server's way out through a SOCKS5 proxy.
+
+For a server that cannot reach the outside by itself - one in Iran, with a
+tunnel of the operator's own to a server abroad: what nginx would open itself
+it hands to this on loopback. Each connection goes on through the proxy by
+*name*, so names are looked up at the far end too.
+
+It never goes direct. While the proxy is down nothing leaves, and the state
+file says so - the admin panel and `d-dns doctor` read it.
+
+usage: smartdns-out            serve (smartdns-out.service)
+       smartdns-out --test     try the settings given as JSON on stdin
+"""
+import asyncio
+import json
+import os
+import re
+import socket
+import struct
+import sys
+import time
+
+CONF = os.environ.get("SMARTDNS_OUT_CONF", "/etc/smart-dns/out-proxy.json")
+STATE = os.environ.get("SMARTDNS_OUT_STATE", "/run/smartdns-out/state.json")
+# Loopback doors, one for each kind of traffic nginx sends here, and the
+# port each goes to at the far end.
+TLS, HTTP, PATCH, SPOTIFY = 18121, 18122, 18123, 18124
+SPOTIFY_HOST = "ap.spotify.com"
+# A plain name with a dot, and not an address: never this machine's own.
+NAME = re.compile(r"(?=.{4,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z][a-z0-9-]{1,62}")
+NEVER = re.compile(r"(^|\.)(localhost|local|internal|invalid|test|arpa)$")
+CHUNK = 65536
+WAIT = 15
+CHECK_EVERY = 60
+
+
+class Refused(Exception):
+    """Why the proxy did not carry it: a word the panel has a sentence for."""
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def clean(conf):
+    """The settings, checked; ValueError when they cannot be used."""
+    host = str(conf.get("host") or "").strip()
+    port = int(conf.get("port") or 0)
+    user = str(conf.get("user") or "")
+    password = str(conf.get("password") or "")
+    if not re.fullmatch(r"[A-Za-z0-9.:_-]{1,253}", host) or not 0 < port < 65536:
+        raise ValueError("no proxy address")
+    if len(user.encode()) > 255 or len(password.encode()) > 255:
+        raise ValueError("name or password too long")
+    return {"host": host, "port": port, "user": user, "password": password}
+
+
+# ------------------------------------------------------------- the proxy
+class Reader:
+    """Exact reads from a socket, for the few bytes of a handshake."""
+    def __init__(self, loop, sock):
+        self.loop, self.sock = loop, sock
+
+    async def exactly(self, n):
+        out = b""
+        while len(out) < n:
+            got = await self.loop.sock_recv(self.sock, n - len(out))
+            if not got:
+                raise Refused("closed")
+            out += got
+        return out
+
+
+ADDRESS = {}
+
+
+async def address_of(loop, host, port):
+    known = ADDRESS.get((host, port))
+    if known and known[0] > time.monotonic():
+        return known[1]
+    try:
+        found = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise Refused("unreachable")
+    ADDRESS[(host, port)] = (time.monotonic() + 60, found[0])
+    return found[0]
+
+
+async def through(loop, conf, name, port):
+    """A socket to name:port, opened by the proxy."""
+    try:
+        return await asyncio.wait_for(_through(loop, conf, name, port), WAIT)
+    except asyncio.TimeoutError:
+        raise Refused("timeout")
+
+
+async def _through(loop, conf, name, port):
+    family, _, _, _, where = await address_of(loop, conf["host"], conf["port"])
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        ready(sock)
+        try:
+            await loop.sock_connect(sock, where)
+        except OSError:
+            raise Refused("unreachable")
+        r = Reader(loop, sock)
+        try:
+            await loop.sock_sendall(sock, b"\x05\x02\x00\x02" if conf["user"] else b"\x05\x01\x00")
+            version, method = await r.exactly(2)
+            if version != 5:
+                raise Refused("not-socks")
+            if method == 2 and conf["user"]:
+                user, password = conf["user"].encode(), conf["password"].encode()
+                await loop.sock_sendall(sock, b"\x01" + bytes([len(user)]) + user
+                                        + bytes([len(password)]) + password)
+                if (await r.exactly(2))[1] != 0:
+                    raise Refused("auth")
+            elif method != 0:
+                raise Refused("auth")
+            raw = name.encode("ascii")
+            await loop.sock_sendall(sock, b"\x05\x01\x00\x03" + bytes([len(raw)]) + raw
+                                    + struct.pack(">H", port))
+            version, code, _, kind = await r.exactly(4)
+            if version != 5:
+                raise Refused("not-socks")
+            if code != 0:
+                raise Refused("refused")
+            await r.exactly({1: 4, 4: 16}[kind] + 2 if kind in (1, 4)
+                            else (await r.exactly(1))[0] + 2)
+        except (OSError, ConnectionError):
+            raise Refused("closed")
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def ready(sock):
+    """Never blocking, no waiting to fill a packet, and a dead other end
+    noticed."""
+    sock.setblocking(False)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for option, value in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 15), ("TCP_KEEPCNT", 4)):
+        if hasattr(socket, option):
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, option), value)
+
+
+# ------------------------------------------------- who a connection is for
+def hello_name(data):
+    """The name in a TLS ClientHello: a string, "" when it has none, None
+    while more of it is still to come."""
+    hand, at = b"", 0
+    while True:
+        if len(data) < at + 5:
+            return None
+        if data[at] != 22:
+            return ""
+        size = struct.unpack(">H", data[at + 3:at + 5])[0]
+        hand += data[at + 5:at + 5 + size]
+        if len(hand) >= 4:
+            if hand[0] != 1:
+                return ""
+            if len(hand) >= 4 + int.from_bytes(hand[1:4], "big"):
+                break
+        if len(data) < at + 5 + size:
+            return None
+        at += 5 + size
+    try:
+        at = 4 + 2 + 32
+        at += 1 + hand[at]
+        at += 2 + struct.unpack(">H", hand[at:at + 2])[0]
+        at += 1 + hand[at]
+        end = at + 2 + struct.unpack(">H", hand[at:at + 2])[0]
+        at += 2
+        while at + 4 <= end:
+            kind, size = struct.unpack(">HH", hand[at:at + 4])
+            if kind == 0:
+                length = struct.unpack(">H", hand[at + 7:at + 9])[0]
+                return hand[at + 9:at + 9 + length].decode("ascii").lower()
+            at += 4 + size
+    except (IndexError, struct.error, UnicodeDecodeError):
+        pass
+    return ""
+
+
+def host_name(data):
+    """The name in a plain request's Host header, the same way."""
+    head, end, _ = data.partition(b"\r\n\r\n")
+    if not end:
+        return None if len(data) < CHUNK else ""
+    m = re.search(rb"\r\nhost:[ \t]*([^\r\n:]+)", head, re.I)
+    try:
+        return m.group(1).decode("ascii").strip().lower() if m else ""
+    except UnicodeDecodeError:
+        return ""
+
+
+def allowed(name):
+    name = (name or "").rstrip(".")
+    return name if NAME.fullmatch(name) and not NEVER.search(name) else ""
+
+
+async def first_words(loop, sock, reader):
+    """(what was sent so far, the name `reader` finds in it)."""
+    data = b""
+    while True:
+        got = await loop.sock_recv(sock, CHUNK)
+        if not got:
+            return data, ""
+        data += got
+        name = reader(data)
+        if name is not None or len(data) > 2 * CHUNK:
+            return data, name or ""
+
+
+def tls_or_http(data):
+    return hello_name(data) if data[:1] == b"\x16" else host_name(data)
+
+
+# ------------------------------------------------------------ connections
+async def copy(loop, source, target):
+    while True:
+        data = await loop.sock_recv(source, CHUNK)
+        if not data:
+            return
+        await loop.sock_sendall(target, data)
+
+
+async def join(loop, a, b):
+    """Both ways until either end is done: nginx, which is one of the ends,
+    does not keep half a connection either."""
+    ways = [asyncio.ensure_future(copy(loop, a, b)), asyncio.ensure_future(copy(loop, b, a))]
+    try:
+        await asyncio.wait(ways, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for w in ways:
+            w.cancel()
+        await asyncio.gather(*ways, return_exceptions=True)
+
+
+async def serve_one(loop, conf, sock, door):
+    out, plain = None, False
+    try:
+        ready(sock)
+        sent = b""
+        if door == SPOTIFY:
+            name, port = SPOTIFY_HOST, 4070
+        else:
+            reader, port = {TLS: (hello_name, 443), HTTP: (host_name, 80),
+                            PATCH: (tls_or_http, 1119)}[door]
+            sent, name = await asyncio.wait_for(first_words(loop, sock, reader), WAIT)
+            plain = sent[:1] != b"\x16"
+            name = allowed(name)
+            if not name:
+                return
+        try:
+            out = await through(loop, conf, name, port)
+        except Refused as e:
+            note_failure(str(e))
+            if plain:
+                await loop.sock_sendall(
+                    sock, b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return
+        if sent:
+            await loop.sock_sendall(out, sent)
+        await join(loop, sock, out)
+    except (OSError, asyncio.TimeoutError):
+        pass
+    finally:
+        for s in (sock, out):
+            if s is not None:
+                s.close()
+
+
+LAST = {"said": 0.0}
+
+
+def note_failure(why):
+    """One line a minute at most: with the proxy down every connection fails."""
+    if time.monotonic() - LAST["said"] > 60 or not LAST["said"]:
+        LAST["said"] = time.monotonic()
+        say("<4>the proxy did not carry a connection: %s" % why)
+
+
+async def door(loop, conf, port, tasks):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(1024)
+    s.setblocking(False)
+    while True:
+        try:
+            sock, _ = await loop.sock_accept(s)
+        except OSError:
+            await asyncio.sleep(0.2)        # out of descriptors: let some go
+            continue
+        t = asyncio.ensure_future(serve_one(loop, conf, sock, port))
+        tasks.add(t)
+        t.add_done_callback(tasks.discard)
+
+
+async def try_once(conf):
+    """{"ok", "ms", "why"}: one connection through the proxy, and an answer
+    from its far end - a proxy that says yes to everything is found out."""
+    loop = asyncio.get_event_loop()
+    name = "www.google.com"
+    began, sock = time.monotonic(), None
+    try:
+        sock = await through(loop, conf, name, 80)
+        await loop.sock_sendall(sock, ("HEAD / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n"
+                                       % name).encode())
+        got = await asyncio.wait_for(loop.sock_recv(sock, 64), WAIT)
+        if not got.startswith(b"HTTP/"):
+            raise Refused("closed")
+        return {"ok": True, "ms": int((time.monotonic() - began) * 1000), "why": ""}
+    except Refused as e:
+        return {"ok": False, "ms": 0, "why": str(e)}
+    except asyncio.TimeoutError:
+        return {"ok": False, "ms": 0, "why": "timeout"}
+    except OSError:
+        return {"ok": False, "ms": 0, "why": "closed"}
+    finally:
+        if sock is not None:
+            sock.close()
+
+
+async def watch(conf):
+    was = None
+    while True:
+        got = await try_once(conf)
+        if not got["ok"]:
+            await asyncio.sleep(5)          # once is no outage
+            got = await try_once(conf)
+        got["at"] = int(time.time())
+        try:
+            with open(STATE + ".tmp", "w") as fh:
+                json.dump(got, fh)
+            os.replace(STATE + ".tmp", STATE)
+        except OSError as e:
+            say("<4>state not written: %s" % e)
+        if got["ok"] != was:
+            was = got["ok"]
+            say("<6>the proxy answers, %d ms" % got["ms"] if was
+                else "<3>the proxy is down (%s): nothing leaves until it is back" % got["why"])
+        await asyncio.sleep(CHECK_EVERY)
+
+
+async def serve(conf):
+    loop, tasks = asyncio.get_event_loop(), set()
+    await asyncio.gather(watch(conf), *[door(loop, conf, p, tasks)
+                                        for p in (TLS, HTTP, PATCH, SPOTIFY)])
+
+
+def step_down():
+    """The settings are root's to read; carrying traffic is nobody's job."""
+    if os.geteuid() != 0:
+        return
+    import pwd
+    who = pwd.getpwnam("nobody")
+    try:
+        os.chown(os.path.dirname(STATE), who.pw_uid, who.pw_gid)
+    except OSError:
+        pass
+    os.setgroups([])
+    os.setgid(who.pw_gid)
+    os.setuid(who.pw_uid)
+
+
+def main(argv):
+    if argv[1:] == ["--test"]:
+        try:
+            print(json.dumps(asyncio.run(try_once(clean(json.load(sys.stdin))))))
+        except ValueError:
+            print(json.dumps({"ok": False, "ms": 0, "why": "settings"}))
+        return 0
+    if argv[1:]:
+        print(__doc__.strip())
+        return 0 if argv[1] in ("-h", "--help") else 2
+    try:
+        with open(CONF, encoding="utf-8") as fh:
+            conf = clean(json.load(fh))
+    except (OSError, ValueError, TypeError) as e:
+        say("<3>no usable settings in %s: %s" % (CONF, e))
+        return 1
+    step_down()
+    asyncio.run(serve(conf))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except KeyboardInterrupt:
+        pass

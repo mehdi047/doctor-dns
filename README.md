@@ -572,6 +572,7 @@ smartdns-access path [new]       # change the secret path, or roll a fresh one
 smartdns-access password [new]   # set a new one; the old is not recoverable
 smartdns-access rotate           # new path and new password at once
 sudo d-dns 2fa on                # two-step sign-in, off until you want it; also: off, codes, show
+sudo d-dns proxy set 127.0.0.1:2097  # out through a SOCKS5 proxy of yours, for a server with no way out of its own; also: off, show
 ```
 
 Of those three, only the password is authentication. The port keeps the panel

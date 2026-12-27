@@ -110,6 +110,7 @@ usage() {
     line "admins [...]" "the other admins, and what was done"
     line "settings [set ...]" "DNS, Telegram, calendar, automatic backup"
     line "admin [...]" "the admin panel: address, port, path, password"
+    line "proxy [set|off]" "this server's way out through a SOCKS5 proxy"
     line "2fa [on|off|codes]" "a phone's code after the admin panel's password"
     line "bot-logs" "the Telegram bot's logs"
     line "backup [file]" "save the database"
@@ -130,7 +131,7 @@ usage() {
     printf '\n  Each of these has its own help: d-dns <command> -h\n\n'
 }
 
-COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin 2fa bot-logs backup restore ask ai assistant proposals tunnel ipway optimize cert update uninstall menu completion version help"
+COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin 2fa proxy bot-logs backup restore ask ai assistant proposals tunnel ipway optimize cert update uninstall menu completion version help"
 completion() {
     cat <<EOF
 # bash completion for d-dns
@@ -162,6 +163,7 @@ _d_dns() {
             bot) words="show setup set on off test send" ;;
             stats) words="show" ;;
             admins) words="list off on delete log" ;;
+            proxy) words="show set off" ;;
             2fa) words="show on off codes" ;;
             settings) words="show set backup-now" ;;
             restore) COMPREPLY=(\$(compgen -f -- "\$cur")); return ;;
@@ -511,6 +513,7 @@ do_vpn() { need exit; smartdns-manage vpn "$@"; }
 do_bot() { need exit; smartdns-manage bot "$@"; }
 do_stats() { need exit; smartdns-manage stats "$@"; }
 do_admins() { need exit; smartdns-manage admins "$@"; }
+do_proxy() { need exit; smartdns-manage proxy "$@"; }
 do_2fa() { need exit; smartdns-manage 2fa "$@"; }
 do_settings() { need exit; smartdns-manage settings "$@"; }
 do_admin() { need exit; smartdns-access "$@"; }
@@ -923,7 +926,10 @@ part_settings() {
         '!Public DNS|the relays answer everybody - d-dns settings set public-dns|switch "Public DNS" settings set public-dns' \
         'Calendar|Jalali or Gregorian|pick_calendar' \
         'Alert when a server is silent|d-dns settings set alert-after|asked "after how many minutes" settings set alert-after' \
-        'Automatic backup|to the admins of the bot - d-dns settings set backup-auto|asked "every how many days (off to stop)" settings set backup-auto'
+        'Automatic backup|to the admins of the bot - d-dns settings set backup-auto|asked "every how many days (off to stop)" settings set backup-auto' \
+        'Way out through SOCKS5|a server with no way out of its own - d-dns proxy|run proxy show' \
+        'Set the SOCKS5 proxy|tried before it is used - d-dns proxy set <address:port>|asked "address:port of the proxy" proxy set' \
+        '!Stop using the SOCKS5 proxy|d-dns proxy off|run proxy off'
 }
 
 part_customers() {

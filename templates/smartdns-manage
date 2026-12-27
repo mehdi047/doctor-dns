@@ -1031,6 +1031,35 @@ def twofa_codes(name="owner"):
         twofa_print_codes(codes)
 
 
+# ------------------------------------------------- the way out through SOCKS5
+
+def proxy_show():
+    conf, state = A.out_proxy(), A.out_state()
+    if not conf:
+        print(" off - this server goes out by itself")
+        return print(" " + grey("turn it on:  d-dns proxy set <address:port>"))
+    facts([("proxy", "%s:%s%s" % (conf["host"], conf["port"],
+                                  ", as %s" % conf["user"] if conf.get("user") else "")),
+           ("carries", "customers' traffic, TCP only"),
+           ("now", "not tried yet" if state is None else "answers, %d ms" % state["ms"]
+            if state["ok"] else "DOWN - what goes through it has stopped")])
+
+
+def proxy_set(where, user=""):
+    host, _, port = where.rpartition(":")
+    if not host or not port.isdigit():
+        raise Stop("the address and the port, like 127.0.0.1:2097")
+    password = secret("the proxy's password", twice=False, empty=True) if user else ""
+    act("out-save", host=host, port=port, user=user, **{"pass": password})
+
+
+def proxy_off():
+    if not A.out_proxy():
+        return print(" it is off already")
+    if sure("turn it off? Everything goes out by this server itself from then on."):
+        act("out-off")
+
+
 SWITCH = {"telegram-required": ("telegram-required", "on", "require_telegram", "0",
                                 "buying needs a connected Telegram"),
           "portal": ("portal-open", "on", "portal_open", "1",
@@ -1437,6 +1466,13 @@ COMMANDS = {
                           "delete %s? A reseller goes with all their customers."),
                    [("admin", "which admin", None)], "delete one"),
         "log": (admins_log, [("who", "", "")], "what the admins did"),
+    },
+    "proxy": {
+        "show": (proxy_show, [], "this server's way out through a SOCKS5 proxy"),
+        "set": (proxy_set, [("address:port", "the proxy, like 127.0.0.1:2097", None),
+                            ("user", "its username, if it has one", "")],
+                "try it, and use it if it answers"),
+        "off": (proxy_off, [], "go out by the server itself again"),
     },
     "2fa": {
         "show": (twofa_show, [("admin", "", "owner")], "who signs in with a second step"),

@@ -337,6 +337,14 @@ listen [::]:80 default_server backlog=4096;
 ' \
             > /etc/nginx/smartdns-exit-http-default.conf
     fi
+    # The way out through a SOCKS5 proxy: nothing in them until the admin
+    # panel's settings say so, and an upgrade leaves what it wrote.
+    for f in tls http patch blizzard spotify; do
+        [ -f "/etc/nginx/smartdns-out-$f.map" ] && continue
+        note_file "/etc/nginx/smartdns-out-$f.map"
+        printf '# The way out through SOCKS5 - kept by the admin panel.\n' > "/etc/nginx/smartdns-out-$f.map"
+    done
+    chmod 644 /etc/nginx/smartdns-out-*.map
     # On a new machine there is no such table: that is not a failure.
     if [ "$ROLE" = single ]; then nft delete table ip smartdns_exitports >/dev/null 2>&1 || true; fi
     for f in smartdns-share-tls.map smartdns-share-gate.map smartdns-share-http.conf; do
@@ -1774,6 +1782,12 @@ uninstall() {
         systemctl disable "$svc" >/dev/null 2>&1 || true
         info "stopped and disabled $svc"
     done
+    # Turned on from the admin panel too, and it holds the proxy's password.
+    if [ -f /etc/smart-dns/out-proxy.json ]; then
+        systemctl disable --now smartdns-out.service >/dev/null 2>&1 || true
+        rm -f /etc/smart-dns/out-proxy.json
+        info "stopped the way out through SOCKS5 and removed its settings"
+    fi
     # The Telegram bot is switched on from the admin panel, not by this script,
     # so it is not on the list above - and it holds the bot's token.
     if systemctl is-enabled --quiet doctor-dns-bot.service 2>/dev/null             || [ -f /etc/doctor-dns-bot.env ]; then
@@ -2301,6 +2315,8 @@ if [ "$ROLE" = single ]; then
     warn "that works, but the direct path is the one that gets filtered and slowed."
     warn "for real customers a relay in Iran is better - this is for trying it out,"
     warn "or where the direct path to this server happens to be good."
+    warn "a server in Iran works too, with a tunnel of your own that gives it a SOCKS5"
+    warn "proxy: put it in the admin panel afterwards, Settings, way out through SOCKS5."
 fi
 
 if [ -z "$PEER_IP" ] && [ "$ROLE" != single ]; then
@@ -3469,6 +3485,12 @@ EOF
         payload SMARTDNS_ACCESS > /usr/local/bin/smartdns-access
         chmod +x /usr/local/bin/smartdns-access
         note_file /usr/local/bin/smartdns-access
+        # The way out through a SOCKS5 proxy, for a server that cannot reach
+        # the outside itself. Off until the admin panel's settings turn it on.
+        payload SMARTDNS_OUT > /usr/local/bin/smartdns-out
+        chmod +x /usr/local/bin/smartdns-out
+        note_file /usr/local/bin/smartdns-out
+        install_payload SMARTDNS_OUT_SERVICE /etc/systemd/system/smartdns-out.service || true
         payload SMARTDNS_ASSISTANT > /usr/local/bin/smartdns-assistant
         chmod +x /usr/local/bin/smartdns-assistant
         note_file /usr/local/bin/smartdns-assistant
@@ -3637,6 +3659,7 @@ except Exception:
         [ -s /var/lib/smart-dns/operators.json ] \
             || systemctl start --no-block smartdns-operators.service >/dev/null 2>&1 || true
         systemctl restart smartdns-admin.service
+        systemctl try-restart smartdns-out.service >/dev/null 2>&1 || true
         systemctl try-restart doctor-dns-bot.service >/dev/null 2>&1 || true
         # Taken over with a bot that was running: running here too.
         if [ -n "${TAKE_OVER:-}" ] && grep -q '^BOT_TOKEN=.' /etc/doctor-dns-bot.env 2>/dev/null; then

@@ -337,6 +337,14 @@ listen [::]:80 default_server backlog=4096;
 ' \
             > /etc/nginx/smartdns-exit-http-default.conf
     fi
+    # The way out through a SOCKS5 proxy: nothing in them until the admin
+    # panel's settings say so, and an upgrade leaves what it wrote.
+    for f in tls http patch blizzard spotify; do
+        [ -f "/etc/nginx/smartdns-out-$f.map" ] && continue
+        note_file "/etc/nginx/smartdns-out-$f.map"
+        printf '# The way out through SOCKS5 - kept by the admin panel.\n' > "/etc/nginx/smartdns-out-$f.map"
+    done
+    chmod 644 /etc/nginx/smartdns-out-*.map
     # On a new machine there is no such table: that is not a failure.
     if [ "$ROLE" = single ]; then nft delete table ip smartdns_exitports >/dev/null 2>&1 || true; fi
     for f in smartdns-share-tls.map smartdns-share-gate.map smartdns-share-http.conf; do
@@ -1774,6 +1782,12 @@ uninstall() {
         systemctl disable "$svc" >/dev/null 2>&1 || true
         info "stopped and disabled $svc"
     done
+    # Turned on from the admin panel too, and it holds the proxy's password.
+    if [ -f /etc/smart-dns/out-proxy.json ]; then
+        systemctl disable --now smartdns-out.service >/dev/null 2>&1 || true
+        rm -f /etc/smart-dns/out-proxy.json
+        info "stopped the way out through SOCKS5 and removed its settings"
+    fi
     # The Telegram bot is switched on from the admin panel, not by this script,
     # so it is not on the list above - and it holds the bot's token.
     if systemctl is-enabled --quiet doctor-dns-bot.service 2>/dev/null             || [ -f /etc/doctor-dns-bot.env ]; then
@@ -2301,6 +2315,8 @@ if [ "$ROLE" = single ]; then
     warn "that works, but the direct path is the one that gets filtered and slowed."
     warn "for real customers a relay in Iran is better - this is for trying it out,"
     warn "or where the direct path to this server happens to be good."
+    warn "a server in Iran works too, with a tunnel of your own that gives it a SOCKS5"
+    warn "proxy: put it in the admin panel afterwards, Settings, way out through SOCKS5."
 fi
 
 if [ -z "$PEER_IP" ] && [ "$ROLE" != single ]; then
@@ -3469,6 +3485,12 @@ EOF
         payload SMARTDNS_ACCESS > /usr/local/bin/smartdns-access
         chmod +x /usr/local/bin/smartdns-access
         note_file /usr/local/bin/smartdns-access
+        # The way out through a SOCKS5 proxy, for a server that cannot reach
+        # the outside itself. Off until the admin panel's settings turn it on.
+        payload SMARTDNS_OUT > /usr/local/bin/smartdns-out
+        chmod +x /usr/local/bin/smartdns-out
+        note_file /usr/local/bin/smartdns-out
+        install_payload SMARTDNS_OUT_SERVICE /etc/systemd/system/smartdns-out.service || true
         payload SMARTDNS_ASSISTANT > /usr/local/bin/smartdns-assistant
         chmod +x /usr/local/bin/smartdns-assistant
         note_file /usr/local/bin/smartdns-assistant
@@ -3637,6 +3659,7 @@ except Exception:
         [ -s /var/lib/smart-dns/operators.json ] \
             || systemctl start --no-block smartdns-operators.service >/dev/null 2>&1 || true
         systemctl restart smartdns-admin.service
+        systemctl try-restart smartdns-out.service >/dev/null 2>&1 || true
         systemctl try-restart doctor-dns-bot.service >/dev/null 2>&1 || true
         # Taken over with a bot that was running: running here too.
         if [ -n "${TAKE_OVER:-}" ] && grep -q '^BOT_TOKEN=.' /etc/doctor-dns-bot.env 2>/dev/null; then
@@ -4464,6 +4487,14 @@ exit 0
 #    # another site, another port, this machine's own loopback. And the names
 #    # are letters, digits, dots, - and _ only: "example.com?.playstation.net"
 #    # ends like a console's name and, put in an address, is example.com.
+#    #
+#    # A server whose way out is a SOCKS5 proxy (the admin panel's settings)
+#    # opens nothing itself: the lines in smartdns-out-*.map hand every
+#    # connection to smartdns-out on loopback, by name. Empty anywhere else.
+#    map $host $plain_out {
+#        default  $host:80;
+#        include  /etc/nginx/smartdns-out-http.map;
+#    }
 #    server {
 #        # Port 80, or the one the admin panel moved this exit's door to so the
 #        # operator's own service can have 80 (smartdns-admin writes the file;
@@ -4481,7 +4512,7 @@ exit 0
 #        deny all;
 #
 #        location / {
-#            proxy_pass http://$host:80$request_uri;
+#            proxy_pass http://$plain_out$request_uri;
 #            proxy_set_header Host $host;
 #            proxy_http_version 1.1;
 #            proxy_set_header Connection "";
@@ -4516,11 +4547,15 @@ exit 0
 #        ~:1119$  ":1119";
 #        default  "";
 #    }
+#    map $host $patch_out {
+#        default  $host:1119;
+#        include  /etc/nginx/smartdns-out-patch.map;
+#    }
 #    server {
 #        listen 127.0.0.1:18119;
 #        server_name ~^[a-z0-9._-]+\.(battle\.net|blizzard\.com)$;
 #        location / {
-#            proxy_pass http://$host:1119$request_uri;
+#            proxy_pass http://$patch_out$request_uri;
 #            proxy_set_header Host $host$blizzard_port;
 #            proxy_http_version 1.1;
 #            proxy_set_header Connection "";
@@ -4578,6 +4613,9 @@ exit 0
 #        # (the door below). A name of our own under .invalid, which no
 #        # resolver anywhere answers - nobody else's connection carries it.
 #        resolver.doctor-dns.invalid  127.0.0.1:8653;
+#        # The way out through a SOCKS5 proxy, when there is one. Before
+#        # Google's: the first pattern that fits is the one used.
+#        include  /etc/nginx/smartdns-out-tls.map;
 #        # google-v6 begin
 #        # Google's own names go to the hop below, which reaches them over IPv6.
 #        # Google refuses Gemini, AI Studio, NotebookLM and Labs to some exits'
@@ -4688,6 +4726,10 @@ exit 0
 #    # The port itself is the answer instead - only Spotify's access points are
 #    # reached on it - and ap.spotify.com is the name Spotify's own GSLB hands
 #    # out, so this follows them rather than pinning one region.
+#    map $server_port $spotify_out {
+#        default  ap.spotify.com:4070;
+#        include  /etc/nginx/smartdns-out-spotify.map;
+#    }
 #    server {
 #        listen 4070;
 #        resolver __RESOLVERS__ ipv6=off;
@@ -4696,7 +4738,7 @@ exit 0
 #        deny all;
 #        proxy_connect_timeout 10s;
 #        proxy_timeout 10m;
-#        proxy_pass ap.spotify.com:4070;
+#        proxy_pass $spotify_out;
 #    }
 #
 #    # Battle.net. The desktop launcher signs in to {region}.actual.battle.net
@@ -4707,6 +4749,7 @@ exit 0
 #    # header, and goes to the loopback server in the http section that reads
 #    # it. Blizzard's names only: anything else on this port is dropped.
 #    map $ssl_preread_server_name $blizzard_upstream {
+#        include  /etc/nginx/smartdns-out-blizzard.map;
 #        ~^[a-z0-9.-]+\.(battle\.net|blizzard\.com)$  $ssl_preread_server_name:1119;
 #        ""       127.0.0.1:18119;
 #        default  "";
@@ -36479,6 +36522,181 @@ exit 0
 #SHARE_NAME_RE = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 #
 #
+## ------------------------------------------------- the way out through SOCKS5
+## For a server that cannot reach the outside itself - one in Iran, with a
+## tunnel of the operator's own: smartdns-out carries what nginx opens
+## through their proxy. The settings are this machine's, in a
+## file of root's and in no backup.
+#OUT_BIN = "/usr/local/bin/smartdns-out"
+#OUT_UNIT = "smartdns-out"
+#OUT_STATE = "/run/smartdns-out/state.json"
+#OUT_NOTE = "# The way out through SOCKS5 - kept by the admin panel.\n"
+#OUT_MAPS = {
+#    "/etc/nginx/smartdns-out-tls.map": "~. 127.0.0.1:18121;\n",
+#    "/etc/nginx/smartdns-out-http.map": "~. 127.0.0.1:18122;\n",
+#    "/etc/nginx/smartdns-out-patch.map": "~. 127.0.0.1:18123;\n",
+#    "/etc/nginx/smartdns-out-blizzard.map":
+#        "~^[a-z0-9.-]+\\.(battle\\.net|blizzard\\.com)$ 127.0.0.1:18123;\n",
+#    "/etc/nginx/smartdns-out-spotify.map": "4070 127.0.0.1:18124;\n"}
+#OUT_WHY = {
+#    "unreachable": "به این آدرس و پورت وصل نشد؛ تونل روشن است؟",
+#    "not-socks": "روی این پورت SOCKS5 نیست",
+#    "auth": "نام کاربری یا رمز SOCKS5 را قبول نکرد",
+#    "refused": "SOCKS5 جواب داد ولی سایت را باز نکرد؛ سرور آن طرف اینترنت دارد؟",
+#    "closed": "SOCKS5 اتصال را بست؛ آن طرف تونل را ببینید",
+#    "timeout": "SOCKS5 جواب نداد",
+#    "settings": "آدرس یا پورت درست نیست"}
+#OUT_LOCK = threading.Lock()
+#
+#
+#def out_file():
+#    return os.path.join(os.path.dirname(CONFIG), "out-proxy.json")
+#
+#
+#def out_proxy():
+#    """The proxy's settings, {} when there is none."""
+#    try:
+#        with open(out_file(), encoding="utf-8") as fh:
+#            conf = json.load(fh)
+#        return conf if isinstance(conf, dict) else {}
+#    except (OSError, ValueError):
+#        return {}
+#
+#
+#def out_test(conf):
+#    """{"ok", "ms", "why"} of one try through it."""
+#    try:
+#        r = subprocess.run(["python3", OUT_BIN, "--test"], input=json.dumps(conf),
+#                           capture_output=True, text=True, timeout=45)
+#        return json.loads(r.stdout)
+#    except (OSError, ValueError, subprocess.SubprocessError) as e:
+#        log(WARN, "SOCKS5 not tried: %s" % e)
+#        return {"ok": False, "ms": 0, "why": "timeout"}
+#
+#
+#def out_state():
+#    """How the proxy was a moment ago, by the program that uses it."""
+#    try:
+#        with open(OUT_STATE, encoding="utf-8") as fh:
+#            got = json.load(fh)
+#        return got if time.time() - got["at"] < 300 else None
+#    except (OSError, ValueError, KeyError, TypeError):
+#        return None
+#
+#
+#def out_maps(on):
+#    """nginx sent through it, or back to opening things itself; checked by
+#    nginx -t and put back if refused. "" or why not."""
+#    old, want = {}, {}
+#    for path, line in OUT_MAPS.items():
+#        want[path] = OUT_NOTE + (line if on else "")
+#        try:
+#            with open(path, encoding="utf-8") as fh:
+#                old[path] = fh.read()
+#        except OSError:
+#            old[path] = None
+#    if old == want:
+#        return ""
+#
+#    def write(texts):
+#        for path, text in texts.items():
+#            with open(path, "w", encoding="utf-8") as fh:
+#                fh.write(OUT_NOTE if text is None else text)
+#    write(want)
+#    test = subprocess.run(["nginx", "-t"], capture_output=True, text=True, timeout=30)
+#    if test.returncode != 0:
+#        write(old)
+#        return "nginx نپذیرفت: %s" % test.stderr.strip()[-200:]
+#    subprocess.run(["systemctl", "reload", "nginx"], capture_output=True, timeout=60)
+#    return ""
+#
+#
+#def out_apply(conf):
+#    """These settings from now; {} for none. "" or why not. The helper is up
+#    before nginx is sent to it, and nginx back before it stops."""
+#    with OUT_LOCK:
+#        if conf:
+#            tmp = out_file() + ".tmp"
+#            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w",
+#                           encoding="utf-8") as fh:
+#                json.dump(conf, fh)
+#            os.replace(tmp, out_file())
+#            systemctl("enable", OUT_UNIT)
+#            if not systemctl("restart", OUT_UNIT):
+#                return "سرویس smartdns-out روشن نشد؛ صفحهٔ لاگ را ببینید"
+#            return out_maps(True)
+#        why = out_maps(False)
+#        if why:
+#            return why
+#        systemctl("disable", "--now", OUT_UNIT)
+#        if os.path.exists(out_file()):
+#            os.unlink(out_file())
+#        return ""
+#
+#
+#def out_card(p):
+#    """The owner's: this server's way out through a proxy of theirs."""
+#    conf, state = out_proxy(), out_state()
+#    if not conf:
+#        now_ = "<span class='muted'>خاموش</span>"
+#    elif state is None:
+#        now_ = "<span class='warn'>روشن؛ هنوز امتحان نشده</span>"
+#    elif state.get("ok"):
+#        now_ = "<span class='ok'>وصل است</span> <small class='muted'>%d ms</small>" % state["ms"]
+#    else:
+#        now_ = ("<span class='bad'>قطع است</span> <small>%s</small>"
+#                % html.escape(OUT_WHY.get(state.get("why"), OUT_WHY["timeout"])))
+#    q = lambda key: html.escape(str(conf.get(key) or ""), quote=True)
+#    return (
+#        "<div class='card' id='out'><h2>خروج از SOCKS5</h2><p>وضعیت: %s</p>"
+#        "<p class='muted'>برای وقتی که این سرور خودش به بیرون راه ندارد، مثلاً پنل فقط روی سرور "
+#        "ایران نصب است و خودتان با تونل دیگری یک SOCKS5 از سرور خارج آورده‌اید. "
+#        "سایت‌ها و بازی‌های مشتری‌ها که از این سرور رد می‌شوند از آن بیرون می‌روند؛ ربات "
+#        "تلگرام و بکاپش نه.</p>"
+#        "<form method='post' action='/%s/out-save' autocomplete='off'><div class='row'>"
+#        "<div class='f'><label>آدرس</label><input name='host' dir='ltr' required value='%s' "
+#        "placeholder='127.0.0.1'></div>"
+#        "<div class='f'><label>پورت</label><input name='port' dir='ltr' type='number' min='1' "
+#        "max='65535' required value='%s' placeholder='2097'></div>"
+#        "<div class='f'><label>نام کاربری (اگر دارد)</label><input name='user' dir='ltr' "
+#        "value='%s'></div>"
+#        "<div class='f'><label>رمز%s</label><input name='pass' type='password' dir='ltr' "
+#        "autocomplete='new-password'></div></div>"
+#        "<div class='row' style='margin-top:10px'><button>امتحان و ذخیره</button>%s</div></form>"
+#        "<p class='muted'>اول امتحان می‌شود و فقط اگر جواب بدهد ذخیره می‌شود. اگر بعداً قطع شد، "
+#        "ترافیک مستقیم نمی‌رود؛ می‌ایستد تا SOCKS5 برگردد و این‌جا «قطع است» می‌نویسد.</p>"
+#        "<p class='muted'>فقط TCP رد می‌شود، نه UDP. «آی‌پی‌های شما» برای مشتری‌های وایرگارد و "
+#        "OpenVPN هم از این راه نمی‌روند.</p></div>"
+#        % (now_, p, q("host"), q("port"), q("user"),
+#           " (خالی = همین بماند)" if conf.get("password") else "",
+#           "<button class='ghost' formaction='/%s/out-off' formnovalidate onclick=\"return "
+#           "confirm('خروج از SOCKS5 خاموش شود؟ ترافیک از خود این سرور می‌رود.')\">خاموش کن"
+#           "</button>" % p if conf else ""))
+#
+#
+#def out_save(one):
+#    """(whether it was saved, what to say) for the card's form."""
+#    old = out_proxy()
+#    port = one("port").strip().translate(MONEY_DIGITS)
+#    host = one("host").strip().strip("[]")
+#    if not re.fullmatch(r"[A-Za-z0-9.:_-]{1,253}", host) or not port.isdigit() \
+#            or not 0 < int(port) < 65536:
+#        return False, "آدرس یا پورت درست نیست"
+#    conf = {"host": host, "port": int(port), "user": one("user").strip(),
+#            "password": one("pass")}
+#    # The password kept is for the proxy it was given for, nobody else's.
+#    if not conf["password"] and conf["user"] \
+#            and all(conf[k] == old.get(k) for k in ("host", "port", "user")):
+#        conf["password"] = old.get("password") or ""
+#    got = out_test(conf)
+#    if not got.get("ok"):
+#        return False, "ذخیره نشد: " + OUT_WHY.get(got.get("why"), OUT_WHY["timeout"])
+#    why = out_apply(conf)
+#    if why:
+#        return False, why
+#    return True, "وصل شد و ذخیره شد"
+#
+#
 #def exit_ports():
 #    """Where the exit's 443 and 80 are: (https, http)."""
 #    out = []
@@ -41920,7 +42138,7 @@ exit 0
 #    "exit-ports": "settings", "port-shares": "settings", "alert-silent": "nodes",
 #    "doh-name": "settings",
 #    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "watch-stop": "logs", "diagnose-start": "logs", "domain-test": "logs",
-#    "local-names": "settings", "admin-idle": OWNER,
+#    "local-names": "settings", "admin-idle": OWNER, "out-save": OWNER, "out-off": OWNER,
 #    "proposal-apply": OWNER, "proposal-reject": OWNER, "proposal-undo": OWNER,
 #    "ai-save": OWNER, "ai-use": OWNER, "ai-del": OWNER, "chat-ask": OWNER, "chat-stop": OWNER,
 #    "chat-new": OWNER,
@@ -46031,6 +46249,8 @@ exit 0
 #                      "تا وقتی نباشد این قانون اعمال نمی‌شود تا کسی گیر نیفتد.</p>"))
 #
 #        out.append(upstream_card())
+#        if is_owner():
+#            out.append(out_card(p))
 #        out.append(doh_name_card(p))
 #        if not one_server():
 #            out.append(ports_card(p))
@@ -46106,6 +46326,8 @@ exit 0
 #        if os.path.exists("/etc/systemd/system/smartdns-operators.timer"):
 #            units.append(("smartdns-operators", "لیست اپراتورها — سرور خارج"))
 #        units.append(("nginx", "nginx — سرور خارج"))
+#        if out_proxy():
+#            units.append((OUT_UNIT, "خروج از SOCKS5"))
 #        if os.path.exists("/etc/unbound/unbound.conf.d/smartdns.conf"):
 #            units.append(("unbound", "DNS خود سرورها (unbound) — سرور خارج"))
 #        for unit, label in units:
@@ -47683,6 +47905,15 @@ exit 0
 #
 #        if rest == "restore":
 #            return self.take_upload()
+#
+#        if rest == "out-save":
+#            ok, said = out_save(one)
+#            return self.redirect("settings?m=%s%s" % ("" if ok else "!", said))
+#
+#        if rest == "out-off":
+#            why = out_apply({})
+#            return self.redirect("settings?m=%s" % (
+#                "!" + why if why else "خروج از SOCKS5 خاموش شد"))
 #
 #        if rest == "admin-idle":
 #            raw = one("minutes").strip().translate(MONEY_DIGITS)
@@ -50495,6 +50726,11 @@ exit 0
 #    echo "doctor dns is not installed on this machine" >&2
 #    exit 1
 #fi
+## The way out through a SOCKS5 proxy, when the admin panel has one.
+#if [ -f "$ETC/out-proxy.json" ]; then
+#    status="$status smartdns-out"
+#    logs="$logs smartdns-out"
+#fi
 ## The tunnel, on either side, when the installer set one up.
 #if [ -f /etc/systemd/system/smartdns-tunnel.service ]; then
 #    status="$status smartdns-tunnel"
@@ -51125,6 +51361,7 @@ exit 0
 #    echo "doctor dns is not installed on this machine" >&2
 #    exit 1
 #fi
+#[ -f "$ETC/out-proxy.json" ] && units="$units smartdns-out"
 #units="${units# } smartdns-tunnel nginx"
 #
 #installed() { [ "$(systemctl show -p LoadState --value "$1" 2>/dev/null)" = loaded ]; }
@@ -52210,6 +52447,7 @@ exit 0
 #    line "admins [...]" "the other admins, and what was done"
 #    line "settings [set ...]" "DNS, Telegram, calendar, automatic backup"
 #    line "admin [...]" "the admin panel: address, port, path, password"
+#    line "proxy [set|off]" "this server's way out through a SOCKS5 proxy"
 #    line "2fa [on|off|codes]" "a phone's code after the admin panel's password"
 #    line "bot-logs" "the Telegram bot's logs"
 #    line "backup [file]" "save the database"
@@ -52230,7 +52468,7 @@ exit 0
 #    printf '\n  Each of these has its own help: d-dns <command> -h\n\n'
 #}
 #
-#COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin 2fa bot-logs backup restore ask ai assistant proposals tunnel ipway optimize cert update uninstall menu completion version help"
+#COMMANDS="status doctor logs restart report customers domains watch rules speed resolver users plans receipts codes tickets routes templates servers vpn bot stats admins settings admin 2fa proxy bot-logs backup restore ask ai assistant proposals tunnel ipway optimize cert update uninstall menu completion version help"
 #completion() {
 #    cat <<EOF
 ## bash completion for d-dns
@@ -52262,6 +52500,7 @@ exit 0
 #            bot) words="show setup set on off test send" ;;
 #            stats) words="show" ;;
 #            admins) words="list off on delete log" ;;
+#            proxy) words="show set off" ;;
 #            2fa) words="show on off codes" ;;
 #            settings) words="show set backup-now" ;;
 #            restore) COMPREPLY=(\$(compgen -f -- "\$cur")); return ;;
@@ -52611,6 +52850,7 @@ exit 0
 #do_bot() { need exit; smartdns-manage bot "$@"; }
 #do_stats() { need exit; smartdns-manage stats "$@"; }
 #do_admins() { need exit; smartdns-manage admins "$@"; }
+#do_proxy() { need exit; smartdns-manage proxy "$@"; }
 #do_2fa() { need exit; smartdns-manage 2fa "$@"; }
 #do_settings() { need exit; smartdns-manage settings "$@"; }
 #do_admin() { need exit; smartdns-access "$@"; }
@@ -53023,7 +53263,10 @@ exit 0
 #        '!Public DNS|the relays answer everybody - d-dns settings set public-dns|switch "Public DNS" settings set public-dns' \
 #        'Calendar|Jalali or Gregorian|pick_calendar' \
 #        'Alert when a server is silent|d-dns settings set alert-after|asked "after how many minutes" settings set alert-after' \
-#        'Automatic backup|to the admins of the bot - d-dns settings set backup-auto|asked "every how many days (off to stop)" settings set backup-auto'
+#        'Automatic backup|to the admins of the bot - d-dns settings set backup-auto|asked "every how many days (off to stop)" settings set backup-auto' \
+#        'Way out through SOCKS5|a server with no way out of its own - d-dns proxy|run proxy show' \
+#        'Set the SOCKS5 proxy|tried before it is used - d-dns proxy set <address:port>|asked "address:port of the proxy" proxy set' \
+#        '!Stop using the SOCKS5 proxy|d-dns proxy off|run proxy off'
 #}
 #
 #part_customers() {
@@ -53230,6 +53473,7 @@ exit 0
 #ETC = os.environ.get("SMARTDNS_ETC", "/etc/smart-dns")
 #PROFILES = os.environ.get("SMARTDNS_PROFILES", "/etc/smartdns-profiles")
 #DB = os.environ.get("SMARTDNS_DB", "/var/lib/smart-dns/panel.db")
+#OUT_STATE = os.environ.get("SMARTDNS_OUT_STATE", "/run/smartdns-out/state.json")
 #VERSION_FILE = os.environ.get("SMARTDNS_VERSION_FILE", "/var/lib/smart-dns/version")
 #
 #RANK = {"ok": 0, "warn": 1, "bad": 2}
@@ -53252,6 +53496,12 @@ exit 0
 #    "internet": ("Internet", "اینترنت سرور"),
 #    "internet.ok": ("sites open from this server", "سایت‌ها از این سرور باز می‌شوند"),
 #    "internet.bad": ("no site opens from this server", "هیچ سایتی از این سرور باز نمی‌شود"),
+#    "out": ("SOCKS5", "خروج از SOCKS5"),
+#    "out.ok": ("answers, in %(ms)d ms", "در %(ms)d میلی‌ثانیه جواب می‌دهد"),
+#    "out.bad": ("on, but not answering - what goes through it has stopped",
+#                "روشن است ولی جواب نمی‌دهد؛ هر چه از آن می‌رود ایستاده"),
+#    "out.tip": ("check the tunnel that gives this server its proxy",
+#                "تونلی را که این SOCKS5 را به سرور می‌دهد ببینید"),
 #    "path": ("Way to the exit", "راه تا سرور خارج"),
 #    "path.ok": ("a site opens the customers' way, in %(ms)d ms",
 #                "یک سایت از راه مشتری‌ها در %(ms)d میلی‌ثانیه باز شد"),
@@ -53373,7 +53623,7 @@ exit 0
 #                  for f in sorted(glob.glob(os.path.join(PROFILES, "*.conf")))
 #                  if os.path.basename(f) != "gate.conf"]
 #        names += ["dnsmasq", "coturn"]
-#    names += ["smartdns-tunnel", "unbound", "doctor-dns-bot"]
+#    names += ["smartdns-tunnel", "unbound", "doctor-dns-bot", "smartdns-out"]
 #    names += ["smartdns-tunnel@" + os.path.basename(f)
 #              for f in sorted(glob.glob(os.path.join(ETC, "relay-tunnels", "*")))
 #              if re.fullmatch(r"[0-9.]+", os.path.basename(f))]
@@ -53691,10 +53941,24 @@ exit 0
 #    return out
 #
 #
-#CHECKS = (check_services, check_dns, check_internet, check_path, check_tunnel, check_ipway,
+#def check_out(kind):
+#    """The operator's SOCKS5 proxy, by what smartdns-out last saw of it."""
+#    if not os.path.exists(os.path.join(ETC, "out-proxy.json")):
+#        return []
+#    try:
+#        with open(OUT_STATE, encoding="utf-8") as fh:
+#            state = json.load(fh)
+#        if state["ok"] and time.time() - state["at"] < 300:
+#            return [finding("ok", "out", "out.ok", ms=state["ms"])]
+#    except (OSError, ValueError, KeyError, TypeError):
+#        pass
+#    return [finding("bad", "out", "out.bad", tip="out.tip", fix=("restart", "smartdns-out"))]
+#
+#
+#CHECKS = (check_services, check_dns, check_internet, check_out, check_path, check_tunnel, check_ipway,
 #          check_cert, check_servers, check_room, check_clock)
 #CHECK_NAMES = {check_services: "services", check_dns: "dns", check_internet: "internet",
-#               check_path: "path", check_tunnel: "tunnel", check_ipway: "ipway",
+#               check_path: "path", check_out: "out", check_tunnel: "tunnel", check_ipway: "ipway",
 #               check_cert: "cert",
 #               check_servers: "db", check_room: "disk", check_clock: "clock"}
 #
@@ -54981,6 +55245,428 @@ exit 0
 #    sys.exit(main(sys.argv))
 #__END_SMARTDNS_ASSISTANT__
 
+#__BEGIN_SMARTDNS_OUT__
+##!/usr/bin/env python3
+#"""smartdns-out - this server's way out through a SOCKS5 proxy.
+#
+#For a server that cannot reach the outside by itself - one in Iran, with a
+#tunnel of the operator's own to a server abroad: what nginx would open itself
+#it hands to this on loopback. Each connection goes on through the proxy by
+#*name*, so names are looked up at the far end too.
+#
+#It never goes direct. While the proxy is down nothing leaves, and the state
+#file says so - the admin panel and `d-dns doctor` read it.
+#
+#usage: smartdns-out            serve (smartdns-out.service)
+#       smartdns-out --test     try the settings given as JSON on stdin
+#"""
+#import asyncio
+#import json
+#import os
+#import re
+#import socket
+#import struct
+#import sys
+#import time
+#
+#CONF = os.environ.get("SMARTDNS_OUT_CONF", "/etc/smart-dns/out-proxy.json")
+#STATE = os.environ.get("SMARTDNS_OUT_STATE", "/run/smartdns-out/state.json")
+## Loopback doors, one for each kind of traffic nginx sends here, and the
+## port each goes to at the far end.
+#TLS, HTTP, PATCH, SPOTIFY = 18121, 18122, 18123, 18124
+#SPOTIFY_HOST = "ap.spotify.com"
+## A plain name with a dot, and not an address: never this machine's own.
+#NAME = re.compile(r"(?=.{4,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z][a-z0-9-]{1,62}")
+#NEVER = re.compile(r"(^|\.)(localhost|local|internal|invalid|test|arpa)$")
+#CHUNK = 65536
+#WAIT = 15
+#CHECK_EVERY = 60
+#
+#
+#class Refused(Exception):
+#    """Why the proxy did not carry it: a word the panel has a sentence for."""
+#
+#
+#def say(text):
+#    print(text, flush=True)
+#
+#
+#def clean(conf):
+#    """The settings, checked; ValueError when they cannot be used."""
+#    host = str(conf.get("host") or "").strip()
+#    port = int(conf.get("port") or 0)
+#    user = str(conf.get("user") or "")
+#    password = str(conf.get("password") or "")
+#    if not re.fullmatch(r"[A-Za-z0-9.:_-]{1,253}", host) or not 0 < port < 65536:
+#        raise ValueError("no proxy address")
+#    if len(user.encode()) > 255 or len(password.encode()) > 255:
+#        raise ValueError("name or password too long")
+#    return {"host": host, "port": port, "user": user, "password": password}
+#
+#
+## ------------------------------------------------------------- the proxy
+#class Reader:
+#    """Exact reads from a socket, for the few bytes of a handshake."""
+#    def __init__(self, loop, sock):
+#        self.loop, self.sock = loop, sock
+#
+#    async def exactly(self, n):
+#        out = b""
+#        while len(out) < n:
+#            got = await self.loop.sock_recv(self.sock, n - len(out))
+#            if not got:
+#                raise Refused("closed")
+#            out += got
+#        return out
+#
+#
+#ADDRESS = {}
+#
+#
+#async def address_of(loop, host, port):
+#    known = ADDRESS.get((host, port))
+#    if known and known[0] > time.monotonic():
+#        return known[1]
+#    try:
+#        found = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+#    except OSError:
+#        raise Refused("unreachable")
+#    ADDRESS[(host, port)] = (time.monotonic() + 60, found[0])
+#    return found[0]
+#
+#
+#async def through(loop, conf, name, port):
+#    """A socket to name:port, opened by the proxy."""
+#    try:
+#        return await asyncio.wait_for(_through(loop, conf, name, port), WAIT)
+#    except asyncio.TimeoutError:
+#        raise Refused("timeout")
+#
+#
+#async def _through(loop, conf, name, port):
+#    family, _, _, _, where = await address_of(loop, conf["host"], conf["port"])
+#    sock = socket.socket(family, socket.SOCK_STREAM)
+#    try:
+#        ready(sock)
+#        try:
+#            await loop.sock_connect(sock, where)
+#        except OSError:
+#            raise Refused("unreachable")
+#        r = Reader(loop, sock)
+#        try:
+#            await loop.sock_sendall(sock, b"\x05\x02\x00\x02" if conf["user"] else b"\x05\x01\x00")
+#            version, method = await r.exactly(2)
+#            if version != 5:
+#                raise Refused("not-socks")
+#            if method == 2 and conf["user"]:
+#                user, password = conf["user"].encode(), conf["password"].encode()
+#                await loop.sock_sendall(sock, b"\x01" + bytes([len(user)]) + user
+#                                        + bytes([len(password)]) + password)
+#                if (await r.exactly(2))[1] != 0:
+#                    raise Refused("auth")
+#            elif method != 0:
+#                raise Refused("auth")
+#            raw = name.encode("ascii")
+#            await loop.sock_sendall(sock, b"\x05\x01\x00\x03" + bytes([len(raw)]) + raw
+#                                    + struct.pack(">H", port))
+#            version, code, _, kind = await r.exactly(4)
+#            if version != 5:
+#                raise Refused("not-socks")
+#            if code != 0:
+#                raise Refused("refused")
+#            await r.exactly({1: 4, 4: 16}[kind] + 2 if kind in (1, 4)
+#                            else (await r.exactly(1))[0] + 2)
+#        except (OSError, ConnectionError):
+#            raise Refused("closed")
+#        return sock
+#    except BaseException:
+#        sock.close()
+#        raise
+#
+#
+#def ready(sock):
+#    """Never blocking, no waiting to fill a packet, and a dead other end
+#    noticed."""
+#    sock.setblocking(False)
+#    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+#    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+#    for option, value in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 15), ("TCP_KEEPCNT", 4)):
+#        if hasattr(socket, option):
+#            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, option), value)
+#
+#
+## ------------------------------------------------- who a connection is for
+#def hello_name(data):
+#    """The name in a TLS ClientHello: a string, "" when it has none, None
+#    while more of it is still to come."""
+#    hand, at = b"", 0
+#    while True:
+#        if len(data) < at + 5:
+#            return None
+#        if data[at] != 22:
+#            return ""
+#        size = struct.unpack(">H", data[at + 3:at + 5])[0]
+#        hand += data[at + 5:at + 5 + size]
+#        if len(hand) >= 4:
+#            if hand[0] != 1:
+#                return ""
+#            if len(hand) >= 4 + int.from_bytes(hand[1:4], "big"):
+#                break
+#        if len(data) < at + 5 + size:
+#            return None
+#        at += 5 + size
+#    try:
+#        at = 4 + 2 + 32
+#        at += 1 + hand[at]
+#        at += 2 + struct.unpack(">H", hand[at:at + 2])[0]
+#        at += 1 + hand[at]
+#        end = at + 2 + struct.unpack(">H", hand[at:at + 2])[0]
+#        at += 2
+#        while at + 4 <= end:
+#            kind, size = struct.unpack(">HH", hand[at:at + 4])
+#            if kind == 0:
+#                length = struct.unpack(">H", hand[at + 7:at + 9])[0]
+#                return hand[at + 9:at + 9 + length].decode("ascii").lower()
+#            at += 4 + size
+#    except (IndexError, struct.error, UnicodeDecodeError):
+#        pass
+#    return ""
+#
+#
+#def host_name(data):
+#    """The name in a plain request's Host header, the same way."""
+#    head, end, _ = data.partition(b"\r\n\r\n")
+#    if not end:
+#        return None if len(data) < CHUNK else ""
+#    m = re.search(rb"\r\nhost:[ \t]*([^\r\n:]+)", head, re.I)
+#    try:
+#        return m.group(1).decode("ascii").strip().lower() if m else ""
+#    except UnicodeDecodeError:
+#        return ""
+#
+#
+#def allowed(name):
+#    name = (name or "").rstrip(".")
+#    return name if NAME.fullmatch(name) and not NEVER.search(name) else ""
+#
+#
+#async def first_words(loop, sock, reader):
+#    """(what was sent so far, the name `reader` finds in it)."""
+#    data = b""
+#    while True:
+#        got = await loop.sock_recv(sock, CHUNK)
+#        if not got:
+#            return data, ""
+#        data += got
+#        name = reader(data)
+#        if name is not None or len(data) > 2 * CHUNK:
+#            return data, name or ""
+#
+#
+#def tls_or_http(data):
+#    return hello_name(data) if data[:1] == b"\x16" else host_name(data)
+#
+#
+## ------------------------------------------------------------ connections
+#async def copy(loop, source, target):
+#    while True:
+#        data = await loop.sock_recv(source, CHUNK)
+#        if not data:
+#            return
+#        await loop.sock_sendall(target, data)
+#
+#
+#async def join(loop, a, b):
+#    """Both ways until either end is done: nginx, which is one of the ends,
+#    does not keep half a connection either."""
+#    ways = [asyncio.ensure_future(copy(loop, a, b)), asyncio.ensure_future(copy(loop, b, a))]
+#    try:
+#        await asyncio.wait(ways, return_when=asyncio.FIRST_COMPLETED)
+#    finally:
+#        for w in ways:
+#            w.cancel()
+#        await asyncio.gather(*ways, return_exceptions=True)
+#
+#
+#async def serve_one(loop, conf, sock, door):
+#    out, plain = None, False
+#    try:
+#        ready(sock)
+#        sent = b""
+#        if door == SPOTIFY:
+#            name, port = SPOTIFY_HOST, 4070
+#        else:
+#            reader, port = {TLS: (hello_name, 443), HTTP: (host_name, 80),
+#                            PATCH: (tls_or_http, 1119)}[door]
+#            sent, name = await asyncio.wait_for(first_words(loop, sock, reader), WAIT)
+#            plain = sent[:1] != b"\x16"
+#            name = allowed(name)
+#            if not name:
+#                return
+#        try:
+#            out = await through(loop, conf, name, port)
+#        except Refused as e:
+#            note_failure(str(e))
+#            if plain:
+#                await loop.sock_sendall(
+#                    sock, b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+#            return
+#        if sent:
+#            await loop.sock_sendall(out, sent)
+#        await join(loop, sock, out)
+#    except (OSError, asyncio.TimeoutError):
+#        pass
+#    finally:
+#        for s in (sock, out):
+#            if s is not None:
+#                s.close()
+#
+#
+#LAST = {"said": 0.0}
+#
+#
+#def note_failure(why):
+#    """One line a minute at most: with the proxy down every connection fails."""
+#    if time.monotonic() - LAST["said"] > 60 or not LAST["said"]:
+#        LAST["said"] = time.monotonic()
+#        say("<4>the proxy did not carry a connection: %s" % why)
+#
+#
+#async def door(loop, conf, port, tasks):
+#    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+#    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+#    s.bind(("127.0.0.1", port))
+#    s.listen(1024)
+#    s.setblocking(False)
+#    while True:
+#        try:
+#            sock, _ = await loop.sock_accept(s)
+#        except OSError:
+#            await asyncio.sleep(0.2)        # out of descriptors: let some go
+#            continue
+#        t = asyncio.ensure_future(serve_one(loop, conf, sock, port))
+#        tasks.add(t)
+#        t.add_done_callback(tasks.discard)
+#
+#
+#async def try_once(conf):
+#    """{"ok", "ms", "why"}: one connection through the proxy, and an answer
+#    from its far end - a proxy that says yes to everything is found out."""
+#    loop = asyncio.get_event_loop()
+#    name = "www.google.com"
+#    began, sock = time.monotonic(), None
+#    try:
+#        sock = await through(loop, conf, name, 80)
+#        await loop.sock_sendall(sock, ("HEAD / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n"
+#                                       % name).encode())
+#        got = await asyncio.wait_for(loop.sock_recv(sock, 64), WAIT)
+#        if not got.startswith(b"HTTP/"):
+#            raise Refused("closed")
+#        return {"ok": True, "ms": int((time.monotonic() - began) * 1000), "why": ""}
+#    except Refused as e:
+#        return {"ok": False, "ms": 0, "why": str(e)}
+#    except asyncio.TimeoutError:
+#        return {"ok": False, "ms": 0, "why": "timeout"}
+#    except OSError:
+#        return {"ok": False, "ms": 0, "why": "closed"}
+#    finally:
+#        if sock is not None:
+#            sock.close()
+#
+#
+#async def watch(conf):
+#    was = None
+#    while True:
+#        got = await try_once(conf)
+#        if not got["ok"]:
+#            await asyncio.sleep(5)          # once is no outage
+#            got = await try_once(conf)
+#        got["at"] = int(time.time())
+#        try:
+#            with open(STATE + ".tmp", "w") as fh:
+#                json.dump(got, fh)
+#            os.replace(STATE + ".tmp", STATE)
+#        except OSError as e:
+#            say("<4>state not written: %s" % e)
+#        if got["ok"] != was:
+#            was = got["ok"]
+#            say("<6>the proxy answers, %d ms" % got["ms"] if was
+#                else "<3>the proxy is down (%s): nothing leaves until it is back" % got["why"])
+#        await asyncio.sleep(CHECK_EVERY)
+#
+#
+#async def serve(conf):
+#    loop, tasks = asyncio.get_event_loop(), set()
+#    await asyncio.gather(watch(conf), *[door(loop, conf, p, tasks)
+#                                        for p in (TLS, HTTP, PATCH, SPOTIFY)])
+#
+#
+#def step_down():
+#    """The settings are root's to read; carrying traffic is nobody's job."""
+#    if os.geteuid() != 0:
+#        return
+#    import pwd
+#    who = pwd.getpwnam("nobody")
+#    try:
+#        os.chown(os.path.dirname(STATE), who.pw_uid, who.pw_gid)
+#    except OSError:
+#        pass
+#    os.setgroups([])
+#    os.setgid(who.pw_gid)
+#    os.setuid(who.pw_uid)
+#
+#
+#def main(argv):
+#    if argv[1:] == ["--test"]:
+#        try:
+#            print(json.dumps(asyncio.run(try_once(clean(json.load(sys.stdin))))))
+#        except ValueError:
+#            print(json.dumps({"ok": False, "ms": 0, "why": "settings"}))
+#        return 0
+#    if argv[1:]:
+#        print(__doc__.strip())
+#        return 0 if argv[1] in ("-h", "--help") else 2
+#    try:
+#        with open(CONF, encoding="utf-8") as fh:
+#            conf = clean(json.load(fh))
+#    except (OSError, ValueError, TypeError) as e:
+#        say("<3>no usable settings in %s: %s" % (CONF, e))
+#        return 1
+#    step_down()
+#    asyncio.run(serve(conf))
+#    return 0
+#
+#
+#if __name__ == "__main__":
+#    try:
+#        sys.exit(main(sys.argv))
+#    except KeyboardInterrupt:
+#        pass
+#__END_SMARTDNS_OUT__
+
+#__BEGIN_SMARTDNS_OUT_SERVICE__
+#[Unit]
+#Description=doctor-dns way out through a SOCKS5 proxy
+#After=network-online.target
+#Wants=network-online.target
+#ConditionPathExists=/etc/smart-dns/out-proxy.json
+#
+#[Service]
+#Type=simple
+#ExecStart=/usr/bin/python3 /usr/local/bin/smartdns-out
+#Restart=always
+#RestartSec=3
+#LimitNOFILE=65535
+#RuntimeDirectory=smartdns-out
+#NoNewPrivileges=yes
+#ProtectSystem=strict
+#ProtectHome=yes
+#PrivateTmp=yes
+#
+#[Install]
+#WantedBy=multi-user.target
+#__END_SMARTDNS_OUT_SERVICE__
+
 #__BEGIN_SMARTDNS_MANAGE__
 ##!/usr/bin/env python3
 #"""smartdns-manage - what the admin panel does, from the terminal.
@@ -56015,6 +56701,35 @@ exit 0
 #        twofa_print_codes(codes)
 #
 #
+## ------------------------------------------------- the way out through SOCKS5
+#
+#def proxy_show():
+#    conf, state = A.out_proxy(), A.out_state()
+#    if not conf:
+#        print(" off - this server goes out by itself")
+#        return print(" " + grey("turn it on:  d-dns proxy set <address:port>"))
+#    facts([("proxy", "%s:%s%s" % (conf["host"], conf["port"],
+#                                  ", as %s" % conf["user"] if conf.get("user") else "")),
+#           ("carries", "customers' traffic, TCP only"),
+#           ("now", "not tried yet" if state is None else "answers, %d ms" % state["ms"]
+#            if state["ok"] else "DOWN - what goes through it has stopped")])
+#
+#
+#def proxy_set(where, user=""):
+#    host, _, port = where.rpartition(":")
+#    if not host or not port.isdigit():
+#        raise Stop("the address and the port, like 127.0.0.1:2097")
+#    password = secret("the proxy's password", twice=False, empty=True) if user else ""
+#    act("out-save", host=host, port=port, user=user, **{"pass": password})
+#
+#
+#def proxy_off():
+#    if not A.out_proxy():
+#        return print(" it is off already")
+#    if sure("turn it off? Everything goes out by this server itself from then on."):
+#        act("out-off")
+#
+#
 #SWITCH = {"telegram-required": ("telegram-required", "on", "require_telegram", "0",
 #                                "buying needs a connected Telegram"),
 #          "portal": ("portal-open", "on", "portal_open", "1",
@@ -56421,6 +57136,13 @@ exit 0
 #                          "delete %s? A reseller goes with all their customers."),
 #                   [("admin", "which admin", None)], "delete one"),
 #        "log": (admins_log, [("who", "", "")], "what the admins did"),
+#    },
+#    "proxy": {
+#        "show": (proxy_show, [], "this server's way out through a SOCKS5 proxy"),
+#        "set": (proxy_set, [("address:port", "the proxy, like 127.0.0.1:2097", None),
+#                            ("user", "its username, if it has one", "")],
+#                "try it, and use it if it answers"),
+#        "off": (proxy_off, [], "go out by the server itself again"),
 #    },
 #    "2fa": {
 #        "show": (twofa_show, [("admin", "", "owner")], "who signs in with a second step"),
@@ -59394,6 +60116,7 @@ exit 0
 #coinbase.com
 #colab.google
 #colab.research.google.com
+#collections.dds.microsoft.com
 #conan.io
 #conanexiles.com
 #conda-forge.org
@@ -59528,7 +60251,6 @@ exit 0
 #easports.com
 #easyanticheat.net
 #edge.blizzard.com
-#edgesuite.net
 #editorx.com
 #edx.org
 #elastic.co
@@ -60578,7 +61300,7 @@ exit 0
 #          "key": "online",
 #          "label": "فروشگاه، اکانت و بازی آنلاین",
 #          "domains": [
-#            "edgesuite.net",
+#            "collections.dds.microsoft.com",
 #            "forzamotorsport.net",
 #            "gamepass.com",
 #            "halowaypoint.com",
@@ -65347,6 +66069,9 @@ exit 0
 #"PlayStation — STUN و API": "PlayStation — STUN and API",
 #"PowerShell را با Run as administrator باز کنید و این را بزنید:": "Open PowerShell with Run as administrator and enter this:",
 #"RedTube، YouPorn و Tube8": "RedTube, YouPorn and Tube8",
+#"SOCKS5 اتصال را بست؛ آن طرف تونل را ببینید": "SOCKS5 closed the connection; look at the tunnel's other end",
+#"SOCKS5 جواب داد ولی سایت را باز نکرد؛ سرور آن طرف اینترنت دارد؟": "SOCKS5 answered but opened no site; does the server at the other end have internet?",
+#"SOCKS5 جواب نداد": "SOCKS5 did not answer",
 #"STUN کنسول روی UDP است و از رله رد نمی‌شود؛ همیشه مستقیم می‌رود تا تشخیص NAT درست بماند": "The console's STUN is UDP and does not pass the relay; it always goes direct so NAT detection stays right",
 #"SVG اسکریپت یا چیز فعال دارد؛ یک SVG ساده بدهید": "the SVG has a script or something active in it; give a plain SVG",
 #"SVG بیشتر از ۱۶ کیلوبایت است": "the SVG is over 16 KB",
@@ -65516,6 +66241,7 @@ exit 0
 #"آدرس فعلی از کار می‌افتد و باید آدرس تازه را روی دستگاه‌هایتان بگذارید. ادامه می‌دهید؟": "The current address stops working and you must put the new one on your devices. Continue?",
 #"آدرس پنل عوض شد": "Panel address changed",
 #"آدرس پنل مشتری هنوز معلوم نیست؛ چند دقیقه دیگر": "The customer panel address is not known yet; in a few minutes",
+#"آدرس یا پورت درست نیست": "The address or the port is not right",
 #"آدرس:": "Address:",
 #"آدرسی ندارد": "has no address",
 #"آدرس‌های DNS": "DNS addresses",
@@ -65745,6 +66471,7 @@ exit 0
 #"الدر اسکرولز آنلاین": "Elder Scrolls Online",
 #"الدن رینگ": "Elden Ring",
 #"الکترونیک و بردهای توسعه": "Electronics and dev boards",
+#"امتحان و ذخیره": "Try and save",
 #"امروز": "Today",
 #"امروز از آی‌پی‌های زیادی وصل شده؛ تا فردا قطع است": "connected from too many addresses today; off until tomorrow",
 #"امروز بیش از سقف آی‌پی وصل شده و تا فردا قطع است": "connected from more addresses than allowed today; off until tomorrow",
@@ -65773,6 +66500,7 @@ exit 0
 #"اوج دیروز": "Yesterday's peak",
 #"اورواچ ۲": "Overwatch 2",
 #"اول": "First",
+#"اول امتحان می‌شود و فقط اگر جواب بدهد ذخیره می‌شود. اگر بعداً قطع شد، ترافیک مستقیم نمی‌رود؛ می‌ایستد تا SOCKS5 برگردد و این‌جا «قطع است» می‌نویسد.": "It is tried first and saved only if it answers. If it goes down later, traffic does not go direct; it stops until SOCKS5 is back, and this card says \"Down\".",
 #"اول حسابتان را کامل کنیم 🙂": "Let’s finish setting up your account first 🙂",
 #"اول ربات را در صفحهٔ «ربات» راه بیندازید و آی‌دی تلگرام ادمین را تعیین کنید؛ بکاپ برای ادمین‌های ربات فرستاده می‌شود.": "First set up the bot on the “Bot” page and set the admin’s Telegram ID; the backup is sent to the bot’s admins.",
 #"اول ربات را راه‌اندازی کنید": "Set up the bot first",
@@ -66059,6 +66787,7 @@ exit 0
 #"برای همه باز است، مشتری باشند یا نه. VPNهایی که روی ۴۴۳ اسم ندارند (OpenVPN با TCP، SSH) این‌طور کار نمی‌کنند. اسم جعلی Reality نباید از سایت‌هایی باشد که سرویس رد می‌کند، وگرنه آن سایت برای مشتری‌ها هم به VPN می‌رود.": "Open to everyone, customers or not. VPNs with no name on 443 (OpenVPN over TCP, SSH) do not work this way. Reality's borrowed name must not be one of the sites the service routes, or that site goes to the VPN for customers too.",
 #"برای همهٔ سرورها کانفیگ دارید": "You have a config for every server",
 #"برای همهٔ قالب‌ها مسدود است (": "is blocked for every template (",
+#"برای وقتی که این سرور خودش به بیرون راه ندارد، مثلاً پنل فقط روی سرور ایران نصب است و خودتان با تونل دیگری یک SOCKS5 از سرور خارج آورده‌اید. سایت‌ها و بازی‌های مشتری‌ها که از این سرور رد می‌شوند از آن بیرون می‌روند؛ ربات تلگرام و بکاپش نه.": "For a server that cannot reach the outside itself: the panel is only on a server in Iran, say, and a tunnel of your own brings it a SOCKS5 proxy from a server abroad. The customers' sites and games that pass through this server go out by it; the Telegram bot and its backup do not.",
 #"برای پیدا کردن اینکه یک سرویس چه دامنه‌ای لازم دارد: مشتری را انتخاب کنید، دکمه را بزنید و از او بخواهید در همین مدت سرویسی را که کار نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت (اگر سرویس ایران را قبول نمی‌کند، همین دامنه‌ها را در صفحهٔ دامنه‌ها اضافه کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT و DoQ هم دیده می‌شوند، با علامت (DOH)، (DOT) یا (DOQ) جلویشان.": "To find which domain a service needs: pick the customer, press the button and ask them to open the service that does not work during that time. “via relay” means it went through the server, “direct” means it went directly (if the service does not accept Iran, add those domains on the domains page), “filtered” means Iran’s own filter. DoH, DoT and DoQ queries show too, marked (DOH), (DOT) or (DOQ).",
 #"برای کار کردن، این‌ها هم باید روشن باشند:": "For it to work, these must be on too:",
 #"برای کانال خصوصی، لینک دعوت کانال را هم بنویسید (مثل https://t.me/+AbCd...)": "For a private channel, write its invitation link too (like https://t.me/+AbCd...)",
@@ -66125,6 +66854,7 @@ exit 0
 #"به": "to",
 #"به آدرسی داخلی اشاره می‌کند (مثل 127.0.0.1) — اسم خراب است": "points at an internal address (like 127.0.0.1) — the name is broken",
 #"به آی‌پی خودش برگشت": "is back on its own address",
+#"به این آدرس و پورت وصل نشد؛ تونل روشن است؟": "Could not connect to this address and port; is the tunnel on?",
 #"به اینترنت آزاد می‌رسد": "to the open internet",
 #"به تفکیک سرویس — ۳۰ روز اخیر": "By service — last 30 days",
 #"به تفکیک وضعیت": "by status",
@@ -66525,6 +67255,9 @@ exit 0
 #"خبر دادن به ربات (webhook)": "Telling the bot (webhook)",
 #"خبرها به": "Messages to",
 #"خروج": "Sign out",
+#"خروج از SOCKS5": "Way out through SOCKS5",
+#"خروج از SOCKS5 خاموش شد": "The way out through SOCKS5 is off",
+#"خروج از SOCKS5 خاموش شود؟ ترافیک از خود این سرور می‌رود.": "Turn off the way out through SOCKS5? Traffic goes out by this server itself.",
 #"خروج از حساب": "Sign out",
 #"خروج از خود رله (ایران)": "Leaving from the relay itself (Iran)",
 #"خروج از راه سرور خارج": "Going out through the server abroad",
@@ -66790,6 +67523,7 @@ exit 0
 #"ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش می‌دهند": "Saved; the relays show it within a minute",
 #"ذخیره شد؛ چند دقیقه‌ای طول می‌کشد تا روی رله‌ها اعمال شود": "Saved; it takes a few minutes to be applied on the relays",
 #"ذخیره شده؛ خالی بگذارید تا همان بماند": "Saved; leave it empty to keep it",
+#"ذخیره نشد:": "Not saved:",
 #"ذخیره و امتحان کلید": "Save and test the key",
 #"ذخیره و ری‌استارت ربات": "Save and restart the bot",
 #"ذخیره و ورود": "Save and sign in",
@@ -67021,6 +67755,7 @@ exit 0
 #"روشن کن": "Turn on",
 #"روشن — ایموجی‌های متحرک در پیام‌ها و روی دکمه‌ها": "On - animated emoji in messages and on buttons",
 #"روشن: کسی که پلنش تمام شده، آی‌پی‌اش ثبت نیست یا عوض شده، هر سایتی باز کند پنل مشتری برایش باز می‌شود. خاموش: اینترنتش از راه رله فقط کار نمی‌کند و صفحه‌ای خودش باز نمی‌شود؛ اگر خودش آدرس پنل مشتری را باز کند، هنوز وارد می‌شود. برای همهٔ سرورها، تا یک دقیقه دیگر.": "On: someone whose plan ended, whose IP is not registered or has changed, gets the customer panel whatever site they open. Off: their internet simply does not work through the relay and no page opens by itself; if they open the customer panel's address themselves, they still get in. For every server, within a minute.",
+#"روشن؛ هنوز امتحان نشده": "On; not tried yet",
 #"روش‌های «پورت‌ها» فقط معکوس‌اند. icmp و تونل‌های کرنلی که مستقیم می‌روند درگاه نمی‌خواهند؛ درگاه پایین برای بقیه است.": "The “ports” methods are reverse only. icmp and kernel tunnels run direct take no port; the port below is for the rest.",
 #"روش‌های «پورت‌ها»ی C-Tunnel فقط معکوس‌اند": "C-Tunnel's “ports” methods are reverse only",
 #"روی": "on",
@@ -67029,6 +67764,7 @@ exit 0
 #"روی این رله OpenVPN روشن نیست": "OpenVPN is not on for this relay",
 #"روی این رله وایرگارد آماده نیست": "WireGuard is not ready on that relay",
 #"روی این سرور وایرگارد نیست؛ سرور دیگری را انتخاب کنید": "That server has no WireGuard; choose another",
+#"روی این پورت SOCKS5 نیست": "There is no SOCKS5 on this port",
 #"روی اینترنتی کار می‌کند که آی‌پی‌اش ثبت شده باشد. اگر کار نکرد،": "It works on a connection whose IP address is registered. If it does not work,",
 #"روی تک‌سرور ۴۴۳ و ۸۰ مال مشتری‌هاست": "On a single server 443 and 80 belong to the customers",
 #"روی خود سرور اجرا کنید": "Run it on the server itself",
@@ -67156,6 +67892,7 @@ exit 0
 #"سرورهای دیگر": "The other servers",
 #"سروری": "server",
 #"سرویس": "Service",
+#"سرویس smartdns-out روشن نشد؛ صفحهٔ لاگ را ببینید": "The smartdns-out service did not start; see the logs page",
 #"سرویس این مشتری فعال نیست": "This customer's service is not active",
 #"سرویس تا تمدید کار نمی‌کند.": "The service does not work until renewed.",
 #"سرویس تا شارژ مجدد قطع است.": "The service is cut off until topped up again.",
@@ -67349,6 +68086,7 @@ exit 0
 #"فعلاً پلنی برای فروش نیست. با پشتیبانی در تماس باشید.": "No plans are on sale right now. Please contact support.",
 #"فقط DNS گوشی یا مودم را عوض کنید. از {{min_price}} تومان.": "Just change your phone's or router's DNS. From {{min_price}} toman.",
 #"فقط SVG یا PNG": "SVG or PNG only",
+#"فقط TCP رد می‌شود، نه UDP. «آی‌پی‌های شما» برای مشتری‌های وایرگارد و OpenVPN هم از این راه نمی‌روند.": "Only TCP goes through it, not UDP. \"Your IP addresses\" for WireGuard and OpenVPN customers do not go this way either.",
 #"فقط TCP. روی رله این پورت‌ها فقط به خود رله جواب می‌دهند، روی هر آدرسی که گوش بدهند. رله هر دقیقه از راه پورت 18443 یک سایت واقعی را باز می‌کند؛ همین که داده رد شد، وضعیت «تونل متصل است» می‌شود و مشتری‌ها از تونل شما می‌روند. تا آن موقع رله مستقیم به سرور خارج وصل است، پس چیزی قطع نمی‌شود. درگاه خود تونل بین دو سرور با شماست؛ در فایروال هر دو بازش کنید.": "TCP only. On the relay these ports answer the relay itself only, whatever address they listen on. Every minute the relay opens a real site through port 18443; as soon as data goes through, the state becomes “Tunnel connected” and customers go through your tunnel. Until then the relay goes straight to the exit, so nothing is cut. The tunnel's own port between the two servers is yours to pick; open it in both firewalls.",
 #"فقط از آدرس": "Only from address",
 #"فقط از این آدرس‌ها (اختیاری، با ویرگول جدا)": "Only from these addresses (optional, separated by commas)",
@@ -67413,6 +68151,7 @@ exit 0
 #"قدیمی — دیگر انتخاب نمی‌شود": "Legacy - no longer offered",
 #"قدیمی‌ترین ثبت‌نام": "Oldest sign-up",
 #"قطع": "Down",
+#"قطع است": "Down",
 #"قطع تا فردا": "off until tomorrow",
 #"قطع تا فردا (سقف آی‌پی)": "off until tomorrow (address limit)",
 #"قطعات کامپیوتر و جانبی": "PC parts and peripherals",
@@ -67639,12 +68378,14 @@ exit 0
 #"نام و لوگو بالای همهٔ صفحه‌های مشتری می‌آید: پنل مشتری، صفحهٔ ساب، و قالب‌های شما با {{brand}} و {{logo}}.": "The name and logo head every customer page: the customer panel, the sub page, and your templates with {{brand}} and {{logo}}.",
 #"نام و لوگوی سرویس": "The service's name and logo",
 #"نام کاربری": "Username",
+#"نام کاربری (اگر دارد)": "Username (if it has one)",
 #"نام کاربری این پنل": "This panel’s username",
 #"نام کاربری باید ۳ تا ۳۲ نویسه باشد — حروف انگلیسی، عدد، و . _ -": "The username must be 3 to 32 characters — English letters, digits, and . _ -",
 #"نام کاربری شما": "Your username is",
 #"نام کاربری همان چیزی است که با آن وارد می‌شوید — حروف انگلیسی، عدد، و . _ - ؛ بزرگ و کوچک فرقی ندارد. اگر قبلاً کسی گرفته باشدش، پیغام می‌دهد.": "The username is what you sign in with — English letters, digits, and . _ - ; upper and lower case are the same. If someone already has it, you are told.",
 #"نام کاربری یا آی‌پی (خالی = همه)": "Username or IP (empty = all)",
 #"نام کاربری یا آی‌پی درست نیست": "The username or IP is not valid",
+#"نام کاربری یا رمز SOCKS5 را قبول نکرد": "SOCKS5 refused the username or password",
 #"نام کاربری یا رمز اشتباه": "Wrong username or password",
 #"نام کاربری یا رمز درست نیست": "The username or password is not correct",
 #"نام کاربری ۳ تا ۳۲ حرف انگلیسی کوچک، عدد، . - _ است": "A username is 3 to 32 lower-case English letters, digits, . - _",
@@ -67910,8 +68651,10 @@ exit 0
 #"ورودی unbound روی رله": "unbound's door on the relay",
 #"وصل": "Connected",
 #"وصل ·": "Connected ·",
+#"وصل است": "Connected",
 #"وصل الان": "Connected now",
 #"وصل باشد؛ اگر تا یک دقیقه خودش دوباره وصل نشد، یک بار قطع و وصل کند.": "stay connected; if it does not reconnect by itself within a minute, disconnect and connect once.",
+#"وصل شد و ذخیره شد": "Connected and saved",
 #"وصل شد، بی جواب HTTP": "Connected, no HTTP answer",
 #"وصل شد؛ گواهی برای زیردامنه‌ها": "Connected; certificate for subdomains",
 #"وصل شود و در تنظیمات گوشی «Send All Traffic» روشن باشد.": "connect, with \"Send All Traffic\" on in the phone's settings.",

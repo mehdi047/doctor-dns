@@ -69,6 +69,11 @@ if [ -z "$role" ]; then
     echo "doctor dns is not installed on this machine" >&2
     exit 1
 fi
+# The way out through a SOCKS5 proxy, when the admin panel has one.
+if [ -f "$ETC/out-proxy.json" ]; then
+    status="$status smartdns-out"
+    logs="$logs smartdns-out"
+fi
 # The tunnel, on either side, when the installer set one up.
 if [ -f /etc/systemd/system/smartdns-tunnel.service ]; then
     status="$status smartdns-tunnel"

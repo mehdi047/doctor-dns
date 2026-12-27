@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 ETC = os.environ.get("SMARTDNS_ETC", "/etc/smart-dns")
 PROFILES = os.environ.get("SMARTDNS_PROFILES", "/etc/smartdns-profiles")
 DB = os.environ.get("SMARTDNS_DB", "/var/lib/smart-dns/panel.db")
+OUT_STATE = os.environ.get("SMARTDNS_OUT_STATE", "/run/smartdns-out/state.json")
 VERSION_FILE = os.environ.get("SMARTDNS_VERSION_FILE", "/var/lib/smart-dns/version")
 
 RANK = {"ok": 0, "warn": 1, "bad": 2}
@@ -50,6 +51,12 @@ TEXT = {
     "internet": ("Internet", "اینترنت سرور"),
     "internet.ok": ("sites open from this server", "سایت‌ها از این سرور باز می‌شوند"),
     "internet.bad": ("no site opens from this server", "هیچ سایتی از این سرور باز نمی‌شود"),
+    "out": ("SOCKS5", "خروج از SOCKS5"),
+    "out.ok": ("answers, in %(ms)d ms", "در %(ms)d میلی‌ثانیه جواب می‌دهد"),
+    "out.bad": ("on, but not answering - what goes through it has stopped",
+                "روشن است ولی جواب نمی‌دهد؛ هر چه از آن می‌رود ایستاده"),
+    "out.tip": ("check the tunnel that gives this server its proxy",
+                "تونلی را که این SOCKS5 را به سرور می‌دهد ببینید"),
     "path": ("Way to the exit", "راه تا سرور خارج"),
     "path.ok": ("a site opens the customers' way, in %(ms)d ms",
                 "یک سایت از راه مشتری‌ها در %(ms)d میلی‌ثانیه باز شد"),
@@ -171,7 +178,7 @@ def service_names(kind):
                   for f in sorted(glob.glob(os.path.join(PROFILES, "*.conf")))
                   if os.path.basename(f) != "gate.conf"]
         names += ["dnsmasq", "coturn"]
-    names += ["smartdns-tunnel", "unbound", "doctor-dns-bot"]
+    names += ["smartdns-tunnel", "unbound", "doctor-dns-bot", "smartdns-out"]
     names += ["smartdns-tunnel@" + os.path.basename(f)
               for f in sorted(glob.glob(os.path.join(ETC, "relay-tunnels", "*")))
               if re.fullmatch(r"[0-9.]+", os.path.basename(f))]
@@ -489,10 +496,24 @@ def check_servers(kind):
     return out
 
 
-CHECKS = (check_services, check_dns, check_internet, check_path, check_tunnel, check_ipway,
+def check_out(kind):
+    """The operator's SOCKS5 proxy, by what smartdns-out last saw of it."""
+    if not os.path.exists(os.path.join(ETC, "out-proxy.json")):
+        return []
+    try:
+        with open(OUT_STATE, encoding="utf-8") as fh:
+            state = json.load(fh)
+        if state["ok"] and time.time() - state["at"] < 300:
+            return [finding("ok", "out", "out.ok", ms=state["ms"])]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return [finding("bad", "out", "out.bad", tip="out.tip", fix=("restart", "smartdns-out"))]
+
+
+CHECKS = (check_services, check_dns, check_internet, check_out, check_path, check_tunnel, check_ipway,
           check_cert, check_servers, check_room, check_clock)
 CHECK_NAMES = {check_services: "services", check_dns: "dns", check_internet: "internet",
-               check_path: "path", check_tunnel: "tunnel", check_ipway: "ipway",
+               check_path: "path", check_out: "out", check_tunnel: "tunnel", check_ipway: "ipway",
                check_cert: "cert",
                check_servers: "db", check_room: "disk", check_clock: "clock"}
 

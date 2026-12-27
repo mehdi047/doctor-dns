@@ -39,6 +39,7 @@ if [ -z "$role" ]; then
     echo "doctor dns is not installed on this machine" >&2
     exit 1
 fi
+[ -f "$ETC/out-proxy.json" ] && units="$units smartdns-out"
 units="${units# } smartdns-tunnel nginx"
 
 installed() { [ "$(systemctl show -p LoadState --value "$1" 2>/dev/null)" = loaded ]; }

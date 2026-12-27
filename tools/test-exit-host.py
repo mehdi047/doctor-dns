@@ -30,8 +30,10 @@ check("no address and no header is built from the Host header as sent",
       not [l for l in lines if "$http_host" in l and not l.startswith("map $http_host $blizzard_port")],
       [l for l in lines if "$http_host" in l])
 check("the console block goes to port 80 of $host",
-      "proxy_pass http://$host:80$request_uri;" in lines)
-check("Battle.net's to 1119 of it", "proxy_pass http://$host:1119$request_uri;" in lines)
+      "proxy_pass http://$plain_out$request_uri;" in lines and "default  $host:80;" in lines
+      and "map $host $plain_out {" in lines)
+check("Battle.net's to 1119 of it", "proxy_pass http://$patch_out$request_uri;" in lines
+      and "default  $host:1119;" in lines and "map $host $patch_out {" in lines)
 check("its port is passed on as the launcher wrote it, and only that one",
       "proxy_set_header Host $host$blizzard_port;" in lines and '~:1119$  ":1119";' in lines)
 
