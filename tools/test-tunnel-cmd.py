@@ -96,7 +96,7 @@ def env_value(path, key):
 print("the command itself")
 check("it parses", subprocess.run([BASH, "-n", posix(TOOL)], capture_output=True).returncode == 0)
 r = subprocess.run([BASH, posix(TOOL), "-h"], capture_output=True, text=True)
-check("-h explains it, without needing root", r.returncode == 0 and "smartdns-tunnel off" in r.stdout, r.stdout)
+check("-h explains it, without needing root", r.returncode == 0 and "d-dns-tunnel off" in r.stdout, r.stdout)
 etc, _ = machine("relay")
 check("a command it does not know is refused", run(etc, "sideways")[0].returncode != 0)
 r, _ = run(etc, "off", FAKE_UID="1000")

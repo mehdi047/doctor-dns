@@ -46,7 +46,7 @@ check("it parses", subprocess.run([BASH, "-n", posix(TOOL)],
                                   capture_output=True).returncode == 0)
 r = run("-h")
 check("-h explains it, without needing root",
-      r.returncode == 0 and "smartdns-logs -f" in r.stdout, r.stdout + r.stderr)
+      r.returncode == 0 and "d-dns-logs -f" in r.stdout, r.stdout + r.stderr)
 check("a wrong option is refused", run("--bogus").returncode != 0)
 check("so is a line count that is not a number",
       run("-n", "lots").returncode != 0)
@@ -57,7 +57,7 @@ check("and each template's own resolver", "smartdns-dns@" in src)
 check("and the exit's", "smartdns-panel" in src and "smartdns-admin" in src)
 check("it never prints a config file", "/etc/smart-dns/*.env" not in src
       and "cat /etc/smart-dns" not in src)
-check("-h offers the errors-only view", "smartdns-logs -e" in run("-h").stdout)
+check("-h offers the errors-only view", "d-dns-logs -e" in run("-h").stdout)
 check("which asks journald for warnings and worse", "prio=(-p warning)" in src)
 check("in both the dump and the live view",
       src.count('${prio[@]+"${prio[@]}"}') == 2)

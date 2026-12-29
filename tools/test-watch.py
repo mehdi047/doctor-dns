@@ -323,7 +323,7 @@ shutil.rmtree(feed_dir, ignore_errors=True)
 print("the command itself")
 out = []
 watch.print = lambda *a, **k: out.append(" ".join(str(x) for x in a))
-check("-h explains it", watch.main(["-h"]) == 0 and "smartdns-watch ali" in "\n".join(out))
+check("-h explains it", watch.main(["-h"]) == 0 and "d-dns-watch ali" in "\n".join(out))
 check("two arguments are refused", watch.main(["a", "b"]) == 2)
 check("so is an option it does not know", watch.main(["--bogus"]) == 2)
 had = getattr(watch.os, "geteuid", None)

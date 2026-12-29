@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""smartdns-ipway - carries a template's IP addresses from customers' tunnels.
+"""d-dns-ipway - carries a template's IP addresses from customers' tunnels.
 
-usage: smartdns-ipway apply    read the wanted state as JSON on stdin
-       smartdns-ipway status   what is in force, and whether it is connected
-       smartdns-ipway off      take all of it away
-       smartdns-ipway tune     on an exit: find the port with the shortest way
-       smartdns-ipway trace    open one customer's whole internet for a while and
+usage: d-dns-ipway apply    read the wanted state as JSON on stdin
+       d-dns-ipway status   what is in force, and whether it is connected
+       d-dns-ipway off      take all of it away
+       d-dns-ipway tune     on an exit: find the port with the shortest way
+       d-dns-ipway trace    open one customer's whole internet for a while and
                                count where it goes - JSON on stdin, see trace()
-       smartdns-ipway traced   what it has counted
-       smartdns-ipway untrace  close it now
+       d-dns-ipway traced   what it has counted
+       d-dns-ipway untrace  close it now
 
 DNS can only send names through the relay. A game that connects straight to
 an address never asks a name, so the admin lists addresses in a template, the

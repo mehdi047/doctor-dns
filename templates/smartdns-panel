@@ -7744,7 +7744,7 @@ def enforce_quotas(store):
 # ------------------------------------------------------------------ logging
 # journald reads a leading <N> on a line as its syslog level. Warnings and
 # errors carry one, so `journalctl -p warning` - which is what
-# `smartdns-logs -e` runs - shows exactly the problems. Ordinary lines stay
+# `d-dns-logs -e` runs - shows exactly the problems. Ordinary lines stay
 # unmarked and land at info, as they always did. Before this everything
 # landed at info, stderr included, and a failure looked like a heartbeat.
 INFO, WARN, ERROR = 6, 4, 3
@@ -8184,7 +8184,7 @@ class API(http.server.BaseHTTPRequestHandler):
                 log_exception("L2TP addresses not given: %r" % e)
             by_ip, profiles = self.store.profiles(CATALOGUE, DEFAULT_TEMPLATE[0])
             # The label goes into the nftables element as a comment, so that
-            # `smartdns-acl list` on the relay is readable without the
+            # `d-dns-acl list` on the relay is readable without the
             # database in front of you. The profile tells the relay which
             # resolver this address should be pointed at.
             # uid travels as well as the label built from it: the relay uses

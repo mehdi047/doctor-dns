@@ -421,10 +421,12 @@ else:
         for line in block.splitlines():
             line = line.split("#")[0].strip()
             words = [w for w in line.split() if w not in EXAMPLES]
-            if not words or not re.match(r"(smartdns[\w-]*|doctor-dns\.sh)$", words[0]):
+            if not words or not re.match(r"(smartdns[\w-]*|d-dns-[\w-]+|doctor-dns\.sh)$", words[0]):
                 continue
             if words[0] in ("smartdns-menu",):
                 continue
+            # d-dns-watch is smartdns-watch by its new name.
+            words[0] = re.sub(r"^d-dns-", "smartdns-", words[0])
             wanted.add(" ".join(words))
     check("the README's commands were found", len(wanted) > 20, str(sorted(wanted)))
     for cmd in sorted(wanted):

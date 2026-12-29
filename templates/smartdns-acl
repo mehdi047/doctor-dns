@@ -1,15 +1,15 @@
 #!/bin/bash
-# smartdns-acl - who may use this relay, and how much they have used
+# d-dns-acl - who may use this relay, and how much they have used
 #
-# usage: smartdns-acl add <ip> [name]     register an address
-#        smartdns-acl del <ip>            unregister it
-#        smartdns-acl list                everyone, with usage
-#        smartdns-acl usage <ip>          one address
-#        smartdns-acl reset <ip>|--all    zero the counters
-#        smartdns-acl enforce on|off|status
+# usage: d-dns-acl add <ip> [name]     register an address
+#        d-dns-acl del <ip>            unregister it
+#        d-dns-acl list                everyone, with usage
+#        d-dns-acl usage <ip>          one address
+#        d-dns-acl reset <ip>|--all    zero the counters
+#        d-dns-acl enforce on|off|status
 #          --yes          do not ask for confirmation
 #          --allow-empty  close it with nobody registered (the installer)
-#        smartdns-acl save                persist to disk now
+#        d-dns-acl save                persist to disk now
 #
 # Add --json to list or usage for output meant for the panel rather than a
 # person. The panel will call this rather than touching nftables itself, so
@@ -195,7 +195,7 @@ print(json.dumps(rows))
     fi
     rows="$(dump)"
     if [ -z "$rows" ]; then
-        echo "no addresses registered yet - add one with: smartdns-acl add <ip> [name]"
+        echo "no addresses registered yet - add one with: d-dns-acl add <ip> [name]"
         exit 0
     fi
     printf '%-16s %-16s %12s %12s %12s\n' ADDRESS NAME UP DOWN TOTAL
@@ -230,7 +230,7 @@ reset)
     if [ "${1:-}" = --all ]; then
         targets="$(dump | cut -d"$SEP" -f1)"
     else
-        valid_ip "${1:-}" || die "usage: smartdns-acl reset <ip>|--all"
+        valid_ip "${1:-}" || die "usage: d-dns-acl reset <ip>|--all"
         registered "$1" || die "$1 is not registered"
         targets="$1"
     fi
@@ -268,7 +268,7 @@ enforce)
         # a relay anybody who learns its address can use for free.
         if [ "$count" -eq 0 ] && [ "$empty" != yes ]; then
             die "the allowlist is empty - everyone would be cut off.
-    Register at least your own address first:  smartdns-acl add <your ip> me"
+    Register at least your own address first:  d-dns-acl add <your ip> me"
         fi
         if [ "$yes" != yes ] && [ -t 0 ]; then
             printf '%s%s address(es) registered.%s Everyone else loses DNS, HTTP\n' "$Y" "$count" "$N"
@@ -280,8 +280,8 @@ enforce)
         mkdir -p /etc/nftables.d
         new="$ENFORCE.new"
         cat > "$new" <<'RULES'
-# Access control, switched on by `smartdns-acl enforce on`.
-# Delete this file, or run `smartdns-acl enforce off`, to open the relay again.
+# Access control, switched on by `d-dns-acl enforce on`.
+# Delete this file, or run `d-dns-acl enforce off`, to open the relay again.
 # There is deliberately no rule for SSH: getting the allowlist wrong must never
 # cost you access to the machine.
 
@@ -345,7 +345,7 @@ RULES
             printf 'open - counting only, nothing is blocked\n'
         fi
         ;;
-    *) die "usage: smartdns-acl enforce on|off|status" ;;
+    *) die "usage: d-dns-acl enforce on|off|status" ;;
     esac
     ;;
 

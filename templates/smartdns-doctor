@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""smartdns-doctor - check this machine, say what is wrong and how to fix it.
+"""d-dns-doctor - check this machine, say what is wrong and how to fix it.
 
 usage: d-dns doctor            check everything, then offer to fix what it can
        d-dns doctor --no-fix   only check

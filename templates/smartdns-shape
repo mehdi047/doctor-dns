@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""smartdns-shape - per-customer download speed limits on the relay.
+"""d-dns-shape - per-customer download speed limits on the relay.
 
-usage: smartdns-shape apply      read the wanted state as JSON on stdin
-       smartdns-shape list       show what is in force
-       smartdns-shape off        remove all shaping, leaving traffic alone
+usage: d-dns-shape apply      read the wanted state as JSON on stdin
+       d-dns-shape list       show what is in force
+       d-dns-shape off        remove all shaping, leaving traffic alone
 
 The wanted state is a list of {"ip", "mark", "kbps"}. kbps is kilobits per
 second; a customer with no limit is simply absent from it.

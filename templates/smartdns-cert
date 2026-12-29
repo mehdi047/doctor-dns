@@ -1,9 +1,9 @@
 #!/bin/bash
-# smartdns-cert - obtain and renew the panel's TLS certificate.
+# d-dns-cert - obtain and renew the panel's TLS certificate.
 #
-# usage: smartdns-cert <domain>        get or renew a certificate
-#        smartdns-cert --renew         renew everything due (the timer's job)
-#        smartdns-cert --names <cert-name> <domain>...
+# usage: d-dns-cert <domain>        get or renew a certificate
+#        d-dns-cert --renew         renew everything due (the timer's job)
+#        d-dns-cert --names <cert-name> <domain>...
 #                                      one certificate for several names - the
 #                                      DoH name the admin panel set, and the
 #                                      one before it, so both keep working
@@ -121,7 +121,7 @@ case "${1:-}" in
     exit 0
     ;;
 --names)
-    [ $# -ge 3 ] || die "usage: smartdns-cert --names <cert-name> <domain>..."
+    [ $# -ge 3 ] || die "usage: d-dns-cert --names <cert-name> <domain>..."
     shift
     NAME="$1"; shift
     printf '    getting a certificate for %s\n' "$*"
@@ -130,7 +130,7 @@ case "${1:-}" in
     exit 0
     ;;
 "")
-    die "usage: smartdns-cert <domain>" ;;
+    die "usage: d-dns-cert <domain>" ;;
 esac
 
 DOMAIN="$1"

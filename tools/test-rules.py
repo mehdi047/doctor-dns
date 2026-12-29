@@ -278,7 +278,7 @@ check("an unknown one is an error", rc == 1 and "no template" in out, out)
 
 print("the command line")
 rc, out = call("-h")
-check("-h prints the usage", rc == 0 and "smartdns-rules check DOMAIN" in out, out)
+check("-h prints the usage", rc == 0 and "d-dns-rules check DOMAIN" in out, out)
 rc, out = call("frobnicate")
 check("an unknown command is refused", rc == 2, rc)
 rc, out = call("check")

@@ -1471,7 +1471,7 @@ def qlog_card(user):
         return ("<div class='card'><h2>گزارش DNS</h2><p class='muted'>خاموش است. اگر "
                 "مشتری مشکلی دارد، از او بخواهید در پنل خودش «گزارش DNS برای "
                 "پشتیبانی» را روشن کند و همان سرویس را دوباره باز کند؛ بعد این‌جا دیده "
-                "می‌شود. زنده دیدن در همان لحظه: <code>smartdns-watch</code> روی رله."
+                "می‌شود. زنده دیدن در همان لحظه: <code>d-dns-watch</code> روی رله."
                 "</p></div>")
     out = ["<div class='card'><h2>گزارش DNS — %s</h2>" % (
         "روشن تا %s" % show_date(user["qlog_until"], True) if on else "خاموش"),
@@ -6153,7 +6153,7 @@ def server_logs_card(r, pre):
         sections.append(("خطاهای nginx — اگر مشتری به سایتی وصل نمی‌شود، دلیلش معمولاً "
                          "این‌جاست", r["nginx"]))
     return ("<div class='card'><h2>%s <code>%s</code></h2><p class='muted'>آخرین بار %s — "
-            "هر ۵ دقیقه تازه می‌شود. روی خود سرور: <code>sudo smartdns-logs</code></p>%s</div>"
+            "هر ۵ دقیقه تازه می‌شود. روی خود سرور: <code>sudo d-dns-logs</code></p>%s</div>"
             % (title, html.escape(ip), html.escape(ago(r["at"])),
                "".join(log_section(label, text, pre) for label, text in sections)))
 
@@ -11729,7 +11729,7 @@ def watch_card(pre):
     job, age = watch_now()
     running = watch_running(job, age)
     out = ["<div id='watch'></div><div class='card'><h2>دامنه‌هایی که مشتری باز می‌کند "
-           "<span class='muted'>(smartdns-watch)</span></h2>"
+           "<span class='muted'>(d-dns-watch)</span></h2>"
            "<p class='muted'>برای پیدا کردن اینکه یک سرویس چه دامنه‌ای لازم دارد: مشتری را "
            "انتخاب کنید، دکمه را بزنید و از او بخواهید در همین مدت سرویسی را که کار "
            "نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت "
@@ -13772,7 +13772,7 @@ def forget_tries(key, whose, last=False):
 # ------------------------------------------------------------------ logging
 # journald reads a leading <N> on a line as its syslog level. Warnings and
 # errors carry one, so `journalctl -p warning` - which is what
-# `smartdns-logs -e` runs - shows exactly the problems. Ordinary lines stay
+# `d-dns-logs -e` runs - shows exactly the problems. Ordinary lines stay
 # unmarked and land at info, as they always did. Before this everything
 # landed at info, stderr included, and a failure looked like a heartbeat.
 INFO, WARN, ERROR = 6, 4, 3
@@ -14625,7 +14625,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                        "<p class='muted'>پنل تا چند ثانیهٔ دیگر روی آدرس تازه "
                        "بالا می‌آید. اگر باز نشد، به احتمال زیاد فایروال یا "
                        "security group سرور پورت را نمی‌گذارد رد شود؛ از روی "
-                       "خود سرور با <code>smartdns-access</code> برش گردانید."
+                       "خود سرور با <code>d-dns-access</code> برش گردانید."
                        "</p></div>" % html.escape(url), CFG, "settings"),
                   200, {"Refresh": "6; url=%s" % url})
         try:
@@ -15664,7 +15664,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                     "<p><a href='/%s/bot'>برگشت به ربات</a> · <a href='/%s/bot?log=1'>تازه کردن</a>"
                     "</p><pre dir='ltr' style='white-space:pre-wrap;font-size:12px;"
                     "max-height:70vh;overflow:auto'>%s</pre>"
-                    "<p class='muted'>روی سرور هم: <code>sudo smartdns-bot-logs</code> "
+                    "<p class='muted'>روی سرور هم: <code>sudo d-dns-bot-logs</code> "
                     "(با <code>-f</code> زنده، با <code>-e</code> فقط خطاها). توکن ربات همه‌جا "
                     "با &lt;token&gt; پوشانده می‌شود.</p></div>"
                     % (BOT_LOG_LINES, p, p,
@@ -16405,7 +16405,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                    "بالا می‌آید — ولی اگر سرور فایروال یا security group دارد "
                    "(روی AWS، Hetzner و مانندش) باید پورت تازه را <b>اول</b> "
                    "آنجا باز کنید، وگرنه از بیرون در دسترس نخواهد بود. اگر "
-                   "بیرون ماندید، از روی خود سرور: <code>smartdns-access port "
+                   "بیرون ماندید، از روی خود سرور: <code>d-dns-access port "
                    "9443</code></div></div>"
                    % (html.escape(panel_host()), html.escape(CFG["ADMIN_PORT"]),
                       html.escape(CFG["ADMIN_PATH"]),
@@ -16417,7 +16417,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                    "<input name='username' dir='ltr' required value='%s'>"
                    "<button>تغییر نام کاربری</button></form>"
                    "<p class='muted'>۳ تا ۳۲ حرف انگلیسی کوچک، عدد، نقطه، خط تیره یا زیرخط. "
-                   "از روی سرور هم: <code>smartdns-access username</code></p></div>"
+                   "از روی سرور هم: <code>d-dns-access username</code></p></div>"
                    % (p, html.escape(owner_name(), quote=True)))
         out.append("<div class='card'><h2>رمز این پنل</h2>"
                    "<form method='post' action='/%s/password'>"

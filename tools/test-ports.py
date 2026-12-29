@@ -115,7 +115,7 @@ domain_gate = src.index('if [ -n "${PANEL_DOMAIN:-}" ]; then\n    step "HTTPS')
 check("smartdns-cert is installed before the domain check", cert_at < domain_gate)
 check("and only written once", src.count("payload CERT >") == 1,
       str(src.count("payload CERT >")))
-check("the summary points at it", "smartdns-cert panel.example.com" in src)
+check("the summary points at it", "d-dns-cert panel.example.com" in src)
 helper = open(os.path.join(HERE, "..", "templates", "smartdns-cert"),
               encoding="utf-8").read()
 check("and it installs certbot itself when it is missing",

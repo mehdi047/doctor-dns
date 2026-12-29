@@ -1,9 +1,9 @@
 #!/bin/bash
-# smartdns-tunnel - the tunnel between the relay and the exit: see it, stop it, start it.
+# d-dns-tunnel - the tunnel between the relay and the exit: see it, stop it, start it.
 #
-# usage: smartdns-tunnel          what it is, and whether it is carrying traffic
-#        smartdns-tunnel off      back to plain TCP, now
-#        smartdns-tunnel on       start it again, with the settings it had
+# usage: d-dns-tunnel          what it is, and whether it is carrying traffic
+#        d-dns-tunnel off      back to plain TCP, now
+#        d-dns-tunnel on       start it again, with the settings it had
 #
 # Either end will do for off: the relay's nginx goes straight to the exit the
 # moment its end of the tunnel stops answering, whichever machine stopped it.
@@ -26,7 +26,7 @@ case "${1:-status}" in
     -h|--help) sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown command: $1  (try -h)" >&2; exit 1 ;;
 esac
-[ "$(id -u)" = 0 ] || { echo "run as root:  sudo smartdns-tunnel" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || { echo "run as root:  sudo d-dns-tunnel" >&2; exit 1; }
 
 if [ -f "$ETC/sync.env" ]; then role=relay; env="$ETC/sync.env"
 elif [ -f "$ETC/panel.env" ]; then role=exit; env="$ETC/panel.env"
@@ -113,7 +113,7 @@ off)
     echo "tunnel stopped - traffic goes straight to the exit now."
     [ "$role" = relay ] && echo "nginx falls back to the direct path by itself; nothing else to do here."
     echo "the other machine's end keeps trying to reach this one, which does no harm;"
-    echo "stop it there as well with:  sudo smartdns-tunnel off"
+    echo "stop it there as well with:  sudo d-dns-tunnel off"
     ;;
 on)
     if ! configured; then show; exit 1; fi
@@ -122,6 +122,6 @@ on)
     sleep 4
     show
     echo
-    echo "if it is not carrying traffic yet, the other machine's end may be off:  sudo smartdns-tunnel on"
+    echo "if it is not carrying traffic yet, the other machine's end may be off:  sudo d-dns-tunnel on"
     ;;
 esac

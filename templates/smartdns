@@ -1,6 +1,6 @@
 #!/bin/bash
-# smartdns - manage the sanction-bypass domain list
-# usage: smartdns add|del|list|find|test|status|resolver [domain ...]
+# d-dns domains - manage the sanction-bypass domain list
+# usage: d-dns domains add|del|list|find|test|status|resolver [domain ...]
 set -euo pipefail
 
 CONF=/etc/dnsmasq.d/smart-dns.conf
@@ -12,7 +12,7 @@ need_root() { [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }; }
 case "${1:-}" in
   add)
     need_root; shift
-    [ $# -gt 0 ] || { echo "usage: smartdns add <domain> [domain ...]"; exit 1; }
+    [ $# -gt 0 ] || { echo "usage: d-dns domains add <domain> [domain ...]"; exit 1; }
     for d in "$@"; do
       d=$(echo "$d" | tr 'A-Z' 'a-z' | sed 's#^https\?://##; s#/.*##; s/^\.//')
       if grep -qxF "address=/$d/$IP" "$CONF"; then
@@ -26,7 +26,7 @@ case "${1:-}" in
     ;;
   del|rm)
     need_root; shift
-    [ $# -gt 0 ] || { echo "usage: smartdns del <domain> [domain ...]"; exit 1; }
+    [ $# -gt 0 ] || { echo "usage: d-dns domains del <domain> [domain ...]"; exit 1; }
     for d in "$@"; do
       d=$(echo "$d" | tr 'A-Z' 'a-z' | sed 's#^https\?://##; s#/.*##; s/^\.//')
       if grep -qxF "address=/$d/$IP" "$CONF"; then
@@ -42,7 +42,7 @@ case "${1:-}" in
     # exclude a subdomain from the hijack - for services that do NOT run on 443
     # (e.g. EA's gosredirector uses TCP 42130/42230, hijacking it kills FC 25)
     need_root; shift
-    [ $# -gt 0 ] || { echo "usage: smartdns bypass <domain> [domain ...]"; exit 1; }
+    [ $# -gt 0 ] || { echo "usage: d-dns domains bypass <domain> [domain ...]"; exit 1; }
     changed=""
     for d in "$@"; do
       d=$(echo "$d" | tr 'A-Z' 'a-z' | sed 's#^https\?://##; s#/.*##; s/^\.//')
@@ -53,7 +53,7 @@ case "${1:-}" in
         # bypass only ever works on a name *under* a routed one.
         echo "not bypassed: $d is routed itself, and its own rule wins over a bypass."
         echo "  take it out of the routed list instead - the admin panel's templates,"
-        echo "  or for a moment:  smartdns del $d   (the panel puts it back on its next sync)"
+        echo "  or for a moment:  d-dns domains del $d   (the panel puts it back on its next sync)"
       else
         # "#": the usual resolvers, whichever the admin panel picked.
         printf 'server=/%s/#\n' "$d" >> "$BYPASS"
@@ -119,14 +119,14 @@ case "${1:-}" in
     echo "relay target   : $(grep -oE 'proxy_pass [0-9.]+:443' /etc/nginx/nginx.conf | awk '{print $2}')"
     up=$(grep '^server=' /etc/dnsmasq.d/upstream.conf 2>/dev/null | sed 's/^server=//' | tr '\n' ' ' || true)
     [ "$up" = "127.0.0.1#5335 " ] && up="the servers' own (unbound on the exit)"
-    echo "upstream DNS   : ${up:-?}   (details: smartdns resolver)"
+    echo "upstream DNS   : ${up:-?}   (details: d-dns domains resolver)"
     echo "DoQ            : $([ -e /run/smartdns-doq ] && echo "on, udp 853" || echo off)"
     echo
     echo "listeners:"
     ss -tulnp | grep -E ':53 |:80 |:443 ' | awk '{print "  " $1, $5, $NF}'
     ;;
   *)
-    echo "usage: smartdns {add|del|bypass|unbypass|list|find|test|status|resolver} [domain ...]"
+    echo "usage: d-dns domains {add|del|bypass|unbypass|list|find|test|status|resolver} [domain ...]"
     exit 1
     ;;
 esac

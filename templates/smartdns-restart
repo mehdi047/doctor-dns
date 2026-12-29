@@ -1,8 +1,8 @@
 #!/bin/bash
-# smartdns-restart - restart every part of doctor dns on this machine at once.
+# d-dns-restart - restart every part of doctor dns on this machine at once.
 #
-# usage: smartdns-restart      restart them all, then say which came back up
-#        smartdns-restart -h   this help
+# usage: d-dns-restart      restart them all, then say which came back up
+#        d-dns-restart -h   this help
 set -uo pipefail
 
 # Where this machine's config lives, and its templates' resolvers. Variables
@@ -15,7 +15,7 @@ case "${1:-}" in
     -h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1  (try -h)" >&2; exit 1 ;;
 esac
-[ "$(id -u)" = 0 ] || { echo "run as root:  sudo smartdns-restart" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || { echo "run as root:  sudo d-dns-restart" >&2; exit 1; }
 
 # Services only. The timers are clocks with nothing to unstick, and nftables is
 # left alone on purpose: restarting it reloads the rules from disk, which throws
@@ -99,6 +99,6 @@ echo
 if [ "$fail" = 0 ]; then
     echo "all of it is back up"
 else
-    echo "not everything came back - see why with:  sudo smartdns-logs -e"
+    echo "not everything came back - see why with:  sudo d-dns-logs -e"
     exit 1
 fi

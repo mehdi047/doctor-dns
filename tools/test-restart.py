@@ -94,7 +94,7 @@ check("it parses", subprocess.run([BASH, "-n", posix(TOOL)],
                                   capture_output=True).returncode == 0)
 r = subprocess.run([BASH, posix(TOOL), "-h"], capture_output=True, text=True)
 check("-h explains it, without needing root",
-      r.returncode == 0 and "smartdns-restart" in r.stdout, r.stdout + r.stderr)
+      r.returncode == 0 and "d-dns-restart" in r.stdout, r.stdout + r.stderr)
 check("a wrong option is refused",
       subprocess.run([BASH, posix(TOOL), "--bogus"], capture_output=True).returncode != 0)
 r, done, _ = machine("relay", FAKE_UID="1000")
@@ -127,7 +127,7 @@ check("and it says why, and fails",
 r, done, _ = machine("relay", FAKE_DOWN="coturn")
 check("a service that does not come back is named, and the command fails",
       r.returncode != 0 and "coturn" in r.stdout and "failed" in r.stdout
-      and "smartdns-logs -e" in r.stdout, r.stdout)
+      and "d-dns-logs -e" in r.stdout, r.stdout)
 
 print("on an exit")
 r, done, _ = machine("exit")

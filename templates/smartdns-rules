@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""smartdns-rules - what each template's resolver does with a domain.
+"""d-dns-rules - what each template's resolver does with a domain.
 
-usage: smartdns-rules                  every resolver on this relay, and what it routes
-       smartdns-rules show [TEMPLATE]  what one template redirects, bypasses and pins
-       smartdns-rules check DOMAIN...  what every template does with these names
+usage: d-dns-rules                  every resolver on this relay, and what it routes
+       d-dns-rules show [TEMPLATE]  what one template redirects, bypasses and pins
+       d-dns-rules check DOMAIN...  what every template does with these names
 
 Every template that has customers gets its own dnsmasq on this relay; the
 default template is the resolver on port 53. `check` answers from both sides:
@@ -323,7 +323,7 @@ def cmd_summary():
     print("A template with no customers has no resolver here, so is not listed.")
     if regs is None:
         print("(customers are counted from the firewall - run as root to see them)")
-    print("try: smartdns-rules check <domain>    smartdns-rules show <template>")
+    print("try: d-dns-rules check <domain>    d-dns-rules show <template>")
     return 0
 
 
@@ -436,7 +436,7 @@ def main(argv):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    # `smartdns-rules show | head` closes the pipe early; that is the reader
+    # `d-dns-rules show | head` closes the pipe early; that is the reader
     # being done, not an error worth a traceback.
     if hasattr(signal, "SIGPIPE"):
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)

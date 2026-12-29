@@ -86,7 +86,7 @@ CFG = None
 # ------------------------------------------------------------------ logging
 # journald reads a leading <N> on a line as its syslog level. Warnings and
 # errors carry one, so `journalctl -p warning` - which is what
-# `smartdns-logs -e` runs - shows exactly the problems. Ordinary lines stay
+# `d-dns-logs -e` runs - shows exactly the problems. Ordinary lines stay
 # unmarked and land at info, as they always did. Before this everything
 # landed at info, stderr included, and a failure looked like a heartbeat.
 INFO, WARN, ERROR = 6, 4, 3
@@ -530,7 +530,7 @@ def save_user_names(allowed):
 def sync_base_dir():
     """Keep BASE_DIR mirroring /etc/dnsmasq.d, minus three files.
 
-    Symlinks rather than copies, so `smartdns add` still reaches every
+    Symlinks rather than copies, so `d-dns domains add` still reaches every
     resolver on the machine without knowing this directory exists. Three files
     are left out - the operator's own domains, the hijack list, and the
     bypass list - because each is decided per template, and absence is the
@@ -1160,7 +1160,7 @@ def close_relay_when_ready(allowed_count):
     saying what it wants, and this closes the door at the first sync that
     brings an address.
 
-    Runs once. `smartdns-acl enforce off` deletes the note, so an operator who
+    Runs once. `d-dns-acl enforce off` deletes the note, so an operator who
     deliberately opens the relay does not find it shut again thirty seconds
     later.
     """
@@ -1301,7 +1301,7 @@ def log_parts(parts):
 
 def recent_logs(units=LOG_UNITS, lines=LOG_LINES):
     """The last lines of this relay's parts, with the sync secret masked -
-    the same parts `smartdns-logs` shows. Customers' addresses stay: they are
+    the same parts `d-dns-logs` shows. Customers' addresses stay: they are
     what the logs are about, and the panel has them already."""
     args = ["journalctl", "-n", str(lines), "--no-pager", "-o", "short-iso"]
     for unit in units:

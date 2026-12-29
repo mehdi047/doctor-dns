@@ -26,7 +26,7 @@
 #
 # Per-client access control is switched on at install: a relay answers only
 # the addresses registered in the panel, from the start (ENFORCE=no opts out).
-# SSH and the customer panel's port are never gated. `smartdns-acl enforce off`
+# SSH and the customer panel's port are never gated. `d-dns-acl enforce off`
 # opens it, and a re-run of this installer leaves a relay opened that way open.
 
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -1680,6 +1680,17 @@ note_file() {
     else remember files-created "$f"; fi
 }
 
+# The names an admin types: d-dns-watch is smartdns-watch, and so on. The old
+# names stay, for scripts and for the parts of this program that call them.
+d_dns_names() {
+    local c
+    for c in acl watch logs restart doctor tunnel access shape optimize rules bot-logs cert ipway; do
+        [ -f "/usr/local/bin/smartdns-$c" ] || continue
+        note_file "/usr/local/bin/d-dns-$c"
+        ln -sfn "smartdns-$c" "/usr/local/bin/d-dns-$c"
+    done
+}
+
 # --------------------------------------------------------------- questions?
 # Answered before the preflight, because neither one touches the machine and
 # neither has any business demanding root. Asking a script what version it is
@@ -1883,7 +1894,8 @@ uninstall() {
     step "Removing files this install created"
     local f
     for f in $(recall files-created); do
-        if [ -e "$f" ]; then rm -f "$f"; info "removed $f"; fi
+        # -L: a d-dns-* name whose command went first points at nothing.
+        if [ -e "$f" ] || [ -L "$f" ]; then rm -f "$f"; info "removed $f"; fi
     done
 
     step "Restoring files this install replaced"
@@ -1983,7 +1995,7 @@ uninstall() {
         nft delete table inet smartdns_api; info "removed the sync API's firewall table"
     fi
     # 10- is recorded in the state file and goes with the other created files.
-    # 20- and 30- are not: smartdns-acl writes them at runtime, long after the
+    # 20- and 30- are not: d-dns-acl writes them at runtime, long after the
     # install, so nothing recorded them. The allowlist in 20- is worth keeping,
     # so it moves to the backups rather than being deleted - reinstalling and
     # discovering every customer's registered address is gone would be a poor
@@ -2703,7 +2715,7 @@ else
     # nftables for the rule that keeps strangers off the sync API.
     # qrencode for the WireGuard config's QR code the panel hands customers.
     # wireguard-tools for the way the templates' IP addresses come by from the
-    # relays (smartdns-ipway); nothing is up until a template lists one.
+    # relays (d-dns-ipway); nothing is up until a template lists one.
     WANT="nginx libnginx-mod-stream dnsutils curl python3 openssl nftables qrencode wireguard-tools"
 fi
 # Note what was missing beforehand, so uninstall can name exactly what this
@@ -3202,7 +3214,7 @@ if is_relay; then
     fi
     enable_service nftables nftables
 
-    step "smartdns-acl command, for access control and usage"
+    step "d-dns-acl command, for access control and usage"
     note_file /usr/local/bin/smartdns-acl
     payload SMARTDNS_ACL > /usr/local/bin/smartdns-acl
     chmod +x /usr/local/bin/smartdns-acl
@@ -3216,7 +3228,7 @@ if is_relay; then
     # of the relay, including whoever is running this.
     info "counting usage - nothing is blocked yet"
 
-    step "smartdns-shape command, for per-customer speed limits"
+    step "d-dns-shape command, for per-customer speed limits"
     note_file /usr/local/bin/smartdns-shape
     payload SMARTDNS_SHAPE > /usr/local/bin/smartdns-shape
     chmod +x /usr/local/bin/smartdns-shape
@@ -3231,19 +3243,19 @@ if is_relay; then
     note_file /usr/local/bin/smartdns
     payload SMARTDNS | sed "s#__RELAY_IP__#${RELAY_IP}#g" > /usr/local/bin/smartdns
     chmod +x /usr/local/bin/smartdns
-    info "try: smartdns status"
+    info "try: d-dns domains status"
 
-    step "smartdns-rules command, for what each template does with a domain"
+    step "d-dns-rules command, for what each template does with a domain"
     note_file /usr/local/bin/smartdns-rules
     payload SMARTDNS_RULES > /usr/local/bin/smartdns-rules
     chmod +x /usr/local/bin/smartdns-rules
-    info "try: smartdns-rules check gemini.google.com"
+    info "try: d-dns-rules check gemini.google.com"
 
-    step "smartdns-watch command, for the names a customer asks for"
+    step "d-dns-watch command, for the names a customer asks for"
     note_file /usr/local/bin/smartdns-watch
     payload SMARTDNS_WATCH > /usr/local/bin/smartdns-watch
     chmod +x /usr/local/bin/smartdns-watch
-    info "try: smartdns-watch <username or address>"
+    info "try: d-dns-watch <username or address>"
 
 fi
 
@@ -3662,7 +3674,7 @@ EOF
             ADMIN_USER_OUT="$ADMIN_USER"
         else
             info "keeping the admin URL and password already set up here"
-            info "change them with: smartdns-access"
+            info "change them with: d-dns-access"
             # From 0.9.0 the panel is signed into with a username too. A panel
             # from before gets one now - asked for, or "admin" to change later.
             if ! grep -q '^ADMIN_USER=.' /etc/smart-dns/admin.env; then
@@ -3886,19 +3898,19 @@ EOF
     rm -f /etc/smart-dns/auto-enforce
     if [ "${ENFORCE:-yes}" = no ]; then
         info "ENFORCE=no - this relay is open to everyone until you close it:"
-        info "    smartdns-acl enforce on"
+        info "    d-dns-acl enforce on"
     elif [ -f /etc/smart-dns/enforce-off ] && [ "${ENFORCE:-}" != yes ]; then
-        # Somebody ran `smartdns-acl enforce off` here (or the panel's public
+        # Somebody ran `d-dns-acl enforce off` here (or the panel's public
         # DNS did). A re-run - an upgrade, or one the panel starts - used to
         # close it again regardless, cutting off everyone not registered yet.
         info "left open, as it was opened by hand - to close it:"
-        info "    smartdns-acl enforce on"
+        info "    d-dns-acl enforce on"
     elif smartdns-acl enforce on --yes --allow-empty >/dev/null 2>&1; then
         ENFORCE_OUT=1
         info "access control is on - only registered addresses get through"
     else
         warn "could not switch access control on - this relay is open."
-        warn "close it by hand once you have looked:  smartdns-acl enforce on"
+        warn "close it by hand once you have looked:  d-dns-acl enforce on"
     fi
     if systemctl is-active --quiet smartdns-sync.service; then
         info "syncing with the panel at $PANEL_HOST every 30s"
@@ -3924,6 +3936,9 @@ if is_relay; then
     else systemctl start dnsmasq 2>/dev/null || true; fi
     dnsmasq_open
 fi
+
+# Every command is in place by now.
+d_dns_names
 
 # ---------------------------------------------------------------- verify
 step "Checking"
@@ -4074,7 +4089,7 @@ if is_relay; then
     Set it as both primary and secondary. A different secondary is worse than
     none: the device will sometimes use it and quietly skip the bypass.
 
-    Manage the list with:  smartdns status | list | add | del | bypass
+    Manage the list with:  d-dns domains status | list | add | del | bypass
 
 ' "$RELAY_IP"
 elif [ "$ROLE" = node ]; then
@@ -4101,9 +4116,9 @@ if [ -n "$ENFORCE_OUT" ]; then
     SSH is never gated, and the customer panel is on a port the gate does not
     touch - so a wrong allowlist cannot lock you out of either.
 
-        smartdns-acl list               who is allowed, and what they have used
-        smartdns-acl enforce status     which way the door is
-        smartdns-acl enforce off        open it to everyone
+        d-dns-acl list               who is allowed, and what they have used
+        d-dns-acl enforce status     which way the door is
+        d-dns-acl enforce off        open it to everyone
 
 ' "$B" "$N"
 fi
@@ -4125,7 +4140,7 @@ if is_relay && [ -z "${PANEL_DOMAIN:-}" ]; then
     served unsafely. Nobody can sign up or register an address until you
     give this machine a domain:
 
-        smartdns-cert panel.example.com
+        d-dns-cert panel.example.com
 
     then put PANEL_DOMAIN in /etc/smart-dns/sync.env and restart
     smartdns-sync.
@@ -4147,14 +4162,14 @@ elif [ -n "$ADMIN_USER_OUT" ]; then
 
         username: %s
 
-    Change it in the panel'"'"'s settings, or with: smartdns-access username
+    Change it in the panel'"'"'s settings, or with: d-dns-access username
 
 ' "$B" "$N" "$ADMIN_USER_OUT"
 fi
 
 if tunnel_engine; then
     printf '    %sTunnel%s - %s. The relay'"'"'s nginx goes through it, and
-    straight to the exit only while it is down. Its log is in smartdns-logs.
+    straight to the exit only while it is down. Its log is in d-dns-logs.
 
 ' "$B" "$N" "$TUNNEL_OUT"
 elif [ "${TUNNEL:-off}" = custom ]; then
@@ -4351,7 +4366,7 @@ exit 0
 ##    Iran->exit leg mangles those particular handshakes. The same host answers 400
 ##    when reached directly from the relay, so direct beats routed here.
 ##
-## Add more with:  smartdns bypass <domain>
+## Add more with:  d-dns domains bypass <domain>
 #
 #server=/gosredirector.ea.com/#
 #server=/blazeredirector.ea.com/#
@@ -5257,8 +5272,8 @@ exit 0
 
 #__BEGIN_SMARTDNS__
 ##!/bin/bash
-## smartdns - manage the sanction-bypass domain list
-## usage: smartdns add|del|list|find|test|status|resolver [domain ...]
+## d-dns domains - manage the sanction-bypass domain list
+## usage: d-dns domains add|del|list|find|test|status|resolver [domain ...]
 #set -euo pipefail
 #
 #CONF=/etc/dnsmasq.d/smart-dns.conf
@@ -5270,7 +5285,7 @@ exit 0
 #case "${1:-}" in
 #  add)
 #    need_root; shift
-#    [ $# -gt 0 ] || { echo "usage: smartdns add <domain> [domain ...]"; exit 1; }
+#    [ $# -gt 0 ] || { echo "usage: d-dns domains add <domain> [domain ...]"; exit 1; }
 #    for d in "$@"; do
 #      d=$(echo "$d" | tr 'A-Z' 'a-z' | sed 's#^https\?://##; s#/.*##; s/^\.//')
 #      if grep -qxF "address=/$d/$IP" "$CONF"; then
@@ -5284,7 +5299,7 @@ exit 0
 #    ;;
 #  del|rm)
 #    need_root; shift
-#    [ $# -gt 0 ] || { echo "usage: smartdns del <domain> [domain ...]"; exit 1; }
+#    [ $# -gt 0 ] || { echo "usage: d-dns domains del <domain> [domain ...]"; exit 1; }
 #    for d in "$@"; do
 #      d=$(echo "$d" | tr 'A-Z' 'a-z' | sed 's#^https\?://##; s#/.*##; s/^\.//')
 #      if grep -qxF "address=/$d/$IP" "$CONF"; then
@@ -5300,7 +5315,7 @@ exit 0
 #    # exclude a subdomain from the hijack - for services that do NOT run on 443
 #    # (e.g. EA's gosredirector uses TCP 42130/42230, hijacking it kills FC 25)
 #    need_root; shift
-#    [ $# -gt 0 ] || { echo "usage: smartdns bypass <domain> [domain ...]"; exit 1; }
+#    [ $# -gt 0 ] || { echo "usage: d-dns domains bypass <domain> [domain ...]"; exit 1; }
 #    changed=""
 #    for d in "$@"; do
 #      d=$(echo "$d" | tr 'A-Z' 'a-z' | sed 's#^https\?://##; s#/.*##; s/^\.//')
@@ -5311,7 +5326,7 @@ exit 0
 #        # bypass only ever works on a name *under* a routed one.
 #        echo "not bypassed: $d is routed itself, and its own rule wins over a bypass."
 #        echo "  take it out of the routed list instead - the admin panel's templates,"
-#        echo "  or for a moment:  smartdns del $d   (the panel puts it back on its next sync)"
+#        echo "  or for a moment:  d-dns domains del $d   (the panel puts it back on its next sync)"
 #      else
 #        # "#": the usual resolvers, whichever the admin panel picked.
 #        printf 'server=/%s/#\n' "$d" >> "$BYPASS"
@@ -5377,14 +5392,14 @@ exit 0
 #    echo "relay target   : $(grep -oE 'proxy_pass [0-9.]+:443' /etc/nginx/nginx.conf | awk '{print $2}')"
 #    up=$(grep '^server=' /etc/dnsmasq.d/upstream.conf 2>/dev/null | sed 's/^server=//' | tr '\n' ' ' || true)
 #    [ "$up" = "127.0.0.1#5335 " ] && up="the servers' own (unbound on the exit)"
-#    echo "upstream DNS   : ${up:-?}   (details: smartdns resolver)"
+#    echo "upstream DNS   : ${up:-?}   (details: d-dns domains resolver)"
 #    echo "DoQ            : $([ -e /run/smartdns-doq ] && echo "on, udp 853" || echo off)"
 #    echo
 #    echo "listeners:"
 #    ss -tulnp | grep -E ':53 |:80 |:443 ' | awk '{print "  " $1, $5, $NF}'
 #    ;;
 #  *)
-#    echo "usage: smartdns {add|del|bypass|unbypass|list|find|test|status|resolver} [domain ...]"
+#    echo "usage: d-dns domains {add|del|bypass|unbypass|list|find|test|status|resolver} [domain ...]"
 #    exit 1
 #    ;;
 #esac
@@ -5395,16 +5410,16 @@ exit 0
 ##
 ## This file is the structure only: the table, its chains and its empty sets.
 ## The contents - which addresses are allowed and how much each has used - live
-## in 20-smartdns-state.conf, written by `smartdns-acl save`. Keeping them apart
+## in 20-smartdns-state.conf, written by `d-dns-acl save`. Keeping them apart
 ## means the installer can rewrite this file on every upgrade without losing
 ## anybody's allowance, and means a human can read the policy without wading
 ## through a few hundred counters.
 ##
 ## Nothing here blocks anything. Enforcement is a separate file again,
-## 30-smartdns-enforce.conf, which exists only after `smartdns-acl enforce on`.
+## 30-smartdns-enforce.conf, which exists only after `d-dns-acl enforce on`.
 #
 #table inet smartdns {
-#    # The allowlist. Managed with `smartdns-acl add|del`, and from stage 2
+#    # The allowlist. Managed with `d-dns-acl add|del`, and from stage 2
 #    # onwards by the panel's sync service. Each element carries the owner's
 #    # name as an nftables comment, so the kernel's own copy is readable
 #    # without consulting a database.
@@ -5440,7 +5455,7 @@ exit 0
 #    }
 #
 #    # Which shaping class each client belongs to, as a packet mark. Empty
-#    # until somebody is given a speed limit; managed by `smartdns-shape`.
+#    # until somebody is given a speed limit; managed by `d-dns-shape`.
 #    #
 #    # The mark is the customer's account number, and tc has one class per
 #    # mark. Marking here rather than matching addresses in tc keeps the
@@ -5470,7 +5485,7 @@ exit 0
 #        meta mark set ip daddr map @speed
 #    }
 #
-#    # Enforcement lands here. Empty unless `smartdns-acl enforce on` has been
+#    # Enforcement lands here. Empty unless `d-dns-acl enforce on` has been
 #    # run. It sits at priority -10, ahead of the counting chains, so blocked
 #    # packets are not billed to anyone.
 #    chain gate {
@@ -5523,17 +5538,17 @@ exit 0
 
 #__BEGIN_SMARTDNS_ACL__
 ##!/bin/bash
-## smartdns-acl - who may use this relay, and how much they have used
+## d-dns-acl - who may use this relay, and how much they have used
 ##
-## usage: smartdns-acl add <ip> [name]     register an address
-##        smartdns-acl del <ip>            unregister it
-##        smartdns-acl list                everyone, with usage
-##        smartdns-acl usage <ip>          one address
-##        smartdns-acl reset <ip>|--all    zero the counters
-##        smartdns-acl enforce on|off|status
+## usage: d-dns-acl add <ip> [name]     register an address
+##        d-dns-acl del <ip>            unregister it
+##        d-dns-acl list                everyone, with usage
+##        d-dns-acl usage <ip>          one address
+##        d-dns-acl reset <ip>|--all    zero the counters
+##        d-dns-acl enforce on|off|status
 ##          --yes          do not ask for confirmation
 ##          --allow-empty  close it with nobody registered (the installer)
-##        smartdns-acl save                persist to disk now
+##        d-dns-acl save                persist to disk now
 ##
 ## Add --json to list or usage for output meant for the panel rather than a
 ## person. The panel will call this rather than touching nftables itself, so
@@ -5719,7 +5734,7 @@ exit 0
 #    fi
 #    rows="$(dump)"
 #    if [ -z "$rows" ]; then
-#        echo "no addresses registered yet - add one with: smartdns-acl add <ip> [name]"
+#        echo "no addresses registered yet - add one with: d-dns-acl add <ip> [name]"
 #        exit 0
 #    fi
 #    printf '%-16s %-16s %12s %12s %12s\n' ADDRESS NAME UP DOWN TOTAL
@@ -5754,7 +5769,7 @@ exit 0
 #    if [ "${1:-}" = --all ]; then
 #        targets="$(dump | cut -d"$SEP" -f1)"
 #    else
-#        valid_ip "${1:-}" || die "usage: smartdns-acl reset <ip>|--all"
+#        valid_ip "${1:-}" || die "usage: d-dns-acl reset <ip>|--all"
 #        registered "$1" || die "$1 is not registered"
 #        targets="$1"
 #    fi
@@ -5792,7 +5807,7 @@ exit 0
 #        # a relay anybody who learns its address can use for free.
 #        if [ "$count" -eq 0 ] && [ "$empty" != yes ]; then
 #            die "the allowlist is empty - everyone would be cut off.
-#    Register at least your own address first:  smartdns-acl add <your ip> me"
+#    Register at least your own address first:  d-dns-acl add <your ip> me"
 #        fi
 #        if [ "$yes" != yes ] && [ -t 0 ]; then
 #            printf '%s%s address(es) registered.%s Everyone else loses DNS, HTTP\n' "$Y" "$count" "$N"
@@ -5804,8 +5819,8 @@ exit 0
 #        mkdir -p /etc/nftables.d
 #        new="$ENFORCE.new"
 #        cat > "$new" <<'RULES'
-## Access control, switched on by `smartdns-acl enforce on`.
-## Delete this file, or run `smartdns-acl enforce off`, to open the relay again.
+## Access control, switched on by `d-dns-acl enforce on`.
+## Delete this file, or run `d-dns-acl enforce off`, to open the relay again.
 ## There is deliberately no rule for SSH: getting the allowlist wrong must never
 ## cost you access to the machine.
 #
@@ -5869,7 +5884,7 @@ exit 0
 #            printf 'open - counting only, nothing is blocked\n'
 #        fi
 #        ;;
-#    *) die "usage: smartdns-acl enforce on|off|status" ;;
+#    *) die "usage: d-dns-acl enforce on|off|status" ;;
 #    esac
 #    ;;
 #
@@ -5886,11 +5901,11 @@ exit 0
 
 #__BEGIN_SMARTDNS_SHAPE__
 ##!/usr/bin/env python3
-#"""smartdns-shape - per-customer download speed limits on the relay.
+#"""d-dns-shape - per-customer download speed limits on the relay.
 #
-#usage: smartdns-shape apply      read the wanted state as JSON on stdin
-#       smartdns-shape list       show what is in force
-#       smartdns-shape off        remove all shaping, leaving traffic alone
+#usage: d-dns-shape apply      read the wanted state as JSON on stdin
+#       d-dns-shape list       show what is in force
+#       d-dns-shape off        remove all shaping, leaving traffic alone
 #
 #The wanted state is a list of {"ip", "mark", "kbps"}. kbps is kilobits per
 #second; a customer with no limit is simply absent from it.
@@ -6264,16 +6279,16 @@ exit 0
 
 #__BEGIN_SMARTDNS_IPWAY__
 ##!/usr/bin/env python3
-#"""smartdns-ipway - carries a template's IP addresses from customers' tunnels.
+#"""d-dns-ipway - carries a template's IP addresses from customers' tunnels.
 #
-#usage: smartdns-ipway apply    read the wanted state as JSON on stdin
-#       smartdns-ipway status   what is in force, and whether it is connected
-#       smartdns-ipway off      take all of it away
-#       smartdns-ipway tune     on an exit: find the port with the shortest way
-#       smartdns-ipway trace    open one customer's whole internet for a while and
+#usage: d-dns-ipway apply    read the wanted state as JSON on stdin
+#       d-dns-ipway status   what is in force, and whether it is connected
+#       d-dns-ipway off      take all of it away
+#       d-dns-ipway tune     on an exit: find the port with the shortest way
+#       d-dns-ipway trace    open one customer's whole internet for a while and
 #                               count where it goes - JSON on stdin, see trace()
-#       smartdns-ipway traced   what it has counted
-#       smartdns-ipway untrace  close it now
+#       d-dns-ipway traced   what it has counted
+#       d-dns-ipway untrace  close it now
 #
 #DNS can only send names through the relay. A game that connects straight to
 #an address never asks a name, so the admin lists addresses in a template, the
@@ -7269,9 +7284,9 @@ exit 0
 ##!/usr/bin/env python3
 #"""Tune this server's kernel for many customers and long links - d-dns optimize.
 #
-#  smartdns-optimize            do it, and say what changed
-#  smartdns-optimize status     what it sets, beside what the kernel has now
-#  smartdns-optimize undo       put back what was there before
+#  d-dns-optimize            do it, and say what changed
+#  d-dns-optimize status     what it sets, beside what the kernel has now
+#  d-dns-optimize undo       put back what was there before
 #
 #BBR with fq_codel, longer queues for connections coming in, bigger buffers and
 #a bigger connection table, by this machine's memory, and the ports of our own
@@ -7299,7 +7314,7 @@ exit 0
 #RESERVED = "net.ipv4.ip_local_reserved_ports"
 #TRACKED = "net.netfilter.nf_conntrack_max"
 #QDISC = "net.core.default_qdisc"
-## The relay's end of the way to each exit (smartdns-ipway), and WireGuard's own.
+## The relay's end of the way to each exit (d-dns-ipway), and WireGuard's own.
 #OUR_PORTS = {51820} | set(range(51830, 51838))
 #
 #
@@ -15324,7 +15339,7 @@ exit 0
 ## ------------------------------------------------------------------ logging
 ## journald reads a leading <N> on a line as its syslog level. Warnings and
 ## errors carry one, so `journalctl -p warning` - which is what
-## `smartdns-logs -e` runs - shows exactly the problems. Ordinary lines stay
+## `d-dns-logs -e` runs - shows exactly the problems. Ordinary lines stay
 ## unmarked and land at info, as they always did. Before this everything
 ## landed at info, stderr included, and a failure looked like a heartbeat.
 #INFO, WARN, ERROR = 6, 4, 3
@@ -15764,7 +15779,7 @@ exit 0
 #                log_exception("L2TP addresses not given: %r" % e)
 #            by_ip, profiles = self.store.profiles(CATALOGUE, DEFAULT_TEMPLATE[0])
 #            # The label goes into the nftables element as a comment, so that
-#            # `smartdns-acl list` on the relay is readable without the
+#            # `d-dns-acl list` on the relay is readable without the
 #            # database in front of you. The profile tells the relay which
 #            # resolver this address should be pointed at.
 #            # uid travels as well as the label built from it: the relay uses
@@ -18289,7 +18304,7 @@ exit 0
 ## ------------------------------------------------------------------ logging
 ## journald reads a leading <N> on a line as its syslog level. Warnings and
 ## errors carry one, so `journalctl -p warning` - which is what
-## `smartdns-logs -e` runs - shows exactly the problems. Ordinary lines stay
+## `d-dns-logs -e` runs - shows exactly the problems. Ordinary lines stay
 ## unmarked and land at info, as they always did. Before this everything
 ## landed at info, stderr included, and a failure looked like a heartbeat.
 #INFO, WARN, ERROR = 6, 4, 3
@@ -18733,7 +18748,7 @@ exit 0
 #def sync_base_dir():
 #    """Keep BASE_DIR mirroring /etc/dnsmasq.d, minus three files.
 #
-#    Symlinks rather than copies, so `smartdns add` still reaches every
+#    Symlinks rather than copies, so `d-dns domains add` still reaches every
 #    resolver on the machine without knowing this directory exists. Three files
 #    are left out - the operator's own domains, the hijack list, and the
 #    bypass list - because each is decided per template, and absence is the
@@ -19363,7 +19378,7 @@ exit 0
 #    saying what it wants, and this closes the door at the first sync that
 #    brings an address.
 #
-#    Runs once. `smartdns-acl enforce off` deletes the note, so an operator who
+#    Runs once. `d-dns-acl enforce off` deletes the note, so an operator who
 #    deliberately opens the relay does not find it shut again thirty seconds
 #    later.
 #    """
@@ -19504,7 +19519,7 @@ exit 0
 #
 #def recent_logs(units=LOG_UNITS, lines=LOG_LINES):
 #    """The last lines of this relay's parts, with the sync secret masked -
-#    the same parts `smartdns-logs` shows. Customers' addresses stay: they are
+#    the same parts `d-dns-logs` shows. Customers' addresses stay: they are
 #    what the logs are about, and the panel has them already."""
 #    args = ["journalctl", "-n", str(lines), "--no-pager", "-o", "short-iso"]
 #    for unit in units:
@@ -30015,7 +30030,7 @@ exit 0
 #[Service]
 #Type=simple
 ## /etc/smartdns-base mirrors /etc/dnsmasq.d by symlink, minus the operator's
-## custom domains. Sharing by symlink means `smartdns add` still
+## custom domains. Sharing by symlink means `d-dns domains add` still
 ## reaches every resolver; leaving the custom file out is what lets a template
 ## not route those domains, since they cannot be un-routed by rule.
 #ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/dev/null \
@@ -30048,11 +30063,11 @@ exit 0
 
 #__BEGIN_CERT__
 ##!/bin/bash
-## smartdns-cert - obtain and renew the panel's TLS certificate.
+## d-dns-cert - obtain and renew the panel's TLS certificate.
 ##
-## usage: smartdns-cert <domain>        get or renew a certificate
-##        smartdns-cert --renew         renew everything due (the timer's job)
-##        smartdns-cert --names <cert-name> <domain>...
+## usage: d-dns-cert <domain>        get or renew a certificate
+##        d-dns-cert --renew         renew everything due (the timer's job)
+##        d-dns-cert --names <cert-name> <domain>...
 ##                                      one certificate for several names - the
 ##                                      DoH name the admin panel set, and the
 ##                                      one before it, so both keep working
@@ -30170,7 +30185,7 @@ exit 0
 #    exit 0
 #    ;;
 #--names)
-#    [ $# -ge 3 ] || die "usage: smartdns-cert --names <cert-name> <domain>..."
+#    [ $# -ge 3 ] || die "usage: d-dns-cert --names <cert-name> <domain>..."
 #    shift
 #    NAME="$1"; shift
 #    printf '    getting a certificate for %s\n' "$*"
@@ -30179,7 +30194,7 @@ exit 0
 #    exit 0
 #    ;;
 #"")
-#    die "usage: smartdns-cert <domain>" ;;
+#    die "usage: d-dns-cert <domain>" ;;
 #esac
 #
 #DOMAIN="$1"
@@ -31719,7 +31734,7 @@ exit 0
 #        return ("<div class='card'><h2>گزارش DNS</h2><p class='muted'>خاموش است. اگر "
 #                "مشتری مشکلی دارد، از او بخواهید در پنل خودش «گزارش DNS برای "
 #                "پشتیبانی» را روشن کند و همان سرویس را دوباره باز کند؛ بعد این‌جا دیده "
-#                "می‌شود. زنده دیدن در همان لحظه: <code>smartdns-watch</code> روی رله."
+#                "می‌شود. زنده دیدن در همان لحظه: <code>d-dns-watch</code> روی رله."
 #                "</p></div>")
 #    out = ["<div class='card'><h2>گزارش DNS — %s</h2>" % (
 #        "روشن تا %s" % show_date(user["qlog_until"], True) if on else "خاموش"),
@@ -36401,7 +36416,7 @@ exit 0
 #        sections.append(("خطاهای nginx — اگر مشتری به سایتی وصل نمی‌شود، دلیلش معمولاً "
 #                         "این‌جاست", r["nginx"]))
 #    return ("<div class='card'><h2>%s <code>%s</code></h2><p class='muted'>آخرین بار %s — "
-#            "هر ۵ دقیقه تازه می‌شود. روی خود سرور: <code>sudo smartdns-logs</code></p>%s</div>"
+#            "هر ۵ دقیقه تازه می‌شود. روی خود سرور: <code>sudo d-dns-logs</code></p>%s</div>"
 #            % (title, html.escape(ip), html.escape(ago(r["at"])),
 #               "".join(log_section(label, text, pre) for label, text in sections)))
 #
@@ -41977,7 +41992,7 @@ exit 0
 #    job, age = watch_now()
 #    running = watch_running(job, age)
 #    out = ["<div id='watch'></div><div class='card'><h2>دامنه‌هایی که مشتری باز می‌کند "
-#           "<span class='muted'>(smartdns-watch)</span></h2>"
+#           "<span class='muted'>(d-dns-watch)</span></h2>"
 #           "<p class='muted'>برای پیدا کردن اینکه یک سرویس چه دامنه‌ای لازم دارد: مشتری را "
 #           "انتخاب کنید، دکمه را بزنید و از او بخواهید در همین مدت سرویسی را که کار "
 #           "نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت "
@@ -44020,7 +44035,7 @@ exit 0
 ## ------------------------------------------------------------------ logging
 ## journald reads a leading <N> on a line as its syslog level. Warnings and
 ## errors carry one, so `journalctl -p warning` - which is what
-## `smartdns-logs -e` runs - shows exactly the problems. Ordinary lines stay
+## `d-dns-logs -e` runs - shows exactly the problems. Ordinary lines stay
 ## unmarked and land at info, as they always did. Before this everything
 ## landed at info, stderr included, and a failure looked like a heartbeat.
 #INFO, WARN, ERROR = 6, 4, 3
@@ -44873,7 +44888,7 @@ exit 0
 #                       "<p class='muted'>پنل تا چند ثانیهٔ دیگر روی آدرس تازه "
 #                       "بالا می‌آید. اگر باز نشد، به احتمال زیاد فایروال یا "
 #                       "security group سرور پورت را نمی‌گذارد رد شود؛ از روی "
-#                       "خود سرور با <code>smartdns-access</code> برش گردانید."
+#                       "خود سرور با <code>d-dns-access</code> برش گردانید."
 #                       "</p></div>" % html.escape(url), CFG, "settings"),
 #                  200, {"Refresh": "6; url=%s" % url})
 #        try:
@@ -45912,7 +45927,7 @@ exit 0
 #                    "<p><a href='/%s/bot'>برگشت به ربات</a> · <a href='/%s/bot?log=1'>تازه کردن</a>"
 #                    "</p><pre dir='ltr' style='white-space:pre-wrap;font-size:12px;"
 #                    "max-height:70vh;overflow:auto'>%s</pre>"
-#                    "<p class='muted'>روی سرور هم: <code>sudo smartdns-bot-logs</code> "
+#                    "<p class='muted'>روی سرور هم: <code>sudo d-dns-bot-logs</code> "
 #                    "(با <code>-f</code> زنده، با <code>-e</code> فقط خطاها). توکن ربات همه‌جا "
 #                    "با &lt;token&gt; پوشانده می‌شود.</p></div>"
 #                    % (BOT_LOG_LINES, p, p,
@@ -46653,7 +46668,7 @@ exit 0
 #                   "بالا می‌آید — ولی اگر سرور فایروال یا security group دارد "
 #                   "(روی AWS، Hetzner و مانندش) باید پورت تازه را <b>اول</b> "
 #                   "آنجا باز کنید، وگرنه از بیرون در دسترس نخواهد بود. اگر "
-#                   "بیرون ماندید، از روی خود سرور: <code>smartdns-access port "
+#                   "بیرون ماندید، از روی خود سرور: <code>d-dns-access port "
 #                   "9443</code></div></div>"
 #                   % (html.escape(panel_host()), html.escape(CFG["ADMIN_PORT"]),
 #                      html.escape(CFG["ADMIN_PATH"]),
@@ -46665,7 +46680,7 @@ exit 0
 #                   "<input name='username' dir='ltr' required value='%s'>"
 #                   "<button>تغییر نام کاربری</button></form>"
 #                   "<p class='muted'>۳ تا ۳۲ حرف انگلیسی کوچک، عدد، نقطه، خط تیره یا زیرخط. "
-#                   "از روی سرور هم: <code>smartdns-access username</code></p></div>"
+#                   "از روی سرور هم: <code>d-dns-access username</code></p></div>"
 #                   % (p, html.escape(owner_name(), quote=True)))
 #        out.append("<div class='card'><h2>رمز این پنل</h2>"
 #                   "<form method='post' action='/%s/password'>"
@@ -50856,14 +50871,14 @@ exit 0
 
 #__BEGIN_SMARTDNS_ACCESS__
 ##!/bin/bash
-## smartdns-access - change how the admin panel is reached.
+## d-dns-access - change how the admin panel is reached.
 ##
-## usage: smartdns-access                    show the address it answers on
-##        smartdns-access port <number>      move it to another port
-##        smartdns-access path [new]         change the secret path, or roll one
-##        smartdns-access username <name>    change the owner's username
-##        smartdns-access password [new]     set a new password
-##        smartdns-access rotate             new path and new password at once
+## usage: d-dns-access                    show the address it answers on
+##        d-dns-access port <number>      move it to another port
+##        d-dns-access path [new]         change the secret path, or roll one
+##        d-dns-access username <name>    change the owner's username
+##        d-dns-access password [new]     set a new password
+##        d-dns-access rotate             new path and new password at once
 ##
 ## Three things stand in front of the panel and only one of them is a secret in
 ## the cryptographic sense:
@@ -50926,7 +50941,7 @@ exit 0
 #    printf '\n    %sAdmin panel%s\n\n        https://%s:%s/%s/\n        username: %s\n\n' \
 #        "$B" "$N" "$(domain)" "$(get ADMIN_PORT)" "$(get ADMIN_PATH)" "$(get ADMIN_USER)"
 #    printf '    The password is not stored, only a hash of it. If it is lost,\n'
-#    printf '    set a new one:  smartdns-access password\n\n'
+#    printf '    set a new one:  d-dns-access password\n\n'
 #}
 #
 #restart() {
@@ -50948,7 +50963,7 @@ exit 0
 #port)
 #    new="${2:-}"
 #    case "$new" in
-#        ""|*[!0-9]*) die "usage: smartdns-access port <number>" ;;
+#        ""|*[!0-9]*) die "usage: d-dns-access port <number>" ;;
 #    esac
 #    [ "$new" -ge 1 ] && [ "$new" -le 65535 ] || die "a port is 1-65535"
 #    # These belong to the service itself. Moving the panel onto one of them
@@ -50993,7 +51008,7 @@ exit 0
 #username)
 #    new="$(printf '%s' "${2:-}" | tr 'A-Z' 'a-z')"
 #    printf '%s' "$new" | grep -Eq '^[a-z0-9._-]{3,32}$' \
-#        || die "usage: smartdns-access username <3 to 32 lower-case letters, digits, . - _>"
+#        || die "usage: d-dns-access username <3 to 32 lower-case letters, digits, . - _>"
 #    set_key ADMIN_USER "$new"
 #    printf '    username is now %s\n' "$new"
 #    restart
@@ -51038,13 +51053,13 @@ exit 0
 
 #__BEGIN_SMARTDNS_LOGS__
 ##!/bin/bash
-## smartdns-logs - what this machine has been doing, all in one place.
+## d-dns-logs - what this machine has been doing, all in one place.
 ##
-## usage: smartdns-logs          recent logs of every part, and whether each runs
-##        smartdns-logs -e       only warnings and errors
-##        smartdns-logs -f       follow them live (ctrl-c to stop)
-##        smartdns-logs -n 500   more lines per part (default 100)
-##        smartdns-logs --report all of it in one file to send, secrets masked
+## usage: d-dns-logs          recent logs of every part, and whether each runs
+##        d-dns-logs -e       only warnings and errors
+##        d-dns-logs -f       follow them live (ctrl-c to stop)
+##        d-dns-logs -n 500   more lines per part (default 100)
+##        d-dns-logs --report all of it in one file to send, secrets masked
 #set -uo pipefail
 #
 ## Where this machine's config lives. A variable only so a test can point it
@@ -51070,7 +51085,7 @@ exit 0
 #    shift
 #done
 #case "$n" in ''|*[!0-9]*) echo "-n wants a number of lines" >&2; exit 1 ;; esac
-#[ "$(id -u)" = 0 ] || { echo "run as root:  sudo smartdns-logs" >&2; exit 1; }
+#[ "$(id -u)" = 0 ] || { echo "run as root:  sudo d-dns-logs" >&2; exit 1; }
 #
 ## Which side this is decides which parts it has. The timers are listed for
 ## their status - a oneshot service reads "inactive" between runs, which looks
@@ -51241,11 +51256,11 @@ exit 0
 
 #__BEGIN_SMARTDNS_RULES__
 ##!/usr/bin/env python3
-#"""smartdns-rules - what each template's resolver does with a domain.
+#"""d-dns-rules - what each template's resolver does with a domain.
 #
-#usage: smartdns-rules                  every resolver on this relay, and what it routes
-#       smartdns-rules show [TEMPLATE]  what one template redirects, bypasses and pins
-#       smartdns-rules check DOMAIN...  what every template does with these names
+#usage: d-dns-rules                  every resolver on this relay, and what it routes
+#       d-dns-rules show [TEMPLATE]  what one template redirects, bypasses and pins
+#       d-dns-rules check DOMAIN...  what every template does with these names
 #
 #Every template that has customers gets its own dnsmasq on this relay; the
 #default template is the resolver on port 53. `check` answers from both sides:
@@ -51565,7 +51580,7 @@ exit 0
 #    print("A template with no customers has no resolver here, so is not listed.")
 #    if regs is None:
 #        print("(customers are counted from the firewall - run as root to see them)")
-#    print("try: smartdns-rules check <domain>    smartdns-rules show <template>")
+#    print("try: d-dns-rules check <domain>    d-dns-rules show <template>")
 #    return 0
 #
 #
@@ -51678,7 +51693,7 @@ exit 0
 #        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 #    except Exception:
 #        pass
-#    # `smartdns-rules show | head` closes the pipe early; that is the reader
+#    # `d-dns-rules show | head` closes the pipe early; that is the reader
 #    # being done, not an error worth a traceback.
 #    if hasattr(signal, "SIGPIPE"):
 #        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
@@ -51703,10 +51718,10 @@ exit 0
 
 #__BEGIN_SMARTDNS_RESTART__
 ##!/bin/bash
-## smartdns-restart - restart every part of doctor dns on this machine at once.
+## d-dns-restart - restart every part of doctor dns on this machine at once.
 ##
-## usage: smartdns-restart      restart them all, then say which came back up
-##        smartdns-restart -h   this help
+## usage: d-dns-restart      restart them all, then say which came back up
+##        d-dns-restart -h   this help
 #set -uo pipefail
 #
 ## Where this machine's config lives, and its templates' resolvers. Variables
@@ -51719,7 +51734,7 @@ exit 0
 #    -h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 #    *) echo "unknown option: $1  (try -h)" >&2; exit 1 ;;
 #esac
-#[ "$(id -u)" = 0 ] || { echo "run as root:  sudo smartdns-restart" >&2; exit 1; }
+#[ "$(id -u)" = 0 ] || { echo "run as root:  sudo d-dns-restart" >&2; exit 1; }
 #
 ## Services only. The timers are clocks with nothing to unstick, and nftables is
 ## left alone on purpose: restarting it reloads the rules from disk, which throws
@@ -51803,20 +51818,20 @@ exit 0
 #if [ "$fail" = 0 ]; then
 #    echo "all of it is back up"
 #else
-#    echo "not everything came back - see why with:  sudo smartdns-logs -e"
+#    echo "not everything came back - see why with:  sudo d-dns-logs -e"
 #    exit 1
 #fi
 #__END_SMARTDNS_RESTART__
 
 #__BEGIN_SMARTDNS_WATCH__
 ##!/usr/bin/env python3
-#"""smartdns-watch - the names a customer asks for, live, and where each went.
+#"""d-dns-watch - the names a customer asks for, live, and where each went.
 #
-#usage: smartdns-watch               everybody, each line naming who asked
-#       smartdns-watch ali           one customer, by username
-#       smartdns-watch u12           ...or by the label smartdns-acl list shows
-#       smartdns-watch 5.200.12.34   ...or by address
-#       smartdns-watch --json IP...  every answer to these addresses, a JSON
+#usage: d-dns-watch               everybody, each line naming who asked
+#       d-dns-watch ali           one customer, by username
+#       d-dns-watch u12           ...or by the label d-dns-acl list shows
+#       d-dns-watch 5.200.12.34   ...or by address
+#       d-dns-watch --json IP...  every answer to these addresses, a JSON
 #                                    line each - how smartdns-sync keeps a
 #                                    customer's report for support
 #
@@ -51826,7 +51841,7 @@ exit 0
 #For finding what a service needs routed: have the customer open it until it
 #fails, and watch. "via relay" is already routed. "direct" went around the
 #relay - if the service refuses Iran, those are the names to add, with
-#`smartdns add NAME` or the panel's domains page. "filtered in Iran" is Iran's
+#`d-dns domains add NAME` or the panel's domains page. "filtered in Iran" is Iran's
 #own block, which no routing gets past.
 #
 #It reads this relay's DNS answers off the wire as they leave - the very answer
@@ -52166,7 +52181,7 @@ exit 0
 #        print(usage, file=sys.stderr)
 #        return 2
 #    if os.geteuid() != 0:
-#        print("run as root:  sudo smartdns-watch", file=sys.stderr)
+#        print("run as root:  sudo d-dns-watch", file=sys.stderr)
 #        return 1
 #    if not os.path.exists(SYNC_ENV):
 #        print("this is not a relay - run it where the customers' DNS is answered",
@@ -52182,7 +52197,7 @@ exit 0
 #        targets = resolve(argv[0], users)
 #        if not targets:
 #            print("no customer or address matches %r - the registered ones:  "
-#                  "sudo smartdns-acl list" % argv[0], file=sys.stderr)
+#                  "sudo d-dns-acl list" % argv[0], file=sys.stderr)
 #            return 1
 #
 #    try:
@@ -52349,11 +52364,11 @@ exit 0
 
 #__BEGIN_SMARTDNS_TUNNEL__
 ##!/bin/bash
-## smartdns-tunnel - the tunnel between the relay and the exit: see it, stop it, start it.
+## d-dns-tunnel - the tunnel between the relay and the exit: see it, stop it, start it.
 ##
-## usage: smartdns-tunnel          what it is, and whether it is carrying traffic
-##        smartdns-tunnel off      back to plain TCP, now
-##        smartdns-tunnel on       start it again, with the settings it had
+## usage: d-dns-tunnel          what it is, and whether it is carrying traffic
+##        d-dns-tunnel off      back to plain TCP, now
+##        d-dns-tunnel on       start it again, with the settings it had
 ##
 ## Either end will do for off: the relay's nginx goes straight to the exit the
 ## moment its end of the tunnel stops answering, whichever machine stopped it.
@@ -52376,7 +52391,7 @@ exit 0
 #    -h|--help) sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 #    *) echo "unknown command: $1  (try -h)" >&2; exit 1 ;;
 #esac
-#[ "$(id -u)" = 0 ] || { echo "run as root:  sudo smartdns-tunnel" >&2; exit 1; }
+#[ "$(id -u)" = 0 ] || { echo "run as root:  sudo d-dns-tunnel" >&2; exit 1; }
 #
 #if [ -f "$ETC/sync.env" ]; then role=relay; env="$ETC/sync.env"
 #elif [ -f "$ETC/panel.env" ]; then role=exit; env="$ETC/panel.env"
@@ -52463,7 +52478,7 @@ exit 0
 #    echo "tunnel stopped - traffic goes straight to the exit now."
 #    [ "$role" = relay ] && echo "nginx falls back to the direct path by itself; nothing else to do here."
 #    echo "the other machine's end keeps trying to reach this one, which does no harm;"
-#    echo "stop it there as well with:  sudo smartdns-tunnel off"
+#    echo "stop it there as well with:  sudo d-dns-tunnel off"
 #    ;;
 #on)
 #    if ! configured; then show; exit 1; fi
@@ -52472,7 +52487,7 @@ exit 0
 #    sleep 4
 #    show
 #    echo
-#    echo "if it is not carrying traffic yet, the other machine's end may be off:  sudo smartdns-tunnel on"
+#    echo "if it is not carrying traffic yet, the other machine's end may be off:  sudo d-dns-tunnel on"
 #    ;;
 #esac
 #__END_SMARTDNS_TUNNEL__
@@ -52708,7 +52723,7 @@ exit 0
 ##!/bin/bash
 ## smartdns-menu - the menu, by its old name: it is d-dns now.
 ##
-## usage: sudo smartdns-menu
+## usage: sudo d-dns
 #case "${1:-}" in
 #    -h|--help) sed -n '2,4p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 #    "") exec d-dns menu ;;
@@ -53826,7 +53841,7 @@ exit 0
 
 #__BEGIN_SMARTDNS_DOCTOR__
 ##!/usr/bin/env python3
-#"""smartdns-doctor - check this machine, say what is wrong and how to fix it.
+#"""d-dns-doctor - check this machine, say what is wrong and how to fix it.
 #
 #usage: d-dns doctor            check everything, then offer to fix what it can
 #       d-dns doctor --no-fix   only check
@@ -60156,12 +60171,12 @@ exit 0
 
 #__BEGIN_SMARTDNS_BOT_LOGS__
 ##!/bin/bash
-## smartdns-bot-logs - what the Telegram bot has been doing.
+## d-dns-bot-logs - what the Telegram bot has been doing.
 ##
-## usage: smartdns-bot-logs          whether it runs, and its last 100 lines
-##        smartdns-bot-logs -e       only what went wrong
-##        smartdns-bot-logs -f       follow it live (ctrl-c to stop)
-##        smartdns-bot-logs -n 500   more lines (default 100)
+## usage: d-dns-bot-logs          whether it runs, and its last 100 lines
+##        d-dns-bot-logs -e       only what went wrong
+##        d-dns-bot-logs -f       follow it live (ctrl-c to stop)
+##        d-dns-bot-logs -n 500   more lines (default 100)
 ##
 ## The bot's token is replaced by <token> wherever it turns up, so what this
 ## prints can be copied into a chat asking for help.
@@ -60185,7 +60200,7 @@ exit 0
 #    shift
 #done
 #case "$n" in ''|*[!0-9]*) echo "-n wants a number of lines" >&2; exit 1 ;; esac
-#[ "$(id -u)" = 0 ] || { echo "run as root:  sudo smartdns-bot-logs" >&2; exit 1; }
+#[ "$(id -u)" = 0 ] || { echo "run as root:  sudo d-dns-bot-logs" >&2; exit 1; }
 #
 #token="$(sed -n 's/^BOT_TOKEN=//p' "$BOT_ENV" 2>/dev/null | head -1)"
 #

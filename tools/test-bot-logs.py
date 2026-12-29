@@ -73,7 +73,7 @@ else:
 
     check("it parses", subprocess.run([BASH, "-n", posix(TOOL)]).returncode == 0)
     r = run("-h")
-    check("-h explains it", r.returncode == 0 and "smartdns-bot-logs -f" in r.stdout)
+    check("-h explains it", r.returncode == 0 and "d-dns-bot-logs -f" in r.stdout)
     check("a wrong option is refused", run("--bogus").returncode != 0)
     check("so is a line count that is not a number", run("-n", "lots").returncode != 0)
     r = run()

@@ -1,11 +1,11 @@
 #!/bin/bash
-# smartdns-logs - what this machine has been doing, all in one place.
+# d-dns-logs - what this machine has been doing, all in one place.
 #
-# usage: smartdns-logs          recent logs of every part, and whether each runs
-#        smartdns-logs -e       only warnings and errors
-#        smartdns-logs -f       follow them live (ctrl-c to stop)
-#        smartdns-logs -n 500   more lines per part (default 100)
-#        smartdns-logs --report all of it in one file to send, secrets masked
+# usage: d-dns-logs          recent logs of every part, and whether each runs
+#        d-dns-logs -e       only warnings and errors
+#        d-dns-logs -f       follow them live (ctrl-c to stop)
+#        d-dns-logs -n 500   more lines per part (default 100)
+#        d-dns-logs --report all of it in one file to send, secrets masked
 set -uo pipefail
 
 # Where this machine's config lives. A variable only so a test can point it
@@ -31,7 +31,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 case "$n" in ''|*[!0-9]*) echo "-n wants a number of lines" >&2; exit 1 ;; esac
-[ "$(id -u)" = 0 ] || { echo "run as root:  sudo smartdns-logs" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || { echo "run as root:  sudo d-dns-logs" >&2; exit 1; }
 
 # Which side this is decides which parts it has. The timers are listed for
 # their status - a oneshot service reads "inactive" between runs, which looks

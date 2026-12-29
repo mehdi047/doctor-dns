@@ -1,10 +1,10 @@
 #!/bin/bash
-# smartdns-bot-logs - what the Telegram bot has been doing.
+# d-dns-bot-logs - what the Telegram bot has been doing.
 #
-# usage: smartdns-bot-logs          whether it runs, and its last 100 lines
-#        smartdns-bot-logs -e       only what went wrong
-#        smartdns-bot-logs -f       follow it live (ctrl-c to stop)
-#        smartdns-bot-logs -n 500   more lines (default 100)
+# usage: d-dns-bot-logs          whether it runs, and its last 100 lines
+#        d-dns-bot-logs -e       only what went wrong
+#        d-dns-bot-logs -f       follow it live (ctrl-c to stop)
+#        d-dns-bot-logs -n 500   more lines (default 100)
 #
 # The bot's token is replaced by <token> wherever it turns up, so what this
 # prints can be copied into a chat asking for help.
@@ -28,7 +28,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 case "$n" in ''|*[!0-9]*) echo "-n wants a number of lines" >&2; exit 1 ;; esac
-[ "$(id -u)" = 0 ] || { echo "run as root:  sudo smartdns-bot-logs" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || { echo "run as root:  sudo d-dns-bot-logs" >&2; exit 1; }
 
 token="$(sed -n 's/^BOT_TOKEN=//p' "$BOT_ENV" 2>/dev/null | head -1)"
 

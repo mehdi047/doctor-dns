@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""smartdns-watch - the names a customer asks for, live, and where each went.
+"""d-dns-watch - the names a customer asks for, live, and where each went.
 
-usage: smartdns-watch               everybody, each line naming who asked
-       smartdns-watch ali           one customer, by username
-       smartdns-watch u12           ...or by the label smartdns-acl list shows
-       smartdns-watch 5.200.12.34   ...or by address
-       smartdns-watch --json IP...  every answer to these addresses, a JSON
+usage: d-dns-watch               everybody, each line naming who asked
+       d-dns-watch ali           one customer, by username
+       d-dns-watch u12           ...or by the label d-dns-acl list shows
+       d-dns-watch 5.200.12.34   ...or by address
+       d-dns-watch --json IP...  every answer to these addresses, a JSON
                                     line each - how smartdns-sync keeps a
                                     customer's report for support
 
@@ -15,7 +15,7 @@ encrypted question and its answer while a watch is running.
 For finding what a service needs routed: have the customer open it until it
 fails, and watch. "via relay" is already routed. "direct" went around the
 relay - if the service refuses Iran, those are the names to add, with
-`smartdns add NAME` or the panel's domains page. "filtered in Iran" is Iran's
+`d-dns domains add NAME` or the panel's domains page. "filtered in Iran" is Iran's
 own block, which no routing gets past.
 
 It reads this relay's DNS answers off the wire as they leave - the very answer
@@ -355,7 +355,7 @@ def main(argv):
         print(usage, file=sys.stderr)
         return 2
     if os.geteuid() != 0:
-        print("run as root:  sudo smartdns-watch", file=sys.stderr)
+        print("run as root:  sudo d-dns-watch", file=sys.stderr)
         return 1
     if not os.path.exists(SYNC_ENV):
         print("this is not a relay - run it where the customers' DNS is answered",
@@ -371,7 +371,7 @@ def main(argv):
         targets = resolve(argv[0], users)
         if not targets:
             print("no customer or address matches %r - the registered ones:  "
-                  "sudo smartdns-acl list" % argv[0], file=sys.stderr)
+                  "sudo d-dns-acl list" % argv[0], file=sys.stderr)
             return 1
 
     try:

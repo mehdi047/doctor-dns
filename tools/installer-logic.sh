@@ -26,7 +26,7 @@
 #
 # Per-client access control is switched on at install: a relay answers only
 # the addresses registered in the panel, from the start (ENFORCE=no opts out).
-# SSH and the customer panel's port are never gated. `smartdns-acl enforce off`
+# SSH and the customer panel's port are never gated. `d-dns-acl enforce off`
 # opens it, and a re-run of this installer leaves a relay opened that way open.
 
 # SPDX-License-Identifier: AGPL-3.0-only
@@ -1680,6 +1680,17 @@ note_file() {
     else remember files-created "$f"; fi
 }
 
+# The names an admin types: d-dns-watch is smartdns-watch, and so on. The old
+# names stay, for scripts and for the parts of this program that call them.
+d_dns_names() {
+    local c
+    for c in acl watch logs restart doctor tunnel access shape optimize rules bot-logs cert ipway; do
+        [ -f "/usr/local/bin/smartdns-$c" ] || continue
+        note_file "/usr/local/bin/d-dns-$c"
+        ln -sfn "smartdns-$c" "/usr/local/bin/d-dns-$c"
+    done
+}
+
 # --------------------------------------------------------------- questions?
 # Answered before the preflight, because neither one touches the machine and
 # neither has any business demanding root. Asking a script what version it is
@@ -1883,7 +1894,8 @@ uninstall() {
     step "Removing files this install created"
     local f
     for f in $(recall files-created); do
-        if [ -e "$f" ]; then rm -f "$f"; info "removed $f"; fi
+        # -L: a d-dns-* name whose command went first points at nothing.
+        if [ -e "$f" ] || [ -L "$f" ]; then rm -f "$f"; info "removed $f"; fi
     done
 
     step "Restoring files this install replaced"
@@ -1983,7 +1995,7 @@ uninstall() {
         nft delete table inet smartdns_api; info "removed the sync API's firewall table"
     fi
     # 10- is recorded in the state file and goes with the other created files.
-    # 20- and 30- are not: smartdns-acl writes them at runtime, long after the
+    # 20- and 30- are not: d-dns-acl writes them at runtime, long after the
     # install, so nothing recorded them. The allowlist in 20- is worth keeping,
     # so it moves to the backups rather than being deleted - reinstalling and
     # discovering every customer's registered address is gone would be a poor
@@ -2703,7 +2715,7 @@ else
     # nftables for the rule that keeps strangers off the sync API.
     # qrencode for the WireGuard config's QR code the panel hands customers.
     # wireguard-tools for the way the templates' IP addresses come by from the
-    # relays (smartdns-ipway); nothing is up until a template lists one.
+    # relays (d-dns-ipway); nothing is up until a template lists one.
     WANT="nginx libnginx-mod-stream dnsutils curl python3 openssl nftables qrencode wireguard-tools"
 fi
 # Note what was missing beforehand, so uninstall can name exactly what this
@@ -3202,7 +3214,7 @@ if is_relay; then
     fi
     enable_service nftables nftables
 
-    step "smartdns-acl command, for access control and usage"
+    step "d-dns-acl command, for access control and usage"
     note_file /usr/local/bin/smartdns-acl
     payload SMARTDNS_ACL > /usr/local/bin/smartdns-acl
     chmod +x /usr/local/bin/smartdns-acl
@@ -3216,7 +3228,7 @@ if is_relay; then
     # of the relay, including whoever is running this.
     info "counting usage - nothing is blocked yet"
 
-    step "smartdns-shape command, for per-customer speed limits"
+    step "d-dns-shape command, for per-customer speed limits"
     note_file /usr/local/bin/smartdns-shape
     payload SMARTDNS_SHAPE > /usr/local/bin/smartdns-shape
     chmod +x /usr/local/bin/smartdns-shape
@@ -3231,19 +3243,19 @@ if is_relay; then
     note_file /usr/local/bin/smartdns
     payload SMARTDNS | sed "s#__RELAY_IP__#${RELAY_IP}#g" > /usr/local/bin/smartdns
     chmod +x /usr/local/bin/smartdns
-    info "try: smartdns status"
+    info "try: d-dns domains status"
 
-    step "smartdns-rules command, for what each template does with a domain"
+    step "d-dns-rules command, for what each template does with a domain"
     note_file /usr/local/bin/smartdns-rules
     payload SMARTDNS_RULES > /usr/local/bin/smartdns-rules
     chmod +x /usr/local/bin/smartdns-rules
-    info "try: smartdns-rules check gemini.google.com"
+    info "try: d-dns-rules check gemini.google.com"
 
-    step "smartdns-watch command, for the names a customer asks for"
+    step "d-dns-watch command, for the names a customer asks for"
     note_file /usr/local/bin/smartdns-watch
     payload SMARTDNS_WATCH > /usr/local/bin/smartdns-watch
     chmod +x /usr/local/bin/smartdns-watch
-    info "try: smartdns-watch <username or address>"
+    info "try: d-dns-watch <username or address>"
 
 fi
 
@@ -3662,7 +3674,7 @@ EOF
             ADMIN_USER_OUT="$ADMIN_USER"
         else
             info "keeping the admin URL and password already set up here"
-            info "change them with: smartdns-access"
+            info "change them with: d-dns-access"
             # From 0.9.0 the panel is signed into with a username too. A panel
             # from before gets one now - asked for, or "admin" to change later.
             if ! grep -q '^ADMIN_USER=.' /etc/smart-dns/admin.env; then
@@ -3886,19 +3898,19 @@ EOF
     rm -f /etc/smart-dns/auto-enforce
     if [ "${ENFORCE:-yes}" = no ]; then
         info "ENFORCE=no - this relay is open to everyone until you close it:"
-        info "    smartdns-acl enforce on"
+        info "    d-dns-acl enforce on"
     elif [ -f /etc/smart-dns/enforce-off ] && [ "${ENFORCE:-}" != yes ]; then
-        # Somebody ran `smartdns-acl enforce off` here (or the panel's public
+        # Somebody ran `d-dns-acl enforce off` here (or the panel's public
         # DNS did). A re-run - an upgrade, or one the panel starts - used to
         # close it again regardless, cutting off everyone not registered yet.
         info "left open, as it was opened by hand - to close it:"
-        info "    smartdns-acl enforce on"
+        info "    d-dns-acl enforce on"
     elif smartdns-acl enforce on --yes --allow-empty >/dev/null 2>&1; then
         ENFORCE_OUT=1
         info "access control is on - only registered addresses get through"
     else
         warn "could not switch access control on - this relay is open."
-        warn "close it by hand once you have looked:  smartdns-acl enforce on"
+        warn "close it by hand once you have looked:  d-dns-acl enforce on"
     fi
     if systemctl is-active --quiet smartdns-sync.service; then
         info "syncing with the panel at $PANEL_HOST every 30s"
@@ -3924,6 +3936,9 @@ if is_relay; then
     else systemctl start dnsmasq 2>/dev/null || true; fi
     dnsmasq_open
 fi
+
+# Every command is in place by now.
+d_dns_names
 
 # ---------------------------------------------------------------- verify
 step "Checking"
@@ -4074,7 +4089,7 @@ if is_relay; then
     Set it as both primary and secondary. A different secondary is worse than
     none: the device will sometimes use it and quietly skip the bypass.
 
-    Manage the list with:  smartdns status | list | add | del | bypass
+    Manage the list with:  d-dns domains status | list | add | del | bypass
 
 ' "$RELAY_IP"
 elif [ "$ROLE" = node ]; then
@@ -4101,9 +4116,9 @@ if [ -n "$ENFORCE_OUT" ]; then
     SSH is never gated, and the customer panel is on a port the gate does not
     touch - so a wrong allowlist cannot lock you out of either.
 
-        smartdns-acl list               who is allowed, and what they have used
-        smartdns-acl enforce status     which way the door is
-        smartdns-acl enforce off        open it to everyone
+        d-dns-acl list               who is allowed, and what they have used
+        d-dns-acl enforce status     which way the door is
+        d-dns-acl enforce off        open it to everyone
 
 ' "$B" "$N"
 fi
@@ -4125,7 +4140,7 @@ if is_relay && [ -z "${PANEL_DOMAIN:-}" ]; then
     served unsafely. Nobody can sign up or register an address until you
     give this machine a domain:
 
-        smartdns-cert panel.example.com
+        d-dns-cert panel.example.com
 
     then put PANEL_DOMAIN in /etc/smart-dns/sync.env and restart
     smartdns-sync.
@@ -4147,14 +4162,14 @@ elif [ -n "$ADMIN_USER_OUT" ]; then
 
         username: %s
 
-    Change it in the panel'"'"'s settings, or with: smartdns-access username
+    Change it in the panel'"'"'s settings, or with: d-dns-access username
 
 ' "$B" "$N" "$ADMIN_USER_OUT"
 fi
 
 if tunnel_engine; then
     printf '    %sTunnel%s - %s. The relay'"'"'s nginx goes through it, and
-    straight to the exit only while it is down. Its log is in smartdns-logs.
+    straight to the exit only while it is down. Its log is in d-dns-logs.
 
 ' "$B" "$N" "$TUNNEL_OUT"
 elif [ "${TUNNEL:-off}" = custom ]; then

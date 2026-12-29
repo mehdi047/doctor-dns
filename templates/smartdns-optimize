@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Tune this server's kernel for many customers and long links - d-dns optimize.
 
-  smartdns-optimize            do it, and say what changed
-  smartdns-optimize status     what it sets, beside what the kernel has now
-  smartdns-optimize undo       put back what was there before
+  d-dns-optimize            do it, and say what changed
+  d-dns-optimize status     what it sets, beside what the kernel has now
+  d-dns-optimize undo       put back what was there before
 
 BBR with fq_codel, longer queues for connections coming in, bigger buffers and
 a bigger connection table, by this machine's memory, and the ports of our own
@@ -31,7 +31,7 @@ PROC = ROOT + "/proc"
 RESERVED = "net.ipv4.ip_local_reserved_ports"
 TRACKED = "net.netfilter.nf_conntrack_max"
 QDISC = "net.core.default_qdisc"
-# The relay's end of the way to each exit (smartdns-ipway), and WireGuard's own.
+# The relay's end of the way to each exit (d-dns-ipway), and WireGuard's own.
 OUR_PORTS = {51820} | set(range(51830, 51838))
 
 
