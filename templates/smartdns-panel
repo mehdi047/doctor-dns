@@ -7467,15 +7467,27 @@ def keep_tunnel_health(store, relay, health):
         store.set_setting(key, json.dumps(new, sort_keys=True))
 
 
+# The operator's own tunnel as a relay is told of it. The admin panel has the
+# same, to know when the relay was sent it.
+OWN_TUNNEL = {"on": True, "engine": "custom", "transport": "custom", "direction": "", "port": 0}
+
+
 def relay_tunnel(store, relay, relays, installer_tunnel):
     """What the admin panel set for this relay's tunnel, for its sync: None
     for the first relay while the exit's installer tunnels to it - that one
-    stays the installer's - and for a machine that is not one of our relays."""
+    stays the installer's - and for a machine that is not one of our relays.
+
+    The operator's own tunnel, picked in the installer, is told to the relay
+    all the same: it takes no key or port to agree on, and until the relay
+    knew, its old engine ran on, holding the very ports the operator's tool
+    has to listen on."""
     # The installer's tunnel on either engine: BackPack, or C-Tunnel. Read as
     # "none", a C-Tunnel tunnel was switched off by the relay's next sync.
-    if relay not in relays or (installer_tunnel in ("backpack", "ctunnel", "custom") and relay == relays[0]) \
+    if relay not in relays or (installer_tunnel in ("backpack", "ctunnel") and relay == relays[0]) \
             or store.setting("single:" + relay) == "1":
         return None
+    if installer_tunnel == "custom" and relay == relays[0]:
+        return dict(OWN_TUNNEL)
     try:
         spec = json.loads(store.setting("relay_tunnel:" + relay) or "{}")
     except ValueError:

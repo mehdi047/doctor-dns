@@ -931,6 +931,41 @@ ask_ctunnel_profile() {
         3) CTUNNEL_PROFILE=turbo ;; 4) CTUNNEL_PROFILE=hyper ;; *) die "answer 1 to 4" ;; esac
 }
 
+# The tunnel the admin panel set to this exit's relay, in words, or nothing.
+# It is not in panel.env, so a menu that read only that said "direct TCP".
+panel_tunnel() {
+    [ -f /var/lib/smart-dns/panel.db ] || return 0
+    python3 - /var/lib/smart-dns/panel.db "$RELAY_IP" 2>/dev/null <<'PY' || true
+import json, sqlite3, sys
+db = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True, timeout=10)
+row = db.execute("SELECT value FROM settings WHERE key = ?", ("relay_tunnel:" + sys.argv[2],)).fetchone()
+s = json.loads(row[0]) if row and row[0] else {}
+if s.get("engine") == "custom":
+    print("your own tunnel")
+elif s.get("transport"):
+    print("%s, %s%s" % ("C-Tunnel" if s.get("engine") == "ctunnel" else "BackPack", s["transport"],
+                        ", port %s" % s["port"] if s.get("port") else ""))
+PY
+}
+
+# Straight to the exit, picked here: the admin panel's tunnel to the relay
+# goes. The relay is told by the panel, and the admin panel takes this end
+# down once it has been.
+drop_panel_tunnel() {
+    python3 - "$STATE_DIR/panel.db" "$RELAY_IP" <<'PY' || warn "the admin panel's tunnel could not be switched off - do it there, in the relay's Tunnel column"
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=20)
+ip = sys.argv[2]
+with db:
+    if db.execute("DELETE FROM settings WHERE key = ?", ("relay_tunnel:" + ip,)).rowcount \
+            or db.execute("SELECT 1 FROM settings WHERE key = ?", ("relay_tunnel_pending:" + ip,)).fetchone():
+        db.execute("INSERT INTO settings (key, value) VALUES (?, ?)"
+                   " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                   ("relay_tunnel_pending:" + ip, '{"on": false}'))
+        print("    the admin panel's tunnel to %s goes - the relay is told within a minute" % ip)
+PY
+}
+
 ask_tunnel() {
     local a list="" i=0 t note
     # What this machine has now, when there is one, is the answer enter gives:
@@ -942,7 +977,10 @@ ask_tunnel() {
     [ "${CUR_TUNNEL:-}" = custom ] && d1=4
     [ "${CUR_DIRECTION:-}" = l3 ] && d2=2
     printf '\n%sBetween the relay and this exit%s\n\n' "$B" "$N"
-    if [ "${CUR_TUNNEL:-}" = custom ]; then
+    if [ -n "${PANEL_TUNNEL:-}" ]; then
+        printf '  now: %s - set in the admin panel; enter keeps it\n\n' "$PANEL_TUNNEL"
+        d1=keep
+    elif [ "${CUR_TUNNEL:-}" = custom ]; then
         printf '  now: your own tunnel\n\n'
     elif [ "${CUR_TUNNEL:-}" = ctunnel ]; then
         printf '  now: C-Tunnel, %s, reverse, port %s\n\n' "${CUR_TRANSPORT:-?}" "${CUR_PORT:-?}"
@@ -957,7 +995,7 @@ ask_tunnel() {
     printf '  3) C-Tunnel          another tunnel engine, the same idea - this exit dials the relay\n'
     printf '  4) custom tunnel     your own tool - nothing installed; the ports it must carry are listed\n\n'
     read -r -p "  choice [$d1]: " a
-    case "${a:-$d1}" in 1) TUNNEL=off; return 0 ;; 2) TUNNEL=backpack ;; 3) TUNNEL=ctunnel ;;
+    case "${a:-$d1}" in keep) TUNNEL=off; ASK_TUNNEL=""; return 0 ;; 1) TUNNEL=off; DROP_PANEL_TUNNEL=1; return 0 ;; 2) TUNNEL=backpack ;; 3) TUNNEL=ctunnel ;;
         4) TUNNEL=custom; TUNNEL_TRANSPORT=""; TUNNEL_DIRECTION=""; TUNNEL_PORT=""; TUNNEL_PRESET=""
            custom_tunnel_ports; return 0 ;;
         *) die "answer 1, 2, 3 or 4" ;; esac
@@ -2472,6 +2510,7 @@ if [ -n "${ASK_TUNNEL:-}" ] && [ -z "$TUNNEL" ]; then
         CUR_PORT="$(env_get /etc/smart-dns/panel.env TUNNEL_PORT)"
         CUR_PRESET="$(env_get /etc/smart-dns/panel.env TUNNEL_PRESET)"
         CUR_PROFILE="$(env_get /etc/smart-dns/panel.env CTUNNEL_PROFILE)"
+        case "$CUR_TUNNEL" in ''|off) PANEL_TUNNEL="$(panel_tunnel)" ;; esac
         ask_tunnel
     elif [ -z "${SYNC_TOKEN:-}" ]; then
         printf '\n%sTunnel%s\n\n' "$B" "$N"
@@ -3683,6 +3722,7 @@ except Exception:
         # first tick - so the users page has operators on it from the start.
         [ -s /var/lib/smart-dns/operators.json ] \
             || systemctl start --no-block smartdns-operators.service >/dev/null 2>&1 || true
+        [ -z "${DROP_PANEL_TUNNEL:-}" ] || drop_panel_tunnel
         systemctl restart smartdns-admin.service
         systemctl try-restart smartdns-out.service >/dev/null 2>&1 || true
         systemctl try-restart doctor-dns-bot.service >/dev/null 2>&1 || true
@@ -4134,7 +4174,11 @@ fi
 
 # The tunnel was asked again here: the relay has not heard yet, and it will not
 # until it is given the token above.
-if [ -n "${ASK_TUNNEL:-}" ] && [ "$ROLE" = exit ]; then
+if [ -n "${ASK_TUNNEL:-}" ] && [ "$ROLE" = exit ] && ! tunnel_engine; then
+    printf '    %sThe relay%s hears of it by itself within a minute, and stops the tunnel it had.\n' "$Y" "$N"
+    printf '    If it cannot reach this exit directly, run the installer there with --tunnel\n'
+    printf '    and paste the pairing token above.\n\n'
+elif [ -n "${ASK_TUNNEL:-}" ] && [ "$ROLE" = exit ]; then
     printf '    %sNow the relay%s: run the installer there with --tunnel and paste the\n' "$Y" "$N"
     printf '    pairing token above. Until then it goes straight to this exit.\n\n'
 fi

@@ -2757,6 +2757,9 @@ HANDOVER_WAIT = 15
 
 def tunnel_wire(ip):
     """What the panel sends relay `ip` for its tunnel, as it sends it."""
+    mine = installer_tunnel()
+    if mine and mine["engine"] == "custom" and ip == mine["relay"]:
+        return json.dumps(panel_mod().OWN_TUNNEL, sort_keys=True)
     spec = relay_tunnel(ip)
     return json.dumps(dict(spec, on=True) if spec else {"on": False}, sort_keys=True)
 
@@ -3465,7 +3468,12 @@ def apply_exit_tunnels():
             # The installer's now: one tunnel to a relay, not two.
             if os.path.isdir(os.path.join(RELAY_TUNNELS, ip)):
                 STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel:" + ip,))
-                apply_exit_tunnel(ip)
+                # The operator's own: the relay is told by the panel, maybe
+                # only through the tunnel that goes - so this end after it.
+                if mine["engine"] == "custom":
+                    queue_exit_tunnel(ip)
+                else:
+                    apply_exit_tunnel(ip)
             continue
         if handover_pending(ip):
             continue                # left as it runs until the relay has the new one

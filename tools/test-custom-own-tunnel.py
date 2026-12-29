@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -67,7 +68,8 @@ tmp = tempfile.mkdtemp()
 variables = "\n".join(re.findall(r"^(?:TUNNEL_LOCAL_\w+|CTUNNEL_\w+)=.*$", LOGIC, re.M))
 names = ["tunnel_on", "tunnel_engine", "custom_tunnel_ports", "ctunnel_transport_ok", "ctunnel_l4",
          "ctunnel_userspace", "ctunnel_kernel_port", "ctunnel_needs_port", "tunnel_transport_ok",
-         "tunnel_preset_ok", "tunnel_port_problem", "parse_tunnel_spec", "ask_ctunnel", "ask_tunnel"]
+         "tunnel_preset_ok", "tunnel_port_problem", "parse_tunnel_spec", "ask_ctunnel", "ask_tunnel",
+         "drop_panel_tunnel"]
 bodies = [function(n) for n in names]
 check("the functions are in the installer", all(bodies), [n for n, b in zip(names, bodies) if not b])
 HARNESS = os.path.join(tmp, "h.sh")
@@ -98,6 +100,14 @@ check("the pairing token says custom, and the relay reads it",
       and sh('parse_tunnel_spec custom && echo "$TUNNEL"') == "custom")
 check("TUNNEL=custom works unattended too", 'custom|own) TUNNEL=custom' in LOGIC)
 
+menu = sh('PANEL_TUNNEL="BackPack, stealth, port 8444"; ASK_TUNNEL=1; ask_tunnel; echo;'
+          ' echo "TUNNEL=$TUNNEL ask=$ASK_TUNNEL drop=${DROP_PANEL_TUNNEL:-}"', "\n")
+check("a tunnel of the admin panel's is named, not called direct TCP, and enter keeps it",
+      "now: BackPack, stealth, port 8444 - set in the admin panel" in menu
+      and "now: direct" not in menu and menu.endswith("TUNNEL=off ask= drop="), menu[-200:])
+menu = sh('PANEL_TUNNEL=x; ask_tunnel; echo; echo "TUNNEL=$TUNNEL drop=${DROP_PANEL_TUNNEL:-}"', "1\n")
+check("direct TCP, picked, takes it down", menu.endswith("TUNNEL=off drop=1"), menu[-200:])
+
 print("on the relay")
 check("nginx goes to the local ports first, as for a tunnel of ours",
       sh('TUNNEL=custom; tunnel_on && echo y') == "y"
@@ -121,8 +131,13 @@ check("the relay's sync tries the tunnel's port for the panel too", sync.tunnel_
 panel = load("templates/smartdns-panel", "panel")
 panel.print = lambda *a, **k: None
 store = panel.Store(os.path.join(tmp, "p.db"))
-check("the panel leaves the installer's custom tunnel alone",
-      panel.relay_tunnel(store, "198.51.100.1", ["198.51.100.1"], "custom") is None)
+check("the panel leaves the installer's own engines alone",
+      panel.relay_tunnel(store, "198.51.100.1", ["198.51.100.1"], "backpack") is None)
+told = panel.relay_tunnel(store, "198.51.100.1", ["198.51.100.1", "198.51.100.2"], "custom")
+check("a custom tunnel picked in the installer is told to the relay, whose old engine then stops",
+      sync.clean_tunnel(told) == {"engine": "custom"}, str(told))
+check("  that relay only", panel.relay_tunnel(
+    store, "198.51.100.2", ["198.51.100.1", "198.51.100.2"], "custom") == {"on": False})
 admin = read("templates", "smartdns-admin")
 check("the admin panel knows the installer's tunnel, and no longer sends you to --tunnel",
       'env.get("TUNNEL") not in ("backpack", "ctunnel", "custom")' in admin
@@ -264,6 +279,39 @@ check("the form opens on the installer's tunnel as it runs",
       adm.installer_spec(mine) == {"transport": "tcp", "direction": "reverse", "port": 8444}
       and adm.installer_spec({"engine": "custom"})["engine"] == "custom")
 adm.STORE = adm.Store(os.path.join(tmp, "p.db"))          # the panel made its tables
+REL = "198.51.100.1"
+adm.panel_mod = lambda: panel
+adm.RELAY_TUNNELS = os.path.join(_ad, "relay-tunnels")
+os.makedirs(os.path.join(adm.RELAY_TUNNELS, REL))
+adm.tunnel_nft_path = lambda ip: os.path.join(_ad, "r.conf")
+adm.STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)", ("relay_tunnel:" + REL,
+              '{"direction": "reverse", "port": 8444, "transport": "stealth"}'))
+_env = open(adm.PANEL_ENV).read()
+open(adm.PANEL_ENV, "w").write("SYNC_SECRET=s\nRELAY_IP=198.51.100.1\nTUNNEL=custom\n")
+adm.apply_exit_tunnels()
+check("custom picked in the installer over a tunnel of the panel's: this end waits for the relay",
+      os.path.isdir(os.path.join(adm.RELAY_TUNNELS, REL)) and adm.handover_pending(REL)
+      and not adm.setting("relay_tunnel:" + REL))
+panel.tunnel_sent(store, REL, panel.relay_tunnel(store, REL, [REL], "custom"))
+adm.handover_tick(now=time.time() + 60)
+check("  told, it goes here too", not os.path.isdir(os.path.join(adm.RELAY_TUNNELS, REL))
+      and not adm.handover_pending(REL)
+      and ("systemctl", "disable", "--now", "smartdns-tunnel@%s.service" % REL) in _cmds, str(_cmds))
+os.makedirs(os.path.join(adm.RELAY_TUNNELS, REL))
+open(adm.PANEL_ENV, "w").write("SYNC_SECRET=s\nRELAY_IP=198.51.100.1\nTUNNEL=off\n")
+adm.STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)", ("relay_tunnel:" + REL,
+              '{"direction": "reverse", "port": 8444, "transport": "stealth"}'))
+code = re.search(r"<<'PY'[^\n]*\n(.*?)^PY$", function("drop_panel_tunnel"), re.S | re.M).group(1)
+_argv, sys.argv = sys.argv, ["-", os.path.join(tmp, "p.db"), REL]
+exec(compile(code, "drop", "exec"), {})
+sys.argv = _argv
+panel.tunnel_sent(store, REL, panel.relay_tunnel(store, REL, [REL], "off"))
+adm.handover_tick(now=time.time() + 60)
+check("direct picked there: the panel's tunnel is off at both ends",
+      panel.relay_tunnel(store, REL, [REL], "off") == {"on": False}
+      and not os.path.isdir(os.path.join(adm.RELAY_TUNNELS, REL)) and not adm.handover_pending(REL))
+open(adm.PANEL_ENV, "w").write(_env)
+_cmds.clear()
 adm.release_installer_tunnel()
 env = open(adm.PANEL_ENV).read().split("\n")
 check("handing it over leaves the installer's end running - the relay may reach the panel only through it",
