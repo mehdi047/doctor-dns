@@ -84,7 +84,7 @@ certificate naming no console host at all.
 | | |
 |---|---|
 | **Routing** | dnsmasq hijacks a list of more than 1,300 sanctioned domains; AAAA answers are filtered so clients cannot route around the proxy |
-| **Games** | PlayStation, Xbox, Nintendo and Steam; EA, Call of Duty, Battle.net, Rockstar, Roblox and many more; STUN/TURN on the relay so console NAT detection still works. Fortnite and Epic's store go direct, because routing them breaks matchmaking; Epic's downloads are there to tick |
+| **Games** | PlayStation, Xbox, Nintendo and Steam; EA, Call of Duty, Battle.net, Rockstar, Roblox and many more; STUN/TURN on the relay so console NAT detection still works. Fortnite and Epic's store go direct, because routing them breaks matchmaking; Epic's downloads are there to tick; Counter-Strike 2's European servers, by address, for customers on WireGuard or OpenVPN |
 | **Access control** | an nftables allowlist keyed on the customer's address, with per-address byte counters in the kernel |
 | **Quotas** | monthly or one-off, with warnings at 80% and 95% and automatic cutoff |
 | **Speed limits** | a per-customer download cap, shaped with htb + fq_codel rather than by dropping packets, over the DNS and over WireGuard, OpenVPN and L2TP alike |
@@ -92,7 +92,7 @@ certificate naming no console host at all.
 | **Selling** | a plan is a template for some days with an allowance, a price and a number of devices; the customer picks one and sends the slip, and approving it puts the plan on; renewals, a free trial once per Telegram account, discount codes, extra devices bought on top of a plan, and a daily limit on new addresses |
 | **Wallet and invitations** | customers top up a wallet by receipt and buy from it at once, with no slip; each has an invitation link, and a share of what the people they bring pay goes into their wallet - the percent, and whether every purchase or only the first, the operator's to set |
 | **Sellers** | an admin who buys the service from you and sells it on: only the customers who came by their own link or bot, their own plans, prices and card number, their own Telegram bot, the templates you allow; a cap on customers, traffic and days - past it, all their customers stop; disabled or deleted with everything of theirs in one button; a page of their own stats |
-| **Admins** | the owner signs in with a username chosen at install; other admins see only the parts ticked for them, and the owner can see the panel as any of them sees it |
+| **Admins** | the owner signs in with a username chosen at install; other admins see only the parts ticked for them, and the owner can see the panel as any of them sees it; two-step sign-in with a phone app, for each admin who wants it |
 | **Customer panel** | sign up, register an address, see usage and the days left, buy a plan and send the slip, the wallet and the invitation link, each server's DNS, DoT, DoH and DoQ with the operator's note, tickets, link Telegram and reset a forgotten password with a Telegram code |
 | **Encrypted DNS** | each relay and single server has its own DNS over HTTPS on 443, DNS over TLS on 853 and DNS over QUIC on UDP 853 - its domain given at install, or later from the admin panel, which gets the certificate by itself - a personal address for each customer on each server, an iPhone profile and a Windows 11 command for each; like plain DNS it answers only a registered address |
 | **Servers for customers** | the order customers see the servers in, a note beside each ("for Irancell"), and hiding one from everybody while it is repaired; which servers each customer is shown, ticked per customer; and which servers each plan works on, ticked per plan - its customers get no service on the others |
@@ -101,7 +101,7 @@ certificate naming no console host at all.
 | **Upstream DNS** | the operator picks the public resolvers — Cloudflare, Quad9, Google, OpenDNS, AdGuard or any address — and each relay tests the pick from Iran before it takes it |
 | **Operator panel** | customers, plans, receipts, tickets, templates, domains, host monitoring, backup and restore; everybody's usage with each seller's share, and the owner's own customers' apart; days and gigabytes given to one customer or to everybody; each customer's address history; a log of what every admin did; an admin left idle is signed out by itself |
 | **Stats and reports** | who is online now and hour by hour, the day's peak, the games carried, refused and failed, who used the most, plans sold and money received |
-| **More servers** | more exits (nodes) that relays go out through, single servers in other countries on the same panel, customers and allowance shared by all; a standby node that keeps the latest backup and takes the panel over the day its machine is gone |
+| **More servers** | more exits (nodes) that relays go out through, single servers in other countries on the same panel, customers and allowance shared by all; a standby node that keeps the latest backup and takes the panel over the day its machine is gone; for each relay, the exit you pick and the one it is really on now |
 | **Block lists** | ad networks (Iranian ones among them) and adult sites, closed per template row by row, or StevenBlack's full lists updated weekly |
 | **Public DNS** | one button that opens every relay to everyone, with no sign-up, and closes it again |
 | **Upgrades** | from GitHub with one button: the installer is checked against the hash GitHub published, this server is upgraded first, then every relay, node and single server one by one |
@@ -111,8 +111,10 @@ certificate naming no console host at all.
 | **WireGuard** | beside the DNS, for where DNS does not work: one config per relay, as a QR in the bot and on the customer's page; only the service's own sites go through it, the rest of the phone's internet goes direct, so it is not a VPN; by default a config works only from the customer's registered addresses; off until the admin turns it on |
 | **OpenVPN** | the same split as WireGuard, for where WireGuard does not get through: over UDP, TCP or both, on the ports, relays and plans you pick; each customer downloads their own profile; off until the admin turns it on |
 | **L2TP/IPsec** | with a shared key you choose, on the relays and plans you pick: by default it only signs a customer in, keeping their address registered while they are connected, for those whose address keeps changing; Android 12 and later has no L2TP; off until the admin turns it on |
-| **IP addresses beside the domains** | for a game that connects straight to an address and never asks a name: add addresses or ranges on the domains page, in a group if you like, and tick them in each template as you do a domain; the customers' WireGuard and OpenVPN send just those through the relay to the exit; counted, speed-limited, and closed to every other address, so it is never a VPN. L2TP can carry all of a customer's internet, if you tick it |
+| **IP addresses beside the domains** | for a game that connects straight to an address and never asks a name: add addresses or ranges on the domains page, in a group if you like, and tick them in each template as you do a domain; the customers' WireGuard and OpenVPN send just those through the relay to the exit; counted, speed-limited, and closed to every other address, so it is never a VPN; the way between the servers picks its fastest port and comes back by itself where a filter shuts it. L2TP can carry all of a customer's internet, if you tick it |
 | **The servers' own DNS** | instead of a public resolver: unbound on the exit finds every answer from the root, and the relays ask it, falling back to the public pick if it stops |
+| **MTU and DNS of the VPNs** | each of WireGuard, OpenVPN and L2TP can be given its own MTU and DNS, for a connection that stalls; empty, nothing changes |
+| **Out through a SOCKS5** | for a server that cannot reach the outside itself: its own connections go through a SOCKS5 proxy of yours; off until you set it |
 | **Port sharing** | for operators who also sell a VPN: free the exit's 443 and 80 for it, and share the relays' by name |
 | **Tunnels** | BackPack, C-Tunnel or a tool of your own between the relay and the exit, for where the direct path is filtered |
 | **Terminal** | `d-dns`: one menu for everything, over ssh; **Check & fix** finds what is wrong and offers to fix it; `d-dns optimize` tunes the kernel, and undoes it |
@@ -225,7 +227,10 @@ file of this same version:
   once it says "connected" pick the relays that go out through it. A relay
   goes through the exit picked for it and falls back to the others by itself
   when that one does not answer; each relay can have its own tunnel to each
-  node.
+  node. **Relays do not spread over the exits by themselves**: every relay
+  starts on the main exit until you pick another, when you add it or later in
+  the relays table's *Exit server* column. Under the pick the page says which exit
+  the relay is really on now, and why if it is another.
 - **A single server in another country** - relay and exit at once, joined
   to this panel: `ROLE=single PANEL_IP=<main exit> SYNC_TOKEN=<token>`, the
   token from the same card. Its customers, their allowance and every setting
@@ -243,7 +248,7 @@ file of this same version:
 servers in, a note beside each, hiding one from everybody, and a **domain**
 for each relay or single server. Make an A record pointing at that server,
 open its ports 80, 443 and 853, write the domain there and save: within a
-minute the server gets a certificate by itself and turns DoH and DoT on for
+minute the server gets a certificate by itself and turns DoH, DoT and DoQ on for
 it, and customers are shown them beside that server's DNS. If the record is
 not right yet it says so there, and tries again a quarter of an hour later.
 
@@ -287,7 +292,7 @@ downgrade — for anyone scripting it.
 A new install asks for it beside the password. On an upgrade from an earlier
 version the installer asks for it once - or, with `ASSUME_YES=1`, sets
 `admin` - and shows it at the end. Change it on the settings page or with
-`smartdns-access username <name>`.
+`d-dns-access username <name>`.
 
 After that, upgrading is one button: **Settings -> New version from GitHub**
 checks GitHub every twelve hours. The button downloads the installer from the
@@ -382,7 +387,7 @@ can see, but a firewall rule you wrote yourself it cannot.
 
 The admin panel is the one port you choose. It defaults to **9443** and can be
 anything free; the installer stops you at 22, 53, 80, 443, 1119, 4070, 8443, 8445,
-8446, 18119 and the tunnel's port, and `smartdns-access port` applies the same rule later, plus a
+8446, 18119 and the tunnel's port, and `d-dns-access port` applies the same rule later, plus a
 check that nothing else is already listening.
 
 On a relay, ports 5299 to 5999 are the templates' own resolvers, 5297, 5298,
@@ -425,9 +430,9 @@ in front of the tunnel.
   project (both are AGPL-3.0). For BackPack on a server with no internet: `BACKPACK_TARBALL=/path/to/the.tar.gz`.
 - The listening end's port answers the other machine and nobody else.
 - Back to plain TCP in one command, on either machine:
-  `sudo smartdns-tunnel off`. To change the transport, the port or which end
+  `sudo d-dns-tunnel off`. To change the transport, the port or which end
   dials: `sudo bash doctor-dns.sh --tunnel` on the exit, then on the relay.
-  `smartdns-logs` shows its log and `smartdns-restart` restarts it.
+  `d-dns-logs` shows its log and `d-dns-restart` restarts it.
 
 **BackPack.** Which transport suits a route depends on the route, so try one or two:
 `--tunnel` makes changing it one line. **stealth** is encrypted and looks like
@@ -471,9 +476,9 @@ anyone access to the machine, and the customer panel stays open, so a new
 customer can sign up and register an address.
 
 ```sh
-smartdns-acl enforce status   # which it is right now
-smartdns-acl enforce off      # open it to everyone; an upgrade keeps it open
-smartdns-acl enforce on       # close it again
+d-dns-acl enforce status      # which it is right now
+d-dns-acl enforce off         # open it to everyone; an upgrade keeps it open
+d-dns-acl enforce on          # close it again
 ```
 
 While the relay is closed, an address not registered - or a customer out of
@@ -560,26 +565,35 @@ you can no longer reach.
 
 ### On the exit
 
-**`smartdns-access`** — where the admin panel is, and how to change it. Run it
+**`d-dns-access`** — where the admin panel is, and how to change it. Run it
 with no arguments and it prints the full address, read from the config the
 panel actually serves.
 
 ```sh
-smartdns-access                  # the URL it answers on, and the username
-smartdns-access username ali     # change the owner's username
-smartdns-access port 9443        # move it, if a firewall is in the way
-smartdns-access path [new]       # change the secret path, or roll a fresh one
-smartdns-access password [new]   # set a new one; the old is not recoverable
-smartdns-access rotate           # new path and new password at once
+d-dns-access                     # the URL it answers on, and the username
+d-dns-access username ali        # change the owner's username
+d-dns-access port 9443           # move it, if a firewall is in the way
+d-dns-access path [new]          # change the secret path, or roll a fresh one
+d-dns-access password [new]      # set a new one; the old is not recoverable
+d-dns-access rotate              # new path and new password at once
 sudo d-dns 2fa on                # two-step sign-in, off until you want it; also: off, codes, show
 sudo d-dns proxy set 127.0.0.1:2097  # out through a SOCKS5 proxy of yours, for a server with no way out of its own; also: off, show
 ```
 
-Of those three, only the password is authentication. The port keeps the panel
+Of the port, the path and the password, only the password is authentication. The port keeps the panel
 out of the way of casual scanning and nothing more; the path is unguessable
 but travels in every request line and lands in any proxy log on the way. The
 password is never stored — only a salted hash — which is why a forgotten one
 is replaced rather than recovered.
+
+**Two-step sign-in** asks for a six-digit code from a phone app (Google
+Authenticator, Aegis...) after the password. It is off until an admin turns it
+on for themselves, on the settings page or with `d-dns 2fa on`, and comes with
+eight backup codes, each good once. Lost the phone and the codes:
+`sudo d-dns 2fa off` on the exit; for another admin, the owner turns it off.
+
+**A SOCKS5 proxy** is for an exit with no way out of its own. It carries TCP
+only, and while the proxy is down nothing goes out directly instead.
 
 Customers' passwords work the same way. When one forgets theirs, press *new
 password* on the users page: a temporary password is made and shown once, and
@@ -591,46 +605,46 @@ ask.
 
 ### On the relay
 
-**`smartdns`** — the list of domains that go through the relay.
+**`d-dns domains`** — the list of domains that go through the relay.
 
 ```sh
-smartdns status                  # what this machine is doing
-smartdns list                    # every domain being routed
-smartdns find spotify            # which ones match
-smartdns add example.com         # route one more
-smartdns del example.com         # stop routing it
-smartdns bypass api.example.com  # never route this one, even though its
+d-dns domains status             # what this machine is doing
+d-dns domains list               # every domain being routed
+d-dns domains find spotify       # which ones match
+d-dns domains add example.com    # route one more
+d-dns domains del example.com    # stop routing it
+d-dns domains bypass api.example.com  # never route this one, even though its
                                  # parent is routed - for services that are
                                  # not on 443 at all
-smartdns test example.com        # what this relay answers for it
+d-dns domains test example.com   # what this relay answers for it
 ```
 
-**`smartdns-rules`** — what each template does with a domain, asked of the
+**`d-dns-rules`** — what each template does with a domain, asked of the
 resolvers themselves. Every template with customers gets its own resolver on
 the relay; the default template is the resolver on port 53.
 
 ```sh
-smartdns-rules                   # every template: its port, its customers, and
+d-dns-rules                      # every template: its port, its customers, and
                                  # how many names it redirects, bypasses and pins
-smartdns-rules show test         # the full lists for one template
-smartdns-rules check gemini.google.com
+d-dns-rules show test            # the full lists for one template
+d-dns-rules check gemini.google.com
                                  # each template's rule for it and what its
                                  # resolver really answers - flagged if the two
                                  # disagree
 ```
 
-**`smartdns-watch`** — the names a customer's device asks for, live, and
+**`d-dns-watch`** — the names a customer's device asks for, live, and
 where this relay sent each. For finding what a service needs routed: have the
 customer open it until it fails, and watch.
 
 ```sh
-sudo smartdns-watch ali          # one customer - by username, by the label
-                                 # smartdns-acl list shows (u12), or by address
-sudo smartdns-watch              # everybody, each line naming who asked
+sudo d-dns-watch ali             # one customer - by username, by the label
+                                 # d-dns-acl list shows (u12), or by address
+sudo d-dns-watch                 # everybody, each line naming who asked
 ```
 
 `via relay` is already routed. `direct` went around the relay: if the service
-refuses Iran, those are the names to add, with `smartdns add` or the panel's
+refuses Iran, those are the names to add, with `d-dns domains add` or the panel's
 domains page. `filtered in Iran` is Iran's own block, which no routing gets
 past, and `no answer` usually means the address is not registered. Add only
 names a service uses over HTTPS or plain HTTP - a game's match servers talk on
@@ -646,7 +660,7 @@ what it needs.
    the relay watch it by username:
 
    ```sh
-   sudo smartdns-watch ali
+   sudo d-dns-watch ali
    ```
 
 2. Open the game or the app on that device until it shows its error.
@@ -659,7 +673,7 @@ what it needs.
    the customer is on), or on the relay:
 
    ```sh
-   sudo smartdns add example.com
+   sudo d-dns domains add example.com
    ```
 
 5. Open it again. Those names should now say `via relay`.
@@ -668,30 +682,30 @@ If the service stops working once a name is added, that name is used on a port
 the relay does not carry - a game's match servers usually are. Take it back out:
 
 ```sh
-sudo smartdns del example.com
+sudo d-dns domains del example.com
 ```
 
 What this cannot fix: names a service looks up itself without asking DNS -
-some mobile games do, and nothing shows in `smartdns-watch` for them (the admin
+some mobile games do, and nothing shows in `d-dns-watch` for them (the admin
 panel's Logs page can show their addresses, below) - traffic
 that is neither HTTPS nor plain HTTP, and names that are `filtered in Iran`.
 When a set of names works, [open an issue](https://github.com/mehdi047/doctor-dns/issues)
 with them, so they can go in the default list.
 
-**`smartdns-acl`** — who may use the relay, and what they have used. The panel
+**`d-dns-acl`** — who may use the relay, and what they have used. The panel
 drives this rather than touching nftables itself, so there is one place where
 the rules about what is legal live.
 
 ```sh
-smartdns-acl list                # everyone, with usage
-smartdns-acl usage 5.188.44.19   # one address
-smartdns-acl add 5.188.44.19 ali # register one by hand
-smartdns-acl del 5.188.44.19
-smartdns-acl reset <ip>|--all    # zero the counters
-smartdns-acl enforce status      # open, or only registered addresses?
-smartdns-acl enforce on          # close it
-smartdns-acl enforce off         # open it to everyone
-smartdns-acl save                # persist to disk now
+d-dns-acl list                   # everyone, with usage
+d-dns-acl usage 5.188.44.19      # one address
+d-dns-acl add 5.188.44.19 ali    # register one by hand
+d-dns-acl del 5.188.44.19
+d-dns-acl reset <ip>|--all       # zero the counters
+d-dns-acl enforce status         # open, or only registered addresses?
+d-dns-acl enforce on             # close it
+d-dns-acl enforce off            # open it to everyone
+d-dns-acl save                   # persist to disk now
 ```
 
 `enforce on` refuses when nobody is registered — closing a live relay against
@@ -700,12 +714,12 @@ feels irreversible from the far end of a broken connection. Add
 `--allow-empty` if you mean it. `--json` on `list` or `usage` gives output
 meant for a program.
 
-**`smartdns-ipway`** — the way your IP addresses take from the relay to the
+**`d-dns-ipway`** — the way your IP addresses take from the relay to the
 exit. The panel runs it; this is to look at it. It needs the relay's UDP ports
 51830 to 51837 open.
 
 ```sh
-smartdns-ipway status            # whether it is up, and connected
+d-dns-ipway status               # whether it is up, and connected
 ```
 
 **`d-dns optimize`** — tunes this server's kernel for many customers and long
@@ -719,11 +733,11 @@ sudo d-dns optimize status       # each setting, and what it is now
 sudo d-dns optimize undo         # put back what was there before
 ```
 
-**`smartdns-shape`** — per-customer download limits, htb + fq_codel.
+**`d-dns-shape`** — per-customer download limits, htb + fq_codel.
 
 ```sh
-smartdns-shape list              # what is in force
-smartdns-shape off               # remove all shaping
+d-dns-shape list                 # what is in force
+d-dns-shape off                  # remove all shaping
 ```
 
 The sync agent applies these from the panel every thirty seconds, so set
@@ -731,15 +745,15 @@ speeds there rather than here.
 
 ### On either
 
-**`smartdns-logs`** — what this machine has been doing, every part of it at
+**`d-dns-logs`** — what this machine has been doing, every part of it at
 once. It tells a relay from an exit by itself.
 
 ```sh
-sudo smartdns-logs               # each part: running or not, and its last 100 lines
-sudo smartdns-logs -e            # only warnings and errors
-sudo smartdns-logs -f            # follow live; -e -f for problems only
-sudo smartdns-logs -n 500        # more lines per part
-sudo smartdns-logs --report      # all of it in one file to send, secrets masked
+sudo d-dns-logs                  # each part: running or not, and its last 100 lines
+sudo d-dns-logs -e               # only warnings and errors
+sudo d-dns-logs -f               # follow live; -e -f for problems only
+sudo d-dns-logs -n 500           # more lines per part
+sudo d-dns-logs --report         # all of it in one file to send, secrets masked
 ```
 
 The panels log one line per request and one per operator action; the relay
@@ -756,7 +770,7 @@ admin panel, the exit's tunnel, certificate renewals, the operators list and
 nginx with its error log, the Telegram bot, and each relay with its tunnel and
 nginx errors - a relay sends its last lines every five minutes, secrets
 masked. The
-same page runs `smartdns-watch` on the relays for a customer you name, for one
+same page runs `d-dns-watch` on the relays for a customer you name, for one
 to five minutes, and shows what their device asked for and where each name went.
 
 For a game that connects straight to an address and asks no name, tick **Show
@@ -770,15 +784,15 @@ or at once with **Close it now**, and private networks and port 25 stay shut.
 Tell the customer first: it shows everywhere their device connects, though not
 what it says.
 
-**`smartdns-bot-logs`** (exit) — the Telegram bot's log, its token masked:
+**`d-dns-bot-logs`** (exit) — the Telegram bot's log, its token masked:
 `-f` live, `-e` only what went wrong, `-n 500` more lines. Also on the admin
 panel's Bot page, as "show the full log".
 
-**`smartdns-restart`** — restart every part of this machine at once, then
+**`d-dns-restart`** — restart every part of this machine at once, then
 show which came back up. It tells a relay from an exit by itself.
 
 ```sh
-sudo smartdns-restart
+sudo d-dns-restart
 ```
 
 On a relay, customers' open connections drop for a moment and come straight
@@ -787,13 +801,13 @@ as it was rather than restarted into a failure, and the command says why.
 nftables is never restarted: that would throw away the allowlist and the usage
 counted since the last save.
 
-**`smartdns-tunnel`** — the tunnel between the relay and the exit, when there
+**`d-dns-tunnel`** — the tunnel between the relay and the exit, when there
 is one: see it, stop it, start it.
 
 ```sh
-sudo smartdns-tunnel             # what it is, and whether it is carrying traffic
-sudo smartdns-tunnel off         # back to plain TCP, now
-sudo smartdns-tunnel on          # start it again, with the settings it had
+sudo d-dns-tunnel                # what it is, and whether it is carrying traffic
+sudo d-dns-tunnel off            # back to plain TCP, now
+sudo d-dns-tunnel on             # start it again, with the settings it had
 sudo bash doctor-dns.sh --tunnel # change it - on the exit first, then the relay
 ```
 
@@ -807,7 +821,8 @@ pairing token the exit printed.
 **`d-dns`** — everything on this page behind one command. On its own it opens a
 menu, with how the server is doing on top; move with the arrows and Enter, or
 type a number. Each choice shows the command before running it, so the next time
-you can type it yourself. (`smartdns-menu` still opens it.)
+you can type it yourself. The commands that were `smartdns-…`
+before 1.0.6 are `d-dns-…` now; the old names still work.
 
 ```sh
 sudo d-dns                       # the menu
@@ -869,12 +884,12 @@ it may also run commands on your computer it could use your SSH key like you do;
 `d-dns assistant` shows how to give it a key that opens this and nothing else.
 
 ```sh
-smartdns-cert panel.example.com  # get or renew a certificate for that name
+d-dns-cert panel.example.com     # get or renew a certificate for that name
 sudo bash doctor-dns.sh --version
 sudo bash doctor-dns.sh --uninstall
 ```
 
-`smartdns-cert` borrows port 80 for the twenty seconds a challenge takes, so
+`d-dns-cert` borrows port 80 for the twenty seconds a challenge takes, so
 console downloads through a relay stall for that long and resume. A timer
 renews on its own once there is something to renew.
 
@@ -929,8 +944,10 @@ reach the service from.
 - **Signing up alone gets no traffic.** It gets an account, a password, and
   somewhere to send a receipt. The account can connect once it has a plan -
   bought and approved, taken as the free trial, or given by an operator.
-- **Xbox downloads stall** regardless of whether they are routed. Measured,
-  not solved.
+- **Xbox downloads are only partly ours.** The console starts through the relay
+  and moves to an address of Microsoft's own choosing, which goes direct, so
+  the speed is mostly the customer's own connection. Untick *Game downloads* of Xbox in
+  the template to keep all of it off the relay.
 - **Traffic costs double.** One customer gigabyte is about two on the relay
   and two on the exit — measured, and worth knowing before pricing anything.
 
