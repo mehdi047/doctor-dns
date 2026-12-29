@@ -285,7 +285,7 @@ check("the domains page says which templates each is for, and adds for every one
 editor = admin.template_rules_card({"id": t_work, "name": "کار", "is_default": 0}, "p")
 check("a template's page ticks what it has",
       "value='games.example' checked" in editor and "value='www.ads2.example' checked" in editor
-      and "value='tiktok.com'>" in editor and "action='/p/template-rules'" in editor, editor[:400])
+      and "name='b' value='tiktok.com'>" in editor and "<form" not in editor, editor[:400])
 all_ids = [r["id"] for r in admin.STORE.q("SELECT id FROM templates ORDER BY id")]
 act("template-rules", id=str(t_work), b=["games.example", "tiktok.com"], f=["v.tiktok.com"])
 check("un-ticking one for every template keeps it for all the others",
@@ -300,7 +300,7 @@ check("and the forwards the same way",
       and admin.rule_templates("blocked_domains", "games.example") == (False, {t_game}))
 default_page = admin.Admin.template_editor(
     Rec(), admin.STORE.one("SELECT * FROM templates WHERE id = ?", (d_id,)))
-check("the default template's page has it too", "action='/p/template-rules'" in default_page)
+check("the default template's page has it too", "name='b' value='tiktok.com'" in default_page)
 act("blocked-del", domain="games.example")
 check("freeing a domain takes its templates with it",
       not admin.STORE.one("SELECT 1 FROM blocked_templates WHERE domain = 'games.example'"))

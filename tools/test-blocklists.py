@@ -145,9 +145,9 @@ page = Rec().template_editor(tpl(GAME))
 check("at the foot of a template's own page, both lists, off",
       "مسدودی‌ها" in page and "name='l' value='ads'>" in page
       and "name='l' value='porn'>" in page
-      and page.index("template-blocklists") > page.index("DNS جداگانهٔ این قالب"))
+      and page.index("name='l' value='ads'") > page.index("DNS جداگانهٔ این قالب"))
 check("  the default template's page too",
-      "template-blocklists" in Rec().template_editor(tpl(FULL)))
+      "name='l' value='ads'" in Rec().template_editor(tpl(FULL)))
 act("template-blocklists", id=str(FULL), l=["ads"])
 act("template-blocklists", id=str(GAME), l=["ads", "porn"])
 check("ticked there, on for that template",
@@ -331,6 +331,55 @@ check("  the full list left as it was", "ads" in store.template_rules(GAME)["lis
 act("template-blocklists", id=str(GAME), l=["ads"])
 check("nothing ticked, nothing kept", not store.setting("blocks:%d" % GAME)
       and "pornhub.com" not in store.template_rules(GAME)["blocked"])
+
+print("one button saves the whole page")
+for i in (GAME, FULL):
+    page = Rec().template_editor(tpl(i))
+    check("one form and one save button on the page of template %d" % i,
+          page.count("<form") == 1 == page.count("</form>") and page.count("<button>ذخیره") == 1
+          and "/template-all'" in page)
+admin.STORE.run("INSERT INTO blocked_domains (domain, added_at, all_templates) VALUES ('shut.example', '', 1)")
+admin.STORE.run("INSERT INTO custom_domains (domain, added_at) VALUES ('mine.example', '')")
+admin.STORE.run("INSERT INTO custom_domains (domain, added_at) VALUES ('other.example', '')")
+admin.CATALOGUE[:] = json.load(open(os.path.join(HERE, "..", "domains", "services.json"),
+                                    encoding="utf-8"))["services"]
+two = [(s["key"], g) for s in admin.catalogue_now() for g in s["groups"]
+       if s["key"] != "custom" and len(g["domains"]) > 2 and not g.get("locked")][:2]
+(k1, g1), (k2, g2) = two
+page_form = dict(id=str(GAME), whole="1", g=["%s.%s" % (k1, g1["key"])], d=g1["domains"][1:],
+                 c=["mine.example"], shown=["mine.example", "other.example", "shut.example"],
+                 bg=["pornhub"], bd=ph, l=["porn"])
+said = act("template-all", **page_form)
+check("services, own domains, blocks and lists, all from one press",
+      "ذخیره شد" in said and "t=%d" % GAME in said
+      and (k1, g1["key"]) in store.template_groups(GAME)
+      and (k2, g2["key"]) not in store.template_groups(GAME)
+      and g1["domains"][0] in store.template_domains_off(GAME)
+      and ("custom", "main") in store.template_groups(GAME)
+      and "other.example" in store.template_domains_off(GAME)
+      and "mine.example" not in store.template_domains_off(GAME)
+      and GAME not in admin.rule_templates("blocked_domains", "shut.example")[1]
+      and not admin.rule_templates("blocked_domains", "shut.example")[0]
+      and json.loads(store.setting("blocks:%d" % GAME))["on"] == ["pornhub"]
+      and list(store.template_rules(GAME)["lists"]) == ["porn"], said)
+page = Rec().template_editor(tpl(GAME))
+check("  and the page shows them so again",
+      "name='c' value='mine.example' checked" in page and "name='b' value='shut.example'>" in page
+      and "name='l' value='porn' checked" in page and "name='bg' value='pornhub' checked" in page)
+admin.STORE.run("INSERT INTO blocked_domains (domain, added_at, all_templates) VALUES ('later.example', '', 1)")
+admin.STORE.run("INSERT INTO custom_domains (domain, added_at) VALUES ('later2.example', '')")
+act("template-all", **page_form)
+check("  what was added in another tab since is not un-ticked by it",
+      admin.rule_templates("blocked_domains", "later.example")[0]
+      and "later2.example" not in store.template_domains_off(GAME))
+was = store.template_groups(FULL)
+said = act("template-all", id=str(FULL), whole="1", l=["ads"], shown=["shut.example"], b=["shut.example"])
+check("  the default template's too, its services left as they are",
+      "ذخیره شد" in said and store.template_groups(FULL) == was
+      and "ads" in store.template_rules(FULL)["lists"]
+      and FULL in admin.rule_templates("blocked_domains", "shut.example")[1], said)
+check("  one that is not there is refused", "!" in act("template-all", id="99")
+      and "!" in act("template-all", id="x"))
 check("the services' script leaves the block rows alone",
       "details.svc:not(.blk)" in open(os.path.join(HERE, "..", "templates", "smartdns-admin"),
                                       encoding="utf-8").read())

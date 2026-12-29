@@ -34613,7 +34613,7 @@ exit 0
 #            "بدون اینکه تیک مشتری‌ها عوض شود. سرور پنهان هنوز کار می‌کند؛ فقط نشان داده "
 #            "نمی‌شود. فروشنده‌ای که اجازهٔ انتخاب رله دارد، می‌تواند برای مشتری‌های خودش "
 #            "توضیح خودش را بنویسد.</p>%s</div>"
-#            % (p, "<th>دامنه (DoH و DoT)</th>" if domains else "",
+#            % (p, "<th>دامنه (DoH، DoT و DoQ)</th>" if domains else "",
 #               "<th>پنل مشتری</th>" if domains else "", "".join(rows),
 #               "<p class='muted'>دامنه: اول یک رکورد A بسازید که به آی‌پی همان سرور اشاره کند و "
 #               "پورت‌های ۸۰، ۴۴۳ و ۸۵۳ آن را باز کنید؛ بعد دامنه را این‌جا بنویسید و ذخیره کنید. "
@@ -34647,8 +34647,11 @@ exit 0
 #        state = json.loads(setting("domain_state:" + ip) or "{}")
 #    except ValueError:
 #        state = {}
+#    # DoQ is said only of a server that reports it on.
+#    running = "<span class='ok'>✓ %s</span>" % (
+#        "DoH، DoT و DoQ روشن" if setting("doq:" + ip) == "1" else "DoH و DoT روشن")
 #    if want and (have == want or state.get("ok") and state.get("name") == want):
-#        note = "<span class='ok'>✓ DoH و DoT روشن</span>"
+#        note = running
 #    elif want and state.get("name") == want and not state.get("ok"):
 #        note = ("<span class='bad'>نشد: %s</span>%s" % (
 #            html.escape(state.get("error") or ""),
@@ -34658,7 +34661,7 @@ exit 0
 #    elif want:
 #        note = "<span class='warn'>در حال گرفتن گواهی…</span>"
 #    elif have:
-#        note = "<span class='ok'>✓ DoH و DoT روشن</span>"
+#        note = running
 #    else:
 #        note = "<span class='muted'>بدون دامنه: فقط DNS معمولی</span>"
 #    return ("<td><input form='srvlist' name='domain_%s' value='%s' dir='ltr' "
@@ -38071,6 +38074,8 @@ exit 0
 #.add-exit{display:flex;flex-direction:column;align-items:center;gap:6px;width:100%;margin:0;
 #font-size:12.5px;color:var(--muted)}
 #.add-exit select{width:100%;max-width:260px}
+#.savebar{position:sticky;bottom:12px;z-index:30;display:flex;justify-content:space-between;
+#gap:10px;padding:12px 16px}
 #.srv-add small{color:var(--muted);font-size:11.5px;line-height:1.7;max-width:300px}
 #.jb-manual{width:100%;font-size:12px}
 #.jb-manual>summary{cursor:pointer;color:var(--accent);text-align:center;font-weight:600}
@@ -42614,6 +42619,7 @@ exit 0
 #    "devices-settings": "plans", "wallet-settings": "plans", "ref-settings": "plans",
 #    "template-new": "templates", "template-save": "templates", "template-delete": "templates",
 #    "template-rules": "templates", "template-blocklists": "templates",
+#    "template-all": "templates",
 #    "ips-add": "templates", "ips-del": "templates",
 #    "domain-add": "templates", "domain-del": "templates", "blocked-add": "templates",
 #    "group-add": "templates", "group-save": "templates", "group-del": "templates",
@@ -43137,7 +43143,8 @@ exit 0
 #            return "این قالب برای شما نیست"
 #        if one("trial") == "1":
 #            return "تست رایگان فقط با مالک پنل است"
-#    if rest in ("template-save", "template-delete", "template-rules", "template-blocklists"):
+#    if rest in ("template-save", "template-delete", "template-rules", "template-blocklists",
+#                "template-all"):
 #        if s["templates_mode"] != "own" or not STORE.one(
 #                "SELECT 1 FROM templates WHERE id = ? AND owner_admin = ?", (num("id"), s["id"])):
 #            return "این قالب مال شما نیست"
@@ -46450,15 +46457,12 @@ exit 0
 #                    "علامت خورده‌اند، حتی در این قالب هم مسیریابی نمی‌شوند. "
 #                    "برای روشن کردنشان یک قالب تازه بسازید و آنجا تیکشان بزنید."
 #                    "</p></div>"
-#                    % html.escape(t["name"])) + template_rules_card(t, p) \
-#                + template_lists_card(t, p)
+#                    % html.escape(t["name"])) + template_form(
+#                        t, p, template_rules_card(t, p) + template_lists_card(t, p))
 #
 #        groups = STORE.template_groups(t["id"])
 #        off = STORE.template_domains_off(t["id"])
-#        out = [back,
-#               "<div class='card'><h2>%s</h2>" % html.escape(t["name"]),
-#               "<form method='post' action='/%s/template-save'>"
-#               "<input type='hidden' name='id' value='%d'>" % (p, t["id"]),
+#        out = ["<div class='card'><h2>%s</h2>" % html.escape(t["name"]),
 #               "<p class='muted'>هر ردیف یک تیک دارد: زدنش یعنی همهٔ دامنه‌های آن "
 #               "از رله می‌رود، از جمله دامنه‌هایی که بعداً اضافه شوند. کشو را باز "
 #               "کنید تا خود دامنه‌ها را ببینید و یکی‌یکی انتخاب کنید.</p>",
@@ -46539,10 +46543,7 @@ exit 0
 #                              html.escape(d)))
 #            out.append("</div></details>")
 #
-#        out.append("<div style='margin-top:16px'><button>ذخیره</button> "
-#                   "<button class='danger' formaction='/%s/template-delete' "
-#                   "formnovalidate>حذف قالب</button></div></form>%s</div>"
-#                   % (p, logo_sprite(logos)))
+#        out.append("%s</div>" % logo_sprite(logos))
 #        # Convenience only. Every checkbox above is a plain form control, so
 #        # the page works with this script blocked or broken - it just means
 #        # ticking five hundred boxes by hand.
@@ -46638,7 +46639,7 @@ exit 0
 #</script>""")
 #        out.append(template_rules_card(t, p))
 #        out.append(template_lists_card(t, p))
-#        return "".join(out)
+#        return back + template_form(t, p, "".join(out))
 #
 #    def domains(self):
 #        rows = STORE.q("SELECT * FROM custom_domains ORDER BY added_at DESC")
@@ -48060,6 +48061,21 @@ exit 0
 #                   "؛ %d گروهِ «پیش‌فرض خاموش» تیک نخورد" % skipped
 #                   if skipped else ""))
 #
+#        if rest == "template-all":
+#            # The template's whole page, from its one button: its services
+#            # (the default one's are not to change), its own domains, blocks
+#            # and forwards, and what it closes.
+#            raw = one("id")
+#            row = STORE.one("SELECT id, is_default FROM templates WHERE id = ?",
+#                            (int(raw) if raw.isdigit() else 0,))
+#            if not row:
+#                return self.redirect("templates?m=!قالب پیدا نشد")
+#            for part in (() if row["is_default"] else ("template-save",)) \
+#                    + ("template-blocklists", "template-rules"):
+#                doer = _Doer()
+#                doer.action(part, params)
+#            return self.redirect("templates?t=%d&m=%s" % (row["id"], doer.said))
+#
 #        if rest == "template-save":
 #            tid = int(one("id") or 0)
 #            if STORE.one("SELECT is_default FROM templates WHERE id = ?",
@@ -48358,6 +48374,9 @@ exit 0
 #            ids = [r["id"] for r in STORE.q("SELECT id FROM templates ORDER BY id")]
 #            if tid not in ids:
 #                return self.redirect("templates?m=!قالب پیدا نشد")
+#            # Only what the page showed: a rule made in another tab since is
+#            # not one the admin un-ticked here.
+#            shown, whole = set(params.get("shown") or []), "whole" in params
 #            # The operator's own domains: the service ticked while any of them
 #            # is, each un-ticked one switched off inside it - the same rows the
 #            # service list used to write. The default template routes them all.
@@ -48375,7 +48394,7 @@ exit 0
 #                              " (template_id, service_key, group_key) VALUES (?, 'custom', 'main')",
 #                              (tid,))
 #                    for d in custom:
-#                        if d not in ticked:
+#                        if d not in ticked and (not whole or d in shown):
 #                            STORE.run("INSERT OR IGNORE INTO template_domains_off"
 #                                      " (template_id, domain) VALUES (?, ?)", (tid, d))
 #                else:
@@ -48384,6 +48403,8 @@ exit 0
 #            for table, field in (("blocked_domains", "b"), ("dns_forwards", "f")):
 #                ticked = set(params.get(field) or [])
 #                for r in STORE.q("SELECT domain FROM %s" % table):
+#                    if whole and r["domain"] not in shown:
+#                        continue
 #                    every, have = rule_templates(table, r["domain"])
 #                    on, want = every or tid in have, r["domain"] in ticked
 #                    if on == want:
@@ -49624,6 +49645,18 @@ exit 0
 #    return cidr[:-3] if cidr.endswith("/32") else cidr
 #
 #
+#def template_form(t, p, cards):
+#    """A template's whole page as one form, with one button that saves all of
+#    it: a form per card dropped what was ticked in the others."""
+#    return ("<form method='post' action='/%s/template-all'>"
+#            "<input type='hidden' name='id' value='%d'>"
+#            "<input type='hidden' name='whole' value='1'>%s"
+#            "<div class='card savebar'><button>ذخیره</button>%s</div></form>"
+#            % (p, t["id"], cards, "" if t["is_default"] else
+#               "<button class='danger' formaction='/%s/template-delete' formnovalidate "
+#               "onclick=\"return confirm('این قالب حذف شود؟')\">حذف قالب</button>" % p))
+#
+#
 #def template_rules_card(t, p):
 #    """A template's own page, at its foot: the operator's own domains it
 #    routes, and the blocks and forwards it has - everything the operator
@@ -49642,8 +49675,9 @@ exit 0
 #        out.append("<p class='muted'>هنوز دامنهٔ دلخواه، مسدود یا DNS جداگانه‌ای نساخته‌اید؛ از "
 #                   "<a href='/%s/domains'>صفحهٔ دامنه‌ها</a>.</p></div>" % p)
 #        return "".join(out)
-#    out.append("<form method='post' action='/%s/template-rules'>"
-#               "<input type='hidden' name='id' value='%d'>" % (p, t["id"]))
+#    # What this page showed: one added elsewhere since is not un-ticked by it.
+#    out += ["<input type='hidden' name='shown' value='%s'>" % html.escape(d, quote=True)
+#            for d in custom + [r["domain"] for r in list(blocked) + list(forwards)]]
 #    if custom:
 #        out.append("<h3 class='chart-h'>دامنه‌ها و آی‌پی‌های دلخواه — از رله می‌روند</h3>")
 #        if t["is_default"]:
@@ -49679,8 +49713,7 @@ exit 0
 #    out.append("<p class='muted'>تیکِ مسدودها و DNS جداگانه یعنی برای مشتری‌های این قالب. "
 #               "برداشتن تیکِ ردیفی که "
 #               "«همهٔ قالب‌ها» است آن را فقط برای قالب‌های دیگر نگه می‌دارد. اگر دامنه‌ای در "
-#               "این قالب هم مسدود باشد هم DNS جداگانه داشته باشد، مسدود بودن برنده است.</p>"
-#               "<button>ذخیره</button></form></div>")
+#               "این قالب هم مسدود باشد هم DNS جداگانه داشته باشد، مسدود بودن برنده است.</p></div>")
 #    return "".join(out)
 #
 #
@@ -49751,11 +49784,9 @@ exit 0
 #    on_rows, off = block_pick(t["id"])
 #    lists = {b[0]: b for b in BLOCKLISTS}
 #    out = ["<div class='card blocks'><h2>🚫 مسدودی‌ها</h2>"
-#           "<form method='post' action='/%s/template-blocklists'>"
-#           "<input type='hidden' name='id' value='%d'>"
 #           "<p class='muted'>تیک یعنی بسته: مشتری‌های این قالب نمی‌توانند آن دامنه‌ها را "
 #           "باز کنند (جواب «چنین سایتی وجود ندارد» می‌گیرند)، حتی اگر آن دامنه جزو سرویسی باشد "
-#           "که از رله می‌رود. کشو را باز کنید تا دامنه‌ها را ببینید و یکی‌یکی انتخاب کنید.</p>" % (p, t["id"])]
+#           "که از رله می‌رود. کشو را باز کنید تا دامنه‌ها را ببینید و یکی‌یکی انتخاب کنید.</p>"]
 #    for sec in BLOCK_SECTIONS:
 #        rows = [b for b in BLOCKS if b.get("section") == sec.get("key")]
 #        if not rows and sec.get("list") not in lists:
@@ -49789,8 +49820,7 @@ exit 0
 #                       "می‌شود و فقط یک‌جا روشن یا خاموش می‌شود</span> %s</label>"
 #                       % (full[0], " checked" if fon else "", html.escape(full[2]),
 #                          html.escape(full[3]), list_state_text(mode if fon else None, meta)))
-#    out.append("<div style='margin-top:14px'><button>ذخیره</button></div></form>"
-#               "<p class='muted'>پنل فهرست کامل را از سازنده‌اش می‌گیرد، دامنه‌هایی را که خود "
+#    out.append("<p class='muted'>پنل فهرست کامل را از سازنده‌اش می‌گیرد، دامنه‌هایی را که خود "
 #               "سرویس لازم دارد یا از رله می‌روند از آن کنار می‌گذارد، و هر رله فقط یک بار "
 #               "دریافتش می‌کند؛ روشن شدنش چند دقیقه طول می‌کشد. توجه: بعضی بازی‌های موبایل "
 #               "برای دیدن تبلیغ جایزه می‌دهند؛ اگر تبلیغ بسته شود، آن جایزه هم دیگر نمی‌آید.</p>")
@@ -66607,6 +66637,8 @@ exit 0
 #"DNS یک یا دو آی‌پی است، با ویرگول؛ خالی یعنی DNS خود رله": "DNS is one or two IP addresses with a comma; empty means the relay's own DNS",
 #"DNSهای این مشتری ذخیره شد": "This customer’s DNS servers saved",
 #"DoH (آیفون، ویندوز، مرورگر):": "DoH (iPhone, Windows, browser):",
+#"DoH و DoT روشن": "DoH and DoT on",
+#"DoH، DoT و DoQ روشن": "DoH, DoT and DoQ on",
 #"DoQ (برنامه‌ها و مودم‌هایی که دارند):": "DoQ (apps and routers that have it):",
 #"DoT (اندروید ← DNS خصوصی)": "DoT (Android → Private DNS)",
 #"DoT (اندروید ← DNS خصوصی):": "DoT (Android → Private DNS):",
@@ -67201,6 +67233,7 @@ exit 0
 #"این فروشنده فعلاً غیرفعال است؛ با خودش تماس بگیرید": "This seller is disabled for now; contact them",
 #"این فروشنده و همه‌چیزش برای همیشه پاک شود؟": "Delete this seller and everything of theirs for good?",
 #"این قالب برای شما نیست": "This template is not for you",
+#"این قالب حذف شود؟": "Delete this template?",
 #"این قالب مال شما نیست": "This template is not yours",
 #"این لینک درست نیست": "This link is not valid",
 #"این لینک درست نیست یا قبلاً استفاده شده": "This link is not valid or was already used",
@@ -67879,7 +67912,7 @@ exit 0
 #"دارد نگاه می‌کند": "Looking",
 #"دارد؛ ربات با این رمز چکش می‌کند که از طرف پنل آمده باشد. راهنما: docs/bot-api.md": "; the bot checks with this secret that it came from the panel. Guide: docs/bot-api.md",
 #"دامنه": "Domain",
-#"دامنه (DoH و DoT)": "Domain (DoH and DoT)",
+#"دامنه (DoH، DoT و DoQ)": "Domain (DoH, DoT and DoQ)",
 #"دامنه درست نیست": "The domain is not valid",
 #"دامنه درست نیست؛ مثل dns.example.ir بنویسید، بدون http": "The domain is not right; write it like dns.example.ir, without http",
 #"دامنه و آی‌پی": "Domains and addresses",
@@ -69841,7 +69874,6 @@ exit 0
 #"✅ یک دستگاه اضافه شد؛ حالا": "✅ A device was added; now you have",
 #"✍️ جواب": "✍️ Reply",
 #"✍️ پیام تازه": "✍️ New message",
-#"✓ DoH و DoT روشن": "✓ DoH and DoT on",
 #"✓ از رله می‌رود": "✓ goes through the relay",
 #"✓ الان از همین می‌رود": "✓ Going out of this one now",
 #"✓ روی": "✓ on",

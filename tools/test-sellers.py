@@ -240,7 +240,8 @@ theirs = store.one("SELECT count(*) c FROM users WHERE owner_admin = ?", (sara["
 check("  ticked, it is theirs to give, each template counting their own customers only",
       "(پیش‌فرض)" in body and sum(int(v) for v in counts.values()) == theirs, str(counts))
 check("  not making one when they are to pick", b.post("template-new", name="mine")[0] == 403)
-check("  nor changing the owner's", b.post("template-rules", id=str(t_given))[0] == 403)
+check("  nor changing the owner's", b.post("template-rules", id=str(t_given))[0] == 403
+      and b.post("template-all", id=str(t_given), whole="1")[0] == 403)
 owner.post("admin-save", id=str(sara["id"]), username="sara", password="",
            perm=["users", "receipts", "tickets", "plans", "templates"], own_only="1",
            max_users="2", cap_gb="1", days="30", templates_mode="own", templates_max="1",

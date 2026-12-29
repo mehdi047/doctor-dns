@@ -172,6 +172,10 @@ panel.domain_report(store, "198.51.100.1", res)
 check("  the page says it is on, and the server is not told again",
       "✓ DoH و DoT روشن" in admin.customer_servers_card("p")
       and panel.domain_order(store, "198.51.100.1") is None)
+store.set_setting("doq:198.51.100.1", "1")
+check("  DoQ with them, when that server says it is on",
+      "✓ DoH، DoT و DoQ روشن" in admin.customer_servers_card("p"))
+store.set_setting("doq:198.51.100.1", "0")
 sync.CFG["PANEL_DOMAIN"] = "r1.example.com"
 ran.clear()
 sync.start_domain(order)
