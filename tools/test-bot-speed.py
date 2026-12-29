@@ -155,6 +155,11 @@ check("a document goes to sendDocument, named as given - an iPhone knows a profi
 srv.shutdown()
 
 print("a proxy in the environment")
+# The environment's alone, as on a server: a Windows machine running this may
+# have a proxy of its own in its settings.
+botmod.urllib.request.getproxies = botmod.urllib.request.getproxies_environment
+for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+    os.environ.pop(name, None)
 os.environ["HTTPS_PROXY"] = "http://127.0.0.1:9"
 check("the wire stands aside for urllib", botmod.Wire("https://api.telegram.org/botT/").proxied)
 del os.environ["HTTPS_PROXY"]

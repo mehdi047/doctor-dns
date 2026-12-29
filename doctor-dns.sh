@@ -60356,6 +60356,7 @@ exit 0
 #2k.com
 #3docean.net
 #aapanel.com
+#account.live.com
 #accounts.google.com
 #acm.org
 #activision.com
@@ -61058,7 +61059,9 @@ exit 0
 #llamameta.net
 #llnw.blizzard.com
 #logi.com
+#login.live.com
 #login.ml.youngjoygame.com
+#logincdn.msftauth.net
 #logitech.com
 #logitechg.com
 #logrocket.com
@@ -61423,6 +61426,7 @@ exit 0
 #shortpixel.ai
 #shortpixel.com
 #sie.com
+#signup.live.com
 #silabs.com
 #similarweb.com
 #sims.com
@@ -61761,12 +61765,16 @@ exit 0
 #          "key": "online",
 #          "label": "فروشگاه، اکانت و بازی آنلاین",
 #          "domains": [
+#            "account.live.com",
 #            "collections.dds.microsoft.com",
 #            "forzamotorsport.net",
 #            "gamepass.com",
 #            "halowaypoint.com",
+#            "login.live.com",
+#            "logincdn.msftauth.net",
 #            "mp.microsoft.com",
 #            "seaofthieves.com",
+#            "signup.live.com",
 #            "xbox.com",
 #            "xboxab.com",
 #            "xboxgamestudios.com",
