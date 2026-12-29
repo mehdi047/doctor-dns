@@ -4284,6 +4284,27 @@ HEALTH_NAME = "www.cloudflare.com"
 EXIT_HEALTH = {}
 
 
+def exit_now():
+    """Where customers' traffic goes out at this moment - the first server
+    nginx has, a tunnel's end here read as the exit it goes to - and why, if
+    that is not the one picked: "down", or "cap" for one past its month's cap.
+    None before there is anything to say."""
+    m = re.search(r"upstream to_exit_https \{\s*server ([\d.]+):(\d+)", read_text(EXIT_CONF) or "")
+    if not m or is_single():
+        return None
+    ip, port = m.group(1), int(m.group(2))
+    if ip == "127.0.0.1":
+        ends = {p: node for node, p in NODE_TUNNELS.items()}
+        ends[18443] = EXIT_PLAN["main"] or current_exit_ip()
+        ip = ends.get(port)
+    if not is_ipv4(ip or ""):
+        return None
+    pick = (EXIT_PLAN["order"] or [ip])[0]
+    why = "" if ip == pick else "down" if EXIT_HEALTH.get(pick, {}).get("down") \
+        else "cap" if pick in EXIT_PLAN["capped"] else ""
+    return {"ip": ip, "why": why}
+
+
 def exit_answers(addr, port, timeout=5.0):
     """Milliseconds for a verified TLS handshake with HEALTH_NAME through
     this address and port, or None."""
@@ -5975,6 +5996,9 @@ def sync_once():
     if EXIT_HEALTH:
         payload["exit_health"] = {ip: {"ok": not h["down"], "ms": h["ms"]}
                                   for ip, h in EXIT_HEALTH.items()}
+    going = exit_now()
+    if going:
+        payload["exit_now"] = going
     payload["version"] = installed_version()
     finished_upgrade = upgrade_result()
     if finished_upgrade:

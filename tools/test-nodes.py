@@ -345,6 +345,91 @@ check("the Node page lists this exit and the node, and which relays go where",
       and "action='/p/node-add'" in admin.add_tile("p"))
 check("  and the relays card a column to pick with", "action='/p/relay-exit'" in admin.relays_card("p"))
 
+print("four relays and four exits: which goes where, and what the page says")
+was_env, was_state = open(admin.PANEL_ENV).read(), sync.EXIT_CONF
+four, far = ["198.51.100.%d" % i for i in (1, 2, 3, 4)], ["93.184.216.%d" % i for i in (20, 21, 22)]
+kept_relays, kept_apply = admin.set_relays, admin.apply_exit_tunnel
+admin.set_relays = lambda ips: (admin.set_env_list("RELAY_IP", ips), "")[1]
+admin.apply_exit_tunnel = lambda ip: None
+admin.set_relays(four)
+admin.set_nodes(far)
+STAMP = lambda minutes=0: (panel.datetime.now(panel.timezone.utc)
+                           - panel.timedelta(minutes=minutes)).isoformat(timespec="seconds")
+admin.STORE.run("DELETE FROM settings WHERE key LIKE 'relay_exit:%'")
+card = admin.relays_card("p")
+check("nothing picked: every relay on this exit, and the page says the others have none",
+      {admin.relay_exit(r) for r in four} == {main} and "هیچ رله‌ای از" in card
+      and all(n in card.split("هیچ رله‌ای از")[1] for n in far))
+tile = admin.add_tile("p")
+check("a relay being added can be given its exit, this one unless another",
+      "name='exit'" in tile and tile.index("value='%s'" % main) < tile.index("value='%s'" % far[0]))
+check("  only one of the panel's exits",
+      act("relay-add", ip="93.184.216.60", exit="192.0.2.9").startswith("nodes?m=!")
+      and "93.184.216.60" not in admin.relay_list())
+act("relay-add", ip="93.184.216.60", exit=far[2])
+check("  and has it from the start", admin.relay_exit("93.184.216.60") == far[2])
+act("relay-add", ip="93.184.216.61", exit=main)
+act("relay-add", ip="93.184.216.62")
+check("  left alone, this exit", admin.relay_exit("93.184.216.61") == main
+      and admin.relay_exit("93.184.216.62") == main)
+act("relay-del", ip="93.184.216.60")
+check("  taken off, the pick goes with it", not admin.setting("relay_exit:93.184.216.60"))
+admin.set_relays(four)
+for r, e in zip(four[1:], far):
+    act("relay-exit", ip=r, exit=e)
+pstore = panel.Store(os.path.join(tmp, "panel.db"))
+got = {}
+sync.EXIT_CONF = os.path.join(tmp, "four-exit.conf")
+for r in four:
+    plan = panel.relay_exits(pstore, r, four, far, main)
+    sync.CFG = {"TUNNEL": "off", "PANEL_HOST": main}
+    sync.EXIT_PLAN.update(main=main, order=plan["order"], capped=set())
+    sync.EXIT_HEALTH.clear()
+    for down in (False, True):
+        sync.EXIT_HEALTH.update({n: {"down": down} for n in far})
+        with open(sync.EXIT_CONF, "w") as fh:
+            fh.write(sync.exit_conf_text(main, False, plan["order"], set(far) if down else ()))
+        got[r, down] = sync.exit_now()
+check("one picked for each: every relay goes out of its own",
+      [got[r, False] for r in four] == [{"ip": e, "why": ""} for e in [main] + far], got)
+check("  and says so when it had to turn to this one",
+      [got[r, True] for r in four] == [{"ip": main, "why": w} for w in ("", "down", "down", "down")], got)
+with open(sync.EXIT_CONF, "w") as fh:
+    fh.write(sync.exit_conf_text(main, True, [main] + far))
+sync.EXIT_PLAN["order"] = [main] + far
+check("  a tunnel's end here is the exit it goes to", sync.exit_now() == {"ip": main, "why": ""})
+sync.NODE_TUNNELS[far[0]] = 20010
+with open(sync.EXIT_CONF, "w") as fh:
+    fh.write(sync.exit_conf_text(main, False, [far[0], main], (), {far[0]: 20010}))
+sync.EXIT_PLAN["order"] = [far[0], main]
+check("  a node's too", sync.exit_now() == {"ip": far[0], "why": ""})
+sync.NODE_TUNNELS.clear()
+sync.EXIT_PLAN.update(main=None, order=None, capped=set())
+sync.EXIT_HEALTH.clear()
+sync.EXIT_CONF = was_state
+r = four[1]
+check("the page says nothing for a relay that has not said", admin.exit_going(r) == "")
+admin.STORE.run("INSERT INTO metrics (host, at) VALUES (?, ?)", (r, STAMP()))
+panel.record_exit_now(pstore, r, {"ip": far[0], "why": ""})
+check("  that it is on its pick", "الان از همین می‌رود" in admin.relays_card("p"))
+panel.record_exit_now(pstore, r, {"ip": main, "why": "down"})
+check("  or on another, as its own does not answer - in both tables",
+      "جواب نمی‌دهد" in admin.exit_going(r) and main in admin.exit_going(r)
+      and r + " ⚠️" in admin.nodes_card("p"))
+panel.record_exit_now(pstore, r, {"ip": main, "why": "cap"})
+check("  or has reached its cap", "سقف ترافیک" in admin.exit_going(r))
+panel.record_exit_now(pstore, r, {"ip": "<b>", "why": "x"})
+check("  and what is no address is not kept", "<b>" not in admin.setting("relay_exit_now:" + r))
+admin.STORE.run("UPDATE metrics SET at = ? WHERE host = ?", (STAMP(30), r))
+check("  nothing of one that stopped reporting", admin.exit_going(r) == "")
+admin.STORE.run("DELETE FROM metrics WHERE host = ?", (r,))
+admin.STORE.run("DELETE FROM settings WHERE key LIKE 'relay_exit%'")
+with open(admin.PANEL_ENV, "w") as fh:
+    fh.write(was_env)
+for r in ("93.184.216.60", "93.184.216.61", "93.184.216.62"):
+    admin.drop_joins(r)
+admin.set_relays, admin.apply_exit_tunnel = kept_relays, kept_apply
+
 print("the one-line join")
 joins = admin.live_joins()
 check("adding a node makes a join command for it", "93.184.216.20" in joins)

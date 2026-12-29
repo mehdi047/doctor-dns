@@ -6629,6 +6629,17 @@ def record_exit_health(store, relay, health):
         alert(store, "exit:%s:%s" % (relay, to), bool(st.get("ok")), text)
 
 
+def record_exit_now(store, relay, now_):
+    """Where a relay says its traffic goes out, for the admin's page: it is
+    the picked exit's, or another's while that one does not answer."""
+    if not isinstance(now_, dict) or not valid_ip(str(now_.get("ip") or "")):
+        return
+    text = json.dumps({"ip": str(now_["ip"]), "why": now_.get("why") if now_.get("why")
+                       in ("down", "cap") else ""}, sort_keys=True)
+    if store.setting("relay_exit_now:" + relay) != text:
+        store.set_setting("relay_exit_now:" + relay, text)
+
+
 def record_unanswered(store, relay, seconds):
     """A relay whose reports arrive but whose answers are lost on the way back:
     new customers, plans and settings never reach it. Seen as silence nowhere
@@ -8158,6 +8169,7 @@ class API(http.server.BaseHTTPRequestHandler):
             self.store.record_metrics(who, body.get("host") or {})
             try:
                 record_exit_health(self.store, who, body.get("exit_health"))
+                record_exit_now(self.store, who, body.get("exit_now"))
                 record_unanswered(self.store, who, body.get("unanswered"))
             except Exception as e:
                 log_exception("exit health not recorded: %r" % e)

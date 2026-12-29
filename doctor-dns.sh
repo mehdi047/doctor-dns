@@ -14224,6 +14224,17 @@ exit 0
 #        alert(store, "exit:%s:%s" % (relay, to), bool(st.get("ok")), text)
 #
 #
+#def record_exit_now(store, relay, now_):
+#    """Where a relay says its traffic goes out, for the admin's page: it is
+#    the picked exit's, or another's while that one does not answer."""
+#    if not isinstance(now_, dict) or not valid_ip(str(now_.get("ip") or "")):
+#        return
+#    text = json.dumps({"ip": str(now_["ip"]), "why": now_.get("why") if now_.get("why")
+#                       in ("down", "cap") else ""}, sort_keys=True)
+#    if store.setting("relay_exit_now:" + relay) != text:
+#        store.set_setting("relay_exit_now:" + relay, text)
+#
+#
 #def record_unanswered(store, relay, seconds):
 #    """A relay whose reports arrive but whose answers are lost on the way back:
 #    new customers, plans and settings never reach it. Seen as silence nowhere
@@ -15753,6 +15764,7 @@ exit 0
 #            self.store.record_metrics(who, body.get("host") or {})
 #            try:
 #                record_exit_health(self.store, who, body.get("exit_health"))
+#                record_exit_now(self.store, who, body.get("exit_now"))
 #                record_unanswered(self.store, who, body.get("unanswered"))
 #            except Exception as e:
 #                log_exception("exit health not recorded: %r" % e)
@@ -22502,6 +22514,27 @@ exit 0
 #EXIT_HEALTH = {}
 #
 #
+#def exit_now():
+#    """Where customers' traffic goes out at this moment - the first server
+#    nginx has, a tunnel's end here read as the exit it goes to - and why, if
+#    that is not the one picked: "down", or "cap" for one past its month's cap.
+#    None before there is anything to say."""
+#    m = re.search(r"upstream to_exit_https \{\s*server ([\d.]+):(\d+)", read_text(EXIT_CONF) or "")
+#    if not m or is_single():
+#        return None
+#    ip, port = m.group(1), int(m.group(2))
+#    if ip == "127.0.0.1":
+#        ends = {p: node for node, p in NODE_TUNNELS.items()}
+#        ends[18443] = EXIT_PLAN["main"] or current_exit_ip()
+#        ip = ends.get(port)
+#    if not is_ipv4(ip or ""):
+#        return None
+#    pick = (EXIT_PLAN["order"] or [ip])[0]
+#    why = "" if ip == pick else "down" if EXIT_HEALTH.get(pick, {}).get("down") \
+#        else "cap" if pick in EXIT_PLAN["capped"] else ""
+#    return {"ip": ip, "why": why}
+#
+#
 #def exit_answers(addr, port, timeout=5.0):
 #    """Milliseconds for a verified TLS handshake with HEALTH_NAME through
 #    this address and port, or None."""
@@ -24193,6 +24226,9 @@ exit 0
 #    if EXIT_HEALTH:
 #        payload["exit_health"] = {ip: {"ok": not h["down"], "ms": h["ms"]}
 #                                  for ip, h in EXIT_HEALTH.items()}
+#    going = exit_now()
+#    if going:
+#        payload["exit_now"] = going
 #    payload["version"] = installed_version()
 #    finished_upgrade = upgrade_result()
 #    if finished_upgrade:
@@ -35290,6 +35326,18 @@ exit 0
 #               join, "آخرین گزارش: %s" % ago(last["at"]) if last else "", "".join(acts)))
 #
 #
+#def add_exit_pick():
+#    """For a relay being added: which exit it goes out of. Left as it is,
+#    this one - and nothing to pick while there is no other."""
+#    here, nodes = exit_address(), node_list()
+#    if not nodes:
+#        return ""
+#    return ("<label class='add-exit'><span>اگر رله است، از کدام سرور خارج برود؟</span>"
+#            "<select name='exit' dir='ltr'>%s</select></label>"
+#            % "".join("<option value='%s'>%s</option>" % (
+#                x, "%s — این سرور" % x if x == here else x) for x in [here] + nodes))
+#
+#
 #def add_tile(p):
 #    """The dashed card at the end: a new server's address and what it is."""
 #    token, here = pairing_token(), exit_address() or "IP"
@@ -35305,7 +35353,7 @@ exit 0
 #    return ("<div class='srv srv-add'><form method='post' action='/%s/relay-add'>"
 #            "<span class='add-ic'>%s</span><b>افزودن سرور</b>"
 #            "<input name='ip' dir='ltr' placeholder='آی‌پی سرور تازه' required "
-#            "inputmode='decimal' autocomplete='off'>"
+#            "inputmode='decimal' autocomplete='off'>%s"
 #            "<div class='add-roles'><button formaction='/%s/relay-add' title='سرور داخل ایران "
 #            "که مشتری DNS را رویش می‌گذارد'>رله در ایران</button>"
 #            "<button class='ghost' formaction='/%s/node-add' title='سرور خارج دیگری که رله‌ها "
@@ -35314,7 +35362,7 @@ exit 0
 #            "است هم خروجی'>تک‌سرور</button></div>"
 #            "<small>بعد از افزودن، دستور یک‌خطی نصب در کارت همان سرور می‌آید: ۳۰ دقیقه "
 #            "اعتبار دارد، یک‌بار مصرف است و فقط از همان آی‌پی پذیرفته می‌شود.</small></form>%s</div>"
-#            % (p, svg_icon("plus"), p, p, p, manual))
+#            % (p, svg_icon("plus"), add_exit_pick(), p, p, p, manual))
 #
 #
 #def fleet_section(p, host=""):
@@ -36313,6 +36361,9 @@ exit 0
 #    STORE.run("DELETE FROM settings WHERE key LIKE ? OR key LIKE ?",
 #              ("alert_state:%:" + ip, "alert_state:exit:" + ip + ":%"))
 #    STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("net_month:" + ip, "cap:" + ip))
+#    # And a relay's way out: added again, it starts on this exit.
+#    STORE.run("DELETE FROM settings WHERE key IN (?, ?)",
+#              ("relay_exit:" + ip, "relay_exit_now:" + ip))
 #    # Its WireGuard configs too: they point at a server that is gone, and
 #    # each would keep a device of its customer's.
 #    STORE.run("DELETE FROM wg_devices WHERE relay = ?", (ip,))
@@ -36437,7 +36488,39 @@ exit 0
 #        for x in [here] + nodes)
 #    return ("<form method='post' action='/%s/relay-exit'><input type='hidden' name='ip' "
 #            "value='%s'><select name='exit' dir='ltr' onchange='this.form.submit()'>%s</select>"
-#            "</form>" % (p, ip, options))
+#            "</form>%s" % (p, ip, options, exit_going(ip)))
+#
+#
+#def exit_really(ip):
+#    """What a relay last said of where its traffic goes: (exit, why), or
+#    None for one that has not said, or is not reporting now."""
+#    row = STORE.one("SELECT at FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1", (ip,))
+#    if not row or row["at"] < (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(
+#            timespec="seconds"):
+#        return None
+#    try:
+#        said = json.loads(setting("relay_exit_now:" + ip) or "{}")
+#        return (said["ip"], said.get("why") or "")
+#    except (ValueError, KeyError, TypeError):
+#        return None
+#
+#
+#def exit_going(ip):
+#    """Under the pick: whether the relay is really on it, and if not, why."""
+#    said, pick = exit_really(ip), relay_exit(ip)
+#    if not said:
+#        return ""
+#    now, why = said
+#    if now == pick:
+#        return "<small class='ok'>✓ الان از همین می‌رود</small>"
+#    code = "<code dir='ltr'>%s</code>" % html.escape(now)
+#    if why == "down":
+#        return ("<small class='warn'>⚠️ الان از %s می‌رود، چون سرور انتخاب‌شده از این رله "
+#                "جواب نمی‌دهد</small>" % code)
+#    if why == "cap":
+#        return ("<small class='warn'>الان از %s می‌رود، چون سقف ترافیک سرور انتخاب‌شده پر شده"
+#                "</small>" % code)
+#    return "<small class='muted'>هنوز از %s می‌رود؛ تا یک دقیقه دیگر عوض می‌شود</small>" % code
 #
 #
 #def user_exits(user, relays):
@@ -36516,7 +36599,9 @@ exit 0
 #        out.append("<tr><td dir='ltr'><code>%s</code></td><td>%s</td><td>%s</td>"
 #                   "<td dir='ltr'>%s</td><td>%s</td></tr>"
 #                   % (html.escape(ip or "?"), kind, seen,
-#                      html.escape(", ".join(users)) or "<span class='muted'>-</span>", remove))
+#                      html.escape(", ".join(
+#                          r + (" ⚠️" if (exit_really(r) or (ip,))[0] != ip else "")
+#                          for r in users)) or "<span class='muted'>-</span>", remove))
 #    out.append("</table>")
 #    out.append("<p class='muted'>هر رله از سرور خارجی که برایش انتخاب شده می‌رود؛ اگر آن "
 #               "سرور در دسترس نباشد، خودکار از بقیه می‌رود. مشتری‌ها و حجمشان بین همه "
@@ -36589,6 +36674,12 @@ exit 0
 #    exits = bool(node_list())
 #    out = ["<div class='card'><h2>رله‌ها (%d)</h2>" % len(ips)]
 #    if ips:
+#        idle = [n for n in node_list() if n not in {relay_exit(r) for r in ips}]
+#        if idle:
+#            out.append("<p class='warn'>هیچ رله‌ای از %s نمی‌رود. رله‌ها خودشان بین سرورهای "
+#                       "خارج پخش نمی‌شوند: در ستون «سرور خارج» برای هر رله سرورش را انتخاب کنید."
+#                       "</p>" % "، ".join("<code dir='ltr'>%s</code>" % html.escape(n)
+#                                          for n in idle))
 #        out.append("<table><tr><th>رله</th><th>آخرین گزارش</th>%s<th>تونل</th><th>آی‌پی یدکی</th>"
 #                   "<th></th></tr>" % ("<th>سرور خارج</th>" if exits else ""))
 #        for ip in ips:
@@ -37977,6 +38068,9 @@ exit 0
 #.srv-add input{width:100%;max-width:260px;text-align:center;direction:ltr}
 #.add-roles{display:flex;flex-wrap:wrap;justify-content:center;gap:6px}
 #.add-roles button{min-height:36px;padding-inline:14px;font-size:12.5px}
+#.add-exit{display:flex;flex-direction:column;align-items:center;gap:6px;width:100%;margin:0;
+#font-size:12.5px;color:var(--muted)}
+#.add-exit select{width:100%;max-width:260px}
 #.srv-add small{color:var(--muted);font-size:11.5px;line-height:1.7;max-width:300px}
 #.jb-manual{width:100%;font-size:12px}
 #.jb-manual>summary{cursor:pointer;color:var(--accent);text-align:center;font-weight:600}
@@ -49046,6 +49140,9 @@ exit 0
 #                    return self.redirect("nodes?m=!این آی‌پی خود همین سرور است")
 #                if ip in node_list():
 #                    return self.redirect("nodes?m=!%s یکی از سرورهای خارج است" % ip)
+#                to = one("exit").strip() if rest == "relay-add" else ""
+#                if to and to not in [exit_address()] + node_list():
+#                    return self.redirect("nodes?m=!این سرور خارج در فهرست نیست")
 #                ips.append(ip)
 #            else:
 #                if ip not in ips:
@@ -49066,6 +49163,8 @@ exit 0
 #                return self.redirect("nodes?m=تک‌سرور %s اضافه شد؛ دستور یک‌خطی نصبش در کارتش "
 #                                     "آماده است — روی خود آن سرور اجرا کنید" % ip)
 #            if rest == "relay-add":
+#                if to and to != exit_address():
+#                    put_setting("relay_exit:" + ip, to)
 #                new_join("relay", ip)
 #            if rest == "relay-del":
 #                STORE.run("DELETE FROM settings WHERE key IN (?, ?, ?)",
@@ -66943,6 +67042,7 @@ exit 0
 #"افزودن سرور": "Add server",
 #"افزوده": "Added",
 #"الان": "Right now",
+#"الان از": "Now going out of",
 #"الان در سرویس": "in service now",
 #"الان نشد": "Not now",
 #"الان نشد، چند دقیقه دیگر": "Not now, in a few minutes",
@@ -67004,6 +67104,7 @@ exit 0
 #"اگر این حساب به تلگرام وصل باشد، کد شش‌رقمی به تلگرامتان فرستاده شد؛": "If this account is linked to Telegram, a six-digit code was sent to your Telegram;",
 #"اگر جای دیگری وارد حسابتان باشید، با تغییر رمز از آنجا خارج می‌شوید.": "If you are signed in to your account anywhere else, changing the password signs you out there.",
 #"اگر حسابتان به تلگرام وصل باشد، یک کد شش‌رقمی به تلگرامتان می‌فرستیم.": "If your account is linked to Telegram, we send a six-digit code to your Telegram.",
+#"اگر رله است، از کدام سرور خارج برود؟": "If it is a relay, which exit should it go out of?",
 #"اگر روی سرورها VPN یا سرویس دیگری هم دارید که ۴۴۳ یا ۸۰ می‌خواهد.": "If you also run a VPN or another service on the servers that needs 443 or 80.",
 #"اگر سرویس کلید نمی‌خواهد خالی بگذارید": "Leave it empty if the service wants no key",
 #"اگر نمی‌دانید خالی بگذارید؛ بعد از ذخیرهٔ کلید، فهرست مدل‌ها همین‌جا می‌آید. مدل باید بتواند از ابزار استفاده کند.": "Not sure? Leave it empty; once the key is saved, the models are listed here. It has to be a model that can use tools.",
@@ -68844,6 +68945,9 @@ exit 0
 #"می‌خواهند.": "want it.",
 #"می‌دهد: نوع اتصال L2TP ساده است و Secret خالی می‌ماند. آیفون، مک و اندروید این حالت را ندارند؛ روی روتر، MikroTik یا ویندوز (با تنظیم رجیستری ProhibitIpSec) وصل شوید و مسیر پیش‌فرض را از اتصال بردارید، وگرنه بقیهٔ اینترنت شما قطع می‌شود.": ": the connection type is plain L2TP and Secret stays empty. iPhone, Mac and Android have no such mode; connect from a router, MikroTik or Windows (with the ProhibitIpSec registry setting) and take the default route off the connection, or the rest of your internet stops.",
 #"می‌رود": "goes",
+#"می‌رود، چون سرور انتخاب‌شده از این رله جواب نمی‌دهد": "because the picked server does not answer from this relay",
+#"می‌رود، چون سقف ترافیک سرور انتخاب‌شده پر شده": "because the picked server has reached its traffic cap",
+#"می‌رود؛ تا یک دقیقه دیگر عوض می‌شود": "; changes within a minute",
 #"می‌شود و بعد از تمام شدن پلن فعلی (روز یا حجمش) خودکار فعال می‌شود؛ چیزی از پلن فعلی کم نمی‌شود.": "and starts by itself when the current plan ends (its days or its allowance); nothing is taken from the current plan.",
 #"می‌فرستد.": "sends.",
 #"نام": "Name",
@@ -68933,6 +69037,7 @@ exit 0
 #"نمودار مصرف": "Usage chart",
 #"نمودارها": "Charts",
 #"نمونه": "Sample",
+#"نمی‌رود. رله‌ها خودشان بین سرورهای خارج پخش نمی‌شوند: در ستون «سرور خارج» برای هر رله سرورش را انتخاب کنید.": "- relays do not spread over the exits by themselves: pick each relay's server in the \"Exit server\" column.",
 #"نود": "Node",
 #"نود خارج": "node abroad",
 #"نود و سرورها": "Nodes and servers",
@@ -69050,6 +69155,7 @@ exit 0
 #"هنوز آماری نرسیده.": "No stats yet.",
 #"هنوز آنلاین نشده": "Not online yet",
 #"هنوز ادمینی نساخته‌اید.": "You have not made any admins yet.",
+#"هنوز از": "Still going out of",
 #"هنوز استفاده‌ای دیده نشده": "No usage seen yet",
 #"هنوز تمام نشده؛ این پلن رزرو می‌شود و بعد از تمام شدن آن خودکار فعال می‌شود.": "has not ended; this plan is reserved and starts by itself when it ends.",
 #"هنوز تیکتی ندارید.": "You have no tickets yet.",
@@ -69087,6 +69193,7 @@ exit 0
 #"هیلو": "Halo",
 #"هیچ": "nothing",
 #"هیچ جوابی بیش از این نگه داشته نمی‌شود. ۸۶۴۰۰ یک روز است.": "No answer is kept longer than this. 86400 is one day.",
+#"هیچ رله‌ای از": "Exit without relays:",
 #"هیچ رله‌ای تیک نخورده بود؛ همه به این مشتری نشان داده می‌شوند": "No relay was ticked; all are shown to this customer",
 #"هیچ رله‌ای هنوز DNS امن را روشن نکرده؛ رله برای این کار به دامنه و گواهی نیاز دارد.": "No relay has turned secure DNS on yet; a relay needs a domain and a certificate for it.",
 #"هیچ قالبی": "No template",
@@ -69680,6 +69787,7 @@ exit 0
 #"⏳ یک رسید در انتظار بررسی دارید.": "⏳ You have a receipt waiting for review.",
 #"⚠️ آدرس پنل هنوز معلوم نیست؛ چند دقیقه دیگر امتحان کنید.": "⚠️ The panel address is not known yet; try again in a few minutes.",
 #"⚠️ آپدیت": "⚠️ Upgrade",
+#"⚠️ الان از": "⚠️ Now going out of",
 #"⚠️ به سرور خارج نرسید": "⚠️ Did not reach the exit server",
 #"⚠️ ترافیک": "⚠️ Traffic",
 #"⚠️ جدول اتصال‌های": "⚠️ Connection table of",
@@ -69735,6 +69843,7 @@ exit 0
 #"✍️ پیام تازه": "✍️ New message",
 #"✓ DoH و DoT روشن": "✓ DoH and DoT on",
 #"✓ از رله می‌رود": "✓ goes through the relay",
+#"✓ الان از همین می‌رود": "✓ Going out of this one now",
 #"✓ روی": "✓ on",
 #"✓ همه (": "✓ All (",
 #"✔️ بستن": "✔️ Close",

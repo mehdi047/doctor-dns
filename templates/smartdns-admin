@@ -5027,6 +5027,18 @@ def server_tile(p, ip, roles, joins, have):
                join, "آخرین گزارش: %s" % ago(last["at"]) if last else "", "".join(acts)))
 
 
+def add_exit_pick():
+    """For a relay being added: which exit it goes out of. Left as it is,
+    this one - and nothing to pick while there is no other."""
+    here, nodes = exit_address(), node_list()
+    if not nodes:
+        return ""
+    return ("<label class='add-exit'><span>اگر رله است، از کدام سرور خارج برود؟</span>"
+            "<select name='exit' dir='ltr'>%s</select></label>"
+            % "".join("<option value='%s'>%s</option>" % (
+                x, "%s — این سرور" % x if x == here else x) for x in [here] + nodes))
+
+
 def add_tile(p):
     """The dashed card at the end: a new server's address and what it is."""
     token, here = pairing_token(), exit_address() or "IP"
@@ -5042,7 +5054,7 @@ def add_tile(p):
     return ("<div class='srv srv-add'><form method='post' action='/%s/relay-add'>"
             "<span class='add-ic'>%s</span><b>افزودن سرور</b>"
             "<input name='ip' dir='ltr' placeholder='آی‌پی سرور تازه' required "
-            "inputmode='decimal' autocomplete='off'>"
+            "inputmode='decimal' autocomplete='off'>%s"
             "<div class='add-roles'><button formaction='/%s/relay-add' title='سرور داخل ایران "
             "که مشتری DNS را رویش می‌گذارد'>رله در ایران</button>"
             "<button class='ghost' formaction='/%s/node-add' title='سرور خارج دیگری که رله‌ها "
@@ -5051,7 +5063,7 @@ def add_tile(p):
             "است هم خروجی'>تک‌سرور</button></div>"
             "<small>بعد از افزودن، دستور یک‌خطی نصب در کارت همان سرور می‌آید: ۳۰ دقیقه "
             "اعتبار دارد، یک‌بار مصرف است و فقط از همان آی‌پی پذیرفته می‌شود.</small></form>%s</div>"
-            % (p, svg_icon("plus"), p, p, p, manual))
+            % (p, svg_icon("plus"), add_exit_pick(), p, p, p, manual))
 
 
 def fleet_section(p, host=""):
@@ -6050,6 +6062,9 @@ def forget_server(ip):
     STORE.run("DELETE FROM settings WHERE key LIKE ? OR key LIKE ?",
               ("alert_state:%:" + ip, "alert_state:exit:" + ip + ":%"))
     STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("net_month:" + ip, "cap:" + ip))
+    # And a relay's way out: added again, it starts on this exit.
+    STORE.run("DELETE FROM settings WHERE key IN (?, ?)",
+              ("relay_exit:" + ip, "relay_exit_now:" + ip))
     # Its WireGuard configs too: they point at a server that is gone, and
     # each would keep a device of its customer's.
     STORE.run("DELETE FROM wg_devices WHERE relay = ?", (ip,))
@@ -6174,7 +6189,39 @@ def exit_cell(p, ip):
         for x in [here] + nodes)
     return ("<form method='post' action='/%s/relay-exit'><input type='hidden' name='ip' "
             "value='%s'><select name='exit' dir='ltr' onchange='this.form.submit()'>%s</select>"
-            "</form>" % (p, ip, options))
+            "</form>%s" % (p, ip, options, exit_going(ip)))
+
+
+def exit_really(ip):
+    """What a relay last said of where its traffic goes: (exit, why), or
+    None for one that has not said, or is not reporting now."""
+    row = STORE.one("SELECT at FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1", (ip,))
+    if not row or row["at"] < (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(
+            timespec="seconds"):
+        return None
+    try:
+        said = json.loads(setting("relay_exit_now:" + ip) or "{}")
+        return (said["ip"], said.get("why") or "")
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def exit_going(ip):
+    """Under the pick: whether the relay is really on it, and if not, why."""
+    said, pick = exit_really(ip), relay_exit(ip)
+    if not said:
+        return ""
+    now, why = said
+    if now == pick:
+        return "<small class='ok'>✓ الان از همین می‌رود</small>"
+    code = "<code dir='ltr'>%s</code>" % html.escape(now)
+    if why == "down":
+        return ("<small class='warn'>⚠️ الان از %s می‌رود، چون سرور انتخاب‌شده از این رله "
+                "جواب نمی‌دهد</small>" % code)
+    if why == "cap":
+        return ("<small class='warn'>الان از %s می‌رود، چون سقف ترافیک سرور انتخاب‌شده پر شده"
+                "</small>" % code)
+    return "<small class='muted'>هنوز از %s می‌رود؛ تا یک دقیقه دیگر عوض می‌شود</small>" % code
 
 
 def user_exits(user, relays):
@@ -6253,7 +6300,9 @@ def nodes_card(p):
         out.append("<tr><td dir='ltr'><code>%s</code></td><td>%s</td><td>%s</td>"
                    "<td dir='ltr'>%s</td><td>%s</td></tr>"
                    % (html.escape(ip or "?"), kind, seen,
-                      html.escape(", ".join(users)) or "<span class='muted'>-</span>", remove))
+                      html.escape(", ".join(
+                          r + (" ⚠️" if (exit_really(r) or (ip,))[0] != ip else "")
+                          for r in users)) or "<span class='muted'>-</span>", remove))
     out.append("</table>")
     out.append("<p class='muted'>هر رله از سرور خارجی که برایش انتخاب شده می‌رود؛ اگر آن "
                "سرور در دسترس نباشد، خودکار از بقیه می‌رود. مشتری‌ها و حجمشان بین همه "
@@ -6326,6 +6375,12 @@ def relays_card(p):
     exits = bool(node_list())
     out = ["<div class='card'><h2>رله‌ها (%d)</h2>" % len(ips)]
     if ips:
+        idle = [n for n in node_list() if n not in {relay_exit(r) for r in ips}]
+        if idle:
+            out.append("<p class='warn'>هیچ رله‌ای از %s نمی‌رود. رله‌ها خودشان بین سرورهای "
+                       "خارج پخش نمی‌شوند: در ستون «سرور خارج» برای هر رله سرورش را انتخاب کنید."
+                       "</p>" % "، ".join("<code dir='ltr'>%s</code>" % html.escape(n)
+                                          for n in idle))
         out.append("<table><tr><th>رله</th><th>آخرین گزارش</th>%s<th>تونل</th><th>آی‌پی یدکی</th>"
                    "<th></th></tr>" % ("<th>سرور خارج</th>" if exits else ""))
         for ip in ips:
@@ -7714,6 +7769,9 @@ html code.jb-code{display:block;margin:0;padding:8px 10px;border-radius:10px;bor
 .srv-add input{width:100%;max-width:260px;text-align:center;direction:ltr}
 .add-roles{display:flex;flex-wrap:wrap;justify-content:center;gap:6px}
 .add-roles button{min-height:36px;padding-inline:14px;font-size:12.5px}
+.add-exit{display:flex;flex-direction:column;align-items:center;gap:6px;width:100%;margin:0;
+font-size:12.5px;color:var(--muted)}
+.add-exit select{width:100%;max-width:260px}
 .srv-add small{color:var(--muted);font-size:11.5px;line-height:1.7;max-width:300px}
 .jb-manual{width:100%;font-size:12px}
 .jb-manual>summary{cursor:pointer;color:var(--accent);text-align:center;font-weight:600}
@@ -18783,6 +18841,9 @@ class Admin(http.server.BaseHTTPRequestHandler):
                     return self.redirect("nodes?m=!این آی‌پی خود همین سرور است")
                 if ip in node_list():
                     return self.redirect("nodes?m=!%s یکی از سرورهای خارج است" % ip)
+                to = one("exit").strip() if rest == "relay-add" else ""
+                if to and to not in [exit_address()] + node_list():
+                    return self.redirect("nodes?m=!این سرور خارج در فهرست نیست")
                 ips.append(ip)
             else:
                 if ip not in ips:
@@ -18803,6 +18864,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 return self.redirect("nodes?m=تک‌سرور %s اضافه شد؛ دستور یک‌خطی نصبش در کارتش "
                                      "آماده است — روی خود آن سرور اجرا کنید" % ip)
             if rest == "relay-add":
+                if to and to != exit_address():
+                    put_setting("relay_exit:" + ip, to)
                 new_join("relay", ip)
             if rest == "relay-del":
                 STORE.run("DELETE FROM settings WHERE key IN (?, ?, ?)",
