@@ -123,8 +123,12 @@ print("off, until somebody turns it on")
 own, body = sign_in("boss", "owner-pass")
 check("the password alone signs in", own and not admin.twofa_on(0))
 check("  a code typed for nothing does no harm", sign_in("boss", "owner-pass", "123456")[0])
-check("the sign-in page has the field, saying it is for those who turned it on",
-      "name=\"code\"" in admin.login_page(admin.CFG) and "اگر روشن کرده‌اید" in admin.login_page(admin.CFG))
+def field():
+    return "name=\"code\"" in admin.login_page(admin.CFG)
+
+
+check("the sign-in page has no field for a code", not field())
+check("  nor does a wrong password speak of one", "دو مرحله" not in sign_in("boss", "nope")[1])
 installer = open(os.path.join(ROOT, "tools/installer-logic.sh"), encoding="utf-8").read()
 check("the installer asks nothing about it", not re.search(r"2fa|two-step|دو مرحله", installer, re.I))
 check("the settings page has its card", "/p/twofa" in admin.twofa_card("p"))
@@ -135,6 +139,7 @@ check("not without the current password", "m=!" in r.to and not admin.twofa_wait
 post("twofa-start", own, current="owner-pass")
 secret = admin.twofa_waiting(0)
 page = get("twofa", own)
+check("the sign-in page still asks for no code: it is not on yet", not field())
 check("a secret waits, on its page to scan or type", secret and secret in page and "twofa-on" in page)
 check("  not on yet: the password alone still works",
       not admin.twofa_on(0) and sign_in("boss", "owner-pass")[0])
@@ -161,6 +166,8 @@ check("  the codes are kept as hashes only", not any(c in kept or c.replace("-",
 check("  and the secret is on no page any more", secret not in get("twofa", own))
 
 print("signing in")
+check("the sign-in page has the field now, saying whom it is for",
+      field() and "اگر روشن کرده‌اید" in admin.login_page(admin.CFG))
 got, wrong_code = sign_in("boss", "owner-pass", ip="203.0.113.6")
 _, wrong_pass = sign_in("boss", "nope", code_of(secret, 1), ip="203.0.113.6")
 check("the password alone does not", not got)
@@ -190,6 +197,16 @@ clock[0] += 1000
 check("  and then again", sign_in("boss", "owner-pass", code_of(secret), ip="198.51.100.99")[0])
 
 print("each admin's own")
+kept = admin.twofa_load(0)
+admin.twofa_save(0, {})
+check("nobody's on: no field", not field())
+admin.twofa_save(SARA, {"on": True})
+check("another admin's on: the field is there", field())
+S.run("UPDATE admins SET disabled = 1 WHERE id = ?", (SARA,))
+check("  not for one who is shut out", not field())
+S.run("UPDATE admins SET disabled = 0 WHERE id = ?", (SARA,))
+admin.twofa_save(SARA, {})
+admin.twofa_save(0, kept)
 sara = sign_in("sara", "sara-pass")[0]
 check("the owner's does not ask another admin", sara)
 check("the menu's own page has it for them", "/p/twofa" in get("me", sara))

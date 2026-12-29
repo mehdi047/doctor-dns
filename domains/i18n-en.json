@@ -2455,6 +2455,7 @@
 "نام کاربری یا آی‌پی درست نیست": "The username or IP is not valid",
 "نام کاربری یا رمز SOCKS5 را قبول نکرد": "SOCKS5 refused the username or password",
 "نام کاربری یا رمز اشتباه": "Wrong username or password",
+"نام کاربری یا رمز اشتباه است.": "Wrong username or password.",
 "نام کاربری یا رمز درست نیست": "The username or password is not correct",
 "نام کاربری ۳ تا ۳۲ حرف انگلیسی کوچک، عدد، . - _ است": "A username is 3 to 32 lower-case English letters, digits, . - _",
 "نام کاربری ۳ تا ۳۲ حرف انگلیسی، عدد، نقطه، خط تیره یا زیرخط باشد": "The username must be 3 to 32 English letters, digits, dots, dashes or underscores",

@@ -43612,6 +43612,20 @@ exit 0
 #    return bool(twofa_load(who).get("on"))
 #
 #
+#def twofa_any():
+#    """Whether anybody signs in with a second step: the sign-in page asks for
+#    a code only then. Not for whom - the page is seen before the password."""
+#    if twofa_on(0):
+#        return True
+#    try:
+#        rows = STORE.q("SELECT t.admin_id FROM admin_twofa t JOIN admins a"
+#                       " ON a.id = t.admin_id WHERE a.disabled = 0") if STORE else []
+#        return any(twofa_on(r["admin_id"]) for r in rows)
+#    except sqlite3.Error as e:
+#        log(ERROR, "two-step sign-in not readable: %s" % e)
+#        return True             # a field too many, not an admin locked out
+#
+#
 #def totp(secret, step):
 #    """The six digits of one half minute."""
 #    mac = hmac.new(base64.b32decode(secret), struct.pack(">Q", step), hashlib.sha1).digest()
@@ -43957,6 +43971,10 @@ exit 0
 #
 #
 #def login_page(cfg, error=None):
+#    code = ("""<div class="f"><label>کد دو مرحله‌ای <small class="muted">(اگر روشن کرده‌اید)</small></label>
+#<input name="code" autocomplete="one-time-code" inputmode="numeric" dir="ltr" maxlength="16"
+#style="width:100%"></div>
+#""" if twofa_any() else "")
 #    err = "<div class='msg err'>%s</div>" % html.escape(error) if error else ""
 #    # The action is spelled out rather than left to default to the current
 #    # URL. A form with no action posts wherever the browser happens to be,
@@ -43972,14 +43990,11 @@ exit 0
 #spellcheck="false" autofocus style="width:100%%"></div>
 #<div class="f"><label>رمز عبور</label>
 #<input type="password" name="password" autocomplete="current-password" style="width:100%%"></div>
-#<div class="f"><label>کد دو مرحله‌ای <small class="muted">(اگر روشن کرده‌اید)</small></label>
-#<input name="code" autocomplete="one-time-code" inputmode="numeric" dir="ltr" maxlength="16"
-#style="width:100%%"></div>
-#<button type="submit" style="width:100%%">ورود</button></form></div>
+#%s<button type="submit" style="width:100%%">ورود</button></form></div>
 #</div>%s</div></body></html>""" % (THEME_HEAD,
 #                                   font_face("/" + cfg["ADMIN_PATH"]) + CSS,
 #                                   THEME_BUTTON, brand_html(),
-#                                   err, cfg["ADMIN_PATH"], footer_html())
+#                                   err, cfg["ADMIN_PATH"], code, footer_html())
 #
 #
 #def bar(used, total):
@@ -45232,7 +45247,9 @@ exit 0
 #                    % (where, len(ATTEMPTS.get(where, []))))
 #                audit(name[:64] or "?", self.client_address[0], "login", "", "fail",
 #                      "رمز درست بود، کد دو مرحله‌ای نه" if half else "نام کاربری یا رمز اشتباه")
-#            return self.send(login_page(CFG, "نام کاربری، رمز یا کد دو مرحله‌ای اشتباه است."))
+#            return self.send(login_page(
+#                CFG, "نام کاربری، رمز یا کد دو مرحله‌ای اشتباه است." if twofa_any()
+#                else "نام کاربری یا رمز اشتباه است."))
 #        # What was done, before doing it - so an action that then fails is
 #        # still on the record, next to the error it caused.
 #        self._action = rest
@@ -68854,6 +68871,7 @@ exit 0
 #"نام کاربری یا آی‌پی درست نیست": "The username or IP is not valid",
 #"نام کاربری یا رمز SOCKS5 را قبول نکرد": "SOCKS5 refused the username or password",
 #"نام کاربری یا رمز اشتباه": "Wrong username or password",
+#"نام کاربری یا رمز اشتباه است.": "Wrong username or password.",
 #"نام کاربری یا رمز درست نیست": "The username or password is not correct",
 #"نام کاربری ۳ تا ۳۲ حرف انگلیسی کوچک، عدد، . - _ است": "A username is 3 to 32 lower-case English letters, digits, . - _",
 #"نام کاربری ۳ تا ۳۲ حرف انگلیسی، عدد، نقطه، خط تیره یا زیرخط باشد": "The username must be 3 to 32 English letters, digits, dots, dashes or underscores",
