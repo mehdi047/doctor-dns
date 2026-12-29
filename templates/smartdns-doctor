@@ -181,7 +181,8 @@ def service_names(kind):
                   for f in sorted(glob.glob(os.path.join(PROFILES, "*.conf")))
                   if os.path.basename(f) != "gate.conf"]
         names += ["dnsmasq", "coturn"]
-    names += ["smartdns-tunnel", "unbound", "doctor-dns-bot", "smartdns-out"]
+    names += ["smartdns-tunnel", "unbound", "doctor-dns-bot", "smartdns-out",
+              "smartdns-proxy"]
     names += ["smartdns-tunnel@" + os.path.basename(f)
               for f in sorted(glob.glob(os.path.join(ETC, "relay-tunnels", "*")))
               if re.fullmatch(r"[0-9.]+", os.path.basename(f))]

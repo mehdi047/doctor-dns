@@ -43,6 +43,7 @@ if [ -z "$role" ]; then
     exit 1
 fi
 [ -f "$ETC/out-proxy.json" ] && units="$units smartdns-out"
+[ -f "${SMARTDNS_PROXY_CONF:-/var/lib/smart-dns/proxy.json}" ] && units="$units smartdns-proxy"
 units="${units# } smartdns-tunnel nginx"
 
 installed() { [ "$(systemctl show -p LoadState --value "$1" 2>/dev/null)" = loaded ]; }
@@ -73,6 +74,7 @@ if [ "$role" = relay ]; then
         skipped="$skipped dnsmasq"
     fi
     restart coturn
+    case "$units" in *smartdns-proxy*) restart smartdns-proxy ;; esac
 else
     restart smartdns-panel
     installed smartdns-admin && restart smartdns-admin

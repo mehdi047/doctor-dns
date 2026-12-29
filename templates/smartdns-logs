@@ -60,9 +60,15 @@ if [ -f "$ETC/sync.env" ]; then
     fi
     for f in /etc/smartdns-profiles/*.conf; do
         [ -e "$f" ] || continue
+        if [ "$(basename "$f")" = gate.conf ]; then     # a service of its own
+            status="$status smartdns-dns-gate"; logs="$logs smartdns-dns-gate"; continue
+        fi
         status="$status smartdns-dns@$(basename "$f" .conf)"
         logs="$logs smartdns-dns@$(basename "$f" .conf)"
     done
+fi
+if [ -f /var/lib/smart-dns/proxy.json ]; then
+    status="$status smartdns-proxy"; logs="$logs smartdns-proxy"
 fi
 status="${status# }"; logs="${logs# }"
 if [ -z "$role" ]; then

@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""smartdns-proxy - an HTTP proxy on the relay, for consoles that take one.
+
+A PlayStation or a Nintendo asks for a proxy's address and port and no name or
+password, so who may use it is decided by address alone: only the customers'
+registered ones, whether or not the relay's own lock is on. Off until the
+admin panel turns it on; smartdns-sync writes the settings and starts it.
+
+A name is looked up in the customer's own template's resolver, as their DNS
+would be. One it answers with this relay goes to nginx here, which takes it
+to the exit by the customer's own way and counts it by name; any other is
+opened from this machine, at its real address. Web ports only, and never this
+machine, a private address, or the other servers - from here those would
+answer as if one of our own had asked.
+
+It carries what a console sends to a proxy: sign-in, the store, downloads.
+A match is UDP and does not come this way.
+
+Nothing is logged about what anybody opened.
+"""
+import asyncio
+import ipaddress
+import json
+import os
+import random
+import re
+import struct
+import sys
+import time
+import urllib.parse
+
+CONF = os.environ.get("SMARTDNS_PROXY_CONF", "/var/lib/smart-dns/proxy.json")
+RESOLVER = "127.0.0.1"
+PORTS = (80, 443)
+NAME = re.compile(r"(?=.{4,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z][a-z0-9-]{1,62}")
+METHOD = re.compile(r"[A-Z]{3,12}")
+HEAD_MAX = 32768
+HEAD_WAIT = 20
+CONNECT_WAIT = 10
+DNS_WAIT = 2.5
+DNS_KEEP = 30
+IDLE = 600
+CHUNK = 65536
+# At once: from one address - a household's consoles - and in all.
+PER_IP = 400
+IN_ALL = 6000
+# How often who is let in is looked at again, for connections already open.
+SWEEP = 10
+# Not the client's to pass on: this hop's own, or ours to say.
+HOP = {"proxy-connection", "proxy-authorization", "connection", "keep-alive", "te", "upgrade"}
+
+
+class Refused(Exception):
+    """(status, a word on why) for the client."""
+
+
+def say(text):
+    print(text, flush=True)
+
+
+class Settings:
+    """What smartdns-sync last wrote, read again when it changes."""
+
+    def __init__(self, path=CONF):
+        self.path, self.stamp = path, None
+        self.port, self.ips, self.self_ips, self.never, self.door = 0, {}, set(), set(), {}
+
+    def fresh(self):
+        try:
+            st = os.stat(self.path)
+            stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+            if stamp == self.stamp:
+                return self
+            with open(self.path, encoding="utf-8") as fh:
+                d = json.load(fh)
+            self.port = int(d["port"])
+            self.ips = {str(ip): int(p) for ip, p in d["ips"].items()}
+            self.self_ips = set(d["self"])
+            self.never = set(d.get("never") or []) | self.self_ips
+            self.door = {int(k): int(v) for k, v in (d.get("door") or {}).items()}
+            self.stamp = stamp
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            if self.stamp is None:
+                raise
+            say("settings not read, the old ones kept: %s" % e)
+        return self
+
+
+SET = Settings()
+OPEN = {}                       # {client address: {its connections' tasks}}
+
+
+# --------------------------------------------------------------------- names
+def question(name, qid):
+    out = struct.pack("!6H", qid, 0x0100, 1, 0, 0, 0)
+    for label in name.split("."):
+        out += bytes([len(label)]) + label.encode("ascii")
+    return out + b"\0" + struct.pack("!2H", 1, 1)
+
+
+def skip_name(data, at):
+    while True:
+        n = data[at]
+        if n & 0xC0 == 0xC0:
+            return at + 2
+        at += 1
+        if not n:
+            return at
+        at += n
+
+
+def addresses(data):
+    """The A records of an answer."""
+    counts = struct.unpack("!6H", data[:12])
+    at, out = 12, []
+    for _ in range(counts[2]):
+        at = skip_name(data, at) + 4
+    for _ in range(counts[3]):
+        at = skip_name(data, at)
+        kind, cls, _, size = struct.unpack("!2HIH", data[at:at + 10])
+        at += 10
+        if (kind, cls, size) == (1, 1, 4):
+            out.append(str(ipaddress.IPv4Address(data[at:at + 4])))
+        at += size
+    return out
+
+
+class Asked(asyncio.DatagramProtocol):
+    def __init__(self, qid):
+        self.qid, self.done = struct.pack("!H", qid), asyncio.get_running_loop().create_future()
+
+    def datagram_received(self, data, _):
+        if data[:2] == self.qid and not self.done.done():
+            self.done.set_result(data)
+
+    def error_received(self, e):
+        if not self.done.done():
+            self.done.set_exception(e)
+
+
+CACHE = {}
+
+
+async def lookup(name, port):
+    """The addresses this resolver gives for a name; [] for none."""
+    got = CACHE.get((name, port))
+    if got and got[0] > time.monotonic():
+        return got[1]
+    out = None
+    for _ in range(2):
+        qid = random.randrange(65536)
+        way, asked = await asyncio.get_running_loop().create_datagram_endpoint(
+            lambda: Asked(qid), remote_addr=(RESOLVER, port))
+        try:
+            way.sendto(question(name, qid))
+            out = addresses(await asyncio.wait_for(asked.done, DNS_WAIT))
+            break
+        except (OSError, asyncio.TimeoutError, IndexError, struct.error):
+            continue
+        finally:
+            way.close()
+    if out is None:
+        raise Refused(504, "the name was not looked up")
+    if len(CACHE) > 5000:
+        CACHE.clear()
+    CACHE[(name, port)] = (time.monotonic() + DNS_KEEP, out)
+    return out
+
+
+def outside(ip):
+    """An address out on the internet that is none of our servers'."""
+    a = ipaddress.IPv4Address(ip)
+    return a.is_global and not a.is_multicast and not a.is_reserved and ip not in SET.never
+
+
+async def way_to(host, port, client):
+    """[(address, port, what to say first)] to open for this name."""
+    if port not in PORTS:
+        raise Refused(403, "only the web's ports")
+    try:
+        ips = [str(ipaddress.IPv4Address(host))]
+    except ValueError:
+        if not NAME.fullmatch(host):
+            raise Refused(400, "not a name")
+        ips = await lookup(host, SET.ips[client])
+        if any(ip in SET.self_ips for ip in ips):
+            # A routed name: nginx here, told who it is for - and where nginx
+            # has no door for that (a single machine), its own port.
+            door = SET.door.get(port)
+            if not door:
+                return [("127.0.0.1", port, b"")]
+            line = "PROXY TCP4 %s %s 40000 %d\r\n" % (client, sorted(SET.self_ips)[0], port)
+            return [("127.0.0.1", door, line.encode())]
+    ips = [ip for ip in ips if outside(ip)]
+    if not ips:
+        raise Refused(403, "nowhere to go")
+    return [(ip, port, b"") for ip in ips[:3]]
+
+
+async def reach(host, port, client):
+    for ip, p, first in await way_to(host, port, client):
+        try:
+            r, w = await asyncio.wait_for(asyncio.open_connection(ip, p, limit=CHUNK), CONNECT_WAIT)
+        except (OSError, asyncio.TimeoutError):
+            continue
+        if first:
+            w.write(first)
+        return r, w
+    raise Refused(502, "it did not answer")
+
+
+# ------------------------------------------------------------------ carrying
+class Beat:
+    """When anything last went either way; an idle pair is closed."""
+
+    def __init__(self):
+        self.at = time.monotonic()
+
+
+async def pour(r, w, beat, most=None):
+    """Everything from one side to the other, or `most` bytes of it."""
+    while most is None or most > 0:
+        try:
+            data = await asyncio.wait_for(r.read(CHUNK if most is None else min(CHUNK, most)), IDLE)
+        except asyncio.TimeoutError:
+            if time.monotonic() - beat.at >= IDLE:
+                raise
+            continue
+        if not data:
+            break
+        beat.at = time.monotonic()
+        if most is not None:
+            most -= len(data)
+        w.write(data)
+        await asyncio.wait_for(w.drain(), IDLE)
+    else:
+        return
+    if w.can_write_eof():
+        w.write_eof()
+
+
+async def both(a, b):
+    """Until both sides are done, or either breaks."""
+    tasks = [asyncio.ensure_future(a), asyncio.ensure_future(b)]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def target(text, default):
+    """(name, port) of "name:port"."""
+    host, _, port = text.rpartition(":") if re.search(r":\d{1,5}$", text) else (text, "", default)
+    return host.strip().lower().rstrip("."), int(port)
+
+
+async def one(r, w, client):
+    try:
+        head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), HEAD_WAIT)
+    except asyncio.IncompleteReadError:
+        return
+    except asyncio.LimitOverrunError:
+        raise Refused(431, "too long")
+    lines = head.decode("latin-1").split("\r\n")
+    parts = lines[0].split(" ")
+    if len(parts) != 3 or not METHOD.fullmatch(parts[0]) or not parts[2].startswith("HTTP/1."):
+        raise Refused(400, "not a request")
+    method, what, _ = parts
+    beat = Beat()
+    if method == "CONNECT":
+        host, port = target(what, 443)
+        ur, uw = await reach(host, port, client)
+        try:
+            w.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            await both(pour(r, uw, beat), pour(ur, w, beat))
+        finally:
+            uw.close()
+        return
+    # Plain HTTP, with the whole address in the first line: a console's
+    # downloads. One request to a connection, so that each is sent where it
+    # says and the answer's end is the connection's.
+    try:
+        url = urllib.parse.urlsplit(what)
+        host, port = (url.hostname or "").rstrip("."), url.port or 80
+    except ValueError:
+        raise Refused(400, "not an address")
+    if url.scheme != "http" or not host or port == 443:
+        raise Refused(400, "not an address")
+    length, chunked, keep = 0, False, []
+    for line in lines[1:-2]:
+        key, colon, value = line.partition(":")
+        low = key.lower()
+        if not colon or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", key):
+            raise Refused(400, "not a request")
+        if low == "content-length":
+            if not re.fullmatch(r"\d{1,15}", value.strip()) or length:
+                raise Refused(400, "not a request")
+            length = int(value)
+        if low == "transfer-encoding":
+            chunked = True
+        if low not in HOP and low != "host":
+            keep.append(line)
+    if chunked and length:
+        raise Refused(400, "not a request")
+    path = urllib.parse.urlunsplit(("", "", url.path or "/", url.query, ""))
+    send = ["%s %s HTTP/1.1" % (method, path),
+            "Host: " + (host if port == 80 else "%s:%d" % (host, port))] + keep + ["Connection: close"]
+    ur, uw = await reach(host, port, client)
+    try:
+        uw.write(("\r\n".join(send) + "\r\n\r\n").encode("latin-1"))
+        body = asyncio.ensure_future(pour(r, uw, beat, None if chunked else length))
+        try:
+            await pour(ur, w, beat)
+        finally:
+            body.cancel()
+            await asyncio.gather(body, return_exceptions=True)
+    finally:
+        uw.close()
+
+
+REASON = {400: "Bad Request", 403: "Forbidden", 431: "Request Header Fields Too Large",
+          502: "Bad Gateway", 504: "Gateway Timeout"}
+
+
+async def serve(r, w):
+    peer = w.get_extra_info("peername")
+    client = peer[0] if peer else ""
+    mine = OPEN.setdefault(client, set())
+    me = asyncio.current_task()
+    try:
+        # Not a word to anybody else: nothing here to find. Nor to one
+        # connection too many: it is shut before anything of it is read.
+        if client not in SET.fresh().ips \
+                or len(mine) >= PER_IP or sum(map(len, OPEN.values())) >= IN_ALL:
+            return
+        mine.add(me)
+        await one(r, w, client)
+    except Refused as e:
+        code, why = e.args
+        text = why.encode()
+        w.write(("HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n"
+                 "Connection: close\r\n\r\n" % (code, REASON[code], len(text))).encode() + text)
+    except (OSError, asyncio.TimeoutError, asyncio.CancelledError):
+        pass
+    except Exception as e:
+        say("a connection failed: %r" % e)
+    finally:
+        mine.discard(me)
+        if not mine and OPEN.get(client) is mine:
+            OPEN.pop(client, None)
+        w.close()
+
+
+async def sweep():
+    """Shut what an address that is no longer let in still has open."""
+    while True:
+        await asyncio.sleep(SWEEP)
+        SET.fresh()
+        for ip in [ip for ip in OPEN if ip not in SET.ips]:
+            for task in list(OPEN.get(ip) or ()):
+                task.cancel()
+
+
+async def main():
+    port = SET.fresh().port
+    server = await asyncio.start_server(serve, "0.0.0.0", port, limit=HEAD_MAX, backlog=1024)
+    say("listening on %d for %d address(es)" % (port, len(SET.ips)))
+    async with server:
+        await sweep()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        print(__doc__)
+        sys.exit(0 if sys.argv[1] in ("-h", "--help") else 1)
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

@@ -769,6 +769,7 @@ tunnel_port_problem() {
         8402) echo "where certificates are proved" ;;
         3478) echo "STUN on the relay" ;;
         5298) echo "the relay's page that sends addresses not let in to the customer panel" ;;
+        5291|5292) echo "the relay's console proxy" ;;
         5297|8853|8454) echo "the relay's DoH and DoT for addresses not let in" ;;
         "$TUNNEL_LOCAL_HTTPS"|"$TUNNEL_LOCAL_HTTP"|"$TUNNEL_LOCAL_API"|"$TUNNEL_LOCAL_SPOTIFY"|"$TUNNEL_LOCAL_BLIZZARD") echo "the tunnel's own end on the relay" ;;
     esac
@@ -1864,6 +1865,11 @@ uninstall() {
         systemctl disable "$svc" >/dev/null 2>&1 || true
         info "stopped and disabled $svc"
     done
+    if [ -f /var/lib/smart-dns/proxy.json ]; then
+        systemctl disable --now smartdns-proxy.service >/dev/null 2>&1 || true
+        rm -f /var/lib/smart-dns/proxy.json
+        info "stopped the console proxy"
+    fi
     # Turned on from the admin panel too, and it holds the proxy's password.
     if [ -f /etc/smart-dns/out-proxy.json ]; then
         systemctl disable --now smartdns-out.service >/dev/null 2>&1 || true
@@ -3877,7 +3883,14 @@ EOF
     chmod +x /usr/local/bin/smartdns-doh
     note_file /usr/local/bin/smartdns-doh
     install_payload DOH_SERVICE /etc/systemd/system/smartdns-doh.service || true
+    # The HTTP proxy for consoles. Off until the admin panel turns it on:
+    # smartdns-sync writes its settings and starts it.
+    payload SMARTDNS_PROXY > /usr/local/bin/smartdns-proxy
+    chmod +x /usr/local/bin/smartdns-proxy
+    note_file /usr/local/bin/smartdns-proxy
+    install_payload SMARTDNS_PROXY_SERVICE /etc/systemd/system/smartdns-proxy.service || true
     systemctl daemon-reload
+    systemctl try-restart smartdns-proxy.service >/dev/null 2>&1 || true
     enable_service smartdns-sync.service
     systemctl restart smartdns-sync.service
     enable_service smartdns-doh.service
@@ -5090,6 +5103,26 @@ exit 0
 #        proxy_pass $gate_share;
 #    }
 #    # nodoh end
+#
+#    # What smartdns-proxy brings from a console set to use a proxy: routed
+#    # names only, by the same rules as 443 and 80, and - by the PROXY line in
+#    # front, which says whose it is - by the customer's own exit and on their
+#    # own usage. Loopback only.
+#    server {
+#        listen 127.0.0.1:5291 proxy_protocol;
+#        set_real_ip_from 127.0.0.1;
+#        ssl_preread on;
+#        proxy_connect_timeout 10s;
+#        proxy_timeout 10m;
+#        proxy_pass $sni_out;
+#    }
+#    server {
+#        listen 127.0.0.1:5292 proxy_protocol;
+#        set_real_ip_from 127.0.0.1;
+#        proxy_connect_timeout 10s;
+#        proxy_timeout 10m;
+#        proxy_pass ${to_exit}_http;
+#    }
 #
 #    # Port 80 is forwarded rather than answered. It used to return a 301 to
 #    # https here, which broke PlayStation downloads: their CDN is HTTP-only and
@@ -8631,6 +8664,32 @@ exit 0
 #    except ValueError:
 #        return []
 #    return [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) else []
+#
+#
+#def proxy_port(store):
+#    """The console proxy's port on the relays, or 0 while it is off."""
+#    raw = store.setting("proxy_port") or ""
+#    return int(raw) if raw.isdigit() and 1024 <= int(raw) <= 65535 else 0
+#
+#
+#def proxy_report(store, who, state):
+#    """How the console proxy is on a relay: customers are given its address
+#    only from there."""
+#    if not isinstance(state, dict):
+#        return
+#    text = json.dumps({"port": report_int(state.get("port"), 0, 65535) or 0,
+#                       "error": str(state.get("error") or "")[:300]}, sort_keys=True)
+#    if store.setting("proxy_state:" + who) != text:
+#        store.set_setting("proxy_state:" + who, text)
+#
+#
+#def proxy_on(store, ip):
+#    """The port this server's console proxy answers on now, or None."""
+#    try:
+#        port = json.loads(store.setting("proxy_state:" + ip) or "{}").get("port")
+#    except (ValueError, AttributeError):
+#        return None
+#    return port if port and port == proxy_port(store) else None
 #
 #
 #def exit_ports_spec(store):
@@ -13458,7 +13517,9 @@ exit 0
 #                    "dot": host or None,
 #                    "doh": "https://%s/dns-query/%s" % (host, token) if host else None,
 #                    "doq": "quic://%s" % host
-#                    if host and store.setting("doq:" + ip) == "1" else None})
+#                    if host and store.setting("doq:" + ip) == "1" else None,
+#                    # The console proxy there: its port, at the same address.
+#                    "proxy": proxy_on(store, ip)})
 #    return out
 #
 #
@@ -15821,6 +15882,7 @@ exit 0
 #            doq = "1" if doh_host and body.get("doq") is True else "0"
 #            if self.store.setting("doq:" + who) != doq:
 #                self.store.set_setting("doq:" + who, doq)
+#            proxy_report(self.store, who, body.get("proxy_state"))
 #            # Which resolvers the relay asks and how the admin's last pick
 #            # went there, for the settings page. Written only when it changes.
 #            # How the admin panel's name for DoH is going on this relay.
@@ -16008,6 +16070,11 @@ exit 0
 #                                    # The operator's own service sharing 443
 #                                    # and 80 with the customers.
 #                                    "shares": share_spec(self.store),
+#                                    # The console proxy: its port, and our
+#                                    # other servers, which it never opens.
+#                                    "proxy": {"port": proxy_port(self.store),
+#                                              "never": sorted({exit_self()} | set(self.relays)
+#                                                              | set(self.nodes))},
 #                                    # Whose DNS to keep for the support report.
 #                                    "qlog": qlog_wanted(self.store),
 #                                    # The name the admin panel gave DoH, if any.
@@ -18967,6 +19034,7 @@ exit 0
 #import math
 #import os
 #import re
+#import shutil
 #import socket
 #import ssl
 #import subprocess
@@ -20176,6 +20244,7 @@ exit 0
 #    ("dnsmasq", "DNS — dnsmasq", ("dnsmasq",), 40),
 #    ("templates", "DNS قالب‌ها", ("smartdns-dns@*",), 40),
 #    ("doh", "DNS امن — DoH و DoT", ("smartdns-doh",), 40),
+#    ("proxy", "پروکسی کنسول", ("smartdns-proxy",), 20),
 #    ("nginx", "nginx", ("nginx",), 40),
 #    ("coturn", "STUN — coturn", ("coturn",), 30),
 #    ("acl", "ذخیرهٔ فهرست مشتری‌ها", ("smartdns-acl-save",), 20),
@@ -20753,7 +20822,7 @@ exit 0
 #SHARE_CHAIN = "sharedoor"
 #SHARE_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 ## This relay's own ports, which a shared name may not be sent to.
-#SHARE_NEVER = {22, 53, 80, 443, 853, 1119, 4070, 3478, 5293, 5294, 5297, 5298, 5299,
+#SHARE_NEVER = {22, 53, 80, 443, 853, 1119, 4070, 3478, 5291, 5292, 5293, 5294, 5297, 5298, 5299,
 #               5335, 8054, 8055, 8402, 8443, 8445, 8446, 8453, 8454, 8853, 15353,
 #               18080, 18443, 18843, 14070, 11119}
 #SHARE_STATE = {"shares": None}
@@ -20947,6 +21016,117 @@ exit 0
 #        fh.write(text)
 #    os.chmod(tmp, 0o600)
 #    os.replace(tmp, DOH_STATE)
+#
+#
+## ------------------------------------------------------------ console proxy
+## smartdns-proxy: an HTTP proxy for consoles that take one, on the port the
+## admin panel picked. It is let in by address, and only by address, so its
+## port is shut to everybody else whether or not the relay's lock is on.
+#PROXY_CONF = "/var/lib/smart-dns/proxy.json"
+#PROXY_UNIT = "smartdns-proxy"
+#PROXY_UNIT_FILE = "/etc/systemd/system/smartdns-proxy.service"
+#PROXY_CHAINS = (("proxy_gate", "input", "-10"), ("proxy_in", "input", "10"),
+#                ("proxy_out", "output", "10"))
+## nginx's own ports, for the names this relay routes.
+#PROXY_DOORS = {"443": 5291, "80": 5292}
+#PROXY_REPORT = {"state": None}
+#
+#
+#def proxy_rules(port):
+#    return {"proxy_gate": ['iifname != "lo" ip saddr != @allowed tcp dport %d drop' % port,
+#                           'iifname != "lo" meta nfproto ipv6 tcp dport %d drop' % port],
+#            "proxy_in": ["ip saddr @allowed tcp dport %d update @up { ip saddr counter }" % port],
+#            "proxy_out": ["ip daddr @allowed tcp sport %d update @down { ip daddr counter }" % port]}
+#
+#
+#def proxy_firewall(port):
+#    """The rules for this port, or none for 0. Looked at every time: whatever
+#    loads the relay's own table again takes them with it."""
+#    rules = proxy_rules(port) if port else {}
+#    for chain, hook, priority in PROXY_CHAINS:
+#        want = rules.get(chain) or []
+#        listed = nft("list", "chain", "inet", "smartdns", chain)
+#        have = (listed.stdout or "") if listed.returncode == 0 else None
+#        if have is None:
+#            if not want:
+#                continue
+#            r = nft("add", "chain", "inet", "smartdns", chain,
+#                    "{ type filter hook %s priority %s ; policy accept ; }" % (hook, priority))
+#            if r.returncode != 0:
+#                raise RuntimeError("nft: %s" % (r.stderr or "").strip()[:200])
+#            have = ""
+#        if len(re.findall(r"port %d\b" % port, have)) == len(want) \
+#                == len(re.findall(r"port \d+", have)):
+#            continue
+#        nft("flush", "chain", "inet", "smartdns", chain)
+#        for rule in want:
+#            r = nft("add", "rule", "inet", "smartdns", chain, rule)
+#            if r.returncode != 0:
+#                raise RuntimeError("nft: %s" % (r.stderr or "").strip()[:200])
+#
+#
+#def proxy_conf(port, ports, assignment, allowed, never):
+#    ours = {CFG.get("SELF_IP"), answer_ip()} - {None, ""}
+#    return {"port": port,
+#            "ips": {ip: ports.get(assignment.get(ip), MAIN_DNS_PORT) for ip in sorted(allowed)},
+#            "self": sorted(ours),
+#            "never": sorted((local_ipv4s() | {current_exit_ip()}
+#                             | {ip for ip in never if isinstance(ip, str) and is_ipv4(ip)})
+#                            - ours - {None, ""}),
+#            # A single machine's nginx is the exit's: no such ports there.
+#            "door": {} if is_single() else PROXY_DOORS}
+#
+#
+#def apply_proxy(raw, ports, assignment, allowed):
+#    """Bring the console proxy to what the admin panel set. None from a panel
+#    that does not know of it."""
+#    if not isinstance(raw, dict):
+#        return
+#    port = raw.get("port")
+#    if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
+#        port = 0
+#    active = sh("systemctl", "is-active", PROXY_UNIT).returncode == 0
+#    if not port:
+#        if active or os.path.exists(PROXY_CONF):
+#            sh("systemctl", "disable", "--now", PROXY_UNIT)
+#            if os.path.exists(PROXY_CONF):
+#                os.unlink(PROXY_CONF)
+#            log(INFO, "the console proxy is off")
+#        proxy_firewall(0)
+#        PROXY_REPORT["state"] = {"port": 0, "error": ""}
+#        return
+#    if not os.path.exists(PROXY_UNIT_FILE):
+#        raise RuntimeError("smartdns-proxy is not installed here - run the installer again")
+#    holder = foreign_port_holders((port,), PROXY_UNIT + ".service").get(port)
+#    if holder:
+#        if active:
+#            sh("systemctl", "disable", "--now", PROXY_UNIT)
+#        proxy_firewall(0)          # it is somebody else's port: not ours to shut
+#        raise RuntimeError("port %d is taken here by %s" % (port, holder))
+#    # Shut before it listens.
+#    proxy_firewall(port)
+#    try:
+#        was = json.loads(read_text(PROXY_CONF) or "{}").get("port")
+#    except (ValueError, AttributeError):
+#        was = None
+#    text = json.dumps(proxy_conf(port, ports, assignment, allowed, raw.get("never") or []),
+#                      sort_keys=True)
+#    if read_text(PROXY_CONF) != text:
+#        tmp = PROXY_CONF + ".tmp"
+#        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+#        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+#            fh.write(text)
+#        shutil.chown(tmp, "root", "proxy")
+#        os.chmod(tmp, 0o640)
+#        os.replace(tmp, PROXY_CONF)
+#    if not active or was != port:
+#        sh("systemctl", "reset-failed", PROXY_UNIT)
+#        sh("systemctl", "enable", PROXY_UNIT)
+#        r = sh("systemctl", "restart", PROXY_UNIT)
+#        if r.returncode != 0:
+#            raise RuntimeError("smartdns-proxy did not start: %s" % (r.stderr or "").strip()[-200:])
+#        log(INFO, "the console proxy is on, port %d" % port)
+#    PROXY_REPORT["state"] = {"port": port, "error": ""}
 #
 #
 ## ---------------------------------------------------------------- upstream
@@ -24919,6 +25099,8 @@ exit 0
 #        payload["backpack"] = "%d.%d.%d" % have
 #    if TUNNEL_HEALTH["checked_at"] and tunnel_engine_on():
 #        payload["tunnel_health"] = dict(TUNNEL_HEALTH, down=TUNNEL_DOWN["down"])
+#    if PROXY_REPORT["state"] is not None:
+#        payload["proxy_state"] = PROXY_REPORT["state"]
 #    if WG_REPORT["state"] is not None:
 #        if WG_REPORT["state"].get("on"):
 #            try:
@@ -25210,6 +25392,15 @@ exit 0
 #        r = acl("del", ip)
 #        log(INFO if r.returncode == 0 else ERROR, "removed %s%s" % (
 #            ip, "" if r.returncode == 0 else " FAILED: " + r.stderr.strip()))
+#
+#    try:
+#        # After the set is filled, and only from a round whose resolvers are
+#        # known: who is let in, and which one answers each.
+#        if ports is not None:
+#            apply_proxy(answer.get("proxy"), ports, assignment, want)
+#    except Exception as e:
+#        PROXY_REPORT["state"] = {"port": 0, "error": str(e)[:300]}
+#        log_exception("the console proxy not applied: %s" % e)
 #
 #    # After the set is filled, not before: enforcing while the kernel list is
 #    # still empty is refused, and would leave the relay open for another cycle.
@@ -28105,6 +28296,34 @@ exit 0
 #                   "می‌شود.</p>")
 #
 #
+#def proxy_box(info):
+#    """The console proxy, on every server of the customer's that has it on."""
+#    rows = [(s, s["proxy"]) for s in (info or {}).get("servers") or []
+#            if isinstance(s, dict) and is_ipv4(str(s.get("ip") or ""))
+#            and isinstance(s.get("proxy"), int) and 0 < s["proxy"] < 65536]
+#    if not rows:
+#        return ""
+#    out = ["<details class='pw' id='proxy'><summary>🎮 پروکسی کنسول (PS5 و PS4)</summary>"
+#           "<p class='note'>اگر عوض کردن DNS روی کنسولتان جواب نداد، این را امتحان کنید. آی‌پی "
+#           "اینترنتتان باید ثبت باشد؛ نام کاربری و رمز ندارد.</p>"]
+#    for s, port in rows:
+#        if len(rows) > 1:
+#            out.append("<h3>%s</h3>" % html.escape(
+#                str(s.get("note") or "")[:120] or "سرور %d" % int(s.get("n") or 0)))
+#        out.append(copy_field(s["ip"], "آدرس (Address)") + copy_field(str(port), "پورت (Port)"))
+#    out.append("<h3>روی PS5</h3>"
+#               "<p class='note'>Settings ← Network ← Settings ← Set Up Internet Connection؛ روی شبکهٔ "
+#               "خودتان دکمهٔ Options را بزنید ← Advanced Settings ← Proxy Server را روی Use بگذارید "
+#               "و آدرس و پورت بالا را بنویسید.</p>"
+#               "<h3>روی PS4</h3>"
+#               "<p class='note'>Settings ← Network ← Set Up Internet Connection ← Custom؛ در مرحلهٔ "
+#               "Proxy Server گزینهٔ Use را بزنید و آدرس و پورت بالا را بنویسید.</p>"
+#               "<p class='note'>پروکسی برای ورود، فروشگاه و دانلود است. خود بازی آنلاین از آن رد "
+#               "نمی‌شود، پس پینگ را کم نمی‌کند. بهتر است DNS سرویس را هم روی کنسول نگه دارید. "
+#               "همهٔ چیزی که کنسول از پروکسی می‌فرستد از حجم شما کم می‌شود.</p></details>")
+#    return "".join(out)
+#
+#
 #def l2tp_box(info):
 #    """L2TP on the account page, when it is offered: the sign-in that keeps
 #    the customer's address registered while they are connected."""
@@ -29589,7 +29808,7 @@ exit 0
 #                "سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.</p>")
 #        home += body + ["<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>"]
 #        sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"), ip_manage_box(info),
-#                             doh_box(info), wg_box(info), ovpn_box(info), l2tp_box(info)]
+#                             doh_box(info), proxy_box(info), wg_box(info), ovpn_box(info), l2tp_box(info)]
 #        sections["ping"] = [ping_box(info)]
 #        sections["buy"] = [trial_box(info), receipt_box(info), device_box(info)]
 #        sections["wallet"] = [wallet_box(info),
@@ -33701,6 +33920,7 @@ exit 0
 #                   # same port on every address cannot start beside them.
 #                   5297: "DNS", 5298: "صفحهٔ رله", 8054: "DoT", 8055: "DoH",
 #                   8453: "DoH", 8454: "DoH", 8853: "DoT",
+#                   5291: "پروکسی کنسول", 5292: "پروکسی کنسول",
 #                   5293: "اشتراک پورت", 5294: "اشتراک پورت"}
 #
 #
@@ -33981,6 +34201,8 @@ exit 0
 #    to = to or exit_address()
 #    listens = ip if direction == "reverse" else to
 #    if direction == "reverse":
+#        if port == proxy_port_now():
+#            return "درگاه %d روی رله مال پروکسی کنسول است" % port
 #        # The relay listens: not on a port its WireGuard or OpenVPN has, nor
 #        # on one of its other tunnels' custom ports.
 #        what = vpn_ports().get(port)
@@ -37963,6 +38185,65 @@ exit 0
 #    if port_listened(port):
 #        return "روی پورت %d سرویس دیگری گوش می‌دهد" % port
 #    return ""
+#
+#
+#PROXY_DEFAULT = 3128
+#
+#
+#def proxy_port_now():
+#    raw = setting("proxy_port") or ""
+#    return int(raw) if raw.isdigit() else 0
+#
+#
+#def proxy_port_problem(port):
+#    """Why the relays cannot have the console proxy on this port, or ""."""
+#    if not 1024 <= port <= 65535:
+#        return "پورت باید از ۱۰۲۴ تا ۶۵۵۳۵ باشد"
+#    what = TUNNEL_RESERVED.get(port) or vpn_ports("tcp").get(port)
+#    if what or 5299 <= port <= 5999 or NODE_TUNNEL_BASE <= port < NODE_TUNNEL_BASE + 1000:
+#        return "پورت %d را خود سرویس روی رله دارد" % port
+#    for relay, _, spec in all_tunnels():
+#        if spec.get("port") == port or any(port in custom_span(c) for c in spec.get("custom") or []):
+#            return "پورت %d را تونل رلهٔ %s گرفته است" % (port, relay)
+#    try:
+#        shares = json.loads(setting("port_shares") or "[]")
+#    except ValueError:
+#        shares = []
+#    if any(isinstance(s, dict) and s.get("port") == port for s in shares):
+#        return "پورت %d را در «اشتراک پورت» به سرویس خودتان داده‌اید" % port
+#    return ""
+#
+#
+#def proxy_card(p):
+#    """The console proxy: on or off, its port, and how it is on each relay."""
+#    port, rows = proxy_port_now(), []
+#    for ip in relay_list():
+#        try:
+#            state = json.loads(setting("proxy_state:" + ip) or "{}")
+#        except ValueError:
+#            state = {}
+#        if state.get("error"):
+#            word = "<span class='bad'>روشن نشد: %s</span>" % html.escape(state["error"])
+#        elif port and state.get("port") == port:
+#            word = "<span class='ok'>روشن</span>"
+#        else:
+#            word = "<span class='muted'>%s</span>" % ("تا یک دقیقه دیگر" if port else "خاموش")
+#        rows.append("<tr><td dir='ltr'>%s</td><td>%s</td></tr>" % (html.escape(ip), word))
+#    return (
+#        "<div class='card' id='proxy'><h2>پروکسی کنسول (PS5 و PS4)</h2>"
+#        "<p class='muted'>یک پروکسی HTTP روی همهٔ رله‌ها. مشتری در تنظیمات شبکهٔ کنسول فقط آدرس رله "
+#        "و این پورت را می‌نویسد؛ راهنمایش در پنل مشتری می‌آید. برای ورود، فروشگاه و دانلود است؛ خود "
+#        "مسابقه UDP است و از آن رد نمی‌شود، پس پینگ را کم نمی‌کند.</p>"
+#        "<p class='muted'>کنسول‌ها برای پروکسی رمز نمی‌پرسند، پس فقط آی‌پی‌های ثبت‌شدهٔ مشتری‌های فعال "
+#        "اجازه دارند، حتی اگر قفل رله باز باشد. سایت‌های قالب مشتری مثل همیشه از سرور خارج "
+#        "می‌روند؛ بقیه مستقیم از خود رله باز می‌شوند، پس مصرف رله بیشتر می‌شود و آن سایت‌ها آی‌پی "
+#        "رله را می‌بینند. همه‌اش در حجم مشتری حساب می‌شود.</p>"
+#        "<form method='post' action='/%s/proxy-save' class='row'>"
+#        "<label><input type='checkbox' name='on' value='1'%s> روشن</label>"
+#        "<label>پورت</label><input name='port' value='%d' type='number' min='1024' max='65535'"
+#        " dir='ltr' style='width:110px'><button>ذخیره</button></form>%s</div>"
+#        % (p, " checked" if port else "", port or PROXY_DEFAULT,
+#           "<table><tr><th>رله</th><th>وضعیت</th></tr>%s</table>" % "".join(rows) if rows else ""))
 #
 #
 #def ports_card(p):
@@ -43367,7 +43648,7 @@ exit 0
 #    "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
 #    "dns-bench": "settings", "dns-upstream": "settings", "dns-tuning": "settings",
-#    "exit-ports": "settings", "port-shares": "settings", "alert-silent": "nodes",
+#    "exit-ports": "settings", "port-shares": "settings", "proxy-save": "settings", "alert-silent": "nodes",
 #    "doh-name": "settings",
 #    "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "watch-stop": "logs", "diagnose-start": "logs", "domain-test": "logs",
 #    "local-names": "settings", "admin-idle": OWNER, "out-save": OWNER, "out-off": OWNER,
@@ -47504,6 +47785,7 @@ exit 0
 #        if is_owner():
 #            out.append(out_card(p))
 #        out.append(doh_name_card(p))
+#        out.append(proxy_card(p))
 #        if not one_server():
 #            out.append(ports_card(p))
 #
@@ -50043,6 +50325,20 @@ exit 0
 #                "سرویس روی %d و %d سرور خارج رفت؛ ۴۴۳ و ۸۰ برای سرویس خودتان آزاد است. "
 #                "نودها ظرف یک دقیقه همین را می‌گیرند" % (want[0], want[1])))
 #
+#        if rest == "proxy-save":
+#            if one("on") != "1":
+#                put_setting("proxy_port", "")
+#                return self.redirect("settings?m=پروکسی کنسول خاموش شد؛ رله‌ها ظرف یک دقیقه می‌گیرند")
+#            raw = one("port").strip()
+#            if not raw.isdigit():
+#                return self.redirect("settings?m=!پورت را با عدد بنویسید")
+#            why = proxy_port_problem(int(raw))
+#            if why:
+#                return self.redirect("settings?m=!%s" % why)
+#            put_setting("proxy_port", int(raw))
+#            return self.redirect("settings?m=پروکسی کنسول روی پورت %d روشن شد؛ رله‌ها ظرف یک "
+#                                 "دقیقه می‌گیرند" % int(raw))
+#
 #        if rest == "port-shares":
 #            shares, seen = [], set()
 #            reserved = {self_name for self_name in (setting("doh_name"), panel_host()) if self_name}
@@ -50059,7 +50355,8 @@ exit 0
 #                        return self.redirect("settings?m=!اسم «%s» درست نیست" % name[:60])
 #                    if name in reserved:
 #                        return self.redirect("settings?m=!«%s» اسم خود سرویس است" % name)
-#                    if not 1 <= port <= 65535 or port in TUNNEL_RESERVED:
+#                    if not 1 <= port <= 65535 or port in TUNNEL_RESERVED \
+#                            or port == proxy_port_now():
 #                        return self.redirect("settings?m=!پورت %d را خود سرویس روی رله دارد"
 #                                             % port)
 #                    if (kind, name) in seen:
@@ -52006,9 +52303,15 @@ exit 0
 #    fi
 #    for f in /etc/smartdns-profiles/*.conf; do
 #        [ -e "$f" ] || continue
+#        if [ "$(basename "$f")" = gate.conf ]; then     # a service of its own
+#            status="$status smartdns-dns-gate"; logs="$logs smartdns-dns-gate"; continue
+#        fi
 #        status="$status smartdns-dns@$(basename "$f" .conf)"
 #        logs="$logs smartdns-dns@$(basename "$f" .conf)"
 #    done
+#fi
+#if [ -f /var/lib/smart-dns/proxy.json ]; then
+#    status="$status smartdns-proxy"; logs="$logs smartdns-proxy"
 #fi
 #status="${status# }"; logs="${logs# }"
 #if [ -z "$role" ]; then
@@ -52654,6 +52957,7 @@ exit 0
 #    exit 1
 #fi
 #[ -f "$ETC/out-proxy.json" ] && units="$units smartdns-out"
+#[ -f "${SMARTDNS_PROXY_CONF:-/var/lib/smart-dns/proxy.json}" ] && units="$units smartdns-proxy"
 #units="${units# } smartdns-tunnel nginx"
 #
 #installed() { [ "$(systemctl show -p LoadState --value "$1" 2>/dev/null)" = loaded ]; }
@@ -52684,6 +52988,7 @@ exit 0
 #        skipped="$skipped dnsmasq"
 #    fi
 #    restart coturn
+#    case "$units" in *smartdns-proxy*) restart smartdns-proxy ;; esac
 #else
 #    restart smartdns-panel
 #    installed smartdns-admin && restart smartdns-admin
@@ -54922,7 +55227,8 @@ exit 0
 #                  for f in sorted(glob.glob(os.path.join(PROFILES, "*.conf")))
 #                  if os.path.basename(f) != "gate.conf"]
 #        names += ["dnsmasq", "coturn"]
-#    names += ["smartdns-tunnel", "unbound", "doctor-dns-bot", "smartdns-out"]
+#    names += ["smartdns-tunnel", "unbound", "doctor-dns-bot", "smartdns-out",
+#              "smartdns-proxy"]
 #    names += ["smartdns-tunnel@" + os.path.basename(f)
 #              for f in sorted(glob.glob(os.path.join(ETC, "relay-tunnels", "*")))
 #              if re.fullmatch(r"[0-9.]+", os.path.basename(f))]
@@ -56978,6 +57284,421 @@ exit 0
 #[Install]
 #WantedBy=multi-user.target
 #__END_SMARTDNS_OUT_SERVICE__
+
+#__BEGIN_SMARTDNS_PROXY__
+##!/usr/bin/env python3
+#"""smartdns-proxy - an HTTP proxy on the relay, for consoles that take one.
+#
+#A PlayStation or a Nintendo asks for a proxy's address and port and no name or
+#password, so who may use it is decided by address alone: only the customers'
+#registered ones, whether or not the relay's own lock is on. Off until the
+#admin panel turns it on; smartdns-sync writes the settings and starts it.
+#
+#A name is looked up in the customer's own template's resolver, as their DNS
+#would be. One it answers with this relay goes to nginx here, which takes it
+#to the exit by the customer's own way and counts it by name; any other is
+#opened from this machine, at its real address. Web ports only, and never this
+#machine, a private address, or the other servers - from here those would
+#answer as if one of our own had asked.
+#
+#It carries what a console sends to a proxy: sign-in, the store, downloads.
+#A match is UDP and does not come this way.
+#
+#Nothing is logged about what anybody opened.
+#"""
+#import asyncio
+#import ipaddress
+#import json
+#import os
+#import random
+#import re
+#import struct
+#import sys
+#import time
+#import urllib.parse
+#
+#CONF = os.environ.get("SMARTDNS_PROXY_CONF", "/var/lib/smart-dns/proxy.json")
+#RESOLVER = "127.0.0.1"
+#PORTS = (80, 443)
+#NAME = re.compile(r"(?=.{4,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z][a-z0-9-]{1,62}")
+#METHOD = re.compile(r"[A-Z]{3,12}")
+#HEAD_MAX = 32768
+#HEAD_WAIT = 20
+#CONNECT_WAIT = 10
+#DNS_WAIT = 2.5
+#DNS_KEEP = 30
+#IDLE = 600
+#CHUNK = 65536
+## At once: from one address - a household's consoles - and in all.
+#PER_IP = 400
+#IN_ALL = 6000
+## How often who is let in is looked at again, for connections already open.
+#SWEEP = 10
+## Not the client's to pass on: this hop's own, or ours to say.
+#HOP = {"proxy-connection", "proxy-authorization", "connection", "keep-alive", "te", "upgrade"}
+#
+#
+#class Refused(Exception):
+#    """(status, a word on why) for the client."""
+#
+#
+#def say(text):
+#    print(text, flush=True)
+#
+#
+#class Settings:
+#    """What smartdns-sync last wrote, read again when it changes."""
+#
+#    def __init__(self, path=CONF):
+#        self.path, self.stamp = path, None
+#        self.port, self.ips, self.self_ips, self.never, self.door = 0, {}, set(), set(), {}
+#
+#    def fresh(self):
+#        try:
+#            st = os.stat(self.path)
+#            stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+#            if stamp == self.stamp:
+#                return self
+#            with open(self.path, encoding="utf-8") as fh:
+#                d = json.load(fh)
+#            self.port = int(d["port"])
+#            self.ips = {str(ip): int(p) for ip, p in d["ips"].items()}
+#            self.self_ips = set(d["self"])
+#            self.never = set(d.get("never") or []) | self.self_ips
+#            self.door = {int(k): int(v) for k, v in (d.get("door") or {}).items()}
+#            self.stamp = stamp
+#        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+#            if self.stamp is None:
+#                raise
+#            say("settings not read, the old ones kept: %s" % e)
+#        return self
+#
+#
+#SET = Settings()
+#OPEN = {}                       # {client address: {its connections' tasks}}
+#
+#
+## --------------------------------------------------------------------- names
+#def question(name, qid):
+#    out = struct.pack("!6H", qid, 0x0100, 1, 0, 0, 0)
+#    for label in name.split("."):
+#        out += bytes([len(label)]) + label.encode("ascii")
+#    return out + b"\0" + struct.pack("!2H", 1, 1)
+#
+#
+#def skip_name(data, at):
+#    while True:
+#        n = data[at]
+#        if n & 0xC0 == 0xC0:
+#            return at + 2
+#        at += 1
+#        if not n:
+#            return at
+#        at += n
+#
+#
+#def addresses(data):
+#    """The A records of an answer."""
+#    counts = struct.unpack("!6H", data[:12])
+#    at, out = 12, []
+#    for _ in range(counts[2]):
+#        at = skip_name(data, at) + 4
+#    for _ in range(counts[3]):
+#        at = skip_name(data, at)
+#        kind, cls, _, size = struct.unpack("!2HIH", data[at:at + 10])
+#        at += 10
+#        if (kind, cls, size) == (1, 1, 4):
+#            out.append(str(ipaddress.IPv4Address(data[at:at + 4])))
+#        at += size
+#    return out
+#
+#
+#class Asked(asyncio.DatagramProtocol):
+#    def __init__(self, qid):
+#        self.qid, self.done = struct.pack("!H", qid), asyncio.get_running_loop().create_future()
+#
+#    def datagram_received(self, data, _):
+#        if data[:2] == self.qid and not self.done.done():
+#            self.done.set_result(data)
+#
+#    def error_received(self, e):
+#        if not self.done.done():
+#            self.done.set_exception(e)
+#
+#
+#CACHE = {}
+#
+#
+#async def lookup(name, port):
+#    """The addresses this resolver gives for a name; [] for none."""
+#    got = CACHE.get((name, port))
+#    if got and got[0] > time.monotonic():
+#        return got[1]
+#    out = None
+#    for _ in range(2):
+#        qid = random.randrange(65536)
+#        way, asked = await asyncio.get_running_loop().create_datagram_endpoint(
+#            lambda: Asked(qid), remote_addr=(RESOLVER, port))
+#        try:
+#            way.sendto(question(name, qid))
+#            out = addresses(await asyncio.wait_for(asked.done, DNS_WAIT))
+#            break
+#        except (OSError, asyncio.TimeoutError, IndexError, struct.error):
+#            continue
+#        finally:
+#            way.close()
+#    if out is None:
+#        raise Refused(504, "the name was not looked up")
+#    if len(CACHE) > 5000:
+#        CACHE.clear()
+#    CACHE[(name, port)] = (time.monotonic() + DNS_KEEP, out)
+#    return out
+#
+#
+#def outside(ip):
+#    """An address out on the internet that is none of our servers'."""
+#    a = ipaddress.IPv4Address(ip)
+#    return a.is_global and not a.is_multicast and not a.is_reserved and ip not in SET.never
+#
+#
+#async def way_to(host, port, client):
+#    """[(address, port, what to say first)] to open for this name."""
+#    if port not in PORTS:
+#        raise Refused(403, "only the web's ports")
+#    try:
+#        ips = [str(ipaddress.IPv4Address(host))]
+#    except ValueError:
+#        if not NAME.fullmatch(host):
+#            raise Refused(400, "not a name")
+#        ips = await lookup(host, SET.ips[client])
+#        if any(ip in SET.self_ips for ip in ips):
+#            # A routed name: nginx here, told who it is for - and where nginx
+#            # has no door for that (a single machine), its own port.
+#            door = SET.door.get(port)
+#            if not door:
+#                return [("127.0.0.1", port, b"")]
+#            line = "PROXY TCP4 %s %s 40000 %d\r\n" % (client, sorted(SET.self_ips)[0], port)
+#            return [("127.0.0.1", door, line.encode())]
+#    ips = [ip for ip in ips if outside(ip)]
+#    if not ips:
+#        raise Refused(403, "nowhere to go")
+#    return [(ip, port, b"") for ip in ips[:3]]
+#
+#
+#async def reach(host, port, client):
+#    for ip, p, first in await way_to(host, port, client):
+#        try:
+#            r, w = await asyncio.wait_for(asyncio.open_connection(ip, p, limit=CHUNK), CONNECT_WAIT)
+#        except (OSError, asyncio.TimeoutError):
+#            continue
+#        if first:
+#            w.write(first)
+#        return r, w
+#    raise Refused(502, "it did not answer")
+#
+#
+## ------------------------------------------------------------------ carrying
+#class Beat:
+#    """When anything last went either way; an idle pair is closed."""
+#
+#    def __init__(self):
+#        self.at = time.monotonic()
+#
+#
+#async def pour(r, w, beat, most=None):
+#    """Everything from one side to the other, or `most` bytes of it."""
+#    while most is None or most > 0:
+#        try:
+#            data = await asyncio.wait_for(r.read(CHUNK if most is None else min(CHUNK, most)), IDLE)
+#        except asyncio.TimeoutError:
+#            if time.monotonic() - beat.at >= IDLE:
+#                raise
+#            continue
+#        if not data:
+#            break
+#        beat.at = time.monotonic()
+#        if most is not None:
+#            most -= len(data)
+#        w.write(data)
+#        await asyncio.wait_for(w.drain(), IDLE)
+#    else:
+#        return
+#    if w.can_write_eof():
+#        w.write_eof()
+#
+#
+#async def both(a, b):
+#    """Until both sides are done, or either breaks."""
+#    tasks = [asyncio.ensure_future(a), asyncio.ensure_future(b)]
+#    try:
+#        await asyncio.gather(*tasks)
+#    finally:
+#        for t in tasks:
+#            t.cancel()
+#        await asyncio.gather(*tasks, return_exceptions=True)
+#
+#
+#def target(text, default):
+#    """(name, port) of "name:port"."""
+#    host, _, port = text.rpartition(":") if re.search(r":\d{1,5}$", text) else (text, "", default)
+#    return host.strip().lower().rstrip("."), int(port)
+#
+#
+#async def one(r, w, client):
+#    try:
+#        head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), HEAD_WAIT)
+#    except asyncio.IncompleteReadError:
+#        return
+#    except asyncio.LimitOverrunError:
+#        raise Refused(431, "too long")
+#    lines = head.decode("latin-1").split("\r\n")
+#    parts = lines[0].split(" ")
+#    if len(parts) != 3 or not METHOD.fullmatch(parts[0]) or not parts[2].startswith("HTTP/1."):
+#        raise Refused(400, "not a request")
+#    method, what, _ = parts
+#    beat = Beat()
+#    if method == "CONNECT":
+#        host, port = target(what, 443)
+#        ur, uw = await reach(host, port, client)
+#        try:
+#            w.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+#            await both(pour(r, uw, beat), pour(ur, w, beat))
+#        finally:
+#            uw.close()
+#        return
+#    # Plain HTTP, with the whole address in the first line: a console's
+#    # downloads. One request to a connection, so that each is sent where it
+#    # says and the answer's end is the connection's.
+#    try:
+#        url = urllib.parse.urlsplit(what)
+#        host, port = (url.hostname or "").rstrip("."), url.port or 80
+#    except ValueError:
+#        raise Refused(400, "not an address")
+#    if url.scheme != "http" or not host or port == 443:
+#        raise Refused(400, "not an address")
+#    length, chunked, keep = 0, False, []
+#    for line in lines[1:-2]:
+#        key, colon, value = line.partition(":")
+#        low = key.lower()
+#        if not colon or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", key):
+#            raise Refused(400, "not a request")
+#        if low == "content-length":
+#            if not re.fullmatch(r"\d{1,15}", value.strip()) or length:
+#                raise Refused(400, "not a request")
+#            length = int(value)
+#        if low == "transfer-encoding":
+#            chunked = True
+#        if low not in HOP and low != "host":
+#            keep.append(line)
+#    if chunked and length:
+#        raise Refused(400, "not a request")
+#    path = urllib.parse.urlunsplit(("", "", url.path or "/", url.query, ""))
+#    send = ["%s %s HTTP/1.1" % (method, path),
+#            "Host: " + (host if port == 80 else "%s:%d" % (host, port))] + keep + ["Connection: close"]
+#    ur, uw = await reach(host, port, client)
+#    try:
+#        uw.write(("\r\n".join(send) + "\r\n\r\n").encode("latin-1"))
+#        body = asyncio.ensure_future(pour(r, uw, beat, None if chunked else length))
+#        try:
+#            await pour(ur, w, beat)
+#        finally:
+#            body.cancel()
+#            await asyncio.gather(body, return_exceptions=True)
+#    finally:
+#        uw.close()
+#
+#
+#REASON = {400: "Bad Request", 403: "Forbidden", 431: "Request Header Fields Too Large",
+#          502: "Bad Gateway", 504: "Gateway Timeout"}
+#
+#
+#async def serve(r, w):
+#    peer = w.get_extra_info("peername")
+#    client = peer[0] if peer else ""
+#    mine = OPEN.setdefault(client, set())
+#    me = asyncio.current_task()
+#    try:
+#        # Not a word to anybody else: nothing here to find. Nor to one
+#        # connection too many: it is shut before anything of it is read.
+#        if client not in SET.fresh().ips \
+#                or len(mine) >= PER_IP or sum(map(len, OPEN.values())) >= IN_ALL:
+#            return
+#        mine.add(me)
+#        await one(r, w, client)
+#    except Refused as e:
+#        code, why = e.args
+#        text = why.encode()
+#        w.write(("HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n"
+#                 "Connection: close\r\n\r\n" % (code, REASON[code], len(text))).encode() + text)
+#    except (OSError, asyncio.TimeoutError, asyncio.CancelledError):
+#        pass
+#    except Exception as e:
+#        say("a connection failed: %r" % e)
+#    finally:
+#        mine.discard(me)
+#        if not mine and OPEN.get(client) is mine:
+#            OPEN.pop(client, None)
+#        w.close()
+#
+#
+#async def sweep():
+#    """Shut what an address that is no longer let in still has open."""
+#    while True:
+#        await asyncio.sleep(SWEEP)
+#        SET.fresh()
+#        for ip in [ip for ip in OPEN if ip not in SET.ips]:
+#            for task in list(OPEN.get(ip) or ()):
+#                task.cancel()
+#
+#
+#async def main():
+#    port = SET.fresh().port
+#    server = await asyncio.start_server(serve, "0.0.0.0", port, limit=HEAD_MAX, backlog=1024)
+#    say("listening on %d for %d address(es)" % (port, len(SET.ips)))
+#    async with server:
+#        await sweep()
+#
+#
+#if __name__ == "__main__":
+#    if len(sys.argv) > 1:
+#        print(__doc__)
+#        sys.exit(0 if sys.argv[1] in ("-h", "--help") else 1)
+#    try:
+#        asyncio.run(main())
+#    except KeyboardInterrupt:
+#        pass
+#__END_SMARTDNS_PROXY__
+
+#__BEGIN_SMARTDNS_PROXY_SERVICE__
+#[Unit]
+#Description=doctor-dns HTTP proxy for consoles
+#After=network-online.target dnsmasq.service
+#Wants=network-online.target
+#ConditionPathExists=/var/lib/smart-dns/proxy.json
+#
+#[Service]
+#Type=simple
+#ExecStart=/usr/bin/python3 /usr/local/bin/smartdns-proxy
+#Restart=always
+#RestartSec=5
+#LimitNOFILE=65535
+## It reads what strangers on the customers' lines send: no root, nothing to
+## write, and no sight of the rest of the machine.
+#User=proxy
+#Group=proxy
+#NoNewPrivileges=yes
+#CapabilityBoundingSet=
+#ProtectSystem=strict
+#ProtectHome=yes
+#PrivateTmp=yes
+#PrivateDevices=yes
+#ProtectKernelTunables=yes
+#ProtectControlGroups=yes
+#RestrictAddressFamilies=AF_INET AF_UNIX
+#
+#[Install]
+#WantedBy=multi-user.target
+#__END_SMARTDNS_PROXY_SERVICE__
 
 #__BEGIN_SMARTDNS_MANAGE__
 ##!/usr/bin/env python3
@@ -67448,6 +68169,8 @@ exit 0
 #"Security ← DNS over HTTPS ← Max Protection ← Custom، و آدرس DoH.": "Security ← DNS over HTTPS ← Max Protection ← Custom, and the DoH address.",
 #"Send All Traffic را خاموش کنید": "turn Send All Traffic off",
 #"Send All Traffic را روشن کنید": "turn Send All Traffic on",
+#"Settings ← Network ← Set Up Internet Connection ← Custom؛ در مرحلهٔ Proxy Server گزینهٔ Use را بزنید و آدرس و پورت بالا را بنویسید.": "Settings → Network → Set Up Internet Connection → Custom; at the Proxy Server step choose Use and enter the address and port above.",
+#"Settings ← Network ← Settings ← Set Up Internet Connection؛ روی شبکهٔ خودتان دکمهٔ Options را بزنید ← Advanced Settings ← Proxy Server را روی Use بگذارید و آدرس و پورت بالا را بنویسید.": "Settings → Network → Settings → Set Up Internet Connection; press Options on your own network → Advanced Settings → set Proxy Server to Use and enter the address and port above.",
 #"Settings ← VPN ← Add؛ نوع L2TP/IPsec. تیک «Use default gateway on remote network» را نگه دارید (خودش روشن است).": "Settings → VPN → Add; type L2TP/IPsec. Leave \"Use default gateway on remote network\" ticked (it is by default).",
 #"Settings ← VPN ← Add؛ نوع «L2TP/IPsec with pre-shared key»، Secret را در Pre-shared key بگذارید. بعد در Network Connections، Properties ← Networking ← IPv4 ← Advanced، تیک «Use default gateway on remote network» را بردارید.": "Settings ← VPN ← Add; type \"L2TP/IPsec with pre-shared key\", the Secret goes in Pre-shared key. Then in Network Connections, Properties ← Networking ← IPv4 ← Advanced, untick \"Use default gateway on remote network\".",
 #"Splash فقط روی wss و wssmux است، یا همراه یک رمزگذاری": "Splash is only on wss and wssmux, or with an encryption",
@@ -67602,6 +68325,7 @@ exit 0
 #"آخرین گزارش": "Last report",
 #"آخرین گزارش:": "Last report:",
 #"آدرس": "Address",
+#"آدرس (Address)": "Address",
 #"آدرس API:": "API address:",
 #"آدرس DNS": "DNS address",
 #"آدرس DNS اصلی؛ اگر چند سرور باشد، همه": "The main DNS address; all of them when there are several servers",
@@ -67914,6 +68638,7 @@ exit 0
 #"اگر رله است، از کدام سرور خارج برود؟": "If it is a relay, which exit should it go out of?",
 #"اگر روی سرورها VPN یا سرویس دیگری هم دارید که ۴۴۳ یا ۸۰ می‌خواهد.": "If you also run a VPN or another service on the servers that needs 443 or 80.",
 #"اگر سرویس کلید نمی‌خواهد خالی بگذارید": "Leave it empty if the service wants no key",
+#"اگر عوض کردن DNS روی کنسولتان جواب نداد، این را امتحان کنید. آی‌پی اینترنتتان باید ثبت باشد؛ نام کاربری و رمز ندارد.": "If changing the DNS on your console did not work, try this. Your internet IP must be registered; there is no username or password.",
 #"اگر نمی‌دانید خالی بگذارید؛ بعد از ذخیرهٔ کلید، فهرست مدل‌ها همین‌جا می‌آید. مدل باید بتواند از ابزار استفاده کند.": "Not sure? Leave it empty; once the key is saved, the models are listed here. It has to be a model that can use tools.",
 #"اگر کانال بنویسید، هر مشتری اول باید عضو آن شود تا ربات برایش کار کند. ربات را در کانال": "With a channel here, every customer has to join it before the bot works for them. Make the bot an",
 #"اگر گوشی گم شد، به جای کد اپ یکی از این‌ها را بزنید. هر کدام فقط یک بار کار می‌کند.": "If the phone is lost, type one of these in place of the app's code. Each works only once.",
@@ -68313,6 +69038,7 @@ exit 0
 #"تا وقتی وصل هستید همهٔ اینترنت شما از این سرور رد می‌شود و": "While you are connected all of your internet goes through this server, and",
 #"تا وقتی وصل هستید همهٔ مصرف اینترنت از حجم شما کم می‌شود، نه فقط سرویس‌ها. این اتصال فیلترشکن نیست. اگر قبلاً Send All Traffic را خاموش کرده بودید، الان روشنش کنید.": "While you are connected all of your internet use comes off your data, not only the services. This connection does not get around filtering. If you had turned Send All Traffic off before, turn it on now.",
 #"تا چند دقیقهٔ دیگر بکاپ و نصب‌کننده را می‌گیرد.": "It picks up the backup and installer within a few minutes.",
+#"تا یک دقیقه دیگر": "within a minute",
 #"تا یک دقیقه دیگر از": "Within a minute from",
 #"تا ۳ روز دیگر تمام می‌شود.": "run out within 3 days.",
 #"تا ۳۰ ثانیهٔ دیگر روی رله‌ها بسته می‌شود": "It closes on the relays within 30 seconds",
@@ -68949,6 +69675,7 @@ exit 0
 #"را تونل رلهٔ": "as the tunnel of relay",
 #"را خود سرویس دارد": "is the service's own",
 #"را خود سرویس روی رله دارد": "is the service's own on the relay",
+#"را در «اشتراک پورت» به سرویس خودتان داده‌اید": "to your own service in Port sharing",
 #"را دوباره بنویسید — آدرس دیگری آنجا باعث می‌شود سرویس گاهی کار کند و گاهی نه.": "again — another address there makes the service work sometimes and sometimes not.",
 #"را می‌گیرد — وضعیتش همین‌جاست": "— its status is right here",
 #"را نصب کنید": "- install it",
@@ -69142,7 +69869,9 @@ exit 0
 #"روشن تا": "On until",
 #"روشن در هر دو سر": "On at both ends",
 #"روشن روی سرور خارج": "Running on the exit",
+#"روشن شد؛ رله‌ها ظرف یک دقیقه می‌گیرند": "is on; the relays take it within a minute",
 #"روشن شد؛ یک پیام آزمایشی به تلگرامتان رفت": "turned on; a test message went to your Telegram",
+#"روشن نشد:": "did not start:",
 #"روشن نیست — نصب‌کننده را دوباره اجرا کنید": "is not running - run the installer again",
 #"روشن کردن": "Turn on",
 #"روشن کردن DNS عمومی": "Turn public DNS on",
@@ -69167,6 +69896,8 @@ exit 0
 #"روش‌های «پورت‌ها» فقط معکوس‌اند. icmp و تونل‌های کرنلی که مستقیم می‌روند درگاه نمی‌خواهند؛ درگاه پایین برای بقیه است.": "The “ports” methods are reverse only. icmp and kernel tunnels run direct take no port; the port below is for the rest.",
 #"روش‌های «پورت‌ها»ی C-Tunnel فقط معکوس‌اند": "C-Tunnel's “ports” methods are reverse only",
 #"روی": "on",
+#"روی PS4": "On PS4",
+#"روی PS5": "On PS5",
 #"روی UDP — در آزمایش ما وصل نشد": "Over UDP — did not connect in our test",
 #"روی UDP، برای مسیری که بسته گم می‌کند": "Over UDP, for a path that loses packets",
 #"روی این رله OpenVPN روشن نیست": "OpenVPN is not on for this relay",
@@ -69180,6 +69911,7 @@ exit 0
 #"روی رله دست برنامهٔ دیگری است (": "on the relay is held by another program (",
 #"روی رله را تونل دلخواه به": "on the relay is taken by the custom tunnel to",
 #"روی رله مال": "on the relay is taken by",
+#"روی رله مال پروکسی کنسول است": "on the relay is the console proxy's",
 #"روی رله گرفته است:": "is taken on the relay:",
 #"روی رله.": "on the relay.",
 #"روی سرور": "On server",
@@ -70159,6 +70891,11 @@ exit 0
 #"پروفایل‌ها همان‌های خود BackPack‌اند و روی هر دو سر تونل نوشته می‌شوند؛ «پیش‌فرض» یعنی تونل همان‌طور که تا حالا بود. مستقیم throughput ندارد و در حالت معکوس throughput فقط روی kcp است. با عوض کردن پروفایل، تونل یک بار ری‌استارت می‌شود.": "The presets are BackPack's own and are written at both ends of the tunnel; \"default\" is the tunnel as it has always been. Direct has no throughput, and in reverse throughput is on kcp only. Changing the preset restarts the tunnel once.",
 #"پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن": "Customers' OpenVPN profiles (UDP and TCP) and its settings",
 #"پروفایل‌های خود C-Tunnel. AUTO وقتی تونل بیکار است ECO می‌ماند و زیر بار به TURBO یا HYPER می‌رود؛ هر تغییرش تونل را یک لحظه ری‌استارت می‌کند، پس برای بازی‌ای که وسطش قطع شدن مهم است TURBO ثابت بهتر است. تونل‌های کرنلی بدون موتور (مستقیم، بیرون از روش‌های موتوردار) همیشه ECO‌اند.": "C-Tunnel's own profiles. AUTO stays on ECO while the tunnel is idle and goes to TURBO or HYPER under load; each change restarts the tunnel for a moment, so for a game where a drop mid-match matters, a fixed TURBO is better. Kernel tunnels with no engine (direct, outside the engine methods) are always ECO.",
+#"پروکسی برای ورود، فروشگاه و دانلود است. خود بازی آنلاین از آن رد نمی‌شود، پس پینگ را کم نمی‌کند. بهتر است DNS سرویس را هم روی کنسول نگه دارید. همهٔ چیزی که کنسول از پروکسی می‌فرستد از حجم شما کم می‌شود.": "The proxy is for sign-in, the store and downloads. Online play itself does not go through it, so it does not lower ping. It is best to keep the service's DNS on the console too. Everything the console sends through the proxy counts toward your volume.",
+#"پروکسی کنسول": "Console proxy",
+#"پروکسی کنسول (PS5 و PS4)": "Console proxy (PS5 and PS4)",
+#"پروکسی کنسول خاموش شد؛ رله‌ها ظرف یک دقیقه می‌گیرند": "The console proxy is off; the relays take it within a minute",
+#"پروکسی کنسول روی پورت": "The console proxy on port",
 #"پشتیبان": "Standby",
 #"پشتیبان باید یکی از نودها باشد": "The standby must be one of the nodes",
 #"پشتیبان هر ۶ ساعت آخرین بکاپ پنل (رمزگذاری‌شده با رمز بکاپ) و نصب‌کننده را از همین سرور می‌گیرد و نگه می‌دارد. همهٔ رله‌ها و نودها هم آدرسش را می‌دانند.": "Every 6 hours the standby gets the panel’s latest backup (encrypted with the backup password) and the installer from this server and keeps them. All relays and nodes know its address too.",
@@ -70228,6 +70965,7 @@ exit 0
 #"پنل‌ها": "Panels",
 #"پنهان": "Hidden",
 #"پورت": "Port",
+#"پورت (Port)": "Port",
 #"پورت TCP": "TCP port",
 #"پورت UDP": "UDP port",
 #"پورت باید از ۱۰۲۴ تا ۶۵۵۳۵ باشد": "The port must be from 1024 to 65535",
@@ -70419,6 +71157,7 @@ exit 0
 #"کمترین روز مانده": "Fewest days left",
 #"کمی صبر کنید": "Wait a little",
 #"کند": "Slow",
+#"کنسول‌ها برای پروکسی رمز نمی‌پرسند، پس فقط آی‌پی‌های ثبت‌شدهٔ مشتری‌های فعال اجازه دارند، حتی اگر قفل رله باز باشد. سایت‌های قالب مشتری مثل همیشه از سرور خارج می‌روند؛ بقیه مستقیم از خود رله باز می‌شوند، پس مصرف رله بیشتر می‌شود و آن سایت‌ها آی‌پی رله را می‌بینند. همه‌اش در حجم مشتری حساب می‌شود.": "Consoles ask for no password for a proxy, so only the registered addresses of active customers are let in, even with the relay's lock off. The sites in the customer's template go through the exit as always; others open straight from the relay itself, so the relay uses more bandwidth and those sites see the relay's IP. All of it counts toward the customer's volume.",
 #"کنید؛ تلگرام فقط به ادمین می‌گوید چه کسی عضو است. کانال عمومی را با @ بنویسید؛ کانال خصوصی را با آیدی عددی‌اش (با -100 شروع می‌شود) و لینک دعوتش. خالی بگذارید تا خاموش شود.": "of the channel; Telegram tells only an admin who is in it. Write a public channel with @, a private one by its number (it starts with -100) and its invitation link. Leave it empty to turn this off.",
 #"که فقط مشتری‌ها، پلن‌ها و کارت شما را می‌بیند": "that sees only your customers, plans and card",
 #"کوئری DoH": "DoH query",
@@ -70519,6 +71258,7 @@ exit 0
 #"یک نام کاربری انگلیسی برای ورود به پنل وب انتخاب کنید (حروف انگلیسی و عدد، مثلاً ali_gamer):": "Choose an English username for signing in to the web panel (English letters and numbers, e.g. ali_gamer):",
 #"یک نسخهٔ پشتیبان بفرستید.": "Upload a backup.",
 #"یک نفر ثبت‌نام کند یا خودتان یک حساب بسازید": "Someone signs up, or you make an account yourself",
+#"یک پروکسی HTTP روی همهٔ رله‌ها. مشتری در تنظیمات شبکهٔ کنسول فقط آدرس رله و این پورت را می‌نویسد؛ راهنمایش در پنل مشتری می‌آید. برای ورود، فروشگاه و دانلود است؛ خود مسابقه UDP است و از آن رد نمی‌شود، پس پینگ را کم نمی‌کند.": "An HTTP proxy on every relay. In the console's network settings the customer enters only the relay's address and this port; the guide is in the customer panel. It is for sign-in, the store and downloads; the match itself is UDP and does not go through it, so it does not lower ping.",
 #"یک پلن تست رایگانِ روشن دیگر هست؛ اول آن را خاموش کنید": "Another free trial plan is on; turn it off first",
 #"یک پلن کوچک رایگان تا مشتری قبل از خرید امتحان کند": "A small free plan to try before buying",
 #"یکی از رله‌هاست": "is one of the relays",
@@ -70718,6 +71458,7 @@ exit 0
 #"🎫 پشتیبانی": "🎫 Support",
 #"🎫 پشتیبانی: تیکت و گفتگو با پشتیبانی": "🎫 Support: tickets and chat with support",
 #"🎮 شامل:": "🎮 Includes:",
+#"🎮 پروکسی کنسول (PS5 و PS4)": "🎮 Console proxy (PS5 and PS4)",
 #"🏷 اعمال کد تخفیف": "🏷 Apply a discount code",
 #"🏷 با کد تخفیف": "🏷 With discount code",
 #"🏷 قیمت پلن:": "🏷 Plan price:",

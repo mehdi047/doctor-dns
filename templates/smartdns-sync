@@ -38,6 +38,7 @@ import json
 import math
 import os
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -1247,6 +1248,7 @@ RELAY_LOG_PARTS = (
     ("dnsmasq", "DNS — dnsmasq", ("dnsmasq",), 40),
     ("templates", "DNS قالب‌ها", ("smartdns-dns@*",), 40),
     ("doh", "DNS امن — DoH و DoT", ("smartdns-doh",), 40),
+    ("proxy", "پروکسی کنسول", ("smartdns-proxy",), 20),
     ("nginx", "nginx", ("nginx",), 40),
     ("coturn", "STUN — coturn", ("coturn",), 30),
     ("acl", "ذخیرهٔ فهرست مشتری‌ها", ("smartdns-acl-save",), 20),
@@ -1824,7 +1826,7 @@ SHARE_HTTP_PORT = 5294
 SHARE_CHAIN = "sharedoor"
 SHARE_NAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 # This relay's own ports, which a shared name may not be sent to.
-SHARE_NEVER = {22, 53, 80, 443, 853, 1119, 4070, 3478, 5293, 5294, 5297, 5298, 5299,
+SHARE_NEVER = {22, 53, 80, 443, 853, 1119, 4070, 3478, 5291, 5292, 5293, 5294, 5297, 5298, 5299,
                5335, 8054, 8055, 8402, 8443, 8445, 8446, 8453, 8454, 8853, 15353,
                18080, 18443, 18843, 14070, 11119}
 SHARE_STATE = {"shares": None}
@@ -2018,6 +2020,117 @@ def write_doh_state(tokens, ports, assignment, allowed):
         fh.write(text)
     os.chmod(tmp, 0o600)
     os.replace(tmp, DOH_STATE)
+
+
+# ------------------------------------------------------------ console proxy
+# smartdns-proxy: an HTTP proxy for consoles that take one, on the port the
+# admin panel picked. It is let in by address, and only by address, so its
+# port is shut to everybody else whether or not the relay's lock is on.
+PROXY_CONF = "/var/lib/smart-dns/proxy.json"
+PROXY_UNIT = "smartdns-proxy"
+PROXY_UNIT_FILE = "/etc/systemd/system/smartdns-proxy.service"
+PROXY_CHAINS = (("proxy_gate", "input", "-10"), ("proxy_in", "input", "10"),
+                ("proxy_out", "output", "10"))
+# nginx's own ports, for the names this relay routes.
+PROXY_DOORS = {"443": 5291, "80": 5292}
+PROXY_REPORT = {"state": None}
+
+
+def proxy_rules(port):
+    return {"proxy_gate": ['iifname != "lo" ip saddr != @allowed tcp dport %d drop' % port,
+                           'iifname != "lo" meta nfproto ipv6 tcp dport %d drop' % port],
+            "proxy_in": ["ip saddr @allowed tcp dport %d update @up { ip saddr counter }" % port],
+            "proxy_out": ["ip daddr @allowed tcp sport %d update @down { ip daddr counter }" % port]}
+
+
+def proxy_firewall(port):
+    """The rules for this port, or none for 0. Looked at every time: whatever
+    loads the relay's own table again takes them with it."""
+    rules = proxy_rules(port) if port else {}
+    for chain, hook, priority in PROXY_CHAINS:
+        want = rules.get(chain) or []
+        listed = nft("list", "chain", "inet", "smartdns", chain)
+        have = (listed.stdout or "") if listed.returncode == 0 else None
+        if have is None:
+            if not want:
+                continue
+            r = nft("add", "chain", "inet", "smartdns", chain,
+                    "{ type filter hook %s priority %s ; policy accept ; }" % (hook, priority))
+            if r.returncode != 0:
+                raise RuntimeError("nft: %s" % (r.stderr or "").strip()[:200])
+            have = ""
+        if len(re.findall(r"port %d\b" % port, have)) == len(want) \
+                == len(re.findall(r"port \d+", have)):
+            continue
+        nft("flush", "chain", "inet", "smartdns", chain)
+        for rule in want:
+            r = nft("add", "rule", "inet", "smartdns", chain, rule)
+            if r.returncode != 0:
+                raise RuntimeError("nft: %s" % (r.stderr or "").strip()[:200])
+
+
+def proxy_conf(port, ports, assignment, allowed, never):
+    ours = {CFG.get("SELF_IP"), answer_ip()} - {None, ""}
+    return {"port": port,
+            "ips": {ip: ports.get(assignment.get(ip), MAIN_DNS_PORT) for ip in sorted(allowed)},
+            "self": sorted(ours),
+            "never": sorted((local_ipv4s() | {current_exit_ip()}
+                             | {ip for ip in never if isinstance(ip, str) and is_ipv4(ip)})
+                            - ours - {None, ""}),
+            # A single machine's nginx is the exit's: no such ports there.
+            "door": {} if is_single() else PROXY_DOORS}
+
+
+def apply_proxy(raw, ports, assignment, allowed):
+    """Bring the console proxy to what the admin panel set. None from a panel
+    that does not know of it."""
+    if not isinstance(raw, dict):
+        return
+    port = raw.get("port")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
+        port = 0
+    active = sh("systemctl", "is-active", PROXY_UNIT).returncode == 0
+    if not port:
+        if active or os.path.exists(PROXY_CONF):
+            sh("systemctl", "disable", "--now", PROXY_UNIT)
+            if os.path.exists(PROXY_CONF):
+                os.unlink(PROXY_CONF)
+            log(INFO, "the console proxy is off")
+        proxy_firewall(0)
+        PROXY_REPORT["state"] = {"port": 0, "error": ""}
+        return
+    if not os.path.exists(PROXY_UNIT_FILE):
+        raise RuntimeError("smartdns-proxy is not installed here - run the installer again")
+    holder = foreign_port_holders((port,), PROXY_UNIT + ".service").get(port)
+    if holder:
+        if active:
+            sh("systemctl", "disable", "--now", PROXY_UNIT)
+        proxy_firewall(0)          # it is somebody else's port: not ours to shut
+        raise RuntimeError("port %d is taken here by %s" % (port, holder))
+    # Shut before it listens.
+    proxy_firewall(port)
+    try:
+        was = json.loads(read_text(PROXY_CONF) or "{}").get("port")
+    except (ValueError, AttributeError):
+        was = None
+    text = json.dumps(proxy_conf(port, ports, assignment, allowed, raw.get("never") or []),
+                      sort_keys=True)
+    if read_text(PROXY_CONF) != text:
+        tmp = PROXY_CONF + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        shutil.chown(tmp, "root", "proxy")
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, PROXY_CONF)
+    if not active or was != port:
+        sh("systemctl", "reset-failed", PROXY_UNIT)
+        sh("systemctl", "enable", PROXY_UNIT)
+        r = sh("systemctl", "restart", PROXY_UNIT)
+        if r.returncode != 0:
+            raise RuntimeError("smartdns-proxy did not start: %s" % (r.stderr or "").strip()[-200:])
+        log(INFO, "the console proxy is on, port %d" % port)
+    PROXY_REPORT["state"] = {"port": port, "error": ""}
 
 
 # ---------------------------------------------------------------- upstream
@@ -5990,6 +6103,8 @@ def sync_once():
         payload["backpack"] = "%d.%d.%d" % have
     if TUNNEL_HEALTH["checked_at"] and tunnel_engine_on():
         payload["tunnel_health"] = dict(TUNNEL_HEALTH, down=TUNNEL_DOWN["down"])
+    if PROXY_REPORT["state"] is not None:
+        payload["proxy_state"] = PROXY_REPORT["state"]
     if WG_REPORT["state"] is not None:
         if WG_REPORT["state"].get("on"):
             try:
@@ -6281,6 +6396,15 @@ def sync_once():
         r = acl("del", ip)
         log(INFO if r.returncode == 0 else ERROR, "removed %s%s" % (
             ip, "" if r.returncode == 0 else " FAILED: " + r.stderr.strip()))
+
+    try:
+        # After the set is filled, and only from a round whose resolvers are
+        # known: who is let in, and which one answers each.
+        if ports is not None:
+            apply_proxy(answer.get("proxy"), ports, assignment, want)
+    except Exception as e:
+        PROXY_REPORT["state"] = {"port": 0, "error": str(e)[:300]}
+        log_exception("the console proxy not applied: %s" % e)
 
     # After the set is filled, not before: enforcing while the kernel list is
     # still empty is refused, and would leave the relay open for another cycle.
@@ -9176,6 +9300,34 @@ L2TP_PLAIN_HELP = ("<h3>تنظیم</h3>"
                    "می‌شود.</p>")
 
 
+def proxy_box(info):
+    """The console proxy, on every server of the customer's that has it on."""
+    rows = [(s, s["proxy"]) for s in (info or {}).get("servers") or []
+            if isinstance(s, dict) and is_ipv4(str(s.get("ip") or ""))
+            and isinstance(s.get("proxy"), int) and 0 < s["proxy"] < 65536]
+    if not rows:
+        return ""
+    out = ["<details class='pw' id='proxy'><summary>🎮 پروکسی کنسول (PS5 و PS4)</summary>"
+           "<p class='note'>اگر عوض کردن DNS روی کنسولتان جواب نداد، این را امتحان کنید. آی‌پی "
+           "اینترنتتان باید ثبت باشد؛ نام کاربری و رمز ندارد.</p>"]
+    for s, port in rows:
+        if len(rows) > 1:
+            out.append("<h3>%s</h3>" % html.escape(
+                str(s.get("note") or "")[:120] or "سرور %d" % int(s.get("n") or 0)))
+        out.append(copy_field(s["ip"], "آدرس (Address)") + copy_field(str(port), "پورت (Port)"))
+    out.append("<h3>روی PS5</h3>"
+               "<p class='note'>Settings ← Network ← Settings ← Set Up Internet Connection؛ روی شبکهٔ "
+               "خودتان دکمهٔ Options را بزنید ← Advanced Settings ← Proxy Server را روی Use بگذارید "
+               "و آدرس و پورت بالا را بنویسید.</p>"
+               "<h3>روی PS4</h3>"
+               "<p class='note'>Settings ← Network ← Set Up Internet Connection ← Custom؛ در مرحلهٔ "
+               "Proxy Server گزینهٔ Use را بزنید و آدرس و پورت بالا را بنویسید.</p>"
+               "<p class='note'>پروکسی برای ورود، فروشگاه و دانلود است. خود بازی آنلاین از آن رد "
+               "نمی‌شود، پس پینگ را کم نمی‌کند. بهتر است DNS سرویس را هم روی کنسول نگه دارید. "
+               "همهٔ چیزی که کنسول از پروکسی می‌فرستد از حجم شما کم می‌شود.</p></details>")
+    return "".join(out)
+
+
 def l2tp_box(info):
     """L2TP on the account page, when it is offered: the sign-in that keeps
     the customer's address registered while they are connected."""
@@ -10660,7 +10812,7 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
                 "سرویس قطع شد، همین صفحه را باز کنید و این دکمه را بزنید.</p>")
         home += body + ["<a class='btn ghost' href='/usage'>📊 نمودار مصرف و سرعت</a>"]
         sections["setup"] = [dns_box(info), qlog_box(info), manual_ip_box("/"), ip_manage_box(info),
-                             doh_box(info), wg_box(info), ovpn_box(info), l2tp_box(info)]
+                             doh_box(info), proxy_box(info), wg_box(info), ovpn_box(info), l2tp_box(info)]
         sections["ping"] = [ping_box(info)]
         sections["buy"] = [trial_box(info), receipt_box(info), device_box(info)]
         sections["wallet"] = [wallet_box(info),

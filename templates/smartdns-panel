@@ -1027,6 +1027,32 @@ def share_spec(store):
     return [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) else []
 
 
+def proxy_port(store):
+    """The console proxy's port on the relays, or 0 while it is off."""
+    raw = store.setting("proxy_port") or ""
+    return int(raw) if raw.isdigit() and 1024 <= int(raw) <= 65535 else 0
+
+
+def proxy_report(store, who, state):
+    """How the console proxy is on a relay: customers are given its address
+    only from there."""
+    if not isinstance(state, dict):
+        return
+    text = json.dumps({"port": report_int(state.get("port"), 0, 65535) or 0,
+                       "error": str(state.get("error") or "")[:300]}, sort_keys=True)
+    if store.setting("proxy_state:" + who) != text:
+        store.set_setting("proxy_state:" + who, text)
+
+
+def proxy_on(store, ip):
+    """The port this server's console proxy answers on now, or None."""
+    try:
+        port = json.loads(store.setting("proxy_state:" + ip) or "{}").get("port")
+    except (ValueError, AttributeError):
+        return None
+    return port if port and port == proxy_port(store) else None
+
+
 def exit_ports_spec(store):
     """Where the admin panel put the exits' 443 and 80, for the nodes."""
     out = {}
@@ -5852,7 +5878,9 @@ def customer_servers(store, user, relays):
                     "dot": host or None,
                     "doh": "https://%s/dns-query/%s" % (host, token) if host else None,
                     "doq": "quic://%s" % host
-                    if host and store.setting("doq:" + ip) == "1" else None})
+                    if host and store.setting("doq:" + ip) == "1" else None,
+                    # The console proxy there: its port, at the same address.
+                    "proxy": proxy_on(store, ip)})
     return out
 
 
@@ -8215,6 +8243,7 @@ class API(http.server.BaseHTTPRequestHandler):
             doq = "1" if doh_host and body.get("doq") is True else "0"
             if self.store.setting("doq:" + who) != doq:
                 self.store.set_setting("doq:" + who, doq)
+            proxy_report(self.store, who, body.get("proxy_state"))
             # Which resolvers the relay asks and how the admin's last pick
             # went there, for the settings page. Written only when it changes.
             # How the admin panel's name for DoH is going on this relay.
@@ -8402,6 +8431,11 @@ class API(http.server.BaseHTTPRequestHandler):
                                     # The operator's own service sharing 443
                                     # and 80 with the customers.
                                     "shares": share_spec(self.store),
+                                    # The console proxy: its port, and our
+                                    # other servers, which it never opens.
+                                    "proxy": {"port": proxy_port(self.store),
+                                              "never": sorted({exit_self()} | set(self.relays)
+                                                              | set(self.nodes))},
                                     # Whose DNS to keep for the support report.
                                     "qlog": qlog_wanted(self.store),
                                     # The name the admin panel gave DoH, if any.

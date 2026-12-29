@@ -1,0 +1,28 @@
+[Unit]
+Description=doctor-dns HTTP proxy for consoles
+After=network-online.target dnsmasq.service
+Wants=network-online.target
+ConditionPathExists=/var/lib/smart-dns/proxy.json
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/smartdns-proxy
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+# It reads what strangers on the customers' lines send: no root, nothing to
+# write, and no sight of the rest of the machine.
+User=proxy
+Group=proxy
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -769,6 +769,7 @@ tunnel_port_problem() {
         8402) echo "where certificates are proved" ;;
         3478) echo "STUN on the relay" ;;
         5298) echo "the relay's page that sends addresses not let in to the customer panel" ;;
+        5291|5292) echo "the relay's console proxy" ;;
         5297|8853|8454) echo "the relay's DoH and DoT for addresses not let in" ;;
         "$TUNNEL_LOCAL_HTTPS"|"$TUNNEL_LOCAL_HTTP"|"$TUNNEL_LOCAL_API"|"$TUNNEL_LOCAL_SPOTIFY"|"$TUNNEL_LOCAL_BLIZZARD") echo "the tunnel's own end on the relay" ;;
     esac
@@ -1864,6 +1865,11 @@ uninstall() {
         systemctl disable "$svc" >/dev/null 2>&1 || true
         info "stopped and disabled $svc"
     done
+    if [ -f /var/lib/smart-dns/proxy.json ]; then
+        systemctl disable --now smartdns-proxy.service >/dev/null 2>&1 || true
+        rm -f /var/lib/smart-dns/proxy.json
+        info "stopped the console proxy"
+    fi
     # Turned on from the admin panel too, and it holds the proxy's password.
     if [ -f /etc/smart-dns/out-proxy.json ]; then
         systemctl disable --now smartdns-out.service >/dev/null 2>&1 || true
@@ -3877,7 +3883,14 @@ EOF
     chmod +x /usr/local/bin/smartdns-doh
     note_file /usr/local/bin/smartdns-doh
     install_payload DOH_SERVICE /etc/systemd/system/smartdns-doh.service || true
+    # The HTTP proxy for consoles. Off until the admin panel turns it on:
+    # smartdns-sync writes its settings and starts it.
+    payload SMARTDNS_PROXY > /usr/local/bin/smartdns-proxy
+    chmod +x /usr/local/bin/smartdns-proxy
+    note_file /usr/local/bin/smartdns-proxy
+    install_payload SMARTDNS_PROXY_SERVICE /etc/systemd/system/smartdns-proxy.service || true
     systemctl daemon-reload
+    systemctl try-restart smartdns-proxy.service >/dev/null 2>&1 || true
     enable_service smartdns-sync.service
     systemctl restart smartdns-sync.service
     enable_service smartdns-doh.service

@@ -2673,6 +2673,7 @@ TUNNEL_RESERVED = {22: "ssh", 53: "DNS", 80: "پراکسی", 443: "پراکسی"
                    # same port on every address cannot start beside them.
                    5297: "DNS", 5298: "صفحهٔ رله", 8054: "DoT", 8055: "DoH",
                    8453: "DoH", 8454: "DoH", 8853: "DoT",
+                   5291: "پروکسی کنسول", 5292: "پروکسی کنسول",
                    5293: "اشتراک پورت", 5294: "اشتراک پورت"}
 
 
@@ -2953,6 +2954,8 @@ def tunnel_port_problem(port, ip, direction, to=None):
     to = to or exit_address()
     listens = ip if direction == "reverse" else to
     if direction == "reverse":
+        if port == proxy_port_now():
+            return "درگاه %d روی رله مال پروکسی کنسول است" % port
         # The relay listens: not on a port its WireGuard or OpenVPN has, nor
         # on one of its other tunnels' custom ports.
         what = vpn_ports().get(port)
@@ -6935,6 +6938,65 @@ def exit_port_problem(port, public, current):
     if port_listened(port):
         return "روی پورت %d سرویس دیگری گوش می‌دهد" % port
     return ""
+
+
+PROXY_DEFAULT = 3128
+
+
+def proxy_port_now():
+    raw = setting("proxy_port") or ""
+    return int(raw) if raw.isdigit() else 0
+
+
+def proxy_port_problem(port):
+    """Why the relays cannot have the console proxy on this port, or ""."""
+    if not 1024 <= port <= 65535:
+        return "پورت باید از ۱۰۲۴ تا ۶۵۵۳۵ باشد"
+    what = TUNNEL_RESERVED.get(port) or vpn_ports("tcp").get(port)
+    if what or 5299 <= port <= 5999 or NODE_TUNNEL_BASE <= port < NODE_TUNNEL_BASE + 1000:
+        return "پورت %d را خود سرویس روی رله دارد" % port
+    for relay, _, spec in all_tunnels():
+        if spec.get("port") == port or any(port in custom_span(c) for c in spec.get("custom") or []):
+            return "پورت %d را تونل رلهٔ %s گرفته است" % (port, relay)
+    try:
+        shares = json.loads(setting("port_shares") or "[]")
+    except ValueError:
+        shares = []
+    if any(isinstance(s, dict) and s.get("port") == port for s in shares):
+        return "پورت %d را در «اشتراک پورت» به سرویس خودتان داده‌اید" % port
+    return ""
+
+
+def proxy_card(p):
+    """The console proxy: on or off, its port, and how it is on each relay."""
+    port, rows = proxy_port_now(), []
+    for ip in relay_list():
+        try:
+            state = json.loads(setting("proxy_state:" + ip) or "{}")
+        except ValueError:
+            state = {}
+        if state.get("error"):
+            word = "<span class='bad'>روشن نشد: %s</span>" % html.escape(state["error"])
+        elif port and state.get("port") == port:
+            word = "<span class='ok'>روشن</span>"
+        else:
+            word = "<span class='muted'>%s</span>" % ("تا یک دقیقه دیگر" if port else "خاموش")
+        rows.append("<tr><td dir='ltr'>%s</td><td>%s</td></tr>" % (html.escape(ip), word))
+    return (
+        "<div class='card' id='proxy'><h2>پروکسی کنسول (PS5 و PS4)</h2>"
+        "<p class='muted'>یک پروکسی HTTP روی همهٔ رله‌ها. مشتری در تنظیمات شبکهٔ کنسول فقط آدرس رله "
+        "و این پورت را می‌نویسد؛ راهنمایش در پنل مشتری می‌آید. برای ورود، فروشگاه و دانلود است؛ خود "
+        "مسابقه UDP است و از آن رد نمی‌شود، پس پینگ را کم نمی‌کند.</p>"
+        "<p class='muted'>کنسول‌ها برای پروکسی رمز نمی‌پرسند، پس فقط آی‌پی‌های ثبت‌شدهٔ مشتری‌های فعال "
+        "اجازه دارند، حتی اگر قفل رله باز باشد. سایت‌های قالب مشتری مثل همیشه از سرور خارج "
+        "می‌روند؛ بقیه مستقیم از خود رله باز می‌شوند، پس مصرف رله بیشتر می‌شود و آن سایت‌ها آی‌پی "
+        "رله را می‌بینند. همه‌اش در حجم مشتری حساب می‌شود.</p>"
+        "<form method='post' action='/%s/proxy-save' class='row'>"
+        "<label><input type='checkbox' name='on' value='1'%s> روشن</label>"
+        "<label>پورت</label><input name='port' value='%d' type='number' min='1024' max='65535'"
+        " dir='ltr' style='width:110px'><button>ذخیره</button></form>%s</div>"
+        % (p, " checked" if port else "", port or PROXY_DEFAULT,
+           "<table><tr><th>رله</th><th>وضعیت</th></tr>%s</table>" % "".join(rows) if rows else ""))
 
 
 def ports_card(p):
@@ -12339,7 +12401,7 @@ ACTION_SECTION = {
     "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
     "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
     "dns-bench": "settings", "dns-upstream": "settings", "dns-tuning": "settings",
-    "exit-ports": "settings", "port-shares": "settings", "alert-silent": "nodes",
+    "exit-ports": "settings", "port-shares": "settings", "proxy-save": "settings", "alert-silent": "nodes",
     "doh-name": "settings",
     "telegram-required": "settings", "portal-open": "settings", "calendar-save": "settings", "watch-start": "logs", "watch-stop": "logs", "diagnose-start": "logs", "domain-test": "logs",
     "local-names": "settings", "admin-idle": OWNER, "out-save": OWNER, "out-off": OWNER,
@@ -16476,6 +16538,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
         if is_owner():
             out.append(out_card(p))
         out.append(doh_name_card(p))
+        out.append(proxy_card(p))
         if not one_server():
             out.append(ports_card(p))
 
@@ -19015,6 +19078,20 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 "سرویس روی %d و %d سرور خارج رفت؛ ۴۴۳ و ۸۰ برای سرویس خودتان آزاد است. "
                 "نودها ظرف یک دقیقه همین را می‌گیرند" % (want[0], want[1])))
 
+        if rest == "proxy-save":
+            if one("on") != "1":
+                put_setting("proxy_port", "")
+                return self.redirect("settings?m=پروکسی کنسول خاموش شد؛ رله‌ها ظرف یک دقیقه می‌گیرند")
+            raw = one("port").strip()
+            if not raw.isdigit():
+                return self.redirect("settings?m=!پورت را با عدد بنویسید")
+            why = proxy_port_problem(int(raw))
+            if why:
+                return self.redirect("settings?m=!%s" % why)
+            put_setting("proxy_port", int(raw))
+            return self.redirect("settings?m=پروکسی کنسول روی پورت %d روشن شد؛ رله‌ها ظرف یک "
+                                 "دقیقه می‌گیرند" % int(raw))
+
         if rest == "port-shares":
             shares, seen = [], set()
             reserved = {self_name for self_name in (setting("doh_name"), panel_host()) if self_name}
@@ -19031,7 +19108,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
                         return self.redirect("settings?m=!اسم «%s» درست نیست" % name[:60])
                     if name in reserved:
                         return self.redirect("settings?m=!«%s» اسم خود سرویس است" % name)
-                    if not 1 <= port <= 65535 or port in TUNNEL_RESERVED:
+                    if not 1 <= port <= 65535 or port in TUNNEL_RESERVED \
+                            or port == proxy_port_now():
                         return self.redirect("settings?m=!پورت %d را خود سرویس روی رله دارد"
                                              % port)
                     if (kind, name) in seen:
