@@ -6235,6 +6235,8 @@ exit 0
 #import os
 #import random
 #import re
+#import socket
+#import struct
 #import subprocess
 #import sys
 #import time
@@ -6272,6 +6274,15 @@ exit 0
 #TUNE_LATEST = 24 * 3600       # and by then even so
 #TUNE_AGAIN = 600              # after a try that no relay answered
 #TUNE_QUIET = 20000            # bytes in three seconds: less is nobody playing
+## On some ways into Iran a filter looks at the first packet between two ports:
+## when that is WireGuard's, nothing more passes between those two, and when it
+## is anything else, all does, WireGuard too. It can come over a link that has
+## worked for a day. So a port is opened with a few packets that say nothing,
+## and a link that is down moves to another port, less often as it stays down.
+#OPENERS = 5
+#RETRY_FILE = "retry.json"
+#RETRY = (45, 900)             # seconds: the first move, and the most between two
+#RETRY_SOME = (600, 3600)      # while another relay is reached, and in use
 #KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
 ## Where no customer's packet may go, whatever a list says.
 #PRIVATE = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
@@ -6689,8 +6700,84 @@ exit 0
 #    return total
 #
 #
+#def checksum(b):
+#    b += b"\0" * (len(b) % 2)
+#    t = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+#    while t >> 16:
+#        t = (t & 0xffff) + (t >> 16)
+#    return ~t & 0xffff or 0xffff
+#
+#
+#def open_way(port, ends):
+#    """A few packets of nothing from this port to each (address, port), ahead
+#    of WireGuard's own; the relay's WireGuard throws them away. Raw, as
+#    WireGuard may have the port already. Without them it is only as before."""
+#    try:
+#        with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_UDP) as s:
+#            for n in range(OPENERS):
+#                for ip, to in ends:
+#                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+#                        u.connect((ip, to))
+#                        me = u.getsockname()[0]
+#                    # Never 1 to 4, which is how WireGuard's begin.
+#                    data = bytes([random.randint(64, 255)]) + os.urandom(random.randint(50, 200))
+#                    size = 8 + len(data)
+#                    head_ = struct.pack("!HHH", port, to, size)
+#                    over = socket.inet_aton(me) + socket.inet_aton(ip) + struct.pack("!HH", 17, size)
+#                    s.sendto(head_ + struct.pack("!H", checksum(over + head_ + b"\0\0" + data))
+#                             + data, (ip, 0))
+#                time.sleep(0.03)
+#    except OSError:
+#        pass
+#
+#
+#def ends_of(text):
+#    """The (address, port) of every relay in a config, or in what wg shows."""
+#    return [(ip, int(p)) for ip, p in re.findall(r"(\d+\.\d+\.\d+\.\d+):(\d+)\s*$", text or "", re.M)]
+#
+#
 #def set_port(port):
+#    open_way(int(port), ends_of(run("wg", "show", EXIT_IF, "endpoints").stdout))
 #    return run("wg", "set", EXIT_IF, "listen-port", str(port)).returncode == 0
+#
+#
+#def new_port():
+#    """Another port, kept for the next start; tune looks at it once it is up."""
+#    port = random.randint(*TUNE_PORTS)
+#    write(os.path.join(DIR, TUNE_FILE), json.dumps({"port": port}), 0o600)
+#    return port
+#
+#
+#def retry(seen, now):
+#    """Move to another port while a relay is not reached. `seen`: each
+#    relay's last handshake, seconds ago. True when it moved."""
+#    import fcntl
+#    path = os.path.join(DIR, RETRY_FILE)
+#    if seen and all(alive(a) for a in seen.values()):
+#        if os.path.exists(path):
+#            os.unlink(path)
+#        return False
+#    try:
+#        got = json.loads(read(path) or "")
+#        since, tries = int(got["since"]), max(0, min(int(got["tries"]), 20))
+#    except (ValueError, TypeError, KeyError):
+#        since = tries = None
+#    if since is None or since > now:
+#        write(path, json.dumps({"since": int(now), "tries": 0}), 0o600)
+#        return False
+#    first, most = RETRY_SOME if any(alive(a) for a in seen.values()) else RETRY
+#    if now - since < min(first * 2 ** tries, most):
+#        return False
+#    fd = os.open(DIR, os.O_RDONLY)
+#    try:
+#        try:
+#            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+#        except OSError:
+#            return False      # tune is at it
+#        write(path, json.dumps({"since": int(now), "tries": tries + 1}), 0o600)
+#        return any(set_port(new_port()) for _ in range(3))
+#    finally:
+#        os.close(fd)
 #
 #
 #def carried():
@@ -6812,18 +6899,28 @@ exit 0
 #    for name in ours_up():
 #        if name != EXIT_IF:
 #            link_down(name)
+#    port, up = tuned().get("port"), EXIT_IF in ours_up()
+#    if not up and not port:
+#        port = new_port()
+#    # Every relay as it starts, and one that is added later.
+#    had = ends_of(read(os.path.join(DIR, EXIT_IF + ".conf"))) if up else []
+#    ends = [(r["ip"], r["port"]) for r in spec["relays"]]
+#    from_ = port or int(run("wg", "show", EXIT_IF, "listen-port").stdout.strip() or 0)
+#    if from_ and set(ends) - set(had):
+#        open_way(from_, sorted(set(ends) - set(had)))
 #    try:
-#        link_up(EXIT_IF, exit_conf(spec, tuned().get("port")), spec["addr"], [(str(LINK_NET),)])
+#        link_up(EXIT_IF, exit_conf(spec, port), spec["addr"], [(str(LINK_NET),)])
 #    except RuntimeError:
-#        if not tuned().get("port"):
+#        if not port:
 #            raise
 #        # Something else has the port by now: any other, and tuned again.
-#        os.unlink(os.path.join(DIR, TUNE_FILE))
-#        link_up(EXIT_IF, exit_conf(spec), spec["addr"], [(str(LINK_NET),)])
+#        port = new_port()
+#        open_way(port, ends)
+#        link_up(EXIT_IF, exit_conf(spec, port), spec["addr"], [(str(LINK_NET),)])
 #    turn_on_forwarding()
 #    iptables_let(True)
 #    seen = handshakes(EXIT_IF)
-#    if any(alive(a) for a in seen.values()):
+#    if not retry(seen, time.time()) and any(alive(a) for a in seen.values()):
 #        tune_later()
 #    return {"on": True, "relays": {r["ip"]: seen.get(r["pub"]) for r in spec["relays"]}}
 #
@@ -6845,7 +6942,7 @@ exit 0
 #        if read(TRACE_FWD) is None:
 #            run("sysctl", "-qw", "net.ipv4.ip_forward=0")
 #    for path in (os.path.join(NFT_D, NFT_NAME), os.path.join(DIR, NFT_NAME),
-#                 os.path.join(DIR, TUNE_FILE)):
+#                 os.path.join(DIR, TUNE_FILE), os.path.join(DIR, RETRY_FILE)):
 #        if os.path.exists(path):
 #            os.unlink(path)
 #    run("nft", "delete", "table", "inet", TABLE)
@@ -53685,8 +53782,8 @@ exit 0
 #    "ipway": ("IP addresses", "آی‌پی‌ها"),
 #    "ipway.ok": ("the way between the servers is up", "راه بین سرورها وصل است"),
 #    "ipway.full": ("L2TP customers' internet passes through", "اینترنت مشتری‌های L2TP رد می‌شود"),
-#    "ipway.bad": ("not connected - the relay's UDP ports 51830-51837 must be open",
-#                  "وصل نیست؛ پورت‌های UDP ۵۱۸۳۰ تا ۵۱۸۳۷ رله باید باز باشد"),
+#    "ipway.bad": ("not connected - it keeps trying by itself; the relay's UDP ports 51830-51837 must be open",
+#                  "وصل نیست و خودش دوباره امتحان می‌کند؛ پورت‌های UDP ۵۱۸۳۰ تا ۵۱۸۳۷ رله باید باز باشد"),
 #    "ipway.lock": ("its firewall is not loaded", "فایروالش بار نشده است"),
 #    "ipway.fwd": ("forwarding is off in the kernel", "عبور ترافیک در هستهٔ سرور خاموش است"),
 #    "cert": ("Certificate", "گواهی HTTPS"),

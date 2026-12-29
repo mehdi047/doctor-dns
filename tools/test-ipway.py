@@ -520,6 +520,30 @@ got = way.tune()
 check("a relay that does not answer changes nothing, and is asked again soon",
       got.get("why") == "no answer" and state["port"] == 61002 and way.tuned()["port"] == 61002
       and way.tuned()["wait"] == way.TUNE_AGAIN, (got, way.tuned()))
+
+print("a link that is down")
+sent, way.open_way = [], lambda port, ends: sent.append((port, ends))
+real_run, retry_file = way.run, os.path.join(way.DIR, way.RETRY_FILE)
+way.run = lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "K1\t5.5.5.5:51830\nK2\t(none)\n"}) \
+    if a[-1] == "endpoints" else real_run(*a, **k)
+way.random.sample = kept[-1]
+moves = lambda seen, times: [t for t in times if way.retry(seen, t)]
+check("both reached: nothing is done", not moves({"a": 5, "b": 9}, range(0, 9000, 30)) and not os.path.exists(retry_file))
+got = moves({"a": None}, range(0, 7200, 30))
+check("none reached: another port in a minute, then less and less often",
+      got[0] <= 60 and got[1] - got[0] <= 120 and max(b - a for a, b in zip(got, got[1:])) == 900, got)
+check("  opened with other packets before WireGuard has it", sent and sent[-1] == (state["port"], [("5.5.5.5", 51830)]), sent[-2:])
+check("  and kept for the next start", way.tuned()["port"] == state["port"] and "at" not in way.tuned(), way.tuned())
+way.retry({"a": 3}, 8000)
+check("reached again: it starts from the beginning", not os.path.exists(retry_file))
+got = moves({"a": 3, "b": 999}, range(0, 14400, 30))
+check("one of two reached: seldom, the other is in use", got[0] >= 600 and 5 <= len(got) + 1 <= 8, got)
+way.write(retry_file, "{broken", 0o600)
+check("a broken file is begun anew", not way.retry({"a": None}, 100) and json.loads(way.read(retry_file))["since"] == 100)
+check("the relays of a config are read", way.ends_of(way.exit_conf({"priv": "k", "relays": [
+    {"pub": "p", "addr": "10.69.0.1", "ip": "5.5.5.5", "port": 51831}]}, 61000)) == [("5.5.5.5", 51831)])
+check("a checksum as UDP has it", way.checksum(b"\x45\x00\x00\x73\x00\x00\x40\x00\x40\x11\x00\x00"
+                                               b"\xc0\xa8\x00\x01\xc0\xa8\x00\xc7") == 0xb861)
 way.run, way.ping_min, way.time.sleep, way.ours_up, way.handshakes, way.random.sample = kept
 way.os.open = opened
 rel = way.relay_nft({"lists": {"3": ["34.107.0.0/17"]}, "clients": {}, "custom": {}, "through": None,

@@ -227,6 +227,43 @@ try:
         time.sleep(3)
         check("and it carries", ping(C, GAME, "10.66.0.2") or ping(C, GAME, "10.66.0.2"))
 
+    print("a filter that shuts a pair of ports begun by WireGuard")
+    sh("nft -f -", I, """table ip filt {
+    set good { type inet_service . inet_service; flags dynamic; }
+    set bad { type inet_service . inet_service; flags dynamic; }
+    chain f { type filter hook forward priority 0; policy accept;
+        ip saddr 198.51.100.2 udp dport 51830 jump look; }
+    chain look {
+        udp sport . udp dport @bad counter drop
+        udp sport . udp dport @good accept
+        @th,64,8 1 add @bad { udp sport . udp dport } drop
+        add @good { udp sport . udp dport }
+    }
+}
+""")
+    shook = lambda: sh("wg show ddip latest-handshakes", E).stdout.split()[1] != "0"
+    kept_port = os.path.join(TMP, E, "way", "tune.json")
+    sh("ip link del ddip", E)
+    ipway(E, "apply", exits[E])
+    time.sleep(3)
+    check("a link that starts gets through", shook())
+    # The filter forgets, and sees WireGuard's first: as a day-old link broke.
+    sh("nft flush set ip filt good; nft add element ip filt bad '{ %s . 51830 }'"
+       % sh("wg show ddip listen-port", E).stdout.strip(), I)
+    sh("ip link del ddip", E)
+    was = json.load(open(kept_port))["port"]
+    ipway(E, "apply", exits[E])
+    time.sleep(3)
+    check("shut, it is down", not shook())
+    with open(os.path.join(TMP, E, "way", "retry.json"), "w") as fh:
+        json.dump({"since": int(time.time()) - 60, "tries": 0}, fh)
+    ipway(E, "apply", exits[E])
+    time.sleep(3)
+    check("a minute later it has moved, and is up", shook() and json.load(open(kept_port))["port"] != was)
+    sh("nft delete table ip filt", I)
+    ipway(R, "apply", relay)
+    check("the customer is carried again", ping(C, GAME, "10.66.0.2") or ping(C, GAME, "10.66.0.2"))
+
     print("L2TP carrying everything")
     check("a listed address goes by the exit",
           seen_from(C, GAME, "10.68.0.2") == "198.51.100.2", seen_from(C, GAME, "10.68.0.2"))
