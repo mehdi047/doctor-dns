@@ -377,7 +377,16 @@ for p, to in ((5291, "$sni_out"), (5292, "${to_exit}_http")):
     block = conf[conf.index("listen 127.0.0.1:%d proxy_protocol;" % p):]
     block = block[:block.index("}\n    ") if to[1] != "{" else block.index("_http;") + 6]
     check("  door %d: loopback, the customer's address taken from the line, routed names only" % p,
-          "set_real_ip_from 127.0.0.1;" in block and "proxy_pass %s" % to in block, block)
+          "proxy_pass %s" % to in block, block)
+live = "\n".join(l for l in conf.splitlines() if not l.strip().startswith("#"))
+check("  read without the module older nginx lacks, for the exit and for the usage both",
+      "set_real_ip_from" not in live and "map $customer $to_exit {" in live
+      and "log_format usage '$customer " in live
+      and '""      $remote_addr;\n        default $proxy_protocol_addr;' in live)
+inst = read("tools", "installer-logic.sh")
+check("a config nginx refuses does not stay: the one before it goes back",
+      'cp -a "$was" /etc/nginx/nginx.conf' in inst and inst.count("\n        nginx_takes\n") == 1
+      and "\nnginx_takes\n" in inst and "nginx -t || die" not in inst)
 admin = read("templates", "smartdns-admin")
 check("a page of its own in the menu, for who may change settings",
       '("proxy", "پروکسی کنسول")' in admin and '"proxy": "settings"' in admin

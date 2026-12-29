@@ -67,7 +67,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # What this file is. Written to the machine once an install finishes, so the
 # next run can tell whether it is an upgrade, a re-run, or somebody about to
 # put an older version over a newer one by accident.
-VERSION="1.1.0"
+VERSION="1.1.1"
 
 # What this install did, so uninstall can undo exactly that and nothing more.
 # Without it, removal would be guesswork: whether dnsmasq was ours or already
@@ -393,11 +393,23 @@ relay_doh() {
         else
             install_payload RELAY_NGINX /etc/nginx/nginx.conf || true
         fi
-        nginx -t || die "nginx rejected the DoH config; the previous one is in $BACKUP_DIR"
+        nginx_takes
         systemctl reload nginx 2>/dev/null || systemctl restart nginx
     fi
     touch /etc/smart-dns/doh
     info "DNS over HTTPS on https://$DOH_HOST/dns-query, over TLS on $DOH_HOST:853, over QUIC on quic://$DOH_HOST"
+}
+
+# Is nginx.conf, as just written, one this machine's nginx takes? If not, the
+# one before it goes back: left there, nginx would not come up again after a
+# reboot. The refused one is kept beside the backups, to be looked at.
+nginx_takes() {
+    nginx -t && return 0
+    local was="$BACKUP_DIR/nginx.conf.$STAMP"
+    [ -f "$was" ] || die "nginx rejected the config"
+    cp -a /etc/nginx/nginx.conf "$BACKUP_DIR/nginx.conf.refused"
+    cp -a "$was" /etc/nginx/nginx.conf
+    die "nginx rejected the new config - the previous one is back in place, the new one is $BACKUP_DIR/nginx.conf.refused"
 }
 
 install_payload() {
@@ -2991,7 +3003,7 @@ if [ "$ROLE" = relay ]; then
 else
     install_payload EXIT_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1 || true
 fi
-nginx -t || die "nginx rejected the config; the previous one is in $BACKUP_DIR"
+nginx_takes
 enable_service nginx nginx
 
 # ---------------------------------------------------------------- unbound

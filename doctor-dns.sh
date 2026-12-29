@@ -67,7 +67,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # What this file is. Written to the machine once an install finishes, so the
 # next run can tell whether it is an upgrade, a re-run, or somebody about to
 # put an older version over a newer one by accident.
-VERSION="1.1.0"
+VERSION="1.1.1"
 
 # What this install did, so uninstall can undo exactly that and nothing more.
 # Without it, removal would be guesswork: whether dnsmasq was ours or already
@@ -393,11 +393,23 @@ relay_doh() {
         else
             install_payload RELAY_NGINX /etc/nginx/nginx.conf || true
         fi
-        nginx -t || die "nginx rejected the DoH config; the previous one is in $BACKUP_DIR"
+        nginx_takes
         systemctl reload nginx 2>/dev/null || systemctl restart nginx
     fi
     touch /etc/smart-dns/doh
     info "DNS over HTTPS on https://$DOH_HOST/dns-query, over TLS on $DOH_HOST:853, over QUIC on quic://$DOH_HOST"
+}
+
+# Is nginx.conf, as just written, one this machine's nginx takes? If not, the
+# one before it goes back: left there, nginx would not come up again after a
+# reboot. The refused one is kept beside the backups, to be looked at.
+nginx_takes() {
+    nginx -t && return 0
+    local was="$BACKUP_DIR/nginx.conf.$STAMP"
+    [ -f "$was" ] || die "nginx rejected the config"
+    cp -a /etc/nginx/nginx.conf "$BACKUP_DIR/nginx.conf.refused"
+    cp -a "$was" /etc/nginx/nginx.conf
+    die "nginx rejected the new config - the previous one is back in place, the new one is $BACKUP_DIR/nginx.conf.refused"
 }
 
 install_payload() {
@@ -2991,7 +3003,7 @@ if [ "$ROLE" = relay ]; then
 else
     install_payload EXIT_NGINX /etc/nginx/nginx.conf && NGINX_CHANGED=1 || true
 fi
-nginx -t || die "nginx rejected the config; the previous one is in $BACKUP_DIR"
+nginx_takes
 enable_service nginx nginx
 
 # ---------------------------------------------------------------- unbound
@@ -4925,6 +4937,15 @@ exit 0
 #    map_hash_max_size 16384;
 #    map_hash_bucket_size 256;
 #
+#    # Whose connection it is: the address it came from, or the one the PROXY
+#    # line names on the console proxy's two doors below, which are loopback's
+#    # alone. Not set_real_ip_from: that is a module the nginx of Debian 11 and
+#    # of Ubuntu 22.04 is built without, and it refuses the whole file.
+#    map $proxy_protocol_addr $customer {
+#        ""      $remote_addr;
+#        default $proxy_protocol_addr;
+#    }
+#
 #    # One line per connection, for the customer's "used by service" chart:
 #    # who, which port, which name they asked for, and how much went each way.
 #    # smartdns-sync reads it every half minute, adds it up by service and
@@ -4936,7 +4957,7 @@ exit 0
 #    # "a:443, b:443" when the first refused and nginx went on to the next.
 #    # And how it ended, last of all ($status: 200 carried, 502 or 503 no exit
 #    # reached), for the per-service connection results (#33).
-#    log_format usage '$remote_addr $server_port $ssl_preread_server_name $bytes_sent $bytes_received $upstream_addr $status';
+#    log_format usage '$customer $server_port $ssl_preread_server_name $bytes_sent $bytes_received $upstream_addr $status';
 #    # Not the operator's own service on a shared 443: none of the customers'
 #    # usage, and no customer's quota.
 #    map $gate_share $usage_logged {
@@ -4958,7 +4979,7 @@ exit 0
 #    # Which exit each customer goes through: this relay's own - to_exit -
 #    # unless the admin panel sent them through another, whose upstreams put
 #    # it first. By their address; kept by smartdns-sync.
-#    map $remote_addr $to_exit {
+#    map $customer $to_exit {
 #        include /etc/nginx/smartdns-customer-exits.map;
 #        default to_exit;
 #    }
@@ -5110,7 +5131,6 @@ exit 0
 #    # own usage. Loopback only.
 #    server {
 #        listen 127.0.0.1:5291 proxy_protocol;
-#        set_real_ip_from 127.0.0.1;
 #        ssl_preread on;
 #        proxy_connect_timeout 10s;
 #        proxy_timeout 10m;
@@ -5118,7 +5138,6 @@ exit 0
 #    }
 #    server {
 #        listen 127.0.0.1:5292 proxy_protocol;
-#        set_real_ip_from 127.0.0.1;
 #        proxy_connect_timeout 10s;
 #        proxy_timeout 10m;
 #        proxy_pass ${to_exit}_http;

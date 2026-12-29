@@ -253,7 +253,7 @@ check("  the relay sends those addresses through it, and no others",
       == [("198.18.0.1", "to_ip_93_184_216_20")])
 conf = read("templates/relay-nginx.conf")
 check("  by the customer's address, this relay's own exit for everybody else",
-      "map $remote_addr $to_exit {\n        include /etc/nginx/smartdns-customer-exits.map;\n"
+      "map $customer $to_exit {\n        include /etc/nginx/smartdns-customer-exits.map;\n"
       "        default to_exit;" in conf and "1       ${to_exit}_https;" in conf
       and "default       $share_out;" in conf)
 check("  the installer leaves the list empty, never naming upstreams it did not write",
