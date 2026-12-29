@@ -182,10 +182,22 @@ async def main():
     got = await talk(port, connect("example.com:443"))
     check("an address that is not registered: shut, without a word", got == b"", got)
     write()
-    px.PER_IP, keep = 0, px.PER_IP
+    write(max=1)
+    r1, w1 = await real("127.0.0.1", port)
+    await asyncio.sleep(0.2)
     got = await talk(port, connect("example.com:443"))
     check("too many at once from one address: shut", got == b"", got)
-    px.PER_IP = keep
+    w1.close()
+    write(other="block")
+    await asyncio.sleep(0.2)
+    px.asyncio.open_connection = spy
+    got = await talk(port, connect("example.com:443"))
+    check("names outside the template shut, when the admin says so",
+          got.startswith(b"HTTP/1.1 403 ") and not opened, got)
+    px.asyncio.open_connection = real
+    got = await talk(port, connect("store.playstation.com:443"), b"hi")
+    check("  and the template's still open", got.endswith(b"hi"), got)
+    write()
     px.SWEEP = 0.1
     kept = []
 
@@ -290,6 +302,10 @@ go({"port": 3128, "never": ["9.9.9.9"]}, ("5.1.1.1",))
 check("a customer gone: the file only, nobody else's connections dropped", restarts() == 1
       and json.loads(read(sync.PROXY_CONF))["ips"] == {"5.1.1.1": 5301}
       and len([a for a in ran if a[0] == "nft"]) == n)
+go({"port": 3128, "ips": ["5.2.2.2", "9.1.1.1"], "max": 50, "other": "block"})
+conf = json.loads(read(sync.PROXY_CONF))
+check("some plans only: their addresses, and never one that is not let in",
+      list(conf["ips"]) == ["5.2.2.2"] and conf["max"] == 50 and conf["other"] == "block", conf)
 chains.clear()
 go({"port": 3128})
 check("the relay's table loaded again: its rules put back", len(chains.get("proxy_gate", [])) == 2, chains)
@@ -309,6 +325,9 @@ go({"port": 4128})
 go({"port": 0})
 check("off: stopped, its file and rules gone", not up[0] and not os.path.exists(sync.PROXY_CONF)
       and not any(chains.values()) and sync.PROXY_REPORT["state"] == {"port": 0, "error": ""}, chains)
+sync.sh = lambda *a: R(0, "0 0 198.51.100.4:3128 5.1.1.1:5000\n0 0 198.51.100.4:3128 5.1.1.1:5001\n"
+                          "0 0 198.51.100.4:3128 5.2.2.2:6000\n")
+check("who is on it now", sync.proxy_users(3128) == [["5.1.1.1", 2], ["5.2.2.2", 1]])
 sync.is_single = lambda: True
 check("a single machine has no doors of the relay's",
       sync.proxy_conf(1, {}, {}, set(), [])["door"] == {})
@@ -332,6 +351,26 @@ check("  not while it is on another port still", panel.proxy_on(store, ME) is No
 panel.proxy_report(store, ME, {"port": "x", "error": "e" * 999})
 check("  a broken report is not on", panel.proxy_on(store, ME) is None)
 
+store.set_setting("proxy_port", "3128")
+panel.proxy_report(store, ME, {"port": 3128, "error": "", "on": [["5.1.1.1", 2], ["x", 1], 7]})
+check("who is on it, kept", json.loads(store.setting("proxy_state:" + ME))["on"] == [["5.1.1.1", 2]])
+who = {"plan_id": 2}
+spec = panel.proxy_spec(store, ME, {"9.9.9.9"})
+check("nothing picked: every relay and plan, the rest from the relay", spec == {
+    "port": 3128, "max": None, "other": "direct", "never": ["9.9.9.9"]}
+    and panel.proxy_shown(store, who, ME) == 3128, spec)
+store.set_setting("proxy_relays", '["198.51.100.5"]')
+store.set_setting("proxy_plans", '["1"]')
+store.set_setting("proxy_max", "50")
+store.set_setting("proxy_other", "block")
+spec = panel.proxy_spec(store, ME, set())
+check("only some relays, only some plans", spec["port"] == 0 and spec["ips"] == [] and spec["max"] == 50
+      and spec["other"] == "block" and panel.proxy_spec(store, "198.51.100.5", set())["port"] == 3128
+      and panel.proxy_shown(store, who, ME) is None
+      and panel.proxy_shown(store, {"plan_id": 1}, ME) == 3128, spec)
+store.set_setting("proxy_guide", "0")
+check("the guide hidden", panel.proxy_shown(store, {"plan_id": 1}, ME) is None)
+
 print("nginx, the admin panel and the installer")
 conf = read("templates", "relay-nginx.conf")
 for p, to in ((5291, "$sni_out"), (5292, "${to_exit}_http")):
@@ -340,8 +379,53 @@ for p, to in ((5291, "$sni_out"), (5292, "${to_exit}_http")):
     check("  door %d: loopback, the customer's address taken from the line, routed names only" % p,
           "set_real_ip_from 127.0.0.1;" in block and "proxy_pass %s" % to in block, block)
 admin = read("templates", "smartdns-admin")
-check("the settings page has it, and only who may change settings",
-      "out.append(proxy_card(p))" in admin and '"proxy-save": "settings"' in admin)
+check("a page of its own in the menu, for who may change settings",
+      '("proxy", "پروکسی کنسول")' in admin and '"proxy": "settings"' in admin
+      and '"proxy-save": "settings"' in admin and '"proxy": "gamepad"' in admin)
+adm = load("templates/smartdns-admin", "adm")
+adm.STORE = store
+adm.relay_list = lambda: [ME, "198.51.100.5"]
+adm.setting = adm.wg_setting = lambda k, *a: store.setting(k) or ""
+html_ = adm.proxy_admin_page("p")
+check("  with what was chosen, and who is on it", "value='3128'" in html_ and "value='50'" in html_
+      and "value='block' checked" in html_ and "5.1.1.1" in html_
+      and "value='198.51.100.5' checked" in html_ and "value='%s' checked" % ME not in html_)
+
+
+class Rec:
+    to = None
+    one = adm.Admin.__dict__["one"]
+
+    def redirect(self, to):
+        self.to = to
+
+
+def save(**form):
+    rec = Rec()
+    form = dict({"on": "1", "port": "3128", "guide": "1", "other": "direct", "plans_mode": "all",
+                 "relay": [ME, "198.51.100.5"]}, **form)
+    adm.Admin.action(rec, "proxy-save", {k: v if isinstance(v, list) else [v]
+                                         for k, v in form.items()})
+    return rec.to
+
+
+adm.CFG, adm.DB, adm.REQ.admin = {"ADMIN_PATH": "p", "ADMIN_PORT": "9443"}, store.path \
+    if hasattr(store, "path") else os.path.join(tmp, "panel.db"), None
+adm.panel_mod = lambda: panel
+to = save(port="4128", max="60", other="block", relay=[ME])
+check("saved: every choice where the relays look for it", "m=!" not in to
+      and panel.proxy_spec(store, ME, set())["port"] == 4128
+      and panel.proxy_spec(store, ME, set())["max"] == 60
+      and panel.proxy_spec(store, ME, set())["other"] == "block"
+      and panel.proxy_spec(store, "198.51.100.5", set())["port"] == 0
+      and store.setting("proxy_guide") == "1", to)
+for bad in ({"port": "443"}, {"port": "8443"}, {"port": "5300"}, {"port": "20001"}, {"port": "x"},
+            {"port": "70000"}, {"max": "5"}, {"max": "x"}, {"relay": []}):
+    to = save(**bad)
+    check("  %s refused, nothing changed" % bad, "m=!" in to and store.setting("proxy_port") == "4128", to)
+to = save(on="", port="4128")
+check("off, and its port remembered for next time", "m=!" not in to and panel.proxy_port(store) == 0
+      and "value='4128'" in adm.proxy_admin_page("p"), to)
 logic = read("tools", "installer-logic.sh")
 check("the installer brings it, off, and takes it away", "payload SMARTDNS_PROXY >" in logic
       and "enable_service smartdns-proxy" not in logic

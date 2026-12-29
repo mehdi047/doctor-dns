@@ -1038,7 +1038,10 @@ def proxy_report(store, who, state):
     only from there."""
     if not isinstance(state, dict):
         return
-    text = json.dumps({"port": report_int(state.get("port"), 0, 65535) or 0,
+    on = [[str(x[0]), report_int(x[1], 0, 99999) or 0] for x in state.get("on") or []
+          if isinstance(x, list) and len(x) == 2 and valid_ip(str(x[0]))][:500] \
+        if isinstance(state.get("on"), list) else []
+    text = json.dumps({"port": report_int(state.get("port"), 0, 65535) or 0, "on": on,
                        "error": str(state.get("error") or "")[:300]}, sort_keys=True)
     if store.setting("proxy_state:" + who) != text:
         store.set_setting("proxy_state:" + who, text)
@@ -1051,6 +1054,35 @@ def proxy_on(store, ip):
     except (ValueError, AttributeError):
         return None
     return port if port and port == proxy_port(store) else None
+
+
+def proxy_plan_allows(store, user):
+    only = wg_list(store, "proxy_plans")
+    return only is None or (user["plan_id"] is not None and str(user["plan_id"]) in only)
+
+
+def proxy_shown(store, user, ip):
+    """The console proxy's port on this server, for a customer who has it and
+    is told of it."""
+    if store.setting("proxy_guide") == "0" or not proxy_plan_allows(store, user):
+        return None
+    return proxy_on(store, ip)
+
+
+def proxy_spec(store, who, never):
+    """What this relay does with the console proxy."""
+    only, plans = wg_list(store, "proxy_relays"), wg_list(store, "proxy_plans")
+    most = store.setting("proxy_max") or ""
+    spec = {"port": proxy_port(store) if only is None or who in only else 0,
+            "max": int(most) if most.isdigit() and 20 <= int(most) <= 2000 else None,
+            "other": "block" if store.setting("proxy_other") == "block" else "direct",
+            "never": sorted(never)}
+    if plans is not None:
+        # Only these plans' customers, by their registered addresses.
+        spec["ips"] = sorted(r["ip"] for r in store.q(
+            "SELECT i.ip, u.plan_id FROM ips i JOIN users u ON u.id = i.user_id"
+            " WHERE u.plan_id IS NOT NULL") if str(r["plan_id"]) in plans)
+    return spec
 
 
 def exit_ports_spec(store):
@@ -5880,7 +5912,7 @@ def customer_servers(store, user, relays):
                     "doq": "quic://%s" % host
                     if host and store.setting("doq:" + ip) == "1" else None,
                     # The console proxy there: its port, at the same address.
-                    "proxy": proxy_on(store, ip)})
+                    "proxy": proxy_shown(store, user, ip)})
     return out
 
 
@@ -8433,9 +8465,8 @@ class API(http.server.BaseHTTPRequestHandler):
                                     "shares": share_spec(self.store),
                                     # The console proxy: its port, and our
                                     # other servers, which it never opens.
-                                    "proxy": {"port": proxy_port(self.store),
-                                              "never": sorted({exit_self()} | set(self.relays)
-                                                              | set(self.nodes))},
+                                    "proxy": proxy_spec(self.store, who, {exit_self()}
+                                                        | set(self.relays) | set(self.nodes)),
                                     # Whose DNS to keep for the support report.
                                     "qlog": qlog_wanted(self.store),
                                     # The name the admin panel gave DoH, if any.

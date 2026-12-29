@@ -116,7 +116,7 @@ certificate naming no console host at all.
 | **MTU and DNS of the VPNs** | each of WireGuard, OpenVPN and L2TP can be given its own MTU and DNS, for a connection that stalls; empty, nothing changes |
 | **Out through a SOCKS5** | for a server that cannot reach the outside itself: its own connections go through a SOCKS5 proxy of yours; off until you set it |
 | **Port sharing** | for operators who also sell a VPN: free the exit's 443 and 80 for it, and share the relays' by name |
-| **Console proxy** | an HTTP proxy on the relays for a PS5 or PS4, turned on from the admin panel's settings: the customer types the relay's address and the port, no password; only registered addresses are let in, and it counts towards their volume. For sign-in, the store and downloads - the match itself is UDP and does not go through it |
+| **Console proxy** | an HTTP proxy on the relays for a PS5 or PS4, turned on from the admin panel's Console proxy page, for the relays and plans you pick: the customer types the relay's address and the port, no password; only registered addresses are let in, and it counts towards their volume. For sign-in, the store and downloads - the match itself is UDP and does not go through it |
 | **Tunnels** | BackPack, C-Tunnel or a tool of your own between the relay and the exit, for where the direct path is filtered |
 | **Terminal** | `d-dns`: one menu for everything, over ssh; **Check & fix** finds what is wrong and offers to fix it; `d-dns optimize` tunes the kernel, and undoes it |
 | **Assistant** | say what is wrong in your own words and it looks: read-only, on the AI service and key you give it; what it proposes is applied only when you press the button |
@@ -375,7 +375,7 @@ can see, but a firewall rule you wrote yourself it cannot.
 | **1119** tcp | Battle.net's launcher, carried to the exit | the same |
 | **4070** tcp | Spotify's access point, carried to the exit | the same |
 | **3478** udp | STUN, so a console can work out its own NAT | — |
-| **3128** tcp | only with the console proxy on: its port, changeable in the admin panel's settings, shut to every address not registered | — |
+| **3128** tcp | only with the console proxy on: its port, changeable on the admin panel's Console proxy page, shut to every address not registered | — |
 | **8443** tcp | the customer panel — TLS only, so a relay without a certificate serves no panel at all | the sync API — it answers the relays and nobody else |
 | **8445** tcp | — | the bot API — answers only a key made in the admin panel; open it if your bot runs elsewhere |
 | **8446** tcp | — | loopback only: the exit's route to Google over IPv6, where it has IPv6 |

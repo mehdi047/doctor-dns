@@ -8677,7 +8677,10 @@ exit 0
 #    only from there."""
 #    if not isinstance(state, dict):
 #        return
-#    text = json.dumps({"port": report_int(state.get("port"), 0, 65535) or 0,
+#    on = [[str(x[0]), report_int(x[1], 0, 99999) or 0] for x in state.get("on") or []
+#          if isinstance(x, list) and len(x) == 2 and valid_ip(str(x[0]))][:500] \
+#        if isinstance(state.get("on"), list) else []
+#    text = json.dumps({"port": report_int(state.get("port"), 0, 65535) or 0, "on": on,
 #                       "error": str(state.get("error") or "")[:300]}, sort_keys=True)
 #    if store.setting("proxy_state:" + who) != text:
 #        store.set_setting("proxy_state:" + who, text)
@@ -8690,6 +8693,35 @@ exit 0
 #    except (ValueError, AttributeError):
 #        return None
 #    return port if port and port == proxy_port(store) else None
+#
+#
+#def proxy_plan_allows(store, user):
+#    only = wg_list(store, "proxy_plans")
+#    return only is None or (user["plan_id"] is not None and str(user["plan_id"]) in only)
+#
+#
+#def proxy_shown(store, user, ip):
+#    """The console proxy's port on this server, for a customer who has it and
+#    is told of it."""
+#    if store.setting("proxy_guide") == "0" or not proxy_plan_allows(store, user):
+#        return None
+#    return proxy_on(store, ip)
+#
+#
+#def proxy_spec(store, who, never):
+#    """What this relay does with the console proxy."""
+#    only, plans = wg_list(store, "proxy_relays"), wg_list(store, "proxy_plans")
+#    most = store.setting("proxy_max") or ""
+#    spec = {"port": proxy_port(store) if only is None or who in only else 0,
+#            "max": int(most) if most.isdigit() and 20 <= int(most) <= 2000 else None,
+#            "other": "block" if store.setting("proxy_other") == "block" else "direct",
+#            "never": sorted(never)}
+#    if plans is not None:
+#        # Only these plans' customers, by their registered addresses.
+#        spec["ips"] = sorted(r["ip"] for r in store.q(
+#            "SELECT i.ip, u.plan_id FROM ips i JOIN users u ON u.id = i.user_id"
+#            " WHERE u.plan_id IS NOT NULL") if str(r["plan_id"]) in plans)
+#    return spec
 #
 #
 #def exit_ports_spec(store):
@@ -13519,7 +13551,7 @@ exit 0
 #                    "doq": "quic://%s" % host
 #                    if host and store.setting("doq:" + ip) == "1" else None,
 #                    # The console proxy there: its port, at the same address.
-#                    "proxy": proxy_on(store, ip)})
+#                    "proxy": proxy_shown(store, user, ip)})
 #    return out
 #
 #
@@ -16072,9 +16104,8 @@ exit 0
 #                                    "shares": share_spec(self.store),
 #                                    # The console proxy: its port, and our
 #                                    # other servers, which it never opens.
-#                                    "proxy": {"port": proxy_port(self.store),
-#                                              "never": sorted({exit_self()} | set(self.relays)
-#                                                              | set(self.nodes))},
+#                                    "proxy": proxy_spec(self.store, who, {exit_self()}
+#                                                        | set(self.relays) | set(self.nodes)),
 #                                    # Whose DNS to keep for the support report.
 #                                    "qlog": qlog_wanted(self.store),
 #                                    # The name the admin panel gave DoH, if any.
@@ -21065,7 +21096,7 @@ exit 0
 #                raise RuntimeError("nft: %s" % (r.stderr or "").strip()[:200])
 #
 #
-#def proxy_conf(port, ports, assignment, allowed, never):
+#def proxy_conf(port, ports, assignment, allowed, never, most=None, other=""):
 #    ours = {CFG.get("SELF_IP"), answer_ip()} - {None, ""}
 #    return {"port": port,
 #            "ips": {ip: ports.get(assignment.get(ip), MAIN_DNS_PORT) for ip in sorted(allowed)},
@@ -21074,7 +21105,20 @@ exit 0
 #                             | {ip for ip in never if isinstance(ip, str) and is_ipv4(ip)})
 #                            - ours - {None, ""}),
 #            # A single machine's nginx is the exit's: no such ports there.
-#            "door": {} if is_single() else PROXY_DOORS}
+#            "door": {} if is_single() else PROXY_DOORS,
+#            "max": most if isinstance(most, int) and most > 0 else None,
+#            "other": "block" if other == "block" else "direct"}
+#
+#
+#def proxy_users(port):
+#    """[[address, open connections]] on the console proxy now."""
+#    out = {}
+#    for line in (sh("ss", "-Htn", "state", "established", "sport", "=", ":%d" % port).stdout
+#                 or "").splitlines():
+#        m = re.search(r"\s\S+:%d\s+(?:\[::ffff:)?([0-9.]+)\]?:\d+" % port, line)
+#        if m:
+#            out[m.group(1)] = out.get(m.group(1), 0) + 1
+#    return sorted(([ip, n] for ip, n in out.items()), key=lambda x: (-x[1], x[0]))[:500]
 #
 #
 #def apply_proxy(raw, ports, assignment, allowed):
@@ -21103,14 +21147,16 @@ exit 0
 #            sh("systemctl", "disable", "--now", PROXY_UNIT)
 #        proxy_firewall(0)          # it is somebody else's port: not ours to shut
 #        raise RuntimeError("port %d is taken here by %s" % (port, holder))
+#    if isinstance(raw.get("ips"), list):
+#        allowed = set(allowed) & set(map(str, raw["ips"]))    # some plans only
 #    # Shut before it listens.
 #    proxy_firewall(port)
 #    try:
 #        was = json.loads(read_text(PROXY_CONF) or "{}").get("port")
 #    except (ValueError, AttributeError):
 #        was = None
-#    text = json.dumps(proxy_conf(port, ports, assignment, allowed, raw.get("never") or []),
-#                      sort_keys=True)
+#    text = json.dumps(proxy_conf(port, ports, assignment, allowed, raw.get("never") or [],
+#                                 raw.get("max"), raw.get("other")), sort_keys=True)
 #    if read_text(PROXY_CONF) != text:
 #        tmp = PROXY_CONF + ".tmp"
 #        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
@@ -25100,7 +25146,9 @@ exit 0
 #    if TUNNEL_HEALTH["checked_at"] and tunnel_engine_on():
 #        payload["tunnel_health"] = dict(TUNNEL_HEALTH, down=TUNNEL_DOWN["down"])
 #    if PROXY_REPORT["state"] is not None:
-#        payload["proxy_state"] = PROXY_REPORT["state"]
+#        state = PROXY_REPORT["state"]
+#        payload["proxy_state"] = dict(state, on=proxy_users(state["port"])) \
+#            if state["port"] else state
 #    if WG_REPORT["state"] is not None:
 #        if WG_REPORT["state"].get("on"):
 #            try:
@@ -38214,36 +38262,117 @@ exit 0
 #    return ""
 #
 #
-#def proxy_card(p):
-#    """The console proxy: on or off, its port, and how it is on each relay."""
-#    port, rows = proxy_port_now(), []
-#    for ip in relay_list():
-#        try:
-#            state = json.loads(setting("proxy_state:" + ip) or "{}")
-#        except ValueError:
-#            state = {}
-#        if state.get("error"):
-#            word = "<span class='bad'>روشن نشد: %s</span>" % html.escape(state["error"])
-#        elif port and state.get("port") == port:
-#            word = "<span class='ok'>روشن</span>"
-#        else:
-#            word = "<span class='muted'>%s</span>" % ("تا یک دقیقه دیگر" if port else "خاموش")
-#        rows.append("<tr><td dir='ltr'>%s</td><td>%s</td></tr>" % (html.escape(ip), word))
-#    return (
-#        "<div class='card' id='proxy'><h2>پروکسی کنسول (PS5 و PS4)</h2>"
-#        "<p class='muted'>یک پروکسی HTTP روی همهٔ رله‌ها. مشتری در تنظیمات شبکهٔ کنسول فقط آدرس رله "
-#        "و این پورت را می‌نویسد؛ راهنمایش در پنل مشتری می‌آید. برای ورود، فروشگاه و دانلود است؛ خود "
-#        "مسابقه UDP است و از آن رد نمی‌شود، پس پینگ را کم نمی‌کند.</p>"
+#PROXY_MAX = 400
+#
+#
+#def proxy_state_of(ip):
+#    """What a relay last said of its console proxy."""
+#    try:
+#        state = json.loads(setting("proxy_state:" + ip) or "{}")
+#    except ValueError:
+#        state = {}
+#    return state if isinstance(state, dict) else {}
+#
+#
+#def proxy_admin_page(p):
+#    """The console proxy's tab: how it is on each relay, the admin's choices,
+#    and who is on it now."""
+#    port, relays = proxy_port_now(), relay_list()
+#    picked_relays, picked_plans = wg_list("proxy_relays"), wg_list("proxy_plans")
+#    live = {}
+#    for r in relays:
+#        state = proxy_state_of(r)
+#        if not port or state.get("port") != port:
+#            continue
+#        for item in state.get("on") or []:
+#            if isinstance(item, list) and len(item) == 2:
+#                live.setdefault(str(item[0]), []).append((r, item[1]))
+#    out = ["<div class='card'><h2>🎮 پروکسی کنسول (PS5 و PS4)</h2><div class='grid'>%s</div>"
+#           "<p class='muted'>یک پروکسی HTTP روی رله‌ها. مشتری در تنظیمات شبکهٔ کنسول فقط آدرس رله و "
+#           "پورت را می‌نویسد. برای ورود، فروشگاه و دانلود است؛ خود مسابقه UDP است و از آن رد "
+#           "نمی‌شود، پس پینگ را کم نمی‌کند.</p></div>" % "".join(
+#               "<div class='stat'><div class='n'>%s</div><div class='l'>%s</div></div>" % (v, l)
+#               for v, l in (("روشن" if port else "خاموش", "پروکسی"),
+#                            (port or "—", "پورت"), (len(live), "مشتری وصل الان")))]
+#
+#    def tick(name, value, checked, label):
+#        return ("<label class='tick'><input type='checkbox' name='%s' value='%s'%s>"
+#                "<span>%s</span></label>" % (name, html.escape(value, quote=True),
+#                                             " checked" if checked else "", label))
+#
+#    relay_rows = []
+#    for r in relays:
+#        state, ticked = proxy_state_of(r), picked_relays is None or r in picked_relays
+#        word = ("خاموش" if not port or not ticked
+#                else "<span class='bad'>روشن نشد: %s</span>" % html.escape(str(state["error"]))
+#                if state.get("error")
+#                else "<span class='ok'>روشن</span>" if state.get("port") == port
+#                else "در انتظار رله")
+#        relay_rows.append(tick("relay", r, ticked,
+#                               "<code dir='ltr'>%s</code> — %s" % (html.escape(r), word)))
+#    plan_rows = "".join(tick("plan", str(x["id"]), picked_plans is None
+#                             or str(x["id"]) in picked_plans, vpn_plan_label(x))
+#                        for x in vpn_plans()) or "<span class='muted'>هنوز پلنی نیست</span>"
+#    block = setting("proxy_other") == "block"
+#    out.append(
+#        "<div class='card'><h2>🎮 تنظیمات پروکسی</h2>"
+#        "<form method='post' action='/%s/proxy-save' class='settings'>"
+#        "<div class='set-group'><h3>کلی</h3>"
+#        "<label class='set-row'><span><b>روشن</b><small>پروکسی روی رله‌های انتخاب‌شده</small>"
+#        "</span><input type='checkbox' name='on' value='1'%s></label>"
+#        "<label class='set-row'><span>پورت<small>از ۱۰۲۴ تا ۶۵۵۳۵؛ عوضش کنید، مشتری‌ها باید "
+#        "پورت تازه را در کنسول بنویسند</small></span><input name='port' value='%d' size='6' "
+#        "dir='ltr' inputmode='numeric'></label>"
+#        "<label class='set-row'><span>سقف اتصال هم‌زمان هر آی‌پی<small>از ۲۰ تا ۲۰۰۰؛ "
+#        "پیش‌فرض %d برای چند کنسول در یک خانه کافی است</small></span><input name='max' "
+#        "value='%s' size='6' dir='ltr' placeholder='%d' inputmode='numeric'></label>"
+#        "<label class='set-row'><span><b>راهنما در پنل مشتری</b><small>آدرس، پورت و قدم‌های PS5 و "
+#        "PS4 در بخش «اتصال و DNS». خاموش: پروکسی کار می‌کند ولی مشتری آن را نمی‌بیند</small>"
+#        "</span><input type='checkbox' name='guide' value='1'%s></label></div>"
+#        "<div class='set-group'><h3>سایت‌هایی که در قالب مشتری نیستند</h3>"
+#        "<div class='seg'><label><input type='radio' name='other' value='direct'%s>"
+#        "مستقیم از رله باز شوند</label><label><input type='radio' name='other' value='block'%s>"
+#        "بسته باشند</label></div>"
+#        "<p class='muted'>مستقیم: همه چیز کنسول کار می‌کند، ولی مصرف رله بیشتر می‌شود و آن سایت‌ها "
+#        "آی‌پی رله را می‌بینند. بسته: فقط سایت‌های قالب باز می‌شوند؛ اگر چیزی در کنسول کار نکرد، "
+#        "اسمش را به قالب اضافه کنید.</p></div>"
+#        "<div class='set-group'><h3>رله‌هایی که پروکسی دارند</h3>"
+#        "<div class='set-list'>%s</div></div>"
+#        "<div class='set-group'><h3>پلن‌هایی که پروکسی دارند</h3>"
+#        "<div class='seg'><label><input type='radio' name='plans_mode' value='all'%s>"
+#        "همهٔ پلن‌ها</label><label><input type='radio' name='plans_mode' value='some'%s>"
+#        "فقط این‌ها</label></div><div class='set-list'>%s</div></div>"
+#        "<div class='set-save'><button>ذخیره</button></div></form>"
+#        "<details class='help'><summary>راهنما</summary>"
 #        "<p class='muted'>کنسول‌ها برای پروکسی رمز نمی‌پرسند، پس فقط آی‌پی‌های ثبت‌شدهٔ مشتری‌های فعال "
 #        "اجازه دارند، حتی اگر قفل رله باز باشد. سایت‌های قالب مشتری مثل همیشه از سرور خارج "
-#        "می‌روند؛ بقیه مستقیم از خود رله باز می‌شوند، پس مصرف رله بیشتر می‌شود و آن سایت‌ها آی‌پی "
-#        "رله را می‌بینند. همه‌اش در حجم مشتری حساب می‌شود.</p>"
-#        "<form method='post' action='/%s/proxy-save' class='row'>"
-#        "<label><input type='checkbox' name='on' value='1'%s> روشن</label>"
-#        "<label>پورت</label><input name='port' value='%d' type='number' min='1024' max='65535'"
-#        " dir='ltr' style='width:110px'><button>ذخیره</button></form>%s</div>"
-#        % (p, " checked" if port else "", port or PROXY_DEFAULT,
-#           "<table><tr><th>رله</th><th>وضعیت</th></tr>%s</table>" % "".join(rows) if rows else ""))
+#        "می‌روند. همه‌اش در حجم مشتری حساب می‌شود و با تمام شدن سرویس قطع می‌شود.</p>"
+#        "<p class='muted'>سایتی که در قالب نیست و در ایران فیلتر است، از پروکسی هم باز نمی‌شود، چون "
+#        "رله خودش در ایران است؛ اسمش را به قالب اضافه کنید.</p>"
+#        "<p class='muted'>فقط پورت‌های وب (۸۰ و ۴۴۳) باز است و شبکهٔ داخلی و سرورهای خودتان از "
+#        "پروکسی دیده نمی‌شوند. بهتر است مشتری DNS سرویس را هم روی کنسول نگه دارد.</p>"
+#        "</details></div>"
+#        % (p, " checked" if port else "",
+#           port or int(setting("proxy_port_last") or PROXY_DEFAULT), PROXY_MAX,
+#           html.escape(setting("proxy_max") or "", quote=True), PROXY_MAX,
+#           "" if setting("proxy_guide") == "0" else " checked",
+#           "" if block else " checked", " checked" if block else "",
+#           "".join(relay_rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
+#           " checked" if picked_plans is None else "",
+#           " checked" if picked_plans is not None else "", plan_rows))
+#    if live:
+#        rows = []
+#        for ip, on in sorted(live.items(), key=lambda x: -sum(n for _, n in x[1]))[:200]:
+#            u = STORE.one("SELECT u.id, u.username, u.phone, u.telegram_id FROM ips i"
+#                          " JOIN users u ON u.id = i.user_id WHERE i.ip = ?", (ip,))
+#            who = (u["username"] or u["phone"] or u["telegram_id"] or "#%d" % u["id"]) if u else "—"
+#            rows.append("<tr><td>%s</td><td><code dir='ltr'>%s</code></td><td><code dir='ltr'>%s"
+#                        "</code></td><td>%d</td></tr>"
+#                        % (html.escape(str(who)), html.escape(ip),
+#                           html.escape(", ".join(r for r, _ in on)), sum(n for _, n in on)))
+#        out.append("<div class='card'><h2>وصل الان (%d)</h2><table><tr><th>مشتری</th><th>آی‌پی</th>"
+#                   "<th>رله</th><th>اتصال</th></tr>%s</table></div>" % (len(live), "".join(rows)))
+#    return "".join(out)
 #
 #
 #def ports_card(p):
@@ -39485,12 +39614,14 @@ exit 0
 #             "plans": "layers", "pay": "card", "templates": "file", "domains": "globe",
 #             "bot": "bot", "api": "code", "nodes": "server", "quick": "sparkles",
 #             "site": "image",
-#             "wireguard": "shield", "openvpn": "lock", "l2tp": "key",
+#             "wireguard": "shield", "openvpn": "lock", "l2tp": "key", "proxy": "gamepad",
 #             "settings": "settings", "logs": "list", "diagnose": "activity", "stats": "chart",
 #             "admins": "user-cog", "audit": "activity", "me": "user", "twofa": "shield",
 #             "assistant": "sparkles"}
 #
 #
+#ICON_PATHS["gamepad"] = ("<rect x='2' y='6' width='20' height='12' rx='6'/>"
+#                         "<path d='M6 12h4M8 10v4M15 13h.01M18 11h.01'/>")
 #ICON_PATHS["copy"] = ("<rect x='9' y='9' width='13' height='13' rx='2'/>"
 #                      "<path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/>")
 #ICON_PATHS.update({
@@ -43610,6 +43741,7 @@ exit 0
 #PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "twofa": ANYONE, "users": "users",
 #                "users-rows": "users", "wg": "users", "wireguard": "settings",
 #                "ovpn": "users", "openvpn": "settings", "l2tp": "settings",
+#                "proxy": "settings",
 #                "wallet": "users", "usage": "users", "receipts": "receipts",
 #                "plans": "plans", "pay": "plans", "tickets": "tickets",
 #                "templates": "templates", "domains": "templates", "bot": "bot", "api": OWNER,
@@ -45007,7 +45139,8 @@ exit 0
 #        ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
 #                  ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
 #        ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
-#                    ("openvpn", "OpenVPN"), ("l2tp", "L2TP"), ("diagnose", "عیب‌یابی"))),
+#                    ("openvpn", "OpenVPN"), ("l2tp", "L2TP"), ("proxy", "پروکسی کنسول"),
+#                    ("diagnose", "عیب‌یابی"))),
 #        ("سیستم", (("assistant", "دستیار (%d)" % proposed if proposed else "دستیار"),
 #                   ("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
 #                   ("admins", "ادمین‌ها"), ("audit", "کارهای ادمین‌ها"), ("me", "حساب من"))))
@@ -45073,6 +45206,7 @@ exit 0
 #    "wireguard": "کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن",
 #    "openvpn": "پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن",
 #    "l2tp": "ورود با L2TP: تا مشتری وصل است، آی‌پی‌اش خودکار ثبت است",
+#    "proxy": "پروکسی HTTP برای PS5 و PS4: ورود، فروشگاه و دانلود",
 #    "diagnose": "کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند",
 #    "assistant": "مشکل‌ها را پیدا می‌کند و راه‌حل پیشنهاد می‌دهد؛ اعمالش با شماست",
 #    "stats": "آنلاین‌ها، بازی‌ها، فروش و پرمصرف‌ها",
@@ -46442,6 +46576,7 @@ exit 0
 #                 "ovpn": ("OpenVPN کاربر", lambda: ovpn_page(self.path)),
 #                 "openvpn": ("OpenVPN", lambda: ovpn_admin_page(CFG["ADMIN_PATH"])),
 #                 "l2tp": ("L2TP", lambda: l2tp_admin_page(CFG["ADMIN_PATH"])),
+#                 "proxy": ("پروکسی کنسول", lambda: proxy_admin_page(CFG["ADMIN_PATH"])),
 #                 "admins": ("ادمین‌ها", self.admins_page),
 #                 "twofa": ("ورود دو مرحله‌ای", lambda: twofa_page(
 #                     CFG["ADMIN_PATH"], self.headers.get("Host", ""))),
@@ -47785,7 +47920,6 @@ exit 0
 #        if is_owner():
 #            out.append(out_card(p))
 #        out.append(doh_name_card(p))
-#        out.append(proxy_card(p))
 #        if not one_server():
 #            out.append(ports_card(p))
 #
@@ -50326,18 +50460,30 @@ exit 0
 #                "نودها ظرف یک دقیقه همین را می‌گیرند" % (want[0], want[1])))
 #
 #        if rest == "proxy-save":
-#            if one("on") != "1":
-#                put_setting("proxy_port", "")
-#                return self.redirect("settings?m=پروکسی کنسول خاموش شد؛ رله‌ها ظرف یک دقیقه می‌گیرند")
-#            raw = one("port").strip()
-#            if not raw.isdigit():
-#                return self.redirect("settings?m=!پورت را با عدد بنویسید")
-#            why = proxy_port_problem(int(raw))
+#            back = lambda m: self.redirect("proxy?m=" + m)
+#            raw, most, on = one("port").strip(), one("max").strip(), one("on") == "1"
+#            if not raw.isdigit() or len(raw) > 5:
+#                return back("!پورت را با عدد بنویسید")
+#            why = proxy_port_problem(int(raw)) if on else ""
 #            if why:
-#                return self.redirect("settings?m=!%s" % why)
-#            put_setting("proxy_port", int(raw))
-#            return self.redirect("settings?m=پروکسی کنسول روی پورت %d روشن شد؛ رله‌ها ظرف یک "
-#                                 "دقیقه می‌گیرند" % int(raw))
+#                return back("!%s" % why)
+#            if most and not (most.isdigit() and 20 <= int(most) <= 2000):
+#                return back("!سقف اتصال عددی از ۲۰ تا ۲۰۰۰ است؛ خالی یعنی پیش‌فرض")
+#            known = relay_list()
+#            ticked = [r for r in params.get("relay", []) if r in known]
+#            if on and known and not ticked:
+#                return back("!دست‌کم یک رله را انتخاب کنید، یا پروکسی را خاموش کنید")
+#            plan_ids = {str(r["id"]) for r in STORE.q("SELECT id FROM plans")}
+#            plans = [x for x in params.get("plan", []) if x in plan_ids]
+#            for key, value in {
+#                    "proxy_port": str(int(raw)) if on else "", "proxy_port_last": str(int(raw)),
+#                    "proxy_max": most, "proxy_guide": "1" if one("guide") == "1" else "0",
+#                    "proxy_other": "block" if one("other") == "block" else "direct",
+#                    "proxy_relays": "" if set(ticked) == set(known) else json.dumps(ticked),
+#                    "proxy_plans": "" if one("plans_mode") != "some" else json.dumps(plans)}.items():
+#                put_setting(key, value)
+#            return back("تنظیمات پروکسی ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود"
+#                        if on else "پروکسی کنسول خاموش شد؛ رله‌ها ظرف یک دقیقه می‌گیرند")
 #
 #        if rest == "port-shares":
 #            shares, seen = [], set()
@@ -57351,6 +57497,7 @@ exit 0
 #
 #    def __init__(self, path=CONF):
 #        self.path, self.stamp = path, None
+#        self.most, self.block = PER_IP, False
 #        self.port, self.ips, self.self_ips, self.never, self.door = 0, {}, set(), set(), {}
 #
 #    def fresh(self):
@@ -57366,6 +57513,8 @@ exit 0
 #            self.self_ips = set(d["self"])
 #            self.never = set(d.get("never") or []) | self.self_ips
 #            self.door = {int(k): int(v) for k, v in (d.get("door") or {}).items()}
+#            self.most = int(d.get("max") or PER_IP)
+#            self.block = d.get("other") == "block"
 #            self.stamp = stamp
 #        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
 #            if self.stamp is None:
@@ -57479,6 +57628,8 @@ exit 0
 #                return [("127.0.0.1", port, b"")]
 #            line = "PROXY TCP4 %s %s 40000 %d\r\n" % (client, sorted(SET.self_ips)[0], port)
 #            return [("127.0.0.1", door, line.encode())]
+#    if SET.block:
+#        raise Refused(403, "not one of the service's")
 #    ips = [ip for ip in ips if outside(ip)]
 #    if not ips:
 #        raise Refused(403, "nowhere to go")
@@ -57621,7 +57772,7 @@ exit 0
 #        # Not a word to anybody else: nothing here to find. Nor to one
 #        # connection too many: it is shut before anything of it is read.
 #        if client not in SET.fresh().ips \
-#                or len(mine) >= PER_IP or sum(map(len, OPEN.values())) >= IN_ALL:
+#                or len(mine) >= SET.most or sum(map(len, OPEN.values())) >= IN_ALL:
 #            return
 #        mine.add(me)
 #        await one(r, w, client)
@@ -68354,6 +68505,7 @@ exit 0
 #"آدرس پنل مشتری هنوز معلوم نیست؛ چند دقیقه دیگر": "The customer panel address is not known yet; in a few minutes",
 #"آدرس یا پورت درست نیست": "The address or the port is not right",
 #"آدرس:": "Address:",
+#"آدرس، پورت و قدم‌های PS5 و PS4 در بخش «اتصال و DNS». خاموش: پروکسی کار می‌کند ولی مشتری آن را نمی‌بیند": "The address, port and steps for PS5 and PS4 in the \"Connection and DNS\" section. Off: the proxy works but the customer does not see it",
 #"آدرسی ندارد": "has no address",
 #"آدرس‌های DNS": "DNS addresses",
 #"آدرس‌های DNS شما": "Your DNS addresses",
@@ -68516,6 +68668,8 @@ exit 0
 #"از وقتی این پیشنهاد نوشته شد، این دامنه‌ها عوض شده‌اند؛ از دستیار بخواهید دوباره بررسی کند": "These domains have changed since this was proposed; ask the assistant to look again",
 #"از کیف پول": "from wallet",
 #"از کیف پول:": "From the wallet:",
+#"از ۱۰۲۴ تا ۶۵۵۳۵؛ عوضش کنید، مشتری‌ها باید پورت تازه را در کنسول بنویسند": "From 1024 to 65535; change it and customers must enter the new port on the console",
+#"از ۲۰ تا ۲۰۰۰؛ پیش‌فرض": "From 20 to 2000; the default",
 #"اساسینز کرید": "Assassin's Creed",
 #"است": "is",
 #"است (بکاپ": "is (backup",
@@ -68912,6 +69066,7 @@ exit 0
 #"برای همهٔ قالب‌ها مسدود است (": "is blocked for every template (",
 #"برای وقتی که این سرور خودش به بیرون راه ندارد، مثلاً پنل فقط روی سرور ایران نصب است و خودتان با تونل دیگری یک SOCKS5 از سرور خارج آورده‌اید. سایت‌ها و بازی‌های مشتری‌ها که از این سرور رد می‌شوند از آن بیرون می‌روند؛ ربات تلگرام و بکاپش نه.": "For a server that cannot reach the outside itself: the panel is only on a server in Iran, say, and a tunnel of your own brings it a SOCKS5 proxy from a server abroad. The customers' sites and games that pass through this server go out by it; the Telegram bot and its backup do not.",
 #"برای پیدا کردن اینکه یک سرویس چه دامنه‌ای لازم دارد: مشتری را انتخاب کنید، دکمه را بزنید و از او بخواهید در همین مدت سرویسی را که کار نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت (اگر سرویس ایران را قبول نمی‌کند، همین دامنه‌ها را در صفحهٔ دامنه‌ها اضافه کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT و DoQ هم دیده می‌شوند، با علامت (DOH)، (DOT) یا (DOQ) جلویشان.": "To find which domain a service needs: pick the customer, press the button and ask them to open the service that does not work during that time. “via relay” means it went through the server, “direct” means it went directly (if the service does not accept Iran, add those domains on the domains page), “filtered” means Iran’s own filter. DoH, DoT and DoQ queries show too, marked (DOH), (DOT) or (DOQ).",
+#"برای چند کنسول در یک خانه کافی است": "is enough for several consoles in one home",
 #"برای کار کردن، این‌ها هم باید روشن باشند:": "For it to work, these must be on too:",
 #"برای کانال خصوصی، لینک دعوت کانال را هم بنویسید (مثل https://t.me/+AbCd...)": "For a private channel, write its invitation link too (like https://t.me/+AbCd...)",
 #"برای کدام خریدها": "For which purchases",
@@ -68956,6 +69111,7 @@ exit 0
 #"بستن تیکت": "Close ticket",
 #"بستن راهنما": "Close the guide",
 #"بسته": "Closed",
+#"بسته باشند": "Closed",
 #"بسته شد": "closed",
 #"بعد از": "After",
 #"بعد از اعمال این پیشنهاد، این دامنه‌ها دوباره عوض شده‌اند؛ از صفحهٔ دامنه‌ها خودتان درستش کنید": "These domains were changed again after this was applied; set them right yourself on the Domains page",
@@ -69038,7 +69194,6 @@ exit 0
 #"تا وقتی وصل هستید همهٔ اینترنت شما از این سرور رد می‌شود و": "While you are connected all of your internet goes through this server, and",
 #"تا وقتی وصل هستید همهٔ مصرف اینترنت از حجم شما کم می‌شود، نه فقط سرویس‌ها. این اتصال فیلترشکن نیست. اگر قبلاً Send All Traffic را خاموش کرده بودید، الان روشنش کنید.": "While you are connected all of your internet use comes off your data, not only the services. This connection does not get around filtering. If you had turned Send All Traffic off before, turn it on now.",
 #"تا چند دقیقهٔ دیگر بکاپ و نصب‌کننده را می‌گیرد.": "It picks up the backup and installer within a few minutes.",
-#"تا یک دقیقه دیگر": "within a minute",
 #"تا یک دقیقه دیگر از": "Within a minute from",
 #"تا ۳ روز دیگر تمام می‌شود.": "run out within 3 days.",
 #"تا ۳۰ ثانیهٔ دیگر روی رله‌ها بسته می‌شود": "It closes on the relays within 30 seconds",
@@ -69145,6 +69300,7 @@ exit 0
 #"تنظیمات ربات": "Bot settings",
 #"تنظیمات سرور ایران — همین‌جا": "The Iran server's settings - here",
 #"تنظیمات وایرگارد ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "WireGuard settings saved; the relays take them within a minute",
+#"تنظیمات پروکسی ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود": "The proxy settings are saved; the relays take them within a minute",
 #"تنظیمات کلی پنل و DNS": "The panel's and DNS's general settings",
 #"توضیح": "Description",
 #"توضیح برای مشتری": "Description for customers",
@@ -69570,6 +69726,7 @@ exit 0
 #"دستیار (": "Assistant (",
 #"دستیار فقط می‌خواند و پیشنهاد می‌دهد؛ دکمهٔ «اعمال کن» فقط دست شماست. سؤال شما و هر چه برای جوابش می‌خواند به آن سرویس فرستاده می‌شود: رمزها و کلیدهای سرور هیچ‌وقت، و به‌جای نام و آی‌پی مشتری‌ها شمارهٔ آن‌ها (مثل u12). کلید API رمزگذاری‌شده نگه داشته می‌شود و دیگر نشان داده نمی‌شود.": "The assistant only reads and proposes; the Apply button is yours alone. Your question, and what it reads to answer it, goes to that service: the server's passwords and keys never do, and customers go as numbers (u12) in place of their names and addresses. The API key is kept encrypted and is not shown again.",
 #"دست‌کم یک DNS لازم است": "At least one DNS server is needed",
+#"دست‌کم یک رله را انتخاب کنید، یا پروکسی را خاموش کنید": "Pick at least one relay, or turn the proxy off",
 #"دست‌کم یک سرور باید پنل مشتری داشته باشد؛ مشتری‌ها از آن ثبت‌نام می‌کنند و آی‌پی ثبت می‌کنند": "At least one server must keep the customer panel; customers sign up and register their address there",
 #"دست‌کم یکی از UDP و TCP باید پورت داشته باشد": "At least one of UDP and TCP needs a port",
 #"دست‌کم یکی از telegram_id، name یا username لازم است": "At least one of telegram_id, name or username is needed",
@@ -69688,6 +69845,7 @@ exit 0
 #"راهنما": "Guide",
 #"راهنما برای": "Guide queued for",
 #"راهنما بسته شد؛ از تنظیمات دوباره باز می‌شود": "Guide closed; the settings bring it back",
+#"راهنما در پنل مشتری": "Guide in the customer panel",
 #"راهنمای اتصال برای": "Send the connection guide to",
 #"راهنمای شروع کار": "Getting-started guide",
 #"راهنمای شروع کار بسته شود؟ از تنظیمات دوباره باز می‌شود.": "Close the getting-started guide? The settings bring it back.",
@@ -69785,6 +69943,7 @@ exit 0
 #"رله‌هایی که OpenVPN دارند": "Relays with OpenVPN",
 #"رله‌هایی که از آن می‌روند": "Relays that go through it",
 #"رله‌هایی که وایرگارد دارند": "Relays with WireGuard",
+#"رله‌هایی که پروکسی دارند": "Relays that have the proxy",
 #"رم": "RAM",
 #"رمز": "Password",
 #"رمز امضای webhook": "Webhook signing secret",
@@ -69869,7 +70028,6 @@ exit 0
 #"روشن تا": "On until",
 #"روشن در هر دو سر": "On at both ends",
 #"روشن روی سرور خارج": "Running on the exit",
-#"روشن شد؛ رله‌ها ظرف یک دقیقه می‌گیرند": "is on; the relays take it within a minute",
 #"روشن شد؛ یک پیام آزمایشی به تلگرامتان رفت": "turned on; a test message went to your Telegram",
 #"روشن نشد:": "did not start:",
 #"روشن نیست — نصب‌کننده را دوباره اجرا کنید": "is not running - run the installer again",
@@ -69980,11 +70138,13 @@ exit 0
 #"سایت و ساب": "Site and sub",
 #"سایت و مخزن": "Sites and repositories",
 #"سایتی ندارد": "has no site",
+#"سایتی که در قالب نیست و در ایران فیلتر است، از پروکسی هم باز نمی‌شود، چون رله خودش در ایران است؛ اسمش را به قالب اضافه کنید.": "A site that is not in the template and is filtered in Iran does not open through the proxy either, because the relay itself is in Iran; add its name to the template.",
 #"سایت‌ها از تونل شما می‌روند": "The sites go through your tunnel",
 #"سایت‌ها، HTTPS — لازم": "Sites, HTTPS - needed",
 #"سایت‌های بزرگسال را هم برای همهٔ مشتری‌ها می‌بندد.": "Also closes adult sites for every customer.",
 #"سایت‌های بزرگسالان — فهرست‌های Sinfonietta و Clefspeare13 از مجموعهٔ StevenBlack": "Adult sites — the Sinfonietta and Clefspeare13 lists from the StevenBlack collection",
 #"سایت‌های دیگر ویدیو": "Other video sites",
+#"سایت‌هایی که در قالب مشتری نیستند": "Sites that are not in the customer's template",
 #"سایر": "Other",
 #"سایر سخت‌افزارها": "Other hardware",
 #"سر تونل": "tunnel end",
@@ -70060,6 +70220,8 @@ exit 0
 #"سرویس‌های این سرور تا یک دقیقه دیگر ری‌استارت می‌شوند": "This server's services restart within a minute",
 #"سرویس‌هایی که مشکل دارند بالاترند. «گواهی نامعتبر» یعنی جواب از جایی جز خود سرویس آمد — مثلاً صفحهٔ فیلتر. هر اسمی که خراب شد یک بار دیگر آرام‌تر آزموده می‌شود، و فقط اگر بار دوم هم خراب بود این‌جا می‌آید. گروه‌های «پیش‌فرض خاموش» فقط وقتی آزموده می‌شوند که در قالبی روشن باشند. یک دامنهٔ خراب در سرویسی بزرگ همیشه یعنی خرابی نیست؛ جزئیات هر سرویس را باز کنید.": "Services with problems are at the top. “Invalid certificate” means the answer came from somewhere other than the service itself — a filter page, for example. Every name that failed is tried once more, more slowly, and only shows here if it failed the second time too. “Off by default” groups are only tested when they are on in some template. One broken domain in a big service does not always mean an outage; open each service’s details.",
 #"سقف آی‌پی روزانه": "The daily address limit",
+#"سقف اتصال عددی از ۲۰ تا ۲۰۰۰ است؛ خالی یعنی پیش‌فرض": "The connection limit is a number from 20 to 2000; empty means the default",
+#"سقف اتصال هم‌زمان هر آی‌پی": "Connections at once from one IP",
 #"سقف استفادهٔ کل": "Total use limit",
 #"سقف باید بیشتر از صفر و روز بین ۱ و ۲۸ باشد": "The cap must be more than zero and the day between 1 and 28",
 #"سقف ترافیک این سرور برداشته شد": "This server’s traffic cap removed",
@@ -70256,6 +70418,7 @@ exit 0
 #"فقط مشتری‌های شما این‌ها را می‌بینند. خالی بگذارید تا توضیح مالک پنل (خاکستری) نشان داده شود.": "Only your customers see these. Leave one empty to show the panel owner’s note (in grey).",
 #"فقط هشدار": "Alert only",
 #"فقط همین یک بار": "Only this once",
+#"فقط پورت‌های وب (۸۰ و ۴۴۳) باز است و شبکهٔ داخلی و سرورهای خودتان از پروکسی دیده نمی‌شوند. بهتر است مشتری DNS سرویس را هم روی کنسول نگه دارد.": "Only the web's ports (80 and 443) are open, and the internal network and your own servers cannot be reached through the proxy. It is best for the customer to keep the service's DNS on the console too.",
 #"فقط کلید صاحب سرویس": "The service owner's key only",
 #"فقط یکی از code، discount_toman یا price_override": "Only one of code, discount_toman or price_override",
 #"فهرست خروج از رله خالی شد": "the list of names leaving from the relay is empty now",
@@ -70383,12 +70546,14 @@ exit 0
 #"مرحله انجام شده — قدم‌به‌قدم تا اولین فروش": "steps done - step by step to your first sale",
 #"مستقیم": "Direct",
 #"مستقیم (از رله نمی‌رود)": "direct (not through the relay)",
+#"مستقیم از رله باز شوند": "Open straight from the relay",
 #"مستقیم تا نود از نسخهٔ": "Direct to a node is from version",
 #"مستقیم همان Direct منوی خود BackPack است: رله به سرور خارج وصل می‌شود، دو سرور یک شبکهٔ کوچک مشترک می‌گیرند، و فقط xdi، pck و sni را دارد؛ xdi درگاه باز نمی‌خواهد، فقط پینگ در دو جهت. در حالت معکوس این درگاه روی رله باز می‌شود و در حالت مستقیم روی سرور خارج؛ اگر فایروالی جلویش هست، بازش کنید. تا وقتی تونل چیزی رد نمی‌کند، رله مستقیم به سرور خارج می‌رود.": "Direct is BackPack's own menu's Direct: the relay dials the exit, the two servers get a small network of their own, and it has xdi, pck and sni only; xdi needs no port opened, only ping both ways. In reverse this port is opened on the relay, and in direct on the exit; if a firewall is in front of it, open it. While the tunnel carries nothing, the relay goes straight to the exit.",
 #"مستقیم کار می‌کند؛ فقط برای مشتری‌های اپراتوری روشن کنید که بازی رویش باز نمی‌شود — آپدیت‌های بازی هم از سرورها رد می‌شود": "works directly; only turn it on for customers of an operator the game does not open on — game updates go through the servers too",
 #"مستقیم — رله به سرور خارج وصل می‌شود": "Direct - the relay connects to the server abroad",
 #"مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو سرور": "Direct - the relay dials the exit, over a network of the two servers' own",
 #"مستقیم — رله وصل می‌شود، یا تونل کرنل در دو سر": "direct — the relay dials, or a kernel tunnel at both ends",
+#"مستقیم: همه چیز کنسول کار می‌کند، ولی مصرف رله بیشتر می‌شود و آن سایت‌ها آی‌پی رله را می‌بینند. بسته: فقط سایت‌های قالب باز می‌شوند؛ اگر چیزی در کنسول کار نکرد، اسمش را به قالب اضافه کنید.": "Straight: everything on the console works, but the relay uses more bandwidth and those sites see the relay's IP. Closed: only the template's sites open; if something on the console does not work, add its name to the template.",
 #"مسدود": "Blocked",
 #"مسدود شد": "blocked",
 #"مسدود کردن": "Block",
@@ -70418,6 +70583,7 @@ exit 0
 #"مشتری فعال در هر روز": "Active customers each day",
 #"مشتری مبلغی را که می‌خواهد می‌نویسد و عکس رسید واریز را می‌فرستد. این رسید در صفحهٔ رسیدها با برچسب «شارژ کیف پول» می‌آید و با تأیید شما، همان مبلغ به کیف پولش اضافه می‌شود (اگر مبلغ رسید فرق داشت، همان‌جا درستش کنید). بعد مشتری با موجودی کیف پول، پلن را بدون رسید و فوری می‌خرد. خرید از کیف پول همیشه باز است، حتی وقتی شارژ بسته باشد؛ چون پورسانت دعوت و پولی که خودتان به کیف پول کسی اضافه کرده‌اید هم قابل خرج است.": "The customer writes the amount they want and sends a photo of the payment slip. The receipt appears on the receipts page marked “Wallet top-up”, and once you approve it that amount is added to their wallet (if the slip says otherwise, correct it there). The customer then buys a plan from the wallet at once, with no receipt. Buying from the wallet is always open, even when top-ups are closed, since referral commission and money you add to someone’s wallet can be spent too.",
 #"مشتری و همهٔ پلن‌ها، قالب‌ها و رباتش": "customers and all their plans, templates and bot",
+#"مشتری وصل الان": "customers on it now",
 #"مشتری کد را موقع خرید (در پنل خودش یا ربات) وارد می‌کند و قیمت تخفیف‌خورده را می‌بیند؛ همان مبلغ را واریز می‌کند یا از کیف پول می‌پردازد. هر استفاده فقط وقتی شمرده می‌شود که خرید تأیید شود. پورسانت دعوت هم از مبلغی حساب می‌شود که واقعاً پرداخت شده.": "The customer enters the code when buying (in their panel or the bot) and sees the discounted price; they pay that or pay from the wallet. A use is counted only when the purchase is approved. Referral commission is also worked out from what was actually paid.",
 #"مشتری‌اش قطع می‌شود، چیزی از او فروخته نمی‌شود و رباتش خاموش می‌شود. با «فعال کردن» همه‌چیز برمی‌گردد.": "of their customers is cut, nothing of theirs is sold and their bot is turned off. “Enable” brings everything back.",
 #"مشتری‌ها برای رسیدن به سرویس این دامنه را لازم دارند": "Customers need this domain to reach the service",
@@ -70809,6 +70975,7 @@ exit 0
 #"وصل ·": "Connected ·",
 #"وصل است": "Connected",
 #"وصل الان": "Connected now",
+#"وصل الان (": "On it now (",
 #"وصل باشد؛ اگر تا یک دقیقه خودش دوباره وصل نشد، یک بار قطع و وصل کند.": "stay connected; if it does not reconnect by itself within a minute, disconnect and connect once.",
 #"وصل شد و ذخیره شد": "Connected and saved",
 #"وصل شد، بی جواب HTTP": "Connected, no HTTP answer",
@@ -70891,11 +71058,12 @@ exit 0
 #"پروفایل‌ها همان‌های خود BackPack‌اند و روی هر دو سر تونل نوشته می‌شوند؛ «پیش‌فرض» یعنی تونل همان‌طور که تا حالا بود. مستقیم throughput ندارد و در حالت معکوس throughput فقط روی kcp است. با عوض کردن پروفایل، تونل یک بار ری‌استارت می‌شود.": "The presets are BackPack's own and are written at both ends of the tunnel; \"default\" is the tunnel as it has always been. Direct has no throughput, and in reverse throughput is on kcp only. Changing the preset restarts the tunnel once.",
 #"پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن": "Customers' OpenVPN profiles (UDP and TCP) and its settings",
 #"پروفایل‌های خود C-Tunnel. AUTO وقتی تونل بیکار است ECO می‌ماند و زیر بار به TURBO یا HYPER می‌رود؛ هر تغییرش تونل را یک لحظه ری‌استارت می‌کند، پس برای بازی‌ای که وسطش قطع شدن مهم است TURBO ثابت بهتر است. تونل‌های کرنلی بدون موتور (مستقیم، بیرون از روش‌های موتوردار) همیشه ECO‌اند.": "C-Tunnel's own profiles. AUTO stays on ECO while the tunnel is idle and goes to TURBO or HYPER under load; each change restarts the tunnel for a moment, so for a game where a drop mid-match matters, a fixed TURBO is better. Kernel tunnels with no engine (direct, outside the engine methods) are always ECO.",
+#"پروکسی": "Proxy",
+#"پروکسی HTTP برای PS5 و PS4: ورود، فروشگاه و دانلود": "An HTTP proxy for PS5 and PS4: sign-in, the store and downloads",
 #"پروکسی برای ورود، فروشگاه و دانلود است. خود بازی آنلاین از آن رد نمی‌شود، پس پینگ را کم نمی‌کند. بهتر است DNS سرویس را هم روی کنسول نگه دارید. همهٔ چیزی که کنسول از پروکسی می‌فرستد از حجم شما کم می‌شود.": "The proxy is for sign-in, the store and downloads. Online play itself does not go through it, so it does not lower ping. It is best to keep the service's DNS on the console too. Everything the console sends through the proxy counts toward your volume.",
+#"پروکسی روی رله‌های انتخاب‌شده": "The proxy on the picked relays",
 #"پروکسی کنسول": "Console proxy",
-#"پروکسی کنسول (PS5 و PS4)": "Console proxy (PS5 and PS4)",
 #"پروکسی کنسول خاموش شد؛ رله‌ها ظرف یک دقیقه می‌گیرند": "The console proxy is off; the relays take it within a minute",
-#"پروکسی کنسول روی پورت": "The console proxy on port",
 #"پشتیبان": "Standby",
 #"پشتیبان باید یکی از نودها باشد": "The standby must be one of the nodes",
 #"پشتیبان هر ۶ ساعت آخرین بکاپ پنل (رمزگذاری‌شده با رمز بکاپ) و نصب‌کننده را از همین سرور می‌گیرد و نگه می‌دارد. همهٔ رله‌ها و نودها هم آدرسش را می‌دانند.": "Every 6 hours the standby gets the panel’s latest backup (encrypted with the backup password) and the installer from this server and keeps them. All relays and nodes know its address too.",
@@ -70942,6 +71110,7 @@ exit 0
 #"پلن‌هایی که OpenVPN دارند": "Plans that have OpenVPN",
 #"پلن‌هایی که فروخته می‌شوند: حجم، مدت و قیمت": "The plans on sale: quota, days and price",
 #"پلن‌هایی که وایرگارد دارند": "Plans with WireGuard",
+#"پلن‌هایی که پروکسی دارند": "Plans that have the proxy",
 #"پلی‌استیشن": "PlayStation Network",
 #"پنل": "panel",
 #"پنل ادمین": "admin panel",
@@ -71157,7 +71326,7 @@ exit 0
 #"کمترین روز مانده": "Fewest days left",
 #"کمی صبر کنید": "Wait a little",
 #"کند": "Slow",
-#"کنسول‌ها برای پروکسی رمز نمی‌پرسند، پس فقط آی‌پی‌های ثبت‌شدهٔ مشتری‌های فعال اجازه دارند، حتی اگر قفل رله باز باشد. سایت‌های قالب مشتری مثل همیشه از سرور خارج می‌روند؛ بقیه مستقیم از خود رله باز می‌شوند، پس مصرف رله بیشتر می‌شود و آن سایت‌ها آی‌پی رله را می‌بینند. همه‌اش در حجم مشتری حساب می‌شود.": "Consoles ask for no password for a proxy, so only the registered addresses of active customers are let in, even with the relay's lock off. The sites in the customer's template go through the exit as always; others open straight from the relay itself, so the relay uses more bandwidth and those sites see the relay's IP. All of it counts toward the customer's volume.",
+#"کنسول‌ها برای پروکسی رمز نمی‌پرسند، پس فقط آی‌پی‌های ثبت‌شدهٔ مشتری‌های فعال اجازه دارند، حتی اگر قفل رله باز باشد. سایت‌های قالب مشتری مثل همیشه از سرور خارج می‌روند. همه‌اش در حجم مشتری حساب می‌شود و با تمام شدن سرویس قطع می‌شود.": "Consoles ask for no password for a proxy, so only the registered addresses of active customers are let in, even with the relay's lock off. The sites in the customer's template go through the exit as always. All of it counts toward the customer's volume and stops when the service ends.",
 #"کنید؛ تلگرام فقط به ادمین می‌گوید چه کسی عضو است. کانال عمومی را با @ بنویسید؛ کانال خصوصی را با آیدی عددی‌اش (با -100 شروع می‌شود) و لینک دعوتش. خالی بگذارید تا خاموش شود.": "of the channel; Telegram tells only an admin who is in it. Write a public channel with @, a private one by its number (it starts with -100) and its invitation link. Leave it empty to turn this off.",
 #"که فقط مشتری‌ها، پلن‌ها و کارت شما را می‌بیند": "that sees only your customers, plans and card",
 #"کوئری DoH": "DoH query",
@@ -71258,7 +71427,7 @@ exit 0
 #"یک نام کاربری انگلیسی برای ورود به پنل وب انتخاب کنید (حروف انگلیسی و عدد، مثلاً ali_gamer):": "Choose an English username for signing in to the web panel (English letters and numbers, e.g. ali_gamer):",
 #"یک نسخهٔ پشتیبان بفرستید.": "Upload a backup.",
 #"یک نفر ثبت‌نام کند یا خودتان یک حساب بسازید": "Someone signs up, or you make an account yourself",
-#"یک پروکسی HTTP روی همهٔ رله‌ها. مشتری در تنظیمات شبکهٔ کنسول فقط آدرس رله و این پورت را می‌نویسد؛ راهنمایش در پنل مشتری می‌آید. برای ورود، فروشگاه و دانلود است؛ خود مسابقه UDP است و از آن رد نمی‌شود، پس پینگ را کم نمی‌کند.": "An HTTP proxy on every relay. In the console's network settings the customer enters only the relay's address and this port; the guide is in the customer panel. It is for sign-in, the store and downloads; the match itself is UDP and does not go through it, so it does not lower ping.",
+#"یک پروکسی HTTP روی رله‌ها. مشتری در تنظیمات شبکهٔ کنسول فقط آدرس رله و پورت را می‌نویسد. برای ورود، فروشگاه و دانلود است؛ خود مسابقه UDP است و از آن رد نمی‌شود، پس پینگ را کم نمی‌کند.": "An HTTP proxy on the relays. In the console's network settings the customer enters only the relay's address and the port. It is for sign-in, the store and downloads; the match itself is UDP and does not go through it, so it does not lower ping.",
 #"یک پلن تست رایگانِ روشن دیگر هست؛ اول آن را خاموش کنید": "Another free trial plan is on; turn it off first",
 #"یک پلن کوچک رایگان تا مشتری قبل از خرید امتحان کند": "A small free plan to try before buying",
 #"یکی از رله‌هاست": "is one of the relays",
@@ -71457,6 +71626,7 @@ exit 0
 #"🎟 کد تخفیف:": "🎟 Discount code:",
 #"🎫 پشتیبانی": "🎫 Support",
 #"🎫 پشتیبانی: تیکت و گفتگو با پشتیبانی": "🎫 Support: tickets and chat with support",
+#"🎮 تنظیمات پروکسی": "🎮 Proxy settings",
 #"🎮 شامل:": "🎮 Includes:",
 #"🎮 پروکسی کنسول (PS5 و PS4)": "🎮 Console proxy (PS5 and PS4)",
 #"🏷 اعمال کد تخفیف": "🏷 Apply a discount code",

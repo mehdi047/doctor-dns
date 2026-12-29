@@ -2069,7 +2069,7 @@ def proxy_firewall(port):
                 raise RuntimeError("nft: %s" % (r.stderr or "").strip()[:200])
 
 
-def proxy_conf(port, ports, assignment, allowed, never):
+def proxy_conf(port, ports, assignment, allowed, never, most=None, other=""):
     ours = {CFG.get("SELF_IP"), answer_ip()} - {None, ""}
     return {"port": port,
             "ips": {ip: ports.get(assignment.get(ip), MAIN_DNS_PORT) for ip in sorted(allowed)},
@@ -2078,7 +2078,20 @@ def proxy_conf(port, ports, assignment, allowed, never):
                              | {ip for ip in never if isinstance(ip, str) and is_ipv4(ip)})
                             - ours - {None, ""}),
             # A single machine's nginx is the exit's: no such ports there.
-            "door": {} if is_single() else PROXY_DOORS}
+            "door": {} if is_single() else PROXY_DOORS,
+            "max": most if isinstance(most, int) and most > 0 else None,
+            "other": "block" if other == "block" else "direct"}
+
+
+def proxy_users(port):
+    """[[address, open connections]] on the console proxy now."""
+    out = {}
+    for line in (sh("ss", "-Htn", "state", "established", "sport", "=", ":%d" % port).stdout
+                 or "").splitlines():
+        m = re.search(r"\s\S+:%d\s+(?:\[::ffff:)?([0-9.]+)\]?:\d+" % port, line)
+        if m:
+            out[m.group(1)] = out.get(m.group(1), 0) + 1
+    return sorted(([ip, n] for ip, n in out.items()), key=lambda x: (-x[1], x[0]))[:500]
 
 
 def apply_proxy(raw, ports, assignment, allowed):
@@ -2107,14 +2120,16 @@ def apply_proxy(raw, ports, assignment, allowed):
             sh("systemctl", "disable", "--now", PROXY_UNIT)
         proxy_firewall(0)          # it is somebody else's port: not ours to shut
         raise RuntimeError("port %d is taken here by %s" % (port, holder))
+    if isinstance(raw.get("ips"), list):
+        allowed = set(allowed) & set(map(str, raw["ips"]))    # some plans only
     # Shut before it listens.
     proxy_firewall(port)
     try:
         was = json.loads(read_text(PROXY_CONF) or "{}").get("port")
     except (ValueError, AttributeError):
         was = None
-    text = json.dumps(proxy_conf(port, ports, assignment, allowed, raw.get("never") or []),
-                      sort_keys=True)
+    text = json.dumps(proxy_conf(port, ports, assignment, allowed, raw.get("never") or [],
+                                 raw.get("max"), raw.get("other")), sort_keys=True)
     if read_text(PROXY_CONF) != text:
         tmp = PROXY_CONF + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
@@ -6104,7 +6119,9 @@ def sync_once():
     if TUNNEL_HEALTH["checked_at"] and tunnel_engine_on():
         payload["tunnel_health"] = dict(TUNNEL_HEALTH, down=TUNNEL_DOWN["down"])
     if PROXY_REPORT["state"] is not None:
-        payload["proxy_state"] = PROXY_REPORT["state"]
+        state = PROXY_REPORT["state"]
+        payload["proxy_state"] = dict(state, on=proxy_users(state["port"])) \
+            if state["port"] else state
     if WG_REPORT["state"] is not None:
         if WG_REPORT["state"].get("on"):
             try:

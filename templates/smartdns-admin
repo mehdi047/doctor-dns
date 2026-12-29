@@ -6967,36 +6967,117 @@ def proxy_port_problem(port):
     return ""
 
 
-def proxy_card(p):
-    """The console proxy: on or off, its port, and how it is on each relay."""
-    port, rows = proxy_port_now(), []
-    for ip in relay_list():
-        try:
-            state = json.loads(setting("proxy_state:" + ip) or "{}")
-        except ValueError:
-            state = {}
-        if state.get("error"):
-            word = "<span class='bad'>روشن نشد: %s</span>" % html.escape(state["error"])
-        elif port and state.get("port") == port:
-            word = "<span class='ok'>روشن</span>"
-        else:
-            word = "<span class='muted'>%s</span>" % ("تا یک دقیقه دیگر" if port else "خاموش")
-        rows.append("<tr><td dir='ltr'>%s</td><td>%s</td></tr>" % (html.escape(ip), word))
-    return (
-        "<div class='card' id='proxy'><h2>پروکسی کنسول (PS5 و PS4)</h2>"
-        "<p class='muted'>یک پروکسی HTTP روی همهٔ رله‌ها. مشتری در تنظیمات شبکهٔ کنسول فقط آدرس رله "
-        "و این پورت را می‌نویسد؛ راهنمایش در پنل مشتری می‌آید. برای ورود، فروشگاه و دانلود است؛ خود "
-        "مسابقه UDP است و از آن رد نمی‌شود، پس پینگ را کم نمی‌کند.</p>"
+PROXY_MAX = 400
+
+
+def proxy_state_of(ip):
+    """What a relay last said of its console proxy."""
+    try:
+        state = json.loads(setting("proxy_state:" + ip) or "{}")
+    except ValueError:
+        state = {}
+    return state if isinstance(state, dict) else {}
+
+
+def proxy_admin_page(p):
+    """The console proxy's tab: how it is on each relay, the admin's choices,
+    and who is on it now."""
+    port, relays = proxy_port_now(), relay_list()
+    picked_relays, picked_plans = wg_list("proxy_relays"), wg_list("proxy_plans")
+    live = {}
+    for r in relays:
+        state = proxy_state_of(r)
+        if not port or state.get("port") != port:
+            continue
+        for item in state.get("on") or []:
+            if isinstance(item, list) and len(item) == 2:
+                live.setdefault(str(item[0]), []).append((r, item[1]))
+    out = ["<div class='card'><h2>🎮 پروکسی کنسول (PS5 و PS4)</h2><div class='grid'>%s</div>"
+           "<p class='muted'>یک پروکسی HTTP روی رله‌ها. مشتری در تنظیمات شبکهٔ کنسول فقط آدرس رله و "
+           "پورت را می‌نویسد. برای ورود، فروشگاه و دانلود است؛ خود مسابقه UDP است و از آن رد "
+           "نمی‌شود، پس پینگ را کم نمی‌کند.</p></div>" % "".join(
+               "<div class='stat'><div class='n'>%s</div><div class='l'>%s</div></div>" % (v, l)
+               for v, l in (("روشن" if port else "خاموش", "پروکسی"),
+                            (port or "—", "پورت"), (len(live), "مشتری وصل الان")))]
+
+    def tick(name, value, checked, label):
+        return ("<label class='tick'><input type='checkbox' name='%s' value='%s'%s>"
+                "<span>%s</span></label>" % (name, html.escape(value, quote=True),
+                                             " checked" if checked else "", label))
+
+    relay_rows = []
+    for r in relays:
+        state, ticked = proxy_state_of(r), picked_relays is None or r in picked_relays
+        word = ("خاموش" if not port or not ticked
+                else "<span class='bad'>روشن نشد: %s</span>" % html.escape(str(state["error"]))
+                if state.get("error")
+                else "<span class='ok'>روشن</span>" if state.get("port") == port
+                else "در انتظار رله")
+        relay_rows.append(tick("relay", r, ticked,
+                               "<code dir='ltr'>%s</code> — %s" % (html.escape(r), word)))
+    plan_rows = "".join(tick("plan", str(x["id"]), picked_plans is None
+                             or str(x["id"]) in picked_plans, vpn_plan_label(x))
+                        for x in vpn_plans()) or "<span class='muted'>هنوز پلنی نیست</span>"
+    block = setting("proxy_other") == "block"
+    out.append(
+        "<div class='card'><h2>🎮 تنظیمات پروکسی</h2>"
+        "<form method='post' action='/%s/proxy-save' class='settings'>"
+        "<div class='set-group'><h3>کلی</h3>"
+        "<label class='set-row'><span><b>روشن</b><small>پروکسی روی رله‌های انتخاب‌شده</small>"
+        "</span><input type='checkbox' name='on' value='1'%s></label>"
+        "<label class='set-row'><span>پورت<small>از ۱۰۲۴ تا ۶۵۵۳۵؛ عوضش کنید، مشتری‌ها باید "
+        "پورت تازه را در کنسول بنویسند</small></span><input name='port' value='%d' size='6' "
+        "dir='ltr' inputmode='numeric'></label>"
+        "<label class='set-row'><span>سقف اتصال هم‌زمان هر آی‌پی<small>از ۲۰ تا ۲۰۰۰؛ "
+        "پیش‌فرض %d برای چند کنسول در یک خانه کافی است</small></span><input name='max' "
+        "value='%s' size='6' dir='ltr' placeholder='%d' inputmode='numeric'></label>"
+        "<label class='set-row'><span><b>راهنما در پنل مشتری</b><small>آدرس، پورت و قدم‌های PS5 و "
+        "PS4 در بخش «اتصال و DNS». خاموش: پروکسی کار می‌کند ولی مشتری آن را نمی‌بیند</small>"
+        "</span><input type='checkbox' name='guide' value='1'%s></label></div>"
+        "<div class='set-group'><h3>سایت‌هایی که در قالب مشتری نیستند</h3>"
+        "<div class='seg'><label><input type='radio' name='other' value='direct'%s>"
+        "مستقیم از رله باز شوند</label><label><input type='radio' name='other' value='block'%s>"
+        "بسته باشند</label></div>"
+        "<p class='muted'>مستقیم: همه چیز کنسول کار می‌کند، ولی مصرف رله بیشتر می‌شود و آن سایت‌ها "
+        "آی‌پی رله را می‌بینند. بسته: فقط سایت‌های قالب باز می‌شوند؛ اگر چیزی در کنسول کار نکرد، "
+        "اسمش را به قالب اضافه کنید.</p></div>"
+        "<div class='set-group'><h3>رله‌هایی که پروکسی دارند</h3>"
+        "<div class='set-list'>%s</div></div>"
+        "<div class='set-group'><h3>پلن‌هایی که پروکسی دارند</h3>"
+        "<div class='seg'><label><input type='radio' name='plans_mode' value='all'%s>"
+        "همهٔ پلن‌ها</label><label><input type='radio' name='plans_mode' value='some'%s>"
+        "فقط این‌ها</label></div><div class='set-list'>%s</div></div>"
+        "<div class='set-save'><button>ذخیره</button></div></form>"
+        "<details class='help'><summary>راهنما</summary>"
         "<p class='muted'>کنسول‌ها برای پروکسی رمز نمی‌پرسند، پس فقط آی‌پی‌های ثبت‌شدهٔ مشتری‌های فعال "
         "اجازه دارند، حتی اگر قفل رله باز باشد. سایت‌های قالب مشتری مثل همیشه از سرور خارج "
-        "می‌روند؛ بقیه مستقیم از خود رله باز می‌شوند، پس مصرف رله بیشتر می‌شود و آن سایت‌ها آی‌پی "
-        "رله را می‌بینند. همه‌اش در حجم مشتری حساب می‌شود.</p>"
-        "<form method='post' action='/%s/proxy-save' class='row'>"
-        "<label><input type='checkbox' name='on' value='1'%s> روشن</label>"
-        "<label>پورت</label><input name='port' value='%d' type='number' min='1024' max='65535'"
-        " dir='ltr' style='width:110px'><button>ذخیره</button></form>%s</div>"
-        % (p, " checked" if port else "", port or PROXY_DEFAULT,
-           "<table><tr><th>رله</th><th>وضعیت</th></tr>%s</table>" % "".join(rows) if rows else ""))
+        "می‌روند. همه‌اش در حجم مشتری حساب می‌شود و با تمام شدن سرویس قطع می‌شود.</p>"
+        "<p class='muted'>سایتی که در قالب نیست و در ایران فیلتر است، از پروکسی هم باز نمی‌شود، چون "
+        "رله خودش در ایران است؛ اسمش را به قالب اضافه کنید.</p>"
+        "<p class='muted'>فقط پورت‌های وب (۸۰ و ۴۴۳) باز است و شبکهٔ داخلی و سرورهای خودتان از "
+        "پروکسی دیده نمی‌شوند. بهتر است مشتری DNS سرویس را هم روی کنسول نگه دارد.</p>"
+        "</details></div>"
+        % (p, " checked" if port else "",
+           port or int(setting("proxy_port_last") or PROXY_DEFAULT), PROXY_MAX,
+           html.escape(setting("proxy_max") or "", quote=True), PROXY_MAX,
+           "" if setting("proxy_guide") == "0" else " checked",
+           "" if block else " checked", " checked" if block else "",
+           "".join(relay_rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
+           " checked" if picked_plans is None else "",
+           " checked" if picked_plans is not None else "", plan_rows))
+    if live:
+        rows = []
+        for ip, on in sorted(live.items(), key=lambda x: -sum(n for _, n in x[1]))[:200]:
+            u = STORE.one("SELECT u.id, u.username, u.phone, u.telegram_id FROM ips i"
+                          " JOIN users u ON u.id = i.user_id WHERE i.ip = ?", (ip,))
+            who = (u["username"] or u["phone"] or u["telegram_id"] or "#%d" % u["id"]) if u else "—"
+            rows.append("<tr><td>%s</td><td><code dir='ltr'>%s</code></td><td><code dir='ltr'>%s"
+                        "</code></td><td>%d</td></tr>"
+                        % (html.escape(str(who)), html.escape(ip),
+                           html.escape(", ".join(r for r, _ in on)), sum(n for _, n in on)))
+        out.append("<div class='card'><h2>وصل الان (%d)</h2><table><tr><th>مشتری</th><th>آی‌پی</th>"
+                   "<th>رله</th><th>اتصال</th></tr>%s</table></div>" % (len(live), "".join(rows)))
+    return "".join(out)
 
 
 def ports_card(p):
@@ -8238,12 +8319,14 @@ NAV_ICONS = {"": "home", "users": "users", "receipts": "receipt", "tickets": "ti
              "plans": "layers", "pay": "card", "templates": "file", "domains": "globe",
              "bot": "bot", "api": "code", "nodes": "server", "quick": "sparkles",
              "site": "image",
-             "wireguard": "shield", "openvpn": "lock", "l2tp": "key",
+             "wireguard": "shield", "openvpn": "lock", "l2tp": "key", "proxy": "gamepad",
              "settings": "settings", "logs": "list", "diagnose": "activity", "stats": "chart",
              "admins": "user-cog", "audit": "activity", "me": "user", "twofa": "shield",
              "assistant": "sparkles"}
 
 
+ICON_PATHS["gamepad"] = ("<rect x='2' y='6' width='20' height='12' rx='6'/>"
+                         "<path d='M6 12h4M8 10v4M15 13h.01M18 11h.01'/>")
 ICON_PATHS["copy"] = ("<rect x='9' y='9' width='13' height='13' rx='2'/>"
                       "<path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/>")
 ICON_PATHS.update({
@@ -12363,6 +12446,7 @@ ADMIN_SECTIONS = (("users", "کاربران"), ("receipts", "رسیدها و ک�
 PAGE_SECTION = {"": ANYONE, "index": ANYONE, "me": ANYONE, "twofa": ANYONE, "users": "users",
                 "users-rows": "users", "wg": "users", "wireguard": "settings",
                 "ovpn": "users", "openvpn": "settings", "l2tp": "settings",
+                "proxy": "settings",
                 "wallet": "users", "usage": "users", "receipts": "receipts",
                 "plans": "plans", "pay": "plans", "tickets": "tickets",
                 "templates": "templates", "domains": "templates", "bot": "bot", "api": OWNER,
@@ -13760,7 +13844,8 @@ def page(title, body, cfg, active="", msg=None, msg_kind="good"):
         ("فروش", (("plans", "پلن‌ها"), ("pay", "پرداخت"), ("site", "سایت و ساب"),
                   ("templates", "قالب‌ها"), ("domains", "دامنه‌ها"))),
         ("سرورها", (("nodes", "نود"), ("quick", "ساخت سریع"), ("wireguard", "وایرگارد"),
-                    ("openvpn", "OpenVPN"), ("l2tp", "L2TP"), ("diagnose", "عیب‌یابی"))),
+                    ("openvpn", "OpenVPN"), ("l2tp", "L2TP"), ("proxy", "پروکسی کنسول"),
+                    ("diagnose", "عیب‌یابی"))),
         ("سیستم", (("assistant", "دستیار (%d)" % proposed if proposed else "دستیار"),
                    ("bot", "ربات"), ("api", "API"), ("settings", "تنظیمات"), ("logs", "لاگ"),
                    ("admins", "ادمین‌ها"), ("audit", "کارهای ادمین‌ها"), ("me", "حساب من"))))
@@ -13826,6 +13911,7 @@ PAGE_SUBTITLES = {
     "wireguard": "کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن",
     "openvpn": "پروفایل‌های OpenVPN مشتری‌ها (UDP و TCP) و تنظیمات آن",
     "l2tp": "ورود با L2TP: تا مشتری وصل است، آی‌پی‌اش خودکار ثبت است",
+    "proxy": "پروکسی HTTP برای PS5 و PS4: ورود، فروشگاه و دانلود",
     "diagnose": "کدام سرویس‌ها از سرور خارج و از راه هر رله باز می‌شوند",
     "assistant": "مشکل‌ها را پیدا می‌کند و راه‌حل پیشنهاد می‌دهد؛ اعمالش با شماست",
     "stats": "آنلاین‌ها، بازی‌ها، فروش و پرمصرف‌ها",
@@ -15195,6 +15281,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                  "ovpn": ("OpenVPN کاربر", lambda: ovpn_page(self.path)),
                  "openvpn": ("OpenVPN", lambda: ovpn_admin_page(CFG["ADMIN_PATH"])),
                  "l2tp": ("L2TP", lambda: l2tp_admin_page(CFG["ADMIN_PATH"])),
+                 "proxy": ("پروکسی کنسول", lambda: proxy_admin_page(CFG["ADMIN_PATH"])),
                  "admins": ("ادمین‌ها", self.admins_page),
                  "twofa": ("ورود دو مرحله‌ای", lambda: twofa_page(
                      CFG["ADMIN_PATH"], self.headers.get("Host", ""))),
@@ -16538,7 +16625,6 @@ class Admin(http.server.BaseHTTPRequestHandler):
         if is_owner():
             out.append(out_card(p))
         out.append(doh_name_card(p))
-        out.append(proxy_card(p))
         if not one_server():
             out.append(ports_card(p))
 
@@ -19079,18 +19165,30 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 "نودها ظرف یک دقیقه همین را می‌گیرند" % (want[0], want[1])))
 
         if rest == "proxy-save":
-            if one("on") != "1":
-                put_setting("proxy_port", "")
-                return self.redirect("settings?m=پروکسی کنسول خاموش شد؛ رله‌ها ظرف یک دقیقه می‌گیرند")
-            raw = one("port").strip()
-            if not raw.isdigit():
-                return self.redirect("settings?m=!پورت را با عدد بنویسید")
-            why = proxy_port_problem(int(raw))
+            back = lambda m: self.redirect("proxy?m=" + m)
+            raw, most, on = one("port").strip(), one("max").strip(), one("on") == "1"
+            if not raw.isdigit() or len(raw) > 5:
+                return back("!پورت را با عدد بنویسید")
+            why = proxy_port_problem(int(raw)) if on else ""
             if why:
-                return self.redirect("settings?m=!%s" % why)
-            put_setting("proxy_port", int(raw))
-            return self.redirect("settings?m=پروکسی کنسول روی پورت %d روشن شد؛ رله‌ها ظرف یک "
-                                 "دقیقه می‌گیرند" % int(raw))
+                return back("!%s" % why)
+            if most and not (most.isdigit() and 20 <= int(most) <= 2000):
+                return back("!سقف اتصال عددی از ۲۰ تا ۲۰۰۰ است؛ خالی یعنی پیش‌فرض")
+            known = relay_list()
+            ticked = [r for r in params.get("relay", []) if r in known]
+            if on and known and not ticked:
+                return back("!دست‌کم یک رله را انتخاب کنید، یا پروکسی را خاموش کنید")
+            plan_ids = {str(r["id"]) for r in STORE.q("SELECT id FROM plans")}
+            plans = [x for x in params.get("plan", []) if x in plan_ids]
+            for key, value in {
+                    "proxy_port": str(int(raw)) if on else "", "proxy_port_last": str(int(raw)),
+                    "proxy_max": most, "proxy_guide": "1" if one("guide") == "1" else "0",
+                    "proxy_other": "block" if one("other") == "block" else "direct",
+                    "proxy_relays": "" if set(ticked) == set(known) else json.dumps(ticked),
+                    "proxy_plans": "" if one("plans_mode") != "some" else json.dumps(plans)}.items():
+                put_setting(key, value)
+            return back("تنظیمات پروکسی ذخیره شد؛ تا یک دقیقه دیگر روی رله‌ها اعمال می‌شود"
+                        if on else "پروکسی کنسول خاموش شد؛ رله‌ها ظرف یک دقیقه می‌گیرند")
 
         if rest == "port-shares":
             shares, seen = [], set()

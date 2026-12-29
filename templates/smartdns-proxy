@@ -63,6 +63,7 @@ class Settings:
 
     def __init__(self, path=CONF):
         self.path, self.stamp = path, None
+        self.most, self.block = PER_IP, False
         self.port, self.ips, self.self_ips, self.never, self.door = 0, {}, set(), set(), {}
 
     def fresh(self):
@@ -78,6 +79,8 @@ class Settings:
             self.self_ips = set(d["self"])
             self.never = set(d.get("never") or []) | self.self_ips
             self.door = {int(k): int(v) for k, v in (d.get("door") or {}).items()}
+            self.most = int(d.get("max") or PER_IP)
+            self.block = d.get("other") == "block"
             self.stamp = stamp
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             if self.stamp is None:
@@ -191,6 +194,8 @@ async def way_to(host, port, client):
                 return [("127.0.0.1", port, b"")]
             line = "PROXY TCP4 %s %s 40000 %d\r\n" % (client, sorted(SET.self_ips)[0], port)
             return [("127.0.0.1", door, line.encode())]
+    if SET.block:
+        raise Refused(403, "not one of the service's")
     ips = [ip for ip in ips if outside(ip)]
     if not ips:
         raise Refused(403, "nowhere to go")
@@ -333,7 +338,7 @@ async def serve(r, w):
         # Not a word to anybody else: nothing here to find. Nor to one
         # connection too many: it is shut before anything of it is read.
         if client not in SET.fresh().ips \
-                or len(mine) >= PER_IP or sum(map(len, OPEN.values())) >= IN_ALL:
+                or len(mine) >= SET.most or sum(map(len, OPEN.values())) >= IN_ALL:
             return
         mine.add(me)
         await one(r, w, client)
