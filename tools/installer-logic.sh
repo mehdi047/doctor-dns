@@ -520,6 +520,31 @@ enable_service() {
     return 0
 }
 
+# Whether the running dnsmasq is on our config: then it holds this relay's own
+# address. On the distribution's defaults it holds 0.0.0.0 and answers only
+# askers on the machine's own subnet (--local-service) - every check made from
+# here passes, and no customer gets an answer.
+dnsmasq_ours() {
+    ss -Hlun 'sport = :53' 2>/dev/null | awk '{ print $4 }' | grep -xF "$LISTEN_IP:53" >/dev/null
+}
+
+# Started before our files were written - an earlier run that stopped halfway -
+# it only needs a restart. Where the machine's own settings do not have it read
+# /etc/dnsmasq.d at all, dnsmasq.conf is told to.
+dnsmasq_open() {
+    dnsmasq_ours && return 0
+    info "dnsmasq answers only the local network - restarting it on our config"
+    systemctl restart dnsmasq || true
+    dnsmasq_ours && return 0
+    if ! grep -qE '^[[:space:]]*conf-dir=/etc/dnsmasq\.d' /etc/dnsmasq.conf 2>/dev/null; then
+        backup_file /etc/dnsmasq.conf
+        printf '\n# doctor dns: its files are in here\nconf-dir=/etc/dnsmasq.d/,*.conf\n' >> /etc/dnsmasq.conf
+        info "dnsmasq did not read /etc/dnsmasq.d here - told it to"
+        systemctl restart dnsmasq || true
+    fi
+    dnsmasq_ours || warn "dnsmasq is still not on our config - see: systemctl status dnsmasq; cat /etc/default/dnsmasq"
+}
+
 # ------------------------------------------------------------------ tunnel
 # An optional tunnel between the relay and the exit, carried by BackPack - the
 # work of Amin Mohammadi (github.com/AminMGMT/BackPack, AGPL-3.0). Its binary is
@@ -3857,6 +3882,7 @@ else systemctl reload nginx 2>/dev/null || systemctl start nginx; fi
 if is_relay; then
     if [ "$DNSMASQ_CHANGED" = 1 ]; then systemctl restart dnsmasq
     else systemctl start dnsmasq 2>/dev/null || true; fi
+    dnsmasq_open
 fi
 
 # ---------------------------------------------------------------- verify
@@ -3874,6 +3900,8 @@ check() {
 check "nginx running" "$(systemctl is-active nginx)" active
 if is_relay; then
     check "dnsmasq running" "$(systemctl is-active dnsmasq)" active
+    check "DNS answers customers, not only the local network" \
+          "$(dnsmasq_ours && echo yes || echo no)" yes
     check "coturn running"  "$(systemctl is-active coturn)"  active
     check "a routed domain resolves to this relay" \
           "$(dig +short +time=3 @127.0.0.1 github.com A 2>/dev/null | tail -1)" "${ANSWER_IP:-$RELAY_IP}"

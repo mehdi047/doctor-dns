@@ -474,6 +474,43 @@ check("the link from the web panel works through /start",
 check("and the empty account the bot had opened is gone",
       store.one("SELECT count(*) c FROM users WHERE telegram_id = ?", (SARA,))["c"] == 1)
 
+print("the code sent as it is, not through the button")
+
+
+def web_code(name):
+    made = store.create_web_user(name, name, "web-password")
+    row = store.one("SELECT * FROM users WHERE id = ?", (made["id"],))
+    return made["id"], panel.link_code(store, row, "web-password")["code"]
+
+
+uid, code = web_code("typed1")
+message(231, code.upper())
+check("somebody new to the bot is linked, with no second account",
+      "وصل شد" in tg.last(231)["text"] and store.user_by_telegram(231)["id"] == uid,
+      tg.last(231).get("text"))
+uid, code = web_code("typed2")
+message(232, botmod.B_ACCOUNT)
+check("the questions of a new account say what to do with one from the site",
+      "قبلاً در سایت" in tg.last(232)["text"])
+message(232, code)
+check("sent in answer to them, it links too", store.user_by_telegram(232)["id"] == uid
+      and 232 not in bot.state, tg.last(232).get("text"))
+uid, code = web_code("typed3")
+message(233, botmod.B_ACCOUNT)
+message(233, "reza")
+message(233, "gamer234")
+extra = store.user_by_telegram(233)
+check("a username that looks like a code is still a username", extra["username"] == "gamer234")
+bot.state.pop(233, None)
+message(233, code)
+check("an account made in the bot and never used gives way to the site's",
+      store.user_by_telegram(233)["id"] == uid, tg.last(233).get("text"))
+check("  and is kept, with its web sign-in",
+      store.one("SELECT username, telegram_id FROM users WHERE id = ?", (extra["id"],))[
+          "username"] == "gamer234")
+message(234, "zzzzzzzz")
+check("a wrong code is said to be wrong", "⚠️" in tg.last(234)["text"])
+
 print("an account deleted in the admin panel")
 GONE = 333
 message(GONE, botmod.B_ACCOUNT, name="رضا")

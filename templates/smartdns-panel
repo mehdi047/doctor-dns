@@ -2417,14 +2417,23 @@ def trial_offer(store, user):
 TRIAL_WHY = {"none": "تست رایگانی تعریف نشده",
              "telegram": "برای تست رایگان، اول حسابتان را به تلگرام وصل کنید",
              "used": "تست رایگان را قبلاً گرفته‌اید",
+             "used_telegram": "با این تلگرام قبلاً یک بار تست رایگان گرفته شده؛ هر تلگرام "
+                              "فقط یک بار",
              "running": "الان پلن فعال دارید؛ تست رایگان برای وقتی است که پلنی ندارید"}
 
 
 def trial_view(store, user):
     """What the customer's page and the bot show about the trial."""
     plan, why = trial_offer(store, user)
-    if not plan or why == "used":
+    if not plan:
         return None
+    if why == "used":
+        # Had on this account: nothing more to say. Had with this Telegram on
+        # another one: the page offered it until Telegram was linked, so it
+        # says why it is gone - until the customer has a plan.
+        if user["trial_at"] or user["plan_id"]:
+            return None
+        why = "used_telegram"
     return {"plan": plan, "available": why is None,
             "why": TRIAL_WHY.get(why) if why else None}
 
@@ -6000,10 +6009,10 @@ def unlink_telegram(store, user, password):
     return {"ok": True, "message": "تلگرام از حساب جدا شد"}
 
 
-def empty_bot_account(store, user):
-    """An account the bot opened and nothing ever happened on: no web login, no
-    plan, no address, no receipt, no ticket."""
-    if user["username"] or user["password_hash"] or user["plan_id"]:
+def unused_account(store, user):
+    """An account nothing ever happened on: no plan, no trial, no money, no
+    address, no receipt, no ticket."""
+    if user["plan_id"] or user["trial_at"] or user["wallet"]:
         return False
     if user["status"] != "pending" or user["used_bytes"]:
         return False
@@ -6110,12 +6119,17 @@ def link_telegram(store, tg, code, seller=None):
                                     (row["user_id"], seller)):
             return refused("bad_code", "کد اتصال درست نیست")
         other = store.user_by_telegram(tg)
-        if other and other["id"] != row["user_id"] and empty_bot_account(store, other):
+        if other and other["id"] != row["user_id"] and unused_account(store, other):
             # Somebody who opened the bot before linking gets a bot account
             # with nothing in it; it must not stand in the way of the account
-            # they actually use.
-            store.run("DELETE FROM users WHERE id = ?", (other["id"],))
-            log(INFO, "removed empty bot account #%d so telegram %d can link to #%d"
+            # they actually use. One that was given a web sign-in stays, with
+            # that: only Telegram moves.
+            if other["username"] or other["password_hash"]:
+                store.run("UPDATE users SET telegram_id = NULL WHERE id = ?", (other["id"],))
+                store.run("DELETE FROM user_codes WHERE user_id = ?", (other["id"],))
+            else:
+                store.run("DELETE FROM users WHERE id = ?", (other["id"],))
+            log(INFO, "unused account #%d gave way so telegram %d can link to #%d"
                 % (other["id"], tg, row["user_id"]))
             other = None
         if other and other["id"] != row["user_id"]:

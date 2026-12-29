@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 # somewhere else; nothing else sets them.
 ETC = os.environ.get("SMARTDNS_ETC", "/etc/smart-dns")
 PROFILES = os.environ.get("SMARTDNS_PROFILES", "/etc/smartdns-profiles")
+DNSMASQ_CONF = os.environ.get("SMARTDNS_DNSMASQ_CONF", "/etc/dnsmasq.d/smart-dns.conf")
 DB = os.environ.get("SMARTDNS_DB", "/var/lib/smart-dns/panel.db")
 OUT_STATE = os.environ.get("SMARTDNS_OUT_STATE", "/run/smartdns-out/state.json")
 VERSION_FILE = os.environ.get("SMARTDNS_VERSION_FILE", "/var/lib/smart-dns/version")
@@ -45,6 +46,8 @@ TEXT = {
     "dns": ("DNS", "DNS مشتری‌ها"),
     "dns.ok": ("answers in %(ms)d ms", "در %(ms)d میلی‌ثانیه جواب می‌دهد"),
     "dns.bad": ("does not answer: %(names)s", "جواب نمی‌دهد: %(names)s"),
+    "dns.local": ("answers only this server's own network, not the customers",
+                  "فقط به شبکهٔ خود سرور جواب می‌دهد، نه به مشتری‌ها"),
     "resolve": ("Name lookups", "پیدا کردن آدرس‌ها"),
     "resolve.ok": ("this server finds addresses", "این سرور آدرس سایت‌ها را پیدا می‌کند"),
     "resolve.bad": ("this server cannot look names up", "این سرور آدرس سایت‌ها را پیدا نمی‌کند"),
@@ -229,9 +232,22 @@ def ask_dns(port, name="cloudflare.com", server="127.0.0.1", timeout=3.0):
     return int((time.monotonic() - t0) * 1000)
 
 
+def dns_local_only():
+    """True when dnsmasq runs without our config: on every address at once,
+    which is the distribution's default, and that answers only askers on the
+    machine's own subnet. From here it looks well."""
+    if not os.path.exists(DNSMASQ_CONF):
+        return False
+    held = [l.split()[3] for l in run("ss", "-Hlun", "sport = :53")[1].splitlines()
+            if len(l.split()) > 3]
+    return "0.0.0.0:53" in held
+
+
 def check_dns(kind):
     if kind not in ("relay", "single"):
         return []
+    if dns_local_only():
+        return [finding("bad", "dns", "dns.local", fix=("restart", "dnsmasq"))]
     bad, times = [], []
     for f in sorted(glob.glob(os.path.join(PROFILES, "*.conf"))):
         name = os.path.basename(f)[:-5]

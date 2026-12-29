@@ -520,6 +520,31 @@ enable_service() {
     return 0
 }
 
+# Whether the running dnsmasq is on our config: then it holds this relay's own
+# address. On the distribution's defaults it holds 0.0.0.0 and answers only
+# askers on the machine's own subnet (--local-service) - every check made from
+# here passes, and no customer gets an answer.
+dnsmasq_ours() {
+    ss -Hlun 'sport = :53' 2>/dev/null | awk '{ print $4 }' | grep -xF "$LISTEN_IP:53" >/dev/null
+}
+
+# Started before our files were written - an earlier run that stopped halfway -
+# it only needs a restart. Where the machine's own settings do not have it read
+# /etc/dnsmasq.d at all, dnsmasq.conf is told to.
+dnsmasq_open() {
+    dnsmasq_ours && return 0
+    info "dnsmasq answers only the local network - restarting it on our config"
+    systemctl restart dnsmasq || true
+    dnsmasq_ours && return 0
+    if ! grep -qE '^[[:space:]]*conf-dir=/etc/dnsmasq\.d' /etc/dnsmasq.conf 2>/dev/null; then
+        backup_file /etc/dnsmasq.conf
+        printf '\n# doctor dns: its files are in here\nconf-dir=/etc/dnsmasq.d/,*.conf\n' >> /etc/dnsmasq.conf
+        info "dnsmasq did not read /etc/dnsmasq.d here - told it to"
+        systemctl restart dnsmasq || true
+    fi
+    dnsmasq_ours || warn "dnsmasq is still not on our config - see: systemctl status dnsmasq; cat /etc/default/dnsmasq"
+}
+
 # ------------------------------------------------------------------ tunnel
 # An optional tunnel between the relay and the exit, carried by BackPack - the
 # work of Amin Mohammadi (github.com/AminMGMT/BackPack, AGPL-3.0). Its binary is
@@ -3857,6 +3882,7 @@ else systemctl reload nginx 2>/dev/null || systemctl start nginx; fi
 if is_relay; then
     if [ "$DNSMASQ_CHANGED" = 1 ]; then systemctl restart dnsmasq
     else systemctl start dnsmasq 2>/dev/null || true; fi
+    dnsmasq_open
 fi
 
 # ---------------------------------------------------------------- verify
@@ -3874,6 +3900,8 @@ check() {
 check "nginx running" "$(systemctl is-active nginx)" active
 if is_relay; then
     check "dnsmasq running" "$(systemctl is-active dnsmasq)" active
+    check "DNS answers customers, not only the local network" \
+          "$(dnsmasq_ours && echo yes || echo no)" yes
     check "coturn running"  "$(systemctl is-active coturn)"  active
     check "a routed domain resolves to this relay" \
           "$(dig +short +time=3 @127.0.0.1 github.com A 2>/dev/null | tail -1)" "${ANSWER_IP:-$RELAY_IP}"
@@ -9925,14 +9953,23 @@ exit 0
 #TRIAL_WHY = {"none": "تست رایگانی تعریف نشده",
 #             "telegram": "برای تست رایگان، اول حسابتان را به تلگرام وصل کنید",
 #             "used": "تست رایگان را قبلاً گرفته‌اید",
+#             "used_telegram": "با این تلگرام قبلاً یک بار تست رایگان گرفته شده؛ هر تلگرام "
+#                              "فقط یک بار",
 #             "running": "الان پلن فعال دارید؛ تست رایگان برای وقتی است که پلنی ندارید"}
 #
 #
 #def trial_view(store, user):
 #    """What the customer's page and the bot show about the trial."""
 #    plan, why = trial_offer(store, user)
-#    if not plan or why == "used":
+#    if not plan:
 #        return None
+#    if why == "used":
+#        # Had on this account: nothing more to say. Had with this Telegram on
+#        # another one: the page offered it until Telegram was linked, so it
+#        # says why it is gone - until the customer has a plan.
+#        if user["trial_at"] or user["plan_id"]:
+#            return None
+#        why = "used_telegram"
 #    return {"plan": plan, "available": why is None,
 #            "why": TRIAL_WHY.get(why) if why else None}
 #
@@ -13508,10 +13545,10 @@ exit 0
 #    return {"ok": True, "message": "تلگرام از حساب جدا شد"}
 #
 #
-#def empty_bot_account(store, user):
-#    """An account the bot opened and nothing ever happened on: no web login, no
-#    plan, no address, no receipt, no ticket."""
-#    if user["username"] or user["password_hash"] or user["plan_id"]:
+#def unused_account(store, user):
+#    """An account nothing ever happened on: no plan, no trial, no money, no
+#    address, no receipt, no ticket."""
+#    if user["plan_id"] or user["trial_at"] or user["wallet"]:
 #        return False
 #    if user["status"] != "pending" or user["used_bytes"]:
 #        return False
@@ -13618,12 +13655,17 @@ exit 0
 #                                    (row["user_id"], seller)):
 #            return refused("bad_code", "کد اتصال درست نیست")
 #        other = store.user_by_telegram(tg)
-#        if other and other["id"] != row["user_id"] and empty_bot_account(store, other):
+#        if other and other["id"] != row["user_id"] and unused_account(store, other):
 #            # Somebody who opened the bot before linking gets a bot account
 #            # with nothing in it; it must not stand in the way of the account
-#            # they actually use.
-#            store.run("DELETE FROM users WHERE id = ?", (other["id"],))
-#            log(INFO, "removed empty bot account #%d so telegram %d can link to #%d"
+#            # they actually use. One that was given a web sign-in stays, with
+#            # that: only Telegram moves.
+#            if other["username"] or other["password_hash"]:
+#                store.run("UPDATE users SET telegram_id = NULL WHERE id = ?", (other["id"],))
+#                store.run("DELETE FROM user_codes WHERE user_id = ?", (other["id"],))
+#            else:
+#                store.run("DELETE FROM users WHERE id = ?", (other["id"],))
+#            log(INFO, "unused account #%d gave way so telegram %d can link to #%d"
 #                % (other["id"], tg, row["user_id"]))
 #            other = None
 #        if other and other["id"] != row["user_id"]:
@@ -53740,6 +53782,7 @@ exit 0
 ## somewhere else; nothing else sets them.
 #ETC = os.environ.get("SMARTDNS_ETC", "/etc/smart-dns")
 #PROFILES = os.environ.get("SMARTDNS_PROFILES", "/etc/smartdns-profiles")
+#DNSMASQ_CONF = os.environ.get("SMARTDNS_DNSMASQ_CONF", "/etc/dnsmasq.d/smart-dns.conf")
 #DB = os.environ.get("SMARTDNS_DB", "/var/lib/smart-dns/panel.db")
 #OUT_STATE = os.environ.get("SMARTDNS_OUT_STATE", "/run/smartdns-out/state.json")
 #VERSION_FILE = os.environ.get("SMARTDNS_VERSION_FILE", "/var/lib/smart-dns/version")
@@ -53758,6 +53801,8 @@ exit 0
 #    "dns": ("DNS", "DNS مشتری‌ها"),
 #    "dns.ok": ("answers in %(ms)d ms", "در %(ms)d میلی‌ثانیه جواب می‌دهد"),
 #    "dns.bad": ("does not answer: %(names)s", "جواب نمی‌دهد: %(names)s"),
+#    "dns.local": ("answers only this server's own network, not the customers",
+#                  "فقط به شبکهٔ خود سرور جواب می‌دهد، نه به مشتری‌ها"),
 #    "resolve": ("Name lookups", "پیدا کردن آدرس‌ها"),
 #    "resolve.ok": ("this server finds addresses", "این سرور آدرس سایت‌ها را پیدا می‌کند"),
 #    "resolve.bad": ("this server cannot look names up", "این سرور آدرس سایت‌ها را پیدا نمی‌کند"),
@@ -53942,9 +53987,22 @@ exit 0
 #    return int((time.monotonic() - t0) * 1000)
 #
 #
+#def dns_local_only():
+#    """True when dnsmasq runs without our config: on every address at once,
+#    which is the distribution's default, and that answers only askers on the
+#    machine's own subnet. From here it looks well."""
+#    if not os.path.exists(DNSMASQ_CONF):
+#        return False
+#    held = [l.split()[3] for l in run("ss", "-Hlun", "sport = :53")[1].splitlines()
+#            if len(l.split()) > 3]
+#    return "0.0.0.0:53" in held
+#
+#
 #def check_dns(kind):
 #    if kind not in ("relay", "single"):
 #        return []
+#    if dns_local_only():
+#        return [finding("bad", "dns", "dns.local", fix=("restart", "dnsmasq"))]
 #    bad, times = [], []
 #    for f in sorted(glob.glob(os.path.join(PROFILES, "*.conf"))):
 #        name = os.path.basename(f)[:-5]
@@ -57997,6 +58055,9 @@ exit 0
 #ADMIN_MENU = {"keyboard": MENU["keyboard"][:-1] + [[B_HELP, B_ADMIN]],
 #              "resize_keyboard": True}
 #CANCEL = {"keyboard": [[B_CANCEL]], "resize_keyboard": True}
+## The code the web panel gives to link an account: eight of the panel's
+## LINK_ALPHABET, in whatever case it was typed.
+#LINK_CODE = re.compile(r"[a-hjkmnp-z2-9]{8}", re.I)
 #STATUS = {"pending": "در انتظار خرید پلن", "active": "فعال ✅",
 #          "over_quota": "حجم تمام شده ⛔", "expired": "دوره تمام شده ⛔",
 #          "suspended": "مسدود ⛔"}
@@ -58716,6 +58777,12 @@ exit 0
 #            return self.say(chat, "لغو شد.", MENU)
 #        if text.startswith("/start"):
 #            return self.on_start(chat, sender, text)
+#        # The web panel's code, sent as it is. Before the questions of a new
+#        # account, which somebody who has one on the site must not end up with.
+#        doing = self.state.get(chat, (None, None))[0]
+#        if doing in (None, "onb_name", "onb_user", "ip") and LINK_CODE.fullmatch(text) \
+#                and self.link(chat, sender, text, maybe=doing in ("onb_name", "onb_user")):
+#            return
 #        if not self.in_channel(sender["id"]):
 #            return self.ask_to_join(chat)
 #        if self.is_admin(sender["id"]) and text in ("/stats", "/receipts"):
@@ -58777,18 +58844,33 @@ exit 0
 #            return self.say(chat, self.help_text(), MENU)
 #        return self.say(chat, "از دکمه‌های پایین استفاده کنید.", MENU)
 #
+#    def link(self, chat, sender, code, maybe=False):
+#        """Tie this Telegram to the web account that gave the code. With
+#        `maybe`, what was sent may be a name or a username just as well: False,
+#        and nothing said, when it is no code."""
+#        try:
+#            res = self.panel.call("POST", "/link", {"telegram_id": sender["id"], "code": code})
+#        except ApiError as e:
+#            if maybe and e.body.get("error") == "bad_code":
+#                return False
+#            self.state.pop(chat, None)
+#            self.say(chat, "⚠️ " + str(e), MENU)
+#            return True
+#        self.state.pop(chat, None)
+#        self.known.add(sender["id"])
+#        self.say(chat, "✅ " + res["message"] + "\nحالا اگر رمز پنل را فراموش "
+#                 "کنید، کد بازیابی همین‌جا می‌آید.", MENU)
+#        if ((res.get("user") or {}).get("trial") or {}).get("available"):
+#            self.say(chat, "تست رایگانتان آماده است؛ از همین‌جا یا از پنل سایت بگیرید.",
+#                     {"inline_keyboard": [[{"text": "🎁 دریافت تست رایگان",
+#                                            "callback_data": "trial"}]]})
+#        return True
+#
 #    def on_start(self, chat, sender, text):
 #        self.state.pop(chat, None)
 #        arg = text.split(" ", 1)[1].strip() if " " in text else ""
 #        if arg.startswith("link_"):
-#            try:
-#                res = self.panel.call("POST", "/link", {"telegram_id": sender["id"],
-#                                                        "code": arg[5:]})
-#                self.known.add(sender["id"])
-#                return self.say(chat, "✅ " + res["message"] + "\nحالا اگر رمز پنل را فراموش "
-#                                "کنید، کد بازیابی همین‌جا می‌آید.", MENU)
-#            except ApiError as e:
-#                return self.say(chat, "⚠️ " + str(e), MENU)
+#            return self.link(chat, sender, arg[5:])
 #        if arg.startswith("ref_"):
 #            # Somebody's invitation link. The account is opened now, with it:
 #            # the panel writes down the inviter only for an account it opens.
@@ -58851,7 +58933,9 @@ exit 0
 #            return True
 #        tg_name = " ".join(x for x in (sender.get("first_name"), sender.get("last_name")) if x)
 #        self.state[chat] = ("onb_name", None)
-#        self.say(chat, "اول حسابتان را کامل کنیم 🙂\n\nاسمتان چیست؟",
+#        self.say(chat, "اول حسابتان را کامل کنیم 🙂\n\nقبلاً در سایت حساب ساخته‌اید؟ حساب تازه "
+#                 "نسازید: در پنل سایت، بخش پشتیبانی، «اتصال حساب به تلگرام» را بزنید و کد را "
+#                 "همین‌جا بفرستید.\n\nوگرنه، اسمتان چیست؟",
 #                 {"keyboard": [[tg_name[:60]]] if tg_name else [[B_CANCEL]],
 #                  "resize_keyboard": True, "one_time_keyboard": True})
 #        return False
@@ -66727,7 +66811,6 @@ exit 0
 #"اسم گروه": "Group name",
 #"اسم گروه حداکثر ۴۰ نویسه": "A group’s name is at most 40 characters",
 #"اسم گروه را بنویسید": "Write the group’s name",
-#"اسمتان چیست؟": "What is your name?",
 #"اسمی که مشتری بالای صفحه‌ها می‌بیند، و لوگو": "The name customers see atop the pages, and a logo",
 #"اسپاتیفای": "Spotify",
 #"اسکریپت شبکهٔ C-Tunnel روی این رله نیست؛ نصب‌کننده را دوباره اجرا کنید": "C-Tunnel's network script is not on this relay; run the installer again",
@@ -66986,6 +67069,7 @@ exit 0
 #"با اجازهٔ خود مشتری؛ هر اسم یک ساعت بعد از آخرین بار پاک می‌شود. «مستقیم» یعنی از رله رد نشد؛ ستون «چرا» می‌گوید به خاطر قالبش است یا اسم در فهرست نیست.": "With the customer’s own permission; each name is deleted an hour after it was last seen. “Direct” means it did not go through the relay; the “Why” column says whether that is because of their template or because the name is not in the list.",
 #"با اولین ورود باید رمز خودش را انتخاب کند؛ بعد از آن این رمز دیگر کار نمی‌کند.": "On first sign-in they must choose their own password; after that this one no longer works.",
 #"با این آدرس، دکمهٔ «اتصال به تلگرام» در پنل مشتری ربات را مستقیم باز می‌کند و کد اتصال را خودش می‌فرستد (": "With this address, the “Link to Telegram” button in the customer panel opens the bot directly and sends the link code itself (",
+#"با این تلگرام قبلاً یک بار تست رایگان گرفته شده؛ هر تلگرام فقط یک بار": "This Telegram account has already been used for a free trial; one per Telegram account",
 #"با این فایل این‌ها هم می‌توانند وارد پنل شوند:": "With this file these can sign in to the panel too:",
 #"با بستن": "Blocking",
 #"با تأیید، خودکار فعال می‌شود": "Activated automatically on approval",
@@ -67243,6 +67327,7 @@ exit 0
 #"تست رایگان فقط با مالک پنل است": "Free trials are the panel owner’s only",
 #"تست رایگان:": "Free trial:",
 #"تست رایگان: ۱ گیگابایت، ۱ روز": "Free trial: 1 GB, 1 day",
+#"تست رایگانتان آماده است؛ از همین‌جا یا از پنل سایت بگیرید.": "Your free trial is ready; take it here or from the website’s panel.",
 #"تست رایگانی تعریف نشده": "No free trial is set up",
 #"تست شروع شد؛ از سرور خارج چند دقیقه، و از رله‌ها بعد از همگام‌سازی بعدی": "Test started; a few minutes from the exit server, and from the relays after their next sync",
 #"تست قبلی هنوز تمام نشده": "The previous test has not finished yet",
@@ -68442,6 +68527,7 @@ exit 0
 #"قالب‌ها: کدام سایت‌ها از سرور خارج بروند": "Templates: which sites go through the server abroad",
 #"قانون‌های دامنه‌ها": "the domain rules",
 #"قبل": "Before",
+#"قبلاً در سایت حساب ساخته‌اید؟ حساب تازه نسازید: در پنل سایت، بخش پشتیبانی، «اتصال حساب به تلگرام» را بزنید و کد را همین‌جا بفرستید.": "Already have an account on the website? Don’t make a new one: in the website’s panel, under Support, tap “Link account to Telegram” and send the code here.",
 #"قدیمی — دیگر انتخاب نمی‌شود": "Legacy - no longer offered",
 #"قدیمی‌ترین ثبت‌نام": "Oldest sign-up",
 #"قطع": "Down",
@@ -68971,6 +69057,7 @@ exit 0
 #"وقتی کسی با لینک دعوت یک مشتری (لینک ربات یا لینک ثبت‌نام) حساب بسازد و پلن بخرد، این درصد از قیمت پلن به کیف پول همان مشتری اضافه می‌شود؛ فرقی نمی‌کند با رسید خریده باشد یا از کیف پول. شارژ کیف پول پورسانت ندارد، تا یک پول دو بار حساب نشود. دعوت‌کننده فقط موقع ساختن حساب ثبت می‌شود و بعداً عوض نمی‌شود، و هیچ‌کس نمی‌تواند خودش را دعوت کند. هر مشتری لینک دعوتش را در ربات (بخش کیف پول) و در پنل خودش می‌بیند.": "When someone signs up with a customer’s invitation link (the bot link or the sign-up link) and buys a plan, this percent of the plan’s price is added to that customer’s wallet, whether they paid by receipt or from the wallet. Wallet top-ups earn no commission, so the same money is not counted twice. The inviter is recorded only when the account is made and never changes, and nobody can invite themselves. Each customer sees their invitation link in the bot (under Wallet) and in their own panel.",
 #"ولی جواب نداد": "but it did not answer",
 #"ووترینگ ویوز": "Wuthering Waves",
+#"وگرنه، اسمتان چیست؟": "Otherwise, what is your name?",
 #"ویرایش": "Edit",
 #"ویرایش حساب این کاربر ←": "Edit this user’s account →",
 #"ویندوز ۱۱": "Windows 11",
@@ -69574,6 +69661,7 @@ exit 0
 #"🎁 تست رایگان فعال شد.": "🎁 Free trial activated.",
 #"🎁 تست رایگان گرفت:": "🎁 Took the free trial:",
 #"🎁 تست رایگان:": "🎁 Free trial:",
+#"🎁 دریافت تست رایگان": "🎁 Get the free trial",
 #"🎁 دعوت از دوستان": "🎁 Invite friends",
 #"🎁 دعوت از دوستان فعلاً فعال نیست.": "🎁 Inviting friends is not on right now.",
 #"🎁 دعوت از دوستان: لینک دعوت و پورسانت": "🎁 Invite friends: your invitation link and commission",

@@ -84,6 +84,19 @@ for action, arg in (("restart", "ssh"), ("restart", "nginx; reboot"), ("restart"
     check("not %r %r" % (action, arg), d.fix_command(action, arg, "exit") is None)
 check("no shell anywhere", "shell=True" not in SRC and "os.system" not in SRC)
 
+print("dnsmasq on the distribution's own settings")
+conf = os.path.join(tmp, "smart-dns.conf")
+open(conf, "w").close()
+d.DNSMASQ_CONF = conf
+keep_run = d.run
+d.run = lambda *cmd, **k: (0, "UNCONN 0 0 0.0.0.0:53 0.0.0.0:*\nUNCONN 0 0 [::]:53 [::]:*\n")
+f = d.check_dns("relay")
+check("answers only its own network: said, with the restart",
+      f and f[0]["state"] == "bad" and f[0]["fix"]["arg"] == "dnsmasq" and "network" in f[0]["said"][0], f)
+d.run = lambda *cmd, **k: (0, "UNCONN 0 0 127.0.0.1:53 0.0.0.0:*\nUNCONN 0 0 5.6.7.8:53 0.0.0.0:*\n")
+check("on ours: nothing", not d.dns_local_only())
+d.run = keep_run
+
 print("a check that breaks")
 
 

@@ -108,6 +108,9 @@ MENU = {"keyboard": [[B_ACCOUNT, B_BUY], [B_WALLET, B_INVITE], [B_IP, B_DNS],
 ADMIN_MENU = {"keyboard": MENU["keyboard"][:-1] + [[B_HELP, B_ADMIN]],
               "resize_keyboard": True}
 CANCEL = {"keyboard": [[B_CANCEL]], "resize_keyboard": True}
+# The code the web panel gives to link an account: eight of the panel's
+# LINK_ALPHABET, in whatever case it was typed.
+LINK_CODE = re.compile(r"[a-hjkmnp-z2-9]{8}", re.I)
 STATUS = {"pending": "در انتظار خرید پلن", "active": "فعال ✅",
           "over_quota": "حجم تمام شده ⛔", "expired": "دوره تمام شده ⛔",
           "suspended": "مسدود ⛔"}
@@ -827,6 +830,12 @@ class Bot:
             return self.say(chat, "لغو شد.", MENU)
         if text.startswith("/start"):
             return self.on_start(chat, sender, text)
+        # The web panel's code, sent as it is. Before the questions of a new
+        # account, which somebody who has one on the site must not end up with.
+        doing = self.state.get(chat, (None, None))[0]
+        if doing in (None, "onb_name", "onb_user", "ip") and LINK_CODE.fullmatch(text) \
+                and self.link(chat, sender, text, maybe=doing in ("onb_name", "onb_user")):
+            return
         if not self.in_channel(sender["id"]):
             return self.ask_to_join(chat)
         if self.is_admin(sender["id"]) and text in ("/stats", "/receipts"):
@@ -888,18 +897,33 @@ class Bot:
             return self.say(chat, self.help_text(), MENU)
         return self.say(chat, "از دکمه‌های پایین استفاده کنید.", MENU)
 
+    def link(self, chat, sender, code, maybe=False):
+        """Tie this Telegram to the web account that gave the code. With
+        `maybe`, what was sent may be a name or a username just as well: False,
+        and nothing said, when it is no code."""
+        try:
+            res = self.panel.call("POST", "/link", {"telegram_id": sender["id"], "code": code})
+        except ApiError as e:
+            if maybe and e.body.get("error") == "bad_code":
+                return False
+            self.state.pop(chat, None)
+            self.say(chat, "⚠️ " + str(e), MENU)
+            return True
+        self.state.pop(chat, None)
+        self.known.add(sender["id"])
+        self.say(chat, "✅ " + res["message"] + "\nحالا اگر رمز پنل را فراموش "
+                 "کنید، کد بازیابی همین‌جا می‌آید.", MENU)
+        if ((res.get("user") or {}).get("trial") or {}).get("available"):
+            self.say(chat, "تست رایگانتان آماده است؛ از همین‌جا یا از پنل سایت بگیرید.",
+                     {"inline_keyboard": [[{"text": "🎁 دریافت تست رایگان",
+                                            "callback_data": "trial"}]]})
+        return True
+
     def on_start(self, chat, sender, text):
         self.state.pop(chat, None)
         arg = text.split(" ", 1)[1].strip() if " " in text else ""
         if arg.startswith("link_"):
-            try:
-                res = self.panel.call("POST", "/link", {"telegram_id": sender["id"],
-                                                        "code": arg[5:]})
-                self.known.add(sender["id"])
-                return self.say(chat, "✅ " + res["message"] + "\nحالا اگر رمز پنل را فراموش "
-                                "کنید، کد بازیابی همین‌جا می‌آید.", MENU)
-            except ApiError as e:
-                return self.say(chat, "⚠️ " + str(e), MENU)
+            return self.link(chat, sender, arg[5:])
         if arg.startswith("ref_"):
             # Somebody's invitation link. The account is opened now, with it:
             # the panel writes down the inviter only for an account it opens.
@@ -962,7 +986,9 @@ class Bot:
             return True
         tg_name = " ".join(x for x in (sender.get("first_name"), sender.get("last_name")) if x)
         self.state[chat] = ("onb_name", None)
-        self.say(chat, "اول حسابتان را کامل کنیم 🙂\n\nاسمتان چیست؟",
+        self.say(chat, "اول حسابتان را کامل کنیم 🙂\n\nقبلاً در سایت حساب ساخته‌اید؟ حساب تازه "
+                 "نسازید: در پنل سایت، بخش پشتیبانی، «اتصال حساب به تلگرام» را بزنید و کد را "
+                 "همین‌جا بفرستید.\n\nوگرنه، اسمتان چیست؟",
                  {"keyboard": [[tg_name[:60]]] if tg_name else [[B_CANCEL]],
                   "resize_keyboard": True, "one_time_keyboard": True})
         return False

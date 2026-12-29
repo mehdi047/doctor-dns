@@ -173,6 +173,31 @@ store.run("UPDATE users SET status = 'expired' WHERE id = ?", (sara["id"],))
 check("once it has run out, a paying customer may still have the trial",
       panel.take_trial(store, user(sara["id"]))["ok"])
 
+print("a site account linked to Telegram")
+store.run("DELETE FROM trial_log WHERE telegram_id = 4001")
+web = store.create_web_user("web1", "وب", "web-password")
+check("before: shown, Telegram first", not panel.trial_view(store, user(web["id"]))["available"])
+code = panel.link_code(store, user(web["id"]), "web-password")["code"]
+check("linked", panel.link_telegram(store, 4001, code)["ok"])
+check("after: the trial is still there, to take",
+      panel.trial_view(store, user(web["id"]))["available"])
+check("and is given", panel.take_trial(store, user(web["id"]))["ok"]
+      and user(web["id"])["plan_id"] == trial["id"])
+again = store.create_web_user("web2", "وب", "web-password")
+code = panel.link_code(store, user(again["id"]), "web-password")["code"]
+check("a Telegram whose account has something on it stays where it is",
+      panel.link_telegram(store, 4001, code)["error"] == "telegram_in_use"
+      and user(web["id"])["telegram_id"] == 4001)
+store.run("UPDATE users SET telegram_id = NULL WHERE id = ?", (web["id"],))
+check("free again, it links", panel.link_telegram(store, 4001, code)["ok"])
+view = panel.trial_view(store, user(again["id"]))
+check("its trial was had on the other account: said, not gone without a word",
+      view and not view["available"] and "با این تلگرام" in view["why"])
+box = sync.trial_box({"trial": view})
+check("  the page says it, with no button", "با این تلگرام" in box and "action='/trial'" not in box)
+admin.STORE.apply_plan(again["id"], 1)
+check("  and stops once there is a plan", panel.trial_view(store, user(again["id"])) is None)
+
 print("the bot")
 panel.BotAPI.store = store
 server = panel.BotServer(("127.0.0.1", 0), None, None)
@@ -200,7 +225,7 @@ check("the bot takes it", code == 200 and res["user"]["plan"]["id"] == trial["id
 code, res = call("POST", "/users/3001/trial")
 check("once: 409", code == 409 and res["error"] == "trial_used")
 code, res = call("GET", "/admin/stats")
-check("today's trials are counted", res["trials_today"] == 4 and "تست رایگان امروز: 4" in res["text"],
+check("today's trials are counted", res["trials_today"] == 5 and "تست رایگان امروز: 5" in res["text"],
       str(res.get("trials_today")))
 server.shutdown()
 
