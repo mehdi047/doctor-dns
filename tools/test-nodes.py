@@ -10,6 +10,7 @@ fallbacks, the tunnel just before the exit it goes to; the node's sync lets
 in exactly the panel's relays and never none; and the admin panel adds and
 takes off nodes and picks each relay's exit.
 """
+import io
 import importlib.machinery
 import importlib.util
 import json
@@ -993,6 +994,29 @@ check("a full disk, a full connection table, a certificate not renewed, and memo
       and "تا 5 روز دیگر منقضی" in said and "رم رله 198.51.100.1" in said
       and "پردازندهٔ رله 198.51.100.1" in said and len(events) == 5, said)
 count = len(events)
+store.run("DELETE FROM metrics")
+for i in range(9):
+    sample("exit", cpu=34010.7 if i == 4 else 20.0)
+panel.check_health(store, (), ())
+check("  one impossible figure among the exit's - a container's counters - is no alert",
+      len(events) == count, str(events[count:]))
+store.run("DELETE FROM metrics")
+store.record_metrics("198.51.100.1", {"cpu": 2109.2, "load": 2.0})
+kept = store.one("SELECT cpu, load FROM metrics WHERE host = '198.51.100.1'")
+check("  nor is one a relay sends kept, the rest of its report is",
+      kept["cpu"] is None and kept["load"] == 2.0)
+for mod in (panel, sync):
+    kind = next(c for c in vars(mod).values() if isinstance(c, type) and hasattr(c, "_cpu_percent"))
+    meter, stat = kind(), [""]
+    mod.open = lambda path, *a, **k: io.StringIO(stat[0])
+    out = []
+    for line in ("cpu 100 0 100 800 0 0 0 0 0 0", "cpu 130 0 120 950 0 0 0 0 0 0",
+                 "cpu 150 0 160 900 0 0 0 0 0 0", "cpu 170 0 180 960 0 0 0 0 0 0"):
+        stat[0] = line + "\n"
+        out.append(meter._cpu_percent())
+    del mod.open
+    check("  idle time that steps back gives no figure, and the next is right (%s)" % mod.__name__,
+          out == [None, 25.0, None, 40.0], str(out))
 store.run("DELETE FROM metrics")
 sample("198.51.100.1", disk_used=880, conntrack=750, cert_days=16)
 panel.check_health(store, ("198.51.100.1",), ())

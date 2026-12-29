@@ -2154,6 +2154,10 @@ class Store:
         sample = {f: report_num(sample.get(f), least=-36500 if f == "cert_days" else 0)
                   for f in METRIC_FIELDS}
         cols = [f for f in METRIC_FIELDS if sample[f] is not None]
+        # A relay of an older version still sends the figure a container's
+        # counters make when they step back.
+        if "cpu" in cols and not 0 <= sample["cpu"] <= 100:
+            cols.remove("cpu")
         # An empty sample builds "INSERT INTO metrics (host, at, ) VALUES ..",
         # which sqlite rejects and which took the whole sync request down with
         # it - a relay running an older agent sends no metrics at all, and that
@@ -2309,10 +2313,12 @@ class Health:
         prev, self.cpu = self.cpu, (idle, total)
         if not prev:
             return None
-        d_total = total - prev[1]
-        if d_total <= 0:
+        d_idle, d_total = idle - prev[0], total - prev[1]
+        # In a container (LXC) the host makes these counters up, and now and
+        # then they step back: no figure then, rather than 2000%.
+        if d_total <= 0 or not 0 <= d_idle <= d_total:
             return None
-        return round(100.0 * (1 - (idle - prev[0]) / d_total), 1)
+        return round(100.0 * (1 - d_idle / d_total), 1)
 
     def _net_rates(self):
         rx = tx = 0
@@ -7199,7 +7205,7 @@ def check_health(store, relays, nodes):
         rows = store.q("SELECT cpu, mem_used, mem_total FROM metrics WHERE host = ? AND at >= ?",
                        (host, since))
         mems = [100.0 * r["mem_used"] / r["mem_total"] for r in rows if r["mem_total"]]
-        cpus = [r["cpu"] for r in rows if r["cpu"] is not None]
+        cpus = [r["cpu"] for r in rows if r["cpu"] is not None and 0 <= r["cpu"] <= 100]
         if len(mems) >= 8:
             avg = int(sum(mems) / len(mems))
             watch_level(store, "mem:" + host, avg, 90, 85,

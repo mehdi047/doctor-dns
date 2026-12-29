@@ -367,10 +367,12 @@ class Health:
         prev, self.cpu = self.cpu, (idle, total)
         if not prev:
             return None
-        d_total = total - prev[1]
-        if d_total <= 0:
+        d_idle, d_total = idle - prev[0], total - prev[1]
+        # In a container (LXC) the host makes these counters up, and now and
+        # then they step back: no figure then, rather than 2000%.
+        if d_total <= 0 or not 0 <= d_idle <= d_total:
             return None
-        return round(100.0 * (1 - (idle - prev[0]) / d_total), 1)
+        return round(100.0 * (1 - d_idle / d_total), 1)
 
     def _net_rates(self):
         rx = tx = 0
