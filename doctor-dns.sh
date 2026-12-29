@@ -38074,8 +38074,6 @@ exit 0
 #.add-exit{display:flex;flex-direction:column;align-items:center;gap:6px;width:100%;margin:0;
 #font-size:12.5px;color:var(--muted)}
 #.add-exit select{width:100%;max-width:260px}
-#.savebar{position:sticky;bottom:12px;z-index:30;display:flex;justify-content:space-between;
-#gap:10px;padding:12px 16px}
 #.srv-add small{color:var(--muted);font-size:11.5px;line-height:1.7;max-width:300px}
 #.jb-manual{width:100%;font-size:12px}
 #.jb-manual>summary{cursor:pointer;color:var(--accent);text-align:center;font-weight:600}
@@ -49650,11 +49648,7 @@ exit 0
 #    it: a form per card dropped what was ticked in the others."""
 #    return ("<form method='post' action='/%s/template-all'>"
 #            "<input type='hidden' name='id' value='%d'>"
-#            "<input type='hidden' name='whole' value='1'>%s"
-#            "<div class='card savebar'><button>ذخیره</button>%s</div></form>"
-#            % (p, t["id"], cards, "" if t["is_default"] else
-#               "<button class='danger' formaction='/%s/template-delete' formnovalidate "
-#               "onclick=\"return confirm('این قالب حذف شود؟')\">حذف قالب</button>" % p))
+#            "<input type='hidden' name='whole' value='1'>%s</form>" % (p, t["id"], cards))
 #
 #
 #def template_rules_card(t, p):
@@ -49823,7 +49817,12 @@ exit 0
 #    out.append("<p class='muted'>پنل فهرست کامل را از سازنده‌اش می‌گیرد، دامنه‌هایی را که خود "
 #               "سرویس لازم دارد یا از رله می‌روند از آن کنار می‌گذارد، و هر رله فقط یک بار "
 #               "دریافتش می‌کند؛ روشن شدنش چند دقیقه طول می‌کشد. توجه: بعضی بازی‌های موبایل "
-#               "برای دیدن تبلیغ جایزه می‌دهند؛ اگر تبلیغ بسته شود، آن جایزه هم دیگر نمی‌آید.</p>")
+#               "برای دیدن تبلیغ جایزه می‌دهند؛ اگر تبلیغ بسته شود، آن جایزه هم دیگر نمی‌آید.</p>"
+#               # The page's one button, at its very end: it saves every card.
+#               "<div style='margin-top:16px'><button>ذخیره</button>%s</div>"
+#               % ("" if t["is_default"] else
+#                  " <button class='danger' formaction='/%s/template-delete' formnovalidate "
+#                  "onclick=\"return confirm('این قالب حذف شود؟')\">حذف قالب</button>" % p))
 #    out.append("""<script>
 #(function () {
 #  var card = document.querySelector('.card.blocks');
