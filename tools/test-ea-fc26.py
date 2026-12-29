@@ -45,6 +45,9 @@ check("and every template does, the group being locked",
       "blazeredirector.ea.com" in group["domains"] and group.get("locked"))
 check("next to FC 25's", "gosredirector.ea.com" in group["domains"])
 
+check("Apex Legends' sign-in server is asked for directly too, by both",
+      "server=/gosca18.ea.com/#" in bypass.splitlines() and "gosca18.ea.com" in group["domains"])
+
 print("an exit registered as Iranian")
 logic = read("tools/installer-logic.sh")
 body = logic[logic.index("exit_owner_check() {"):logic.index("\n}\n", logic.index("exit_owner_check() {"))]

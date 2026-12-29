@@ -4283,6 +4283,8 @@ exit 0
 #
 #server=/gosredirector.ea.com/#
 #server=/blazeredirector.ea.com/#
+## Apex Legends signs in here, on TCP 44325, which no relay listens on.
+#server=/gosca18.ea.com/#
 #server=/blaze.ea.com/#
 #server=/gameservices.ea.com/#
 #server=/tnt-ea.com/#
@@ -64135,6 +64137,7 @@ exit 0
 #            "gosredirector.ea.com",
 #            "blazeredirector.ea.com",
 #            "blaze.ea.com",
+#            "gosca18.ea.com",
 #            "gameservices.ea.com",
 #            "tnt-ea.com"
 #          ]
