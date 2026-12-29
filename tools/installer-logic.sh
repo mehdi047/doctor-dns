@@ -562,9 +562,9 @@ BACKPACK_SHA_arm64="fb133132e818f73be0c9fbb93f8b51ad445232b843ff5cf47868e35410ac
 # engine binary alone, none of its menu or panel, checked against the hashes
 # its release published. Layer-4 reverse only: the exit dials the relay, which
 # listens on the tunnel's port and on the same five local ports as BackPack.
-CTUNNEL_VERSION="v2.2.0"
-CTUNNEL_SHA_amd64="afcaec3753571b225a6ce7b0f539b3f11156480a3d5e3b0e1efc25edc33f9d0f"
-CTUNNEL_SHA_arm64="03d17ef3ee8337c9cebc3111c6af50257f3b7045af4b9b2711e2bac33cd4dcf0"
+CTUNNEL_VERSION="v2.2.1"
+CTUNNEL_SHA_amd64="57867acc4d9599c66759e89c07e83204f43780ba033e0869485a27baed66c740"
+CTUNNEL_SHA_arm64="c669a899f7f74a2b9e533aa54f3837e79d8f36b3553377ed2b31ce9277179206"
 CTUNNEL_BIN=/usr/local/lib/smart-dns/ctunnel-engine
 # Its methods, two kinds. Layer 4: the relay listens on the tunnel's port and
 # on the five local ports, each reaching the exit's own port - no interface.
@@ -573,25 +573,27 @@ CTUNNEL_BIN=/usr/local/lib/smart-dns/ctunnel-engine
 # carries the five local ports across it to the exit (smartdns-ctunnel-bridge).
 # IPv4 only: C-Tunnel's IPv6 methods are left out - sit and ip6ip6 carry IPv6
 # inside, and ip6gre, ipip6, ip6gretap and ip6ip6 travel over IPv6 between
-# the machines. quic-datagram pins the listener's TLS key, which both ends
-# derive from the shared secret.
-CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws pck udpmux udp game-kcp quic-datagram"
-CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec game-udp game-fec game-dup game-dtls gre ipip 6to4 xgre xgre-ip eoip vxlan"
-# Marked legacy in C-Tunnel 2.1 (Legacy: true in its catalog, still so in
-# 2.2.0): weak or deprecated, and C-Tunnel itself no longer makes new tunnels
+# the machines. quic-datagram, atlas and helios pin the listener's TLS key,
+# which both ends derive from the shared secret. faketcp made a network until
+# C-Tunnel 2.2.1, which wrote it anew as one that forwards ports.
+CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws udp quic-datagram atlas helios faketcp pck udpmux game-kcp"
+CTUNNEL_PINNED="quic-datagram atlas helios"
+CTUNNEL_IFACE="stealth-tcp stealth-ws game-udp game-fec game-dup gre ipip xgre eoip vxlan wireguard"
+# Marked legacy in C-Tunnel's own catalog (Legacy: true, as of 2.2.1): weak or deprecated, and C-Tunnel itself no longer makes new tunnels
 # on them. Not offered here either. A tunnel that already runs one keeps
 # running - the engine still does - until it is asked again with --tunnel.
-CTUNNEL_LEGACY="quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco 6to4-gre ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp gretap geneve l2tpv3 etherip"
+# Three of them forward ports, so they are in CTUNNEL_L4 as well.
+CTUNNEL_LEGACY="pck udpmux game-kcp icmp wg-stealth rudp-fec game-dtls 6to4 xgre-ip quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco 6to4-gre ecmp-lanes xfrm-ipsec fou-gre gue-ipip bareudp gretap geneve l2tpv3 etherip"
 CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE $CTUNNEL_LEGACY"
-CTUNNEL_OFFERED="$CTUNNEL_L4 $CTUNNEL_IFACE"
+CTUNNEL_OFFERED="wssmux wss tcpmux tcp wsmux ws udp quic-datagram atlas helios faketcp $CTUNNEL_IFACE"
 # Run by C-Tunnel's engine whichever way they go; the rest are the kernel's
 # own tunnels, which need the engine only in reverse.
-CTUNNEL_USERSPACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
+CTUNNEL_USERSPACE="icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
 # Kernel tunnels that need a port of their own even direct.
 CTUNNEL_KERNEL_PORT="wireguard fou-gre gue-ipip bareudp vxlan geneve"
 # C-Tunnel's script that builds and removes the interfaces, checked the same way.
 CTUNNEL_KERNEL=/usr/local/lib/smart-dns/ctunnel-kernel
-CTUNNEL_KERNEL_SHA="69e7121d4a12809f74d88cb5a31e075fc6b6495947e3ca2dd08537ff7b1edfa9"
+CTUNNEL_KERNEL_SHA="7777ec45008c76ec5161bd59fec66b8d82df228114e2079cc64e805fab7f9339"
 CTUNNEL_DIR=/etc/smart-dns/ctunnel
 CTUNNEL_NAME=ddns
 CTUNNEL_BRIDGE=/etc/nginx/smartdns-ctunnel-bridge.conf
@@ -624,6 +626,7 @@ custom_tunnel_ports() {
 }
 ctunnel_transport_ok() { case " $CTUNNEL_TRANSPORTS " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_l4() { case " $CTUNNEL_L4 " in *" $1 "*) return 0 ;; esac; return 1; }
+ctunnel_pinned() { case " $CTUNNEL_PINNED " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_userspace() { case " $CTUNNEL_USERSPACE " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_kernel_port() { case " $CTUNNEL_KERNEL_PORT " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_legacy() { case " $CTUNNEL_LEGACY " in *" $1 "*) return 0 ;; esac; return 1; }
@@ -795,6 +798,7 @@ parse_tunnel_spec() {
         TUNNEL_PORT="${s##*-}"; TUNNEL_TRANSPORT="${s%-*}"; TUNNEL_PRESET=""
         if [ "$d" = r ]; then TUNNEL_DIRECTION=reverse; else TUNNEL_DIRECTION=direct; fi
         ctunnel_transport_ok "$TUNNEL_TRANSPORT" || return 1
+        [ "$TUNNEL_TRANSPORT" != faketcp ] || TUNNEL_DIRECTION=reverse
         if ctunnel_l4 "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; then return 1; fi
         if ctunnel_needs_port "$TUNNEL_TRANSPORT" "$TUNNEL_DIRECTION"; then
             [ -z "$(tunnel_port_problem "$TUNNEL_PORT")" ] || return 1
@@ -848,28 +852,22 @@ tcpmux|ports over a few plain TCP connections - not encrypted
 tcp|ports over plain TCP - not encrypted
 wsmux|ports over pooled websockets - not encrypted
 ws|ports over websockets - not encrypted
-pck|ports over hand-made TCP segments, encrypted - where TCP connects, then dies
-udpmux|ports over UDP, encrypted and pooled - for a route that loses packets
 udp|ports over UDP, encrypted
-game-kcp|ports over fast KCP on UDP - low latency
 quic-datagram|ports over QUIC with pinned TLS 1.3 - UDP
-faketcp|a network over hand-made TCP that looks like TLS - where UDP is blocked
-icmp|a network inside ping - for where only ping gets through
+atlas|ports over TLS 1.3, moving between TCP and UDP by itself - one port
+helios|ports over a single TLS 1.3 connection - TCP only
+faketcp|ports over UDP packets framed like TCP, encrypted
 stealth-tcp|a network over encrypted TCP streams that look like TLS
 stealth-ws|a network over encrypted websockets
-wg-stealth|a network over encrypted UDP with a random look
-rudp-fec|a network over encrypted UDP with error correction - lossy routes
 game-udp|a network over light UDP - lowest ping
 game-fec|a network over UDP with error correction - lossy routes
 game-dup|a network over UDP sent twice - bursty loss
-game-dtls|a network over encrypted DTLS
 gre|a kernel GRE network - fast, not encrypted
 ipip|a kernel IP-in-IP network - fast, not encrypted
-6to4|a kernel 6to4 network - not encrypted
 xgre|kernel GRE over several keyed lanes - not encrypted
-xgre-ip|IP-in-IP over several keyed GRE lanes - not encrypted
 eoip|MikroTik's Ethernet over GRE - not encrypted
 vxlan|Ethernet over UDP (VXLAN) - not encrypted
+wireguard|a WireGuard network of the kernel's - encrypted
 NOTES
     printf '\n'
     read -r -p "  choice [$d3]: " a
@@ -1197,6 +1195,13 @@ install_ctunnel() {
     if systemctl is-active --quiet smartdns-tunnel.service 2>/dev/null && [ -f "$TUNNEL_DROPIN" ]; then
         systemctl restart smartdns-tunnel.service && info "the tunnel restarted on the new C-Tunnel"
     fi
+    # And the ones the admin panel set, a service each: both ends on one version.
+    local d unit
+    for d in /etc/systemd/system/smartdns-tunnel@*.service.d/engine.conf; do
+        [ -f "$d" ] && grep -q "$CTUNNEL_BIN" "$d" || continue
+        unit="$(basename "$(dirname "$d")" .d)"
+        if systemctl is-active --quiet "$unit"; then systemctl restart "$unit" || true; fi
+    done
     info "Based on C-Tunnel by CIAUB - github.com/CIAUB/C-Tunnel (AGPL-3.0)"
 }
 
@@ -1276,7 +1281,7 @@ ctunnel_iface_env() {
     case "$TUNNEL_TRANSPORT" in vxlan|geneve) printf 'VNI="%s"\n' "$((1000 + 16#${secret:0:6} % 16000000))" ;; esac
     case "$TUNNEL_TRANSPORT" in eoip|l2tpv3) printf 'TUNNEL_ID="101"\n' ;; esac
     case "$TUNNEL_TRANSPORT" in
-        faketcp|icmp|stealth-tcp|stealth-ws|wg-stealth|rudp-fec|quic-v1|stun-turn|gtp-u|esp-udp|srtp-direct|dnscrypt-udp|ntp-direct|openvpn-dco|game-udp|game-fec|game-dup|game-dtls)
+        icmp|stealth-tcp|stealth-ws|wg-stealth|rudp-fec|quic-v1|stun-turn|gtp-u|esp-udp|srtp-direct|dnscrypt-udp|ntp-direct|openvpn-dco|game-udp|game-fec|game-dup|game-dtls)
             printf 'PADDING="16"\n' ;;
     esac
     if [ "$TUNNEL_DIRECTION" = reverse ]; then printf 'REVERSE="1"\n'; else printf 'REVERSE="0"\n'; fi
@@ -1331,7 +1336,7 @@ ctunnel_iface_down() {
     return 0
 }
 
-# quic-datagram's listener key, the same at both ends from the tunnel's
+# The pinned methods' listener key, the same at both ends from the tunnel's
 # secret: "pin" prints the SHA-256 of its public key (what the dialer pins),
 # "pem" the key itself, for the listener's certificate.
 ctunnel_quic_key() {
@@ -1404,8 +1409,9 @@ ctunnel_env() {
     printf '# written by doctor dns: the installer\n'
     printf 'NAME=doctor-dns\nDEV=ddns0\nKIND=%s\nROLE=%s\nREVERSE=1\n' "$TUNNEL_TRANSPORT" "$role"
     printf 'REMOTE_IP=%s\nPORT=%s\nSECRET=%s\n' "$peer" "$TUNNEL_PORT" "$(tunnel_token "$1")"
-    if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then
-        printf 'STREAM_TLS=1\nSTREAM_PIN=%s\nQUIC_CONGESTION=bbr\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
+    if ctunnel_pinned "$TUNNEL_TRANSPORT"; then
+        printf 'STREAM_TLS=1\nSTREAM_PIN=%s\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
+        if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then printf 'QUIC_CONGESTION=bbr\n'; fi
     fi
     printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
            "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
@@ -1577,13 +1583,15 @@ apply_tunnel() {
         cmp -s "$tmp" "$TUNNEL_DROPIN" || changed=1
         install -m 644 "$tmp" "$TUNNEL_DROPIN"; rm -f "$tmp"
     elif [ "$TUNNEL" = ctunnel ]; then
-        # The same service, running C-Tunnel's engine from its own file.
+        # The same service, running C-Tunnel's engine from its own file. It may
+        # have been a network method: its interface goes first.
+        ctunnel_iface_down
         note_file "$TUNNEL_DIR/tunnel.env"
         CTUNNEL_LIVE="$(cat "/var/lib/smart-dns/ctunnel-tier/$CTUNNEL_NAME" 2>/dev/null || true)" \
             ctunnel_env "$secret" > "$tmp"
         cmp -s "$tmp" "$TUNNEL_DIR/tunnel.env" || changed=1
         install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.env"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.toml" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
-        if [ "$TUNNEL_TRANSPORT" = quic-datagram ] && [ "$ROLE" = relay ]; then
+        if ctunnel_pinned "$TUNNEL_TRANSPORT" && [ "$ROLE" = relay ]; then
             # The listener's identity, from the key both ends derive: the exit
             # pins its public half without ever having seen this file.
             note_file "$TUNNEL_DIR/transport-identity.pem"
@@ -1591,7 +1599,7 @@ apply_tunnel() {
             ctunnel_quic_key "$(tunnel_token "$secret")" pem > "$tmp/k.pem"
             openssl req -x509 -new -key "$tmp/k.pem" -subj /CN=localhost -days 3650 \
                 -addext "subjectAltName=DNS:localhost" -out "$tmp/c.pem" >/dev/null 2>&1 \
-                || warn "the QUIC listener's certificate could not be made"
+                || warn "the tunnel listener's certificate could not be made"
             cat "$tmp/c.pem" "$tmp/k.pem" > "$tmp/id.pem" 2>/dev/null
             install -m 600 "$tmp/id.pem" "$TUNNEL_DIR/transport-identity.pem"; rm -rf "$tmp"
             changed=1
@@ -2575,6 +2583,9 @@ if [ "$TUNNEL" = ctunnel ]; then
     TUNNEL_PRESET=""
     TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-wssmux}"
     TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-reverse}"
+    # A faketcp tunnel from before C-Tunnel 2.2.1 could run direct; the one
+    # that forwards ports cannot.
+    [ "$TUNNEL_TRANSPORT" != faketcp ] || TUNNEL_DIRECTION=reverse
     ctunnel_transport_ok "$TUNNEL_TRANSPORT" \
         || die "C-Tunnel has no method called '$TUNNEL_TRANSPORT' here - one of: $CTUNNEL_OFFERED"
     if ctunnel_legacy "$TUNNEL_TRANSPORT"; then

@@ -31,6 +31,9 @@ if [ -f "$ETC/sync.env" ]; then
     resolvers=""
     for f in "$PROFILES"/*.conf; do
         [ -e "$f" ] || continue
+        # The one for addresses not registered yet is no template's, and has a
+        # service of its own.
+        [ "$(basename "$f")" = gate.conf ] && { resolvers="$resolvers smartdns-dns-gate"; continue; }
         resolvers="$resolvers smartdns-dns@$(basename "$f" .conf)"
     done
     units="$units smartdns-sync smartdns-doh$resolvers dnsmasq coturn"

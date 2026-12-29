@@ -31,7 +31,7 @@
 
 ### درخواست تکراری — `Idempotency-Key`
 
-به هر `POST` می‌شود سرآیند `Idempotency-Key` داد (حداکثر ۱۰۰ نویسه، مثلاً `receipt-<telegram_id>-<message_id>`). اگر همان درخواست با همان کلید دوباره برسد — ربات بعد از قطعی دوباره فرستاده، یا مشتری دو بار دکمه را زده — **همان جواب اول** برمی‌گردد (با سرآیند `Idempotent-Replayed: true`) و کار دوباره انجام نمی‌شود. همان کلید برای درخواستی متفاوت `422` می‌گیرد. جواب‌ها ۷ روز نگه داشته می‌شوند. اگر پنل درست وسط کار قطع شده باشد و معلوم نباشد انجام شده یا نه، تکرار آن `409` با `idempotency_unknown` می‌گیرد؛ اول وضعیت مشتری را ببینید و اگر انجام نشده با کلید تازه بفرستید.
+به هر `POST` و `PATCH` می‌شود سرآیند `Idempotency-Key` داد (حداکثر ۱۰۰ نویسه، مثلاً `receipt-<telegram_id>-<message_id>`). اگر همان درخواست با همان کلید دوباره برسد — ربات بعد از قطعی دوباره فرستاده، یا مشتری دو بار دکمه را زده — **همان جواب اول** برمی‌گردد (با سرآیند `Idempotent-Replayed: true`) و کار دوباره انجام نمی‌شود. همان کلید برای درخواستی متفاوت `422` می‌گیرد. جواب‌ها ۷ روز نگه داشته می‌شوند. اگر پنل درست وسط کار قطع شده باشد و معلوم نباشد انجام شده یا نه، تکرار آن `409` با `idempotency_unknown` می‌گیرد؛ اول وضعیت مشتری را ببینید و اگر انجام نشده با کلید تازه بفرستید.
 
 برای رسیدها حتماً از آن استفاده کنید.
 
@@ -152,7 +152,7 @@ curl -s -H "Authorization: Bearer $KEY" $API/users/123456789/usage
  "hours": [{"hour": "2026-09-24T21:00", "up": 40000000, "down": 900000000}]}
 ```
 
-روز و ساعت به وقت تهران. `days` تا ۶۰ روز و `hours` تا ۷ روز. `runs_out_days` یعنی با سرعت مصرف ۷ روز اخیر حجم چند روز دیگر تمام می‌شود (`null` برای نامحدود یا بی‌مصرف). `live` میانگین ۵ دقیقهٔ اخیر است، نه لحظه‌ای. مصرف به تفکیک سرویس اینجا نیست: آن را فقط خود مشتری در پنل وب می‌بیند.
+روز و ساعت به وقت تهران. `days` تا ۶۰ روز و `hours` تا ۷ روز. `runs_out_days` یعنی با سرعت مصرف ۷ روز اخیر حجم چند روز دیگر تمام می‌شود (`null` برای نامحدود یا بی‌مصرف). `live` میانگین ۵ دقیقهٔ اخیر است، نه لحظه‌ای. مصرف به تفکیک سرویس اینجا نیست: آن را فقط خود مشتری در پنل وب می‌بیند. جواب یک `by_relay` هم دارد: مصرف ۳۰ روز اخیر به تفکیک رله، بیشترین اول — `{"ip", "label", "up", "down"}` (`label` همان توضیحی است که ادمین برای آن سرور نوشته، وگرنه «سرور ۱»).
 
 ### `POST /users/{telegram_id}/doh-reset` — آدرس DoH تازه
 
@@ -269,7 +269,8 @@ curl -s -X POST -H "Authorization: Bearer $KEY" $API/users/123456789/trial
 | | |
 |---|---|
 | `GET /users/{telegram_id}/wallet` | `{"balance", "wallet_on", "topup_min", "topup_max", "moves", "ref"}` — `moves` بیست گردش آخر، تازه‌ترین اول: `{"at", "amount", "balance", "kind", "what", "note"}`؛ `kind` یکی از `topup`، `purchase`، `referral`، `admin` |
-| `POST /users/{telegram_id}/wallet/buy` | `{"plan_id": 1}` — خرید پلن از کیف پول، بدون رسید و فوری: `{"message", "balance", "user"}`. موجودی کم: `402` با `wallet_short` (متنش می‌گوید چقدر کم است) |
+| `POST /users/{telegram_id}/wallet/buy` | `{"plan_id": 1}` — خرید پلن از کیف پول، بدون رسید و فوری: `{"message", "balance", "user"}`. موجودی کم: `402` با `wallet_short` (متنش می‌گوید چقدر کم است). با `"code": "OFF20"` کد تخفیف پنل هم حساب می‌شود (نادرست: `bad_code`). کلید «مدیریت کامل» به جای کد می‌تواند `"discount_toman": 20000` یا `"price_override": 80000` بدهد، با یک `"note"` که در گردش کیف پول می‌ماند؛ فقط یکی از این سه، و مبلغ از صفر تا قیمت پلن (`bad_price`) |
+| `POST /users/{telegram_id}/custom-plan` | فقط کلید «مدیریت کامل»: `{"quota_gb": 50, "days": 15, "price_toman": 80000, "note": "حجم اضافه"}` — حجم و روز دلخواه با قیمتی که خود ربات حساب کرده. پول و سرویس در یک تراکنش‌اند: یا هر دو انجام می‌شود یا هیچ‌کدام. اگر سرویس مشتری هنوز روز دارد، به حجم و روزش **اضافه** می‌شود (`"added": true`)، وگرنه از همین حالا یک سرویس تازه شروع می‌شود. موجودی کم `402` با `wallet_short`؛ حساب نامحدودِ فعال `409` با `unlimited`. جواب: `balance`، `added`، `quota_bytes`، `expires_at`، `message`، `user`. حتماً `Idempotency-Key` بدهید |
 | `POST /users/{telegram_id}/receipts` | با `{"kind": "topup", "amount": 500000, ...}` رسید **شارژ کیف پول** است، بی‌پلن. با تأیید ادمین همان مبلغ (یا مبلغی که ادمین درستش کند) به کیف پول اضافه می‌شود. بسته بودن شارژ: `400` با `wallet_off`؛ مبلغ بیرون از حد: `bad_amount` |
 
 پورسانت دعوت از **خرید پلن** حساب می‌شود، چه با رسید چه از کیف پول؛ شارژ کیف پول پورسانت ندارد. درصد و اینکه هر خرید یا فقط اولی را ادمین در صفحهٔ «پرداخت» تعیین می‌کند.
@@ -386,6 +387,8 @@ def from_panel(secret, header, body):      # body: bytes، همان‌طور ک�
 
 کلیدی که با تیک **«دسترسی ادمین»** ساخته شود (پنل ادمین → API → کلید تازه)، علاوه بر همهٔ دستورهای بالا به این‌ها هم دسترسی دارد. کلید معمولی برای این‌ها `403` با `admin_only` می‌گیرد. این کلید پول و حساب‌ها را جابه‌جا می‌کند: فقط برای ربات خودتان بسازید و حتماً به آی‌پی سرور ربات محدودش کنید.
 
+**مدیریت کامل:** چند کار برگشت ندارند یا قیمت را به دست ربات می‌دهند؛ این‌ها تیک دوم **«مدیریت کامل»** را هم می‌خواهند که خودش خاموش است: حذف مشتری، ساختن و عوض کردن و حذف پلن، تست رایگان، خرید با قیمت دلخواه، و ری‌استارت و پنهان کردن سرور. کلید ادمین بی این تیک `403` با `manage_only` می‌گیرد. کلیدهایی که قبلاً ساخته‌اید این تیک را ندارند؛ کلید تازه بسازید. کلید فروشنده هیچ‌وقت آن را ندارد.
+
 اینجا کاربرها با **شمارهٔ حساب** (`id`) نام برده می‌شوند، نه آیدی تلگرام — بعضی مشتری‌ها تلگرام ندارند.
 
 | | |
@@ -395,7 +398,17 @@ def from_panel(secret, header, body):      # body: bytes، همان‌طور ک�
 | `GET /admin/receipts/{id}/image` | عکس رسید: `{"content_type", "data"}` (بعد از تصمیم پاک می‌شود) |
 | `POST /admin/receipts/{id}/approve` | تأیید — پلن رسید خودکار روی حساب می‌نشیند، دقیقاً مثل پنل. رسید شارژ کیف پول (`"kind": "topup"`) مبلغش به کیف پول می‌رود؛ با `{"amount": 450000}` مبلغ درست را بدهید اگر رسید چیز دیگری می‌گوید |
 | `POST /admin/receipts/{id}/reject` | رد |
-| `GET /admin/users?q=...` | جستجو با نام، نام کاربری، شماره، آیدی تلگرام، شمارهٔ حساب یا آی‌پی (بیست تا)؛ بدون `q` تازه‌ترین‌ها |
+| `GET /admin/users?q=&status=&sort=&page=&limit=` | مشتری‌ها، صفحه‌به‌صفحه: `users`، `total`، `page`، `limit`. همه اختیاری: `q` جستجو با نام، نام کاربری، شماره، آیدی تلگرام، شمارهٔ حساب یا آی‌پی؛ `status` یکی از `all`، `active`، `expired`، `over_quota`، `suspended`، `pending`؛ `sort` یکی از `created_desc` (پیش‌فرض)، `created_asc`، `usage_desc`، `expires_asc`؛ `limit` تا ۱۰۰ (پیش‌فرض ۲۰) |
+| `POST /admin/users` | ساختن حساب: `{"name", "username"?, "telegram_id"?, "plan_id"?}`، یا به جای پلن `"quota_gb"` (یا `"unlimited": true`) با `"days"`. دست‌کم یکی از `name`، `username` یا `telegram_id`. با `username` یک رمز هم ساخته می‌شود که **فقط همین یک بار** در جواب می‌آید: `username`، `password`، `panel_url`. تکراری `409` با `telegram_in_use` یا `username_taken`. جواب موفق `201` |
+| `DELETE /admin/users/{id}` | **مدیریت کامل.** حذف همیشگی حساب با آی‌پی‌ها، کانفیگ‌ها، رسیدها و تیکت‌هایش. حسابی که موجودی کیف پول یا رسید منتظر دارد `409` با `has_money`؛ با `?force=1` باز هم حذف می‌شود |
+| `POST /admin/users/{id}/reset-usage` | مصرف صفر می‌شود؛ حسابی که حجمش تمام شده بود دوباره فعال می‌شود. جواب: `was_bytes`، `message`، `user` |
+| `POST /admin/users/bulk` | یک کار روی چند حساب: `{"action": "extend", "filter": {"status": "active"}, "params": {"days": 3, "note": "جبران قطعی"}}`. `action` یکی از `extend` (`days`)، `add_quota` (`gb`)، `reset_usage`، `suspend`، `activate`. حساب‌ها با `filter.status` یا `"user_ids": [1, 2]`، یا هر دو با هم؛ برای همه باید `"all"` بفرستید. با `"dry_run": true` فقط می‌شمارد. حداکثر ۲۰۰۰ حساب (`too_many`). جواب: `matched`، `done`، `skipped` و `skipped_users` با `id` و `error` هر کدام که نشد |
+| `GET /admin/plans` | همهٔ پلن‌ها، آن‌ها که از فروش برداشته شده‌اند هم: `price`، `days`، `quota_bytes`، `unlimited`، `speed_kbps`، `max_ips`، `note`، `template_id`، `is_active`، `is_trial`، `sort_order`، `users` (چند مشتری دارند) — و `templates` |
+| `POST /admin/plans` | **مدیریت کامل.** لازم: `name`، `days`، `price`، و `quota_gb` یا `quota_bytes` یا `"unlimited": true`. اختیاری: `speed_kbps` (صفر یعنی بی‌حد)، `max_ips` (۱ تا ۵)، `template_id` (وگرنه قالب پیش‌فرض)، `note`، `is_active`، `sort_order`. جواب `201` |
+| `PATCH /admin/plans/{id}` | **مدیریت کامل.** فقط چیزی که می‌فرستید عوض می‌شود، برای خریدهای بعدی |
+| `DELETE /admin/plans/{id}` | **مدیریت کامل.** پلنی که مشتری، رزرو یا رسید منتظر دارد حذف نمی‌شود، از فروش برداشته می‌شود: `"archived": true` |
+| `GET /admin/trial`، `PATCH /admin/trial` | تست رایگان: `enabled`، `plan`، `plans`. عوض کردنش **مدیریت کامل** می‌خواهد: `{"enabled": true, "quota_gb": 2, "days": 1}`، یا `"plan_id"` برای انتخاب از پلن‌های تست. فقط کلید صاحب سرویس |
+| `GET /admin/usage/summary?days=7` | مصرف همه با یک درخواست (۱ تا ۶۰ روز تهران): `total_bytes`، `daily` (`day`، `bytes`)، `hourly_today` و `hourly_yesterday` (۲۴ ساعت: `hour`، `bytes`)، `top_users` (بیست تا: `id`، `telegram_id`، `label`، `bytes`)، `by_relay`. ساعت‌ها فقط تا ۷ روز نگه داشته می‌شوند |
 | `GET /admin/users/{id}` | یک حساب |
 | `POST /admin/users/{id}/status` | `{"status": "suspended"}` یا `{"status": "active"}` |
 | `POST /admin/users/{id}/plan` | `{"plan_id": 1}` — دادن پلن بدون رسید (مثلاً پرداخت نقدی) |
@@ -404,10 +417,13 @@ def from_panel(secret, header, body):      # body: bytes، همان‌طور ک�
 | `POST /admin/users/{id}/quota` | `{"gb": 10, "note": "بستهٔ حجم اضافه"}` — گیگ‌ها به **حجم فعلی** اضافه می‌شوند (۱ تا ۱۰۰۰)؛ روز، پلن و مصرف دست نمی‌خورند. حسابی که حجمش تمام شده و دوباره حجم دارد همان لحظه فعال می‌شود. نامحدود `409` با `unlimited`، تمام‌شده `409` با `expired`. مسدود، مسدود می‌ماند. جواب: `gb`، `reactivated`، `quota_bytes`، `used_bytes`، `message`، `user`. خبر `plan.quota_added` |
 | `POST /admin/users/{id}/ips` | `{"ip": "5.1.2.3"}` — ثبت آی‌پی روی هر حسابی، بدون سقف روزانهٔ مشتری؛ با `"replace": "قبلی"` جای آن آی‌پی می‌نشیند. آی‌پی حساب دیگر `409` با `ip_taken`، آدرس کانفیگ `409` با `ip_config`، قبلیِ ناموجود `404` با `ip_not_found`. جواب: `message` و `user` |
 | `DELETE /admin/users/{id}/ips/{ip}` | حذف یک آی‌پی ثبت‌شده از حساب (آدرس کانفیگ‌ها نه). ناموجود `404` با `ip_not_found` |
-| `GET /admin/servers` | فقط کلید صاحب سرویس: هر رله با `ip`، `version`، `last_seen`، `tunnel` (`on`، `running`، `error`)، `resolver` (`using`: `own` یعنی DNS خود سرورها — unbound سرور خارج از داخل تونل — یا `public`؛ `servers`، `ms` آخرین آزمون اسم تازه، `error`)، `doh` (اسم DoH یا خالی) و `doq`؛ بالایش `resolver_pick` و `upstream` انتخاب ادمین |
+| `GET /admin/servers` | فقط کلید صاحب سرویس: هر رله با `ip`، `version`، `last_seen`، `tunnel` (`on`، `running`، `error`)، `resolver` (`using`: `own` یعنی DNS خود سرورها — unbound سرور خارج از داخل تونل — یا `public`؛ `servers`، `ms` آخرین آزمون اسم تازه، `error`)، `doh` (اسم DoH یا خالی) و `doq`؛ بالایش `resolver_pick` و `upstream` انتخاب ادمین. برای نظارت: `label`، `online_users`، `cpu_pct`، `ram_pct`، `rx_bps`، `tx_bps`، `uptime_sec` (آخرین گزارش رله؛ بی گزارش `null`) و `maintenance` |
+| `POST /admin/servers/{ip}/restart` | **مدیریت کامل.** سرویس‌های آن رله (نه خود ماشین) ری‌استارت می‌شوند، در همگام‌سازی بعدی و یک بار. رله‌ای که ۱۰ دقیقه جواب ندهد دیگر برای این درخواست ری‌استارت نمی‌شود |
+| `POST /admin/servers/{ip}/maintenance` | **مدیریت کامل.** `{"enabled": true}` — همان تیک «پنهان» پنل: سرور به مشتری‌ها نشان داده نمی‌شود، ولی کسی که از قبل رویش است قطع نمی‌شود |
 | `GET /admin/online` | آمار آنلاین (#33): `count`، `users` (هر کدام `id`، `telegram_id`، `label`، `last_seen`، `server`؛ آنلاین = همان آزمون `last_seen` سه دقیقه)، و `peaks` امروز و دیروز (`peak` بیشترین هم‌زمان در یک خانهٔ پنج‌دقیقه‌ای، `at` ساعت تهران) |
-| `GET /admin/activity?day=YYYY-MM-DD` | یک روز تهران (پیش‌فرض امروز): `active_users`، `top_users` (بیشترین دقیقهٔ آنلاین، بیست تا، با `sessions`، `first`، `last`)، `peak`، و `games_ok`، `games_denied`، `games_failed` (هر بازی با همان کلیدها و `kind` بخش کاربر: `conns`، `users` یک بار برای هر مشتری، `bytes`). روز نادرست `400` با `bad_day` |
-| `GET /admin/users/{id}/activity` | یک مشتری: `online`، `last_seen`، `server`؛ `setup` (`ips`، `dns_seen_at`، `game_ok_at`، و از کامیت شکست: `failed_at` آخرین باری که خروجی در دسترس نبود)؛ `days` هفت روز از امروز (`minutes`، `sessions`، `first`، `last`، `bytes`)؛ `games` هفت روز به ازای هر بازی (شاخهٔ `game-names`: کلید `game:<key>` برای بازی، `platform:<key>` برای بخش مشترک لانچر یا کنسول، و `service/group` برای بقیه؛ `kind` یکی از `game`، `platform`، `group`؛ نام در `label`). نام‌ها هر بار از فهرست زنده ساخته می‌شوند: `services.json`، `games.json` و گروه‌های خود ادمین در پنل؛ دامنه‌های فهرست که نام بازی دارند (`callofduty.com`) آن بازی‌اند و بقیهٔ گروه مشترک مال لانچر است: `ok`، `sni_denied` (نام بیرون فهرست 443)، `exit_failed` (خروجی در دسترس نبود)، `bytes`، `last_at` (آخرین اتصال، هر حکمی)، `failed_at` (آخرین `exit_failed` همان بازی؛ بی شکست `null`). نام سایتی که مشتری خواست ذخیره نمی‌شود، فقط نام خود فهرست (`service/group|domain`)؛ نگه‌داری: حکم‌ها ۳۰ روز، روزها ۹۰ روز. نشست تازه پس از ۱۰ دقیقه بی‌آنلاین |
+| `GET /admin/activity?day=YYYY-MM-DD` | یک روز تهران (پیش‌فرض امروز): `active_users`، `top_users` (بیشترین دقیقهٔ آنلاین، بیست تا، با `sessions`، `first`، `last`)، `peak`، و `games_ok`، `games_denied`، `games_failed` (هر بازی با همان کلیدها و `kind` بخش کاربر: `conns`، `users` یک بار برای هر مشتری، `bytes`) و `by_relay` (مصرف آن روز به تفکیک رله). روز نادرست `400` با `bad_day` |
+| `GET /admin/users/{id}/activity` | یک مشتری: `online`، `last_seen`، `server`؛ `setup` (`ips`، `dns_seen_at`، `game_ok_at`، و از کامیت شکست: `failed_at` آخرین باری که خروجی در دسترس نبود)؛ `days` هفت روز از امروز (`minutes`، `sessions`، `first`، `last`، `bytes`)؛ `games` هفت روز به ازای هر بازی (شاخهٔ `game-names`: کلید `game:<key>` برای بازی، `platform:<key>` برای بخش مشترک لانچر یا کنسول، و `service/group` برای بقیه؛ `kind` یکی از `game`، `platform`، `group`؛ نام در `label`). نام‌ها هر بار از فهرست زنده ساخته می‌شوند: `services.json`، `games.json` و گروه‌های خود ادمین در پنل؛ دامنه‌های فهرست که نام بازی دارند (`callofduty.com`) آن بازی‌اند و بقیهٔ گروه مشترک مال لانچر است: `ok`، `sni_denied` (نام بیرون فهرست 443)، `exit_failed` (خروجی در دسترس نبود)، `bytes`، `last_at` (آخرین اتصال، هر حکمی)، `failed_at` (آخرین `exit_failed` همان بازی؛ بی شکست `null`). نام سایتی که مشتری خواست ذخیره نمی‌شود، فقط نام خود فهرست (`service/group|domain`)؛ نگه‌داری: حکم‌ها ۳۰ روز، روزها ۹۰ روز. نشست تازه پس از ۱۰ دقیقه بی‌آنلاین. `sessions`: در ۲۴ ساعت اخیر از کجا وصل بوده — `ip`، `protocol` (`dns`، `doh`، `wireguard`، `openvpn`، `l2tp`)، `relay`، `last_seen_at`، `active` (۵ دقیقهٔ اخیر). برای `dns` و `doh` رله نگه داشته نمی‌شود (`null`) و `doh` آی‌پی هم ندارد |
+| `DELETE /admin/users/{id}/sessions` | مشتری از پنل وب بیرون می‌رود و آدرس DoHاش عوض می‌شود (باید آدرس تازه را در دستگاهش بگذارد). با `?configs=1` کانفیگ‌های WireGuard و OpenVPN و L2TP هم حذف می‌شوند تا دوباره بسازد. آی‌پی‌های ثبت‌شده می‌مانند |
 | `GET /admin/tickets?status=open` | تیکت‌ها؛ `open` (پیش‌فرض)، `answered`، `closed`، `all` |
 | `GET /admin/tickets/{id}` | یک تیکت با پیام‌ها و صاحبش |
 | `GET /admin/tickets/{id}/messages/{message_id}/image` | عکس یک پیام تیکت: `{"content_type", "data"}` (base64) |
@@ -432,11 +448,14 @@ curl -s -X POST -H "Authorization: Bearer $ADMIN_KEY" $API/admin/receipts/31/app
 | `wallet.bought` | مشتری پلن را از کیف پول خرید | `user_id`، `amount`، `plan` |
 | `ticket.opened` | تیکت تازه | `ticket_id`، `user_id`، `subject`، `body`، `message_id`، `has_image` |
 | `ticket.message` | مشتری در تیکتی نوشت | `ticket_id`، `user_id`، `subject`، `body`، `message_id`، `has_image` — عکسش از `GET /admin/tickets/{id}/messages/{message_id}/image` |
-| `user.created` | مشتری تازه ثبت‌نام کرد | `user_id`، `via` (`web` یا `bot`) |
+| `user.created` | مشتری تازه ثبت‌نام کرد | `user_id`، `via` (`web`، `bot` یا `api`) |
+| `server.down`، `server.up` | یک رله یا تونلش قطع شد، و وقتی برگشت | `key` (چه چیزی، مثل `silent:IP`)، `server` (آی‌پی، یا `null`) |
 | `trial.started` | مشتری تست رایگان گرفت | `user_id`، `plan` |
 | `report.daily` | هر روز ساعت ۹ صبح به وقت ایران | همان عددهای `/admin/stats` |
 
 هر کدام `text` فارسی آماده دارند، برای فرستادن به تلگرام خودتان.
+
+اگر دنبال این خبرها می‌گردید، از قبل با اسم دیگری هستند: `relay.down` و `relay.recovered` همان `server.down` و `server.up`؛ `quota_low` همان `quota.warning`؛ `over_quota` همان `quota.exhausted`؛ `expiring_soon` همان `plan.expiring`؛ `expired` همان `plan.expired`.
 
 ## کدهای خطا
 
@@ -454,6 +473,12 @@ curl -s -X POST -H "Authorization: Bearer $ADMIN_KEY" $API/admin/receipts/31/app
 | 401 | `unauthorized` | کلید نیست، اشتباه است یا باطل شده |
 | 403 | `ip_not_allowed` | کلید از این آدرس پذیرفته نمی‌شود |
 | 403 | `admin_only` | این کار کلید ادمین می‌خواهد |
+| 403 | `manage_only` | این کار کلیدی با تیک «مدیریت کامل» می‌خواهد |
+| 403 | `owner_only`، `seller_full` | فقط کلید صاحب سرویس؛ ظرفیت فروشنده پر است |
+| 400 | `bad_status`، `bad_sort`، `bad_page`، `bad_action`، `nobody_picked`، `too_many`، `bad_user_ids` | فهرست و کار گروهی مشتری‌ها |
+| 400 | `name_required`، `bad_days`، `bad_quota`، `bad_gb`، `bad_allowance`، `bad_price`، `bad_max_ips`، `bad_speed_kbps`، `bad_sort_order`، `bad_is_active`، `bad_enabled`، `nothing_to_change` | مقدارهای پلن، حساب یا تست رایگان |
+| 404 | `plan_not_found`، `template_not_found`، `server_not_found` | |
+| 409 | `has_money`، `username_taken`، `unlimited` | |
 | 404 | `not_found`، `user_not_found`، `ip_not_found`، `ticket_not_found`، `image_not_found` | |
 | 405 | `method_not_allowed` | |
 | 409 | `ip_taken`، `plan_not_on_sale`، `too_many_tickets`، `telegram_in_use`، `already_decided` | |

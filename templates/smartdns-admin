@@ -2299,20 +2299,21 @@ CTUNNEL_HELPER = "/usr/local/lib/smart-dns/smartdns-ctunnel"
 CTUNNEL_DIR = "/etc/smart-dns/ctunnel"
 # Its methods, as the installer has them (test-ctunnel holds them together).
 CTUNNEL_L4 = (
-    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
-    "quic-datagram")
+    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "udp", "quic-datagram", "atlas",
+    "helios", "faketcp", "pck", "udpmux", "game-kcp")
 CTUNNEL_IFACE = (
-    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec",
-    "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4", "xgre",
-    "xgre-ip", "eoip", "vxlan")
-# Marked legacy by C-Tunnel (2.1 on): offered no more. A tunnel that already
-# runs one keeps it until it is changed.
+    "stealth-tcp", "stealth-ws", "game-udp", "game-fec", "game-dup", "gre", "ipip",
+    "xgre", "eoip", "vxlan", "wireguard")
+# Marked legacy by C-Tunnel (as of 2.2.1): offered no more. A tunnel that already
+# runs one keeps it until it is changed. Three forward ports, so CTUNNEL_L4
+# has them too.
 CTUNNEL_LEGACY = (
-    "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
-    "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "wireguard", "xfrm-ipsec",
-    "fou-gre", "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
+    "pck", "udpmux", "game-kcp", "icmp", "wg-stealth", "rudp-fec", "game-dtls", "6to4",
+    "xgre-ip", "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
+    "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "xfrm-ipsec", "fou-gre",
+    "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
 CTUNNEL_USERSPACE = (
-    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+    "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
     "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
     "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "eoip", "etherip")
 CTUNNEL_KERNEL_PORT = ("wireguard", "fou-gre", "gue-ipip", "bareudp", "vxlan", "geneve")
@@ -2889,7 +2890,13 @@ def relay_tunnel(ip, to=None):
         spec = json.loads(row["value"]) if row and row["value"] else {}
     except ValueError:
         spec = {}
-    return spec if isinstance(spec, dict) and spec.get("transport") else {}
+    if not isinstance(spec, dict) or not spec.get("transport"):
+        return {}
+    # C-Tunnel 2.2.1's faketcp forwards ports: reverse only, where the one
+    # before it could run direct.
+    if spec.get("engine") == "ctunnel" and spec["transport"] == "faketcp":
+        spec["direction"] = "reverse"
+    return spec
 
 
 # Each node's tunnels end on the relay on ports of their own, from its slot:
@@ -3779,8 +3786,9 @@ def ctunnel_fields(spec):
     """The tunnel form's C-Tunnel choice: its method and which end starts it.
     The fields under it (port) are shared with BackPack's."""
     ct = spec.get("engine") == "ctunnel"
-    cur = spec.get("transport") if ct else "faketcp"
-    groups = (("پورت‌ها — بدون شبکه", CTUNNEL_L4), ("شبکهٔ دو سرور", CTUNNEL_IFACE))
+    cur = spec.get("transport") if ct else "wssmux"
+    groups = (("پورت‌ها — بدون شبکه", tuple(m for m in CTUNNEL_L4 if m not in CTUNNEL_LEGACY)),
+              ("شبکهٔ دو سرور", CTUNNEL_IFACE))
     # A legacy method only for the tunnel that already runs it.
     if cur in CTUNNEL_LEGACY:
         groups += (("قدیمی — دیگر انتخاب نمی‌شود", (cur,)),)
@@ -10953,7 +10961,7 @@ def pay_referral(buyer_id, amount, tid):
         return None
     if mode == "first" and STORE.one(
             "SELECT 1 FROM transactions WHERE user_id = ? AND id != ? AND status = 'approved'"
-            " AND plan_id IS NOT NULL AND kind != 'topup'", (buyer_id, tid)):
+            " AND (plan_id IS NOT NULL OR kind = 'wallet') AND kind != 'topup'", (buyer_id, tid)):
         return None
     share = amount * pct // 100
     if share <= 0:
@@ -15973,7 +15981,9 @@ class Admin(http.server.BaseHTTPRequestHandler):
                     "<td class='muted'>%s</td><td><code>%s</code></td><td class='%s'>%s</td>"
                     "<td class='acts'>%s</td></tr>"
                     % ("" if live else " class='off'", html.escape(r["name"]),
-                       "<span class='warn'>ادمین</span>" if r["scope"] == "admin"
+                       "<span class='warn'>ادمین%s</span>"
+                       % (" + مدیریت کامل" if "manage" in r.keys() and r["manage"] else "")
+                       if r["scope"] == "admin"
                        else "مشتری",
                        html.escape(show_date(r["created_at"], True)),
                        html.escape(show_date(r["last_used_at"] or "هرگز", True)),
@@ -16063,6 +16073,12 @@ class Admin(http.server.BaseHTTPRequestHandler):
                    "<div class='muted'>ربات با این کلید رسید تأیید یا رد می‌کند، کاربر مسدود "
                    "می‌کند، پلن می‌دهد و به تیکت جواب می‌دهد، و رسید و تیکت تازه و گزارش "
                    "روزانه را خبر می‌گیرد. فقط برای ربات خودتان.</div></div>"
+                   "<div class='f'><label style='display:inline'>"
+                   "<input type='checkbox' name='manage' value='1'> مدیریت کامل</label>"
+                   "<div class='muted'>علاوه بر دسترسی ادمین: حذف مشتری، ساختن و عوض کردن و حذف "
+                   "پلن و تست رایگان، فروش با قیمت دلخواه، و ری‌استارت و پنهان کردن سرور. اگر این "
+                   "کلید لو برود همهٔ این‌ها دست دیگری می‌افتد؛ فقط وقتی ربات واقعاً لازم دارد."
+                   "</div></div>"
                    "<button>ساختن کلید</button></form>"
                    "<p class='muted'>اگر آی‌پی سرور ربات ثابت است، آن را بنویسید: کلیدی "
                    "که لو برود از جای دیگر کار نمی‌کند. برای کلید ادمین این کار را حتماً "
@@ -17472,13 +17488,15 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 except ValueError:
                     return self.redirect("api?m=!«%s» آی‌پی درستی نیست" % a[:40])
             key = "dd_" + secrets.token_urlsafe(32)
-            scope = "admin" if one("admin") == "1" else "customer"
+            manage = one("manage") == "1"
+            scope = "admin" if one("admin") == "1" or manage else "customer"
             STORE.run("INSERT INTO api_tokens (name, token_hash, allow_ips, created_at,"
-                      " scope) VALUES (?, ?, ?, ?, ?)",
+                      " scope, manage) VALUES (?, ?, ?, ?, ?, ?)",
                       (name, hashlib.sha256(key.encode("utf-8")).hexdigest(),
-                       ",".join(allowed) or None, now(), scope))
+                       ",".join(allowed) or None, now(), scope, 1 if manage else 0))
             log(INFO, "bot API key %r made%s%s" % (
-                name, " with admin rights" if scope == "admin" else "",
+                name, (" with full management" if manage else " with admin rights")
+                if scope == "admin" else "",
                 " for %s" % ",".join(allowed) if allowed else ""))
             # On this page and nowhere else, like a temporary password.
             return self.send(page("کلید API", api_key_card(name, key), CFG, "api"))
@@ -18652,8 +18670,8 @@ class Admin(http.server.BaseHTTPRequestHandler):
             if one("on") == "ct":
                 method, direction = one("ct_method"), one("ct_direction")
                 kept = before.get("transport") if before.get("engine") == "ctunnel" else None
-                if method not in CTUNNEL_L4 + CTUNNEL_IFACE and not (
-                        method in CTUNNEL_LEGACY and method == kept):
+                if method not in CTUNNEL_L4 + CTUNNEL_IFACE + CTUNNEL_LEGACY \
+                        or method in CTUNNEL_LEGACY and method != kept:
                     return self.redirect("nodes?m=!روش C-Tunnel را از فهرست انتخاب کنید")
                 if direction not in ("reverse", "direct"):
                     return self.redirect("nodes?m=!جهت تونل را انتخاب کنید")

@@ -111,6 +111,10 @@ check("the tunnel before nginx, which falls back to the direct path meanwhile",
       done.index("smartdns-tunnel") < done.index("nginx"), str(done))
 check("each resolver once, in the same call as the agent they belong to",
       ["smartdns-sync", "smartdns-dns@p1", "smartdns-dns@p2"] in groups, str(groups))
+_, done, _ = machine("relay", profiles=("gate", "p1"))
+check("the one for addresses not registered yet by its own service, not as a template's",
+      "smartdns-dns-gate" in done and "smartdns-dns@gate" not in done and "smartdns-dns@p1" in done,
+      str(done))
 check("nftables is never touched - it holds the allowlist",
       "nftables" not in open(CALLS).read())
 check("it warns that connections drop for a moment", "drop for a moment" in r.stdout)

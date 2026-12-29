@@ -562,9 +562,9 @@ BACKPACK_SHA_arm64="fb133132e818f73be0c9fbb93f8b51ad445232b843ff5cf47868e35410ac
 # engine binary alone, none of its menu or panel, checked against the hashes
 # its release published. Layer-4 reverse only: the exit dials the relay, which
 # listens on the tunnel's port and on the same five local ports as BackPack.
-CTUNNEL_VERSION="v2.2.0"
-CTUNNEL_SHA_amd64="afcaec3753571b225a6ce7b0f539b3f11156480a3d5e3b0e1efc25edc33f9d0f"
-CTUNNEL_SHA_arm64="03d17ef3ee8337c9cebc3111c6af50257f3b7045af4b9b2711e2bac33cd4dcf0"
+CTUNNEL_VERSION="v2.2.1"
+CTUNNEL_SHA_amd64="57867acc4d9599c66759e89c07e83204f43780ba033e0869485a27baed66c740"
+CTUNNEL_SHA_arm64="c669a899f7f74a2b9e533aa54f3837e79d8f36b3553377ed2b31ce9277179206"
 CTUNNEL_BIN=/usr/local/lib/smart-dns/ctunnel-engine
 # Its methods, two kinds. Layer 4: the relay listens on the tunnel's port and
 # on the five local ports, each reaching the exit's own port - no interface.
@@ -573,25 +573,27 @@ CTUNNEL_BIN=/usr/local/lib/smart-dns/ctunnel-engine
 # carries the five local ports across it to the exit (smartdns-ctunnel-bridge).
 # IPv4 only: C-Tunnel's IPv6 methods are left out - sit and ip6ip6 carry IPv6
 # inside, and ip6gre, ipip6, ip6gretap and ip6ip6 travel over IPv6 between
-# the machines. quic-datagram pins the listener's TLS key, which both ends
-# derive from the shared secret.
-CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws pck udpmux udp game-kcp quic-datagram"
-CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec game-udp game-fec game-dup game-dtls gre ipip 6to4 xgre xgre-ip eoip vxlan"
-# Marked legacy in C-Tunnel 2.1 (Legacy: true in its catalog, still so in
-# 2.2.0): weak or deprecated, and C-Tunnel itself no longer makes new tunnels
+# the machines. quic-datagram, atlas and helios pin the listener's TLS key,
+# which both ends derive from the shared secret. faketcp made a network until
+# C-Tunnel 2.2.1, which wrote it anew as one that forwards ports.
+CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws udp quic-datagram atlas helios faketcp pck udpmux game-kcp"
+CTUNNEL_PINNED="quic-datagram atlas helios"
+CTUNNEL_IFACE="stealth-tcp stealth-ws game-udp game-fec game-dup gre ipip xgre eoip vxlan wireguard"
+# Marked legacy in C-Tunnel's own catalog (Legacy: true, as of 2.2.1): weak or deprecated, and C-Tunnel itself no longer makes new tunnels
 # on them. Not offered here either. A tunnel that already runs one keeps
 # running - the engine still does - until it is asked again with --tunnel.
-CTUNNEL_LEGACY="quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco 6to4-gre ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp gretap geneve l2tpv3 etherip"
+# Three of them forward ports, so they are in CTUNNEL_L4 as well.
+CTUNNEL_LEGACY="pck udpmux game-kcp icmp wg-stealth rudp-fec game-dtls 6to4 xgre-ip quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco 6to4-gre ecmp-lanes xfrm-ipsec fou-gre gue-ipip bareudp gretap geneve l2tpv3 etherip"
 CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE $CTUNNEL_LEGACY"
-CTUNNEL_OFFERED="$CTUNNEL_L4 $CTUNNEL_IFACE"
+CTUNNEL_OFFERED="wssmux wss tcpmux tcp wsmux ws udp quic-datagram atlas helios faketcp $CTUNNEL_IFACE"
 # Run by C-Tunnel's engine whichever way they go; the rest are the kernel's
 # own tunnels, which need the engine only in reverse.
-CTUNNEL_USERSPACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
+CTUNNEL_USERSPACE="icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
 # Kernel tunnels that need a port of their own even direct.
 CTUNNEL_KERNEL_PORT="wireguard fou-gre gue-ipip bareudp vxlan geneve"
 # C-Tunnel's script that builds and removes the interfaces, checked the same way.
 CTUNNEL_KERNEL=/usr/local/lib/smart-dns/ctunnel-kernel
-CTUNNEL_KERNEL_SHA="69e7121d4a12809f74d88cb5a31e075fc6b6495947e3ca2dd08537ff7b1edfa9"
+CTUNNEL_KERNEL_SHA="7777ec45008c76ec5161bd59fec66b8d82df228114e2079cc64e805fab7f9339"
 CTUNNEL_DIR=/etc/smart-dns/ctunnel
 CTUNNEL_NAME=ddns
 CTUNNEL_BRIDGE=/etc/nginx/smartdns-ctunnel-bridge.conf
@@ -624,6 +626,7 @@ custom_tunnel_ports() {
 }
 ctunnel_transport_ok() { case " $CTUNNEL_TRANSPORTS " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_l4() { case " $CTUNNEL_L4 " in *" $1 "*) return 0 ;; esac; return 1; }
+ctunnel_pinned() { case " $CTUNNEL_PINNED " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_userspace() { case " $CTUNNEL_USERSPACE " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_kernel_port() { case " $CTUNNEL_KERNEL_PORT " in *" $1 "*) return 0 ;; esac; return 1; }
 ctunnel_legacy() { case " $CTUNNEL_LEGACY " in *" $1 "*) return 0 ;; esac; return 1; }
@@ -795,6 +798,7 @@ parse_tunnel_spec() {
         TUNNEL_PORT="${s##*-}"; TUNNEL_TRANSPORT="${s%-*}"; TUNNEL_PRESET=""
         if [ "$d" = r ]; then TUNNEL_DIRECTION=reverse; else TUNNEL_DIRECTION=direct; fi
         ctunnel_transport_ok "$TUNNEL_TRANSPORT" || return 1
+        [ "$TUNNEL_TRANSPORT" != faketcp ] || TUNNEL_DIRECTION=reverse
         if ctunnel_l4 "$TUNNEL_TRANSPORT" && [ "$TUNNEL_DIRECTION" != reverse ]; then return 1; fi
         if ctunnel_needs_port "$TUNNEL_TRANSPORT" "$TUNNEL_DIRECTION"; then
             [ -z "$(tunnel_port_problem "$TUNNEL_PORT")" ] || return 1
@@ -848,28 +852,22 @@ tcpmux|ports over a few plain TCP connections - not encrypted
 tcp|ports over plain TCP - not encrypted
 wsmux|ports over pooled websockets - not encrypted
 ws|ports over websockets - not encrypted
-pck|ports over hand-made TCP segments, encrypted - where TCP connects, then dies
-udpmux|ports over UDP, encrypted and pooled - for a route that loses packets
 udp|ports over UDP, encrypted
-game-kcp|ports over fast KCP on UDP - low latency
 quic-datagram|ports over QUIC with pinned TLS 1.3 - UDP
-faketcp|a network over hand-made TCP that looks like TLS - where UDP is blocked
-icmp|a network inside ping - for where only ping gets through
+atlas|ports over TLS 1.3, moving between TCP and UDP by itself - one port
+helios|ports over a single TLS 1.3 connection - TCP only
+faketcp|ports over UDP packets framed like TCP, encrypted
 stealth-tcp|a network over encrypted TCP streams that look like TLS
 stealth-ws|a network over encrypted websockets
-wg-stealth|a network over encrypted UDP with a random look
-rudp-fec|a network over encrypted UDP with error correction - lossy routes
 game-udp|a network over light UDP - lowest ping
 game-fec|a network over UDP with error correction - lossy routes
 game-dup|a network over UDP sent twice - bursty loss
-game-dtls|a network over encrypted DTLS
 gre|a kernel GRE network - fast, not encrypted
 ipip|a kernel IP-in-IP network - fast, not encrypted
-6to4|a kernel 6to4 network - not encrypted
 xgre|kernel GRE over several keyed lanes - not encrypted
-xgre-ip|IP-in-IP over several keyed GRE lanes - not encrypted
 eoip|MikroTik's Ethernet over GRE - not encrypted
 vxlan|Ethernet over UDP (VXLAN) - not encrypted
+wireguard|a WireGuard network of the kernel's - encrypted
 NOTES
     printf '\n'
     read -r -p "  choice [$d3]: " a
@@ -1197,6 +1195,13 @@ install_ctunnel() {
     if systemctl is-active --quiet smartdns-tunnel.service 2>/dev/null && [ -f "$TUNNEL_DROPIN" ]; then
         systemctl restart smartdns-tunnel.service && info "the tunnel restarted on the new C-Tunnel"
     fi
+    # And the ones the admin panel set, a service each: both ends on one version.
+    local d unit
+    for d in /etc/systemd/system/smartdns-tunnel@*.service.d/engine.conf; do
+        [ -f "$d" ] && grep -q "$CTUNNEL_BIN" "$d" || continue
+        unit="$(basename "$(dirname "$d")" .d)"
+        if systemctl is-active --quiet "$unit"; then systemctl restart "$unit" || true; fi
+    done
     info "Based on C-Tunnel by CIAUB - github.com/CIAUB/C-Tunnel (AGPL-3.0)"
 }
 
@@ -1276,7 +1281,7 @@ ctunnel_iface_env() {
     case "$TUNNEL_TRANSPORT" in vxlan|geneve) printf 'VNI="%s"\n' "$((1000 + 16#${secret:0:6} % 16000000))" ;; esac
     case "$TUNNEL_TRANSPORT" in eoip|l2tpv3) printf 'TUNNEL_ID="101"\n' ;; esac
     case "$TUNNEL_TRANSPORT" in
-        faketcp|icmp|stealth-tcp|stealth-ws|wg-stealth|rudp-fec|quic-v1|stun-turn|gtp-u|esp-udp|srtp-direct|dnscrypt-udp|ntp-direct|openvpn-dco|game-udp|game-fec|game-dup|game-dtls)
+        icmp|stealth-tcp|stealth-ws|wg-stealth|rudp-fec|quic-v1|stun-turn|gtp-u|esp-udp|srtp-direct|dnscrypt-udp|ntp-direct|openvpn-dco|game-udp|game-fec|game-dup|game-dtls)
             printf 'PADDING="16"\n' ;;
     esac
     if [ "$TUNNEL_DIRECTION" = reverse ]; then printf 'REVERSE="1"\n'; else printf 'REVERSE="0"\n'; fi
@@ -1331,7 +1336,7 @@ ctunnel_iface_down() {
     return 0
 }
 
-# quic-datagram's listener key, the same at both ends from the tunnel's
+# The pinned methods' listener key, the same at both ends from the tunnel's
 # secret: "pin" prints the SHA-256 of its public key (what the dialer pins),
 # "pem" the key itself, for the listener's certificate.
 ctunnel_quic_key() {
@@ -1404,8 +1409,9 @@ ctunnel_env() {
     printf '# written by doctor dns: the installer\n'
     printf 'NAME=doctor-dns\nDEV=ddns0\nKIND=%s\nROLE=%s\nREVERSE=1\n' "$TUNNEL_TRANSPORT" "$role"
     printf 'REMOTE_IP=%s\nPORT=%s\nSECRET=%s\n' "$peer" "$TUNNEL_PORT" "$(tunnel_token "$1")"
-    if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then
-        printf 'STREAM_TLS=1\nSTREAM_PIN=%s\nQUIC_CONGESTION=bbr\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
+    if ctunnel_pinned "$TUNNEL_TRANSPORT"; then
+        printf 'STREAM_TLS=1\nSTREAM_PIN=%s\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
+        if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then printf 'QUIC_CONGESTION=bbr\n'; fi
     fi
     printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
            "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
@@ -1577,13 +1583,15 @@ apply_tunnel() {
         cmp -s "$tmp" "$TUNNEL_DROPIN" || changed=1
         install -m 644 "$tmp" "$TUNNEL_DROPIN"; rm -f "$tmp"
     elif [ "$TUNNEL" = ctunnel ]; then
-        # The same service, running C-Tunnel's engine from its own file.
+        # The same service, running C-Tunnel's engine from its own file. It may
+        # have been a network method: its interface goes first.
+        ctunnel_iface_down
         note_file "$TUNNEL_DIR/tunnel.env"
         CTUNNEL_LIVE="$(cat "/var/lib/smart-dns/ctunnel-tier/$CTUNNEL_NAME" 2>/dev/null || true)" \
             ctunnel_env "$secret" > "$tmp"
         cmp -s "$tmp" "$TUNNEL_DIR/tunnel.env" || changed=1
         install -m 600 "$tmp" "$TUNNEL_DIR/tunnel.env"; rm -f "$tmp" "$TUNNEL_DIR/tunnel.toml" "$CTUNNEL_DIR/tunnels/$CTUNNEL_NAME.env"
-        if [ "$TUNNEL_TRANSPORT" = quic-datagram ] && [ "$ROLE" = relay ]; then
+        if ctunnel_pinned "$TUNNEL_TRANSPORT" && [ "$ROLE" = relay ]; then
             # The listener's identity, from the key both ends derive: the exit
             # pins its public half without ever having seen this file.
             note_file "$TUNNEL_DIR/transport-identity.pem"
@@ -1591,7 +1599,7 @@ apply_tunnel() {
             ctunnel_quic_key "$(tunnel_token "$secret")" pem > "$tmp/k.pem"
             openssl req -x509 -new -key "$tmp/k.pem" -subj /CN=localhost -days 3650 \
                 -addext "subjectAltName=DNS:localhost" -out "$tmp/c.pem" >/dev/null 2>&1 \
-                || warn "the QUIC listener's certificate could not be made"
+                || warn "the tunnel listener's certificate could not be made"
             cat "$tmp/c.pem" "$tmp/k.pem" > "$tmp/id.pem" 2>/dev/null
             install -m 600 "$tmp/id.pem" "$TUNNEL_DIR/transport-identity.pem"; rm -rf "$tmp"
             changed=1
@@ -2575,6 +2583,9 @@ if [ "$TUNNEL" = ctunnel ]; then
     TUNNEL_PRESET=""
     TUNNEL_TRANSPORT="${TUNNEL_TRANSPORT:-wssmux}"
     TUNNEL_DIRECTION="${TUNNEL_DIRECTION:-reverse}"
+    # A faketcp tunnel from before C-Tunnel 2.2.1 could run direct; the one
+    # that forwards ports cannot.
+    [ "$TUNNEL_TRANSPORT" != faketcp ] || TUNNEL_DIRECTION=reverse
     ctunnel_transport_ok "$TUNNEL_TRANSPORT" \
         || die "C-Tunnel has no method called '$TUNNEL_TRANSPORT' here - one of: $CTUNNEL_OFFERED"
     if ctunnel_legacy "$TUNNEL_TRANSPORT"; then
@@ -8511,6 +8522,9 @@ exit 0
 #    ("plans", "owner_admin", "INTEGER"),
 #    ("templates", "owner_admin", "INTEGER"),
 #    ("api_tokens", "admin_id", "INTEGER"),
+#    # An admin key that may also do what cannot be undone or gives money away
+#    # (MANAGE_ROUTES): ticked when the key is made, never on by itself.
+#    ("api_tokens", "manage", "INTEGER NOT NULL DEFAULT 0"),
 #    ("broadcasts", "admin_id", "INTEGER"),
 #    # The photos and videos sent with the message, their kinds in order -
 #    # "photo,video" - the files themselves under BROADCAST_DIR.
@@ -8836,6 +8850,17 @@ exit 0
 #def report_int(v, least=0, most=2 ** 62):
 #    v = report_num(v, least, most)
 #    return None if v is None else int(v)
+#
+#
+#def whole(v, least, most):
+#    """A whole number in this range, as a number or its digits, or None."""
+#    if isinstance(v, bool) or not isinstance(v, (int, str)):
+#        return None
+#    try:
+#        v = int(v)
+#    except ValueError:
+#        return None
+#    return v if least <= v <= most else None
 #
 #
 #def one_line(text):
@@ -9364,6 +9389,18 @@ exit 0
 #            (tg_id, username, one_line(first_name) or None, now()),
 #        )
 #        return self.user_by_telegram(tg_id)
+#
+#    def delete_user(self, uid):
+#        """Delete an account and everything that is only its; the addresses
+#        it had, or None when there was none. The admin panel's own, to the
+#        letter: the readings are kept by address, so whoever is given one of
+#        those addresses next starts from nothing."""
+#        with self.tx() as db:
+#            ips = [r["ip"] for r in db.execute("SELECT ip FROM ips WHERE user_id = ?", (uid,))]
+#            if not db.execute("DELETE FROM users WHERE id = ?", (uid,)).rowcount:
+#                return None
+#            db.executemany("DELETE FROM ip_counters WHERE ip = ?", [(ip,) for ip in ips])
+#        return ips
 #
 #    def user_by_phone(self, phone):
 #        return self.one("SELECT * FROM users WHERE phone = ?", (phone,))
@@ -10241,7 +10278,7 @@ exit 0
 #        return None
 #    if mode == "first" and store.one(
 #            "SELECT 1 FROM transactions WHERE user_id = ? AND id != ? AND status = 'approved'"
-#            " AND plan_id IS NOT NULL AND kind != 'topup'", (buyer_id, tid)):
+#            " AND (plan_id IS NOT NULL OR kind = 'wallet') AND kind != 'topup'", (buyer_id, tid)):
 #        return None
 #    share = amount * pct // 100
 #    if share <= 0:
@@ -10569,9 +10606,10 @@ exit 0
 #    return plans, why or "این کد تخفیف معتبر نیست", False
 #
 #
-#def buy_with_wallet(store, user, plan_id, code=None):
+#def buy_with_wallet(store, user, plan_id, code=None, price_to=None, less=None, note=""):
 #    """Pay for a plan from the wallet: no receipt, nobody to wait for. The
-#    money leaves and the plan arrives in one transaction."""
+#    money leaves and the plan arrives in one transaction. `price_to` or
+#    `less` is another price, for a key that may set one."""
 #    off = seller_off(store, user)
 #    if off:
 #        return off
@@ -10590,23 +10628,29 @@ exit 0
 #                                           "انتخاب کنید")
 #    if plan["price"] <= 0:
 #        return refused("not_for_wallet", "این پلن با کیف پول خریدنی نیست")
-#    price, row, why = discount_for(store, user, plan, code)
-#    if why:
-#        return refused("bad_code", why)
+#    if price_to is not None or less is not None:
+#        price, row = (price_to if price_to is not None else plan["price"] - less), None
+#        if not 0 <= price <= plan["price"]:
+#            return refused("bad_price", "مبلغ باید از صفر تا قیمت پلن باشد")
+#    else:
+#        price, row, why = discount_for(store, user, plan, code)
+#        if why:
+#            return refused("bad_code", why)
 #    with store.tx():
 #        cur = store.db.execute(
 #            "INSERT INTO transactions (user_id, amount, kind, note, status, created_at,"
 #            " decided_at, plan_id, code_id, list_price)"
-#            " VALUES (?, ?, 'wallet', 'از کیف پول', 'approved', ?, ?, ?, ?, ?)",
-#            (user["id"], price, now(), now(), plan["id"], row["id"] if row else None,
-#             plan["price"] if row else None))
+#            " VALUES (?, ?, 'wallet', ?, 'approved', ?, ?, ?, ?, ?)",
+#            (user["id"], price, "از کیف پول" + (" - " + note if note else ""), now(), now(),
+#             plan["id"], row["id"] if row else None,
+#             plan["price"] if row or price != plan["price"] else None))
 #        tid = cur.lastrowid
 #        if not use_discount(store.db, row["id"] if row else None, user["id"], tid, strict=True):
 #            store.db.rollback()
 #            return refused("bad_code", "این کد تخفیف را قبلاً استفاده کرده‌اید"
 #                           if row["once"] else "ظرفیت این کد تخفیف تمام شده")
 #        balance = move_wallet(store.db, user["id"], -price, "purchase",
-#                              "پلن «%s»" % plan["name"], tid=tid)
+#                              "پلن «%s»%s" % (plan["name"], " - " + note if note else ""), tid=tid)
 #        if balance is None:
 #            store.db.rollback()
 #            have = store.db.execute("SELECT wallet FROM users WHERE id = ?",
@@ -10631,6 +10675,72 @@ exit 0
 #    return {"ok": True, "balance": balance,
 #            "message": "✅ %s. %s تومان از کیف پول برداشته شد؛ موجودی: %s تومان"
 #                       % (done, format(price, ","), format(balance, ","))}
+#
+#
+#def buy_custom(store, user, body):
+#    """Gigabytes and days at a price the bot worked out, from the wallet: the
+#    money and the service in one transaction. On a running account they are
+#    added to what it has; otherwise it starts afresh with just them."""
+#    off = seller_off(store, user)
+#    if off:
+#        return off
+#    if telegram_required(store, user):
+#        return refused("telegram_required", "برای خرید، اول حسابتان را به تلگرام وصل کنید")
+#    gb, days = whole(body.get("quota_gb"), 1, 100000), whole(body.get("days"), 1, 3650)
+#    price = whole(body.get("price_toman"), 0, TOPUP_MAX)
+#    if not gb:
+#        return refused("bad_gb", "quota_gb باید عدد درست و بیشتر از صفر باشد")
+#    if not days:
+#        return refused("bad_days", "days باید عددی از ۱ تا ۳۶۵۰ باشد")
+#    if price is None:
+#        return refused("bad_price", "price_toman باید عدد درست به تومان باشد")
+#    note = one_line(body.get("note"))[:120]
+#    what = "%d گیگ، %d روز" % (gb, days)
+#    with store.tx() as db:
+#        stamp = datetime.now(timezone.utc)
+#        was = db.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+#        end = parse_ts(was["expires_at"])
+#        running = bool(end and end > stamp and was["status"] != "pending")
+#        if running and not was["quota_bytes"]:
+#            db.rollback()
+#            return refused("unlimited", "حجم این حساب نامحدود است")
+#        tid = db.execute(
+#            "INSERT INTO transactions (user_id, amount, kind, note, status, created_at, decided_at)"
+#            " VALUES (?, ?, 'wallet', ?, 'approved', ?, ?)",
+#            (user["id"], price, "از کیف پول: %s%s" % (what, " - " + note if note else ""),
+#             now(), now())).lastrowid
+#        balance = move_wallet(db, user["id"], -price, "purchase",
+#                              "%s%s" % (what, " - " + note if note else ""), tid=tid)
+#        if balance is None:
+#            db.rollback()
+#            return refused("wallet_short", "موجودی کیف پول کافی نیست: %s تومان دارید و این سفارش "
+#                                           "%s تومان است" % (format(was["wallet"], ","),
+#                                                             format(price, ",")))
+#        until = (end if running else stamp) + timedelta(days=days)
+#        quota = (was["quota_bytes"] if running else 0) + gb * GB
+#        used = was["used_bytes"] if running else 0
+#        reset = parse_ts(was["quota_reset_at"]) if running and was["quota_mode"] == "monthly" else None
+#        db.execute(
+#            "UPDATE users SET quota_bytes = ?, used_bytes = ?, expires_at = ?, warned = 0,"
+#            " plan_id = CASE WHEN ? THEN plan_id ELSE NULL END,"
+#            " quota_mode = CASE WHEN ? THEN quota_mode ELSE 'oneoff' END, quota_reset_at = ?,"
+#            " status = CASE WHEN status = 'suspended' OR (status = 'over_quota' AND ? >= ?)"
+#            " THEN status ELSE 'active' END WHERE id = ?",
+#            (quota, used, until.isoformat(timespec="seconds"), running, running,
+#             (reset + timedelta(days=days)).isoformat(timespec="seconds") if reset else None,
+#             used, quota, user["id"]))
+#    log(INFO, "user #%d bought %d GB, %d days from the wallet: %d, %d left"
+#        % (user["id"], gb, days, price, balance))
+#    emit_admin(store, "wallet.bought", {
+#        "user_id": user["id"], "amount": price, "plan": None,
+#        "text": "💰 خرید از کیف پول: %s — %s، %s تومان"
+#                % (who_label(user), what, format(price, ","))})
+#    pay_referral(store, user["id"], price, tid)
+#    return {"ok": True, "balance": balance, "added": running,
+#            "expires_at": until.isoformat(timespec="seconds"), "quota_bytes": quota,
+#            "message": "✅ %s %s. %s تومان از کیف پول برداشته شد؛ موجودی: %s تومان"
+#                       % (what, "به سرویس شما اضافه شد" if running else "فعال شد",
+#                          format(price, ","), format(balance, ","))}
 #
 #
 #def create_receipt(store, user, body):
@@ -12834,6 +12944,52 @@ exit 0
 #    store.run("DELETE FROM doh_users WHERE day < ?", (cutoff,))
 #
 #
+#def server_labels(store, relays):
+#    """Each server's name as customers know it: its note, or its number."""
+#    return {ip: store.setting("server_note:" + ip) or "سرور %d" % n
+#            for n, ip in enumerate(server_order(store, relays)[0], 1)}
+#
+#
+#def usage_by_relay(store, relays, first, last="9999", uid=None, extra="", more=()):
+#    """The traffic of these Tehran days by the relay it went through - one
+#    customer's, or everybody's this key reaches."""
+#    label = server_labels(store, relays)
+#    return [{"ip": r["server"], "label": label.get(r["server"]) or r["server"],
+#             "up": r["up"], "down": r["down"]} for r in store.q(
+#                 "SELECT s.server, SUM(s.up) up, SUM(s.down) down FROM user_server_usage s"
+#                 " JOIN users u ON u.id = s.user_id WHERE s.kind = 'relay' AND s.day >= ?"
+#                 " AND s.day <= ?" + (" AND u.id = ?" if uid else "") + extra
+#                 + " GROUP BY s.server ORDER BY SUM(s.up + s.down) DESC, s.server",
+#                 (first, last) + ((uid,) if uid else ()) + tuple(more))]
+#
+#
+#SESSION_HOURS = 24
+#SESSION_LIVE = 300
+#
+#
+#def sessions_view(store, user):
+#    """Where this customer was connected from in the last day, latest first.
+#    DNS and DoH have no connection to speak of, so it is when each was last
+#    used: through which server is not kept for those two."""
+#    rows = [(i["ip"], "dns", None, i["dns_seen_at"]) for i in store.user_ips(user["id"])]
+#    rows.append((None, "doh", None, user["doh_seen_at"]))
+#    for table, proto, at, came in (("wg_devices", "wireguard", "last_handshake", "last_endpoint"),
+#                                   ("ovpn_devices", "openvpn", "last_seen", "last_endpoint")):
+#        rows += [((d[came] or "").rsplit(":", 1)[0] or None, proto, d["relay"], d[at])
+#                 for d in store.q("SELECT * FROM %s WHERE user_id = ?" % table, (user["id"],))]
+#    stamp = datetime.now(timezone.utc)
+#    # An L2TP session is kept only while it is up.
+#    rows += [(s["ip"], "l2tp", s["relay"], stamp.isoformat(timespec="seconds"))
+#             for s in store.q("SELECT * FROM l2tp_sessions WHERE user_id = ?", (user["id"],))]
+#    out = []
+#    for ip, proto, relay, at in rows:
+#        seen = parse_ts(at)
+#        if seen and (stamp - seen).total_seconds() < SESSION_HOURS * 3600:
+#            out.append({"ip": ip, "protocol": proto, "relay": relay, "last_seen_at": at,
+#                        "active": (stamp - seen).total_seconds() < SESSION_LIVE})
+#    return sorted(out, key=lambda s: s["last_seen_at"], reverse=True)
+#
+#
 #def usage_view(store, user, catalogue, with_services=True):
 #    """Everything a usage page draws, in one dict: the customer's page and the
 #    admin's user page both build from this."""
@@ -14205,7 +14361,10 @@ exit 0
 #    store.run("INSERT INTO alerts (at, key, ok, text) VALUES (?, ?, ?, ?)",
 #              (now(), key, 1 if ok else 0, text))
 #    log(WARN if not ok else INFO, "alert: %s" % text)
-#    emit_admin(store, "server.%s" % ("up" if ok else "down"), {"text": text, "key": key})
+#    # The server it is about: what the key ends with, when that is an address.
+#    ip = key.rsplit(":", 1)[-1]
+#    emit_admin(store, "server.%s" % ("up" if ok else "down"),
+#               {"text": text, "key": key, "server": ip if valid_ip(ip) else None})
 #    return True
 #
 #
@@ -14624,6 +14783,15 @@ exit 0
 #    store.run("INSERT INTO alerts (at, key, ok, text) VALUES (?, 'upgrade', 1, ?)",
 #              (now(), alert_done))
 #    emit_admin(store, "server.up", {"text": alert_done, "key": "upgrade"})
+#
+#
+#def restart_order(store, who):
+#    """A restart the operator asked of this relay: its token, which the relay
+#    does once, and only while it is fresh - one that was down for a day does
+#    not restart for yesterday's asking."""
+#    token = store.setting("relay_restart:" + who) or ""
+#    asked = whole(token.split("-")[0], 1, 2 ** 40)
+#    return token if asked and 0 <= time.time() - asked < 600 else None
 #
 #
 #def upgrade_order(store, who):
@@ -15866,6 +16034,7 @@ exit 0
 #                                                         self.nodes, exit_self()),
 #                                    # An upgrade, when it is this one's turn,
 #                                    # and word that its last result arrived.
+#                                    "restart": restart_order(self.store, who),
 #                                    "upgrade": upgrade_order(self.store, who),
 #                                    "upgrade_ack": bool(body.get("upgrade_result")),
 #                                    # A domain the admin gave it, until it has it.
@@ -16745,6 +16914,14 @@ exit 0
 #                     "telegram_id": row["telegram_id"]}}
 #
 #
+#USER_STATUSES = ("active", "expired", "over_quota", "suspended", "pending")
+#USER_SORTS = {"created_desc": "u.id DESC", "created_asc": "u.id",
+#              "usage_desc": "u.used_bytes DESC, u.id",
+#              "expires_asc": "u.expires_at IS NULL, u.expires_at, u.id"}
+## Accounts in one bulk request.
+#BULK_MOST = 2000
+#
+#
 #RECEIPT_ROWS = ("SELECT t.id, t.status, t.amount, t.kind, t.created_at, t.decided_at,"
 #                " t.plan_id,"
 #                " t.user_id, t.receipt_blob IS NOT NULL AS has_image, p.name AS plan_name,"
@@ -16753,11 +16930,17 @@ exit 0
 #                " LEFT JOIN plans p ON p.id = t.plan_id")
 #
 #
+#MANAGE_WHY = ("این کار کلیدی می‌خواهد که با تیک «مدیریت کامل» ساخته شده باشد "
+#              "(پنل ادمین، صفحهٔ API)")
+#
+#
 #class AdminAPI:
 #    """The admin endpoints, mixed into BotAPI. Every action is logged with the
 #    key that did it, the way the admin panel logs its own."""
 #
 #    def admin_log(self, what):
+#        if getattr(self, "_bulk", False):
+#            return                  # the bulk action writes one line for all
 #        log(INFO, "bot-api admin (key %r): %s" % (self._key["name"], what))
 #        audit(self.store, "api:%s" % self._key["name"], self.client_address[0],
 #              "api", what, "ok")
@@ -16820,22 +17003,473 @@ exit 0
 #        row = self.store.one(RECEIPT_ROWS + " WHERE t.id = ?", (int(rid),))
 #        return 200, dict(res, receipt=admin_receipt(self.store, row))
 #
-#    def api_admin_users(self, body):
-#        q = (self.query.get("q") or [""])[0].strip()[:64]
+#    # -- what #52 asked for: the customers' list and life, plans, money --
+#    def view(self, user):
+#        """The account in an answer - left out of a bulk action's, which would
+#        build it for every customer and throw it away."""
+#        if getattr(self, "_bulk", False):
+#            return None
+#        return admin_user_view(self.store, user, self.relays)
+#
+#    def owner_only(self):
+#        if getattr(self, "_seller", None):
+#            return 403, refused("owner_only", "فقط کلید صاحب سرویس")
+#        return None
+#
+#    def user_filter(self, q="", status=""):
+#        """(the SQL after WHERE, its arguments) for a search and a status,
+#        among the customers this key reaches; None for no such status."""
+#        where, args = "1 = 1", ()
+#        if q:
+#            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+#            where += (" AND (u.username LIKE ? ESCAPE '\\' OR u.first_name LIKE ? ESCAPE '\\'"
+#                      " OR u.phone LIKE ? ESCAPE '\\' OR CAST(u.telegram_id AS TEXT) = ?"
+#                      " OR CAST(u.id AS TEXT) = ?"
+#                      " OR EXISTS (SELECT 1 FROM ips i WHERE i.user_id = u.id AND i.ip = ?))")
+#            args += (like, like, like, q, q, q)
+#        if status and status != "all":
+#            if status not in USER_STATUSES:
+#                return None
+#            where += " AND u.status = ?"
+#            args += (status,)
 #        extra, more = self.mine()
-#        if not q:
-#            rows = self.store.q("SELECT * FROM users u WHERE 1 = 1" + extra
-#                                + " ORDER BY id DESC LIMIT 20", more)
-#        else:
-#            like = "%" + q.replace("%", "").replace("_", "") + "%"
-#            rows = self.store.q(
-#                "SELECT DISTINCT u.* FROM users u LEFT JOIN ips i ON i.user_id = u.id"
-#                " WHERE (u.username LIKE ? OR u.first_name LIKE ? OR u.phone LIKE ?"
-#                " OR CAST(u.telegram_id AS TEXT) = ? OR CAST(u.id AS TEXT) = ?"
-#                " OR i.ip = ?)" + extra + " ORDER BY u.id DESC LIMIT 20",
-#                (like, like, like, q, q, q) + more)
-#        return 200, {"ok": True, "users": [admin_user_view(self.store, r, self.relays)
-#                                           for r in rows]}
+#        return where + extra, args + tuple(more)
+#
+#    def api_admin_users(self, body):
+#        """The customers, a page at a time: searched, by status, sorted."""
+#        get = lambda k: (self.query.get(k) or [""])[0].strip()
+#        found = self.user_filter(get("q")[:64], get("status"))
+#        if not found:
+#            return 400, refused("bad_status", "status یکی از all، %s است" % "، ".join(USER_STATUSES))
+#        sort = get("sort") or "created_desc"
+#        if sort not in USER_SORTS:
+#            return 400, refused("bad_sort", "sort یکی از %s است" % "، ".join(USER_SORTS))
+#        page, limit = whole(get("page") or 1, 1, 10 ** 6), whole(get("limit") or 20, 1, 100)
+#        if not page or not limit:
+#            return 400, refused("bad_page", "page از ۱ و limit از ۱ تا ۱۰۰ است")
+#        where, args = found
+#        total = self.store.one("SELECT count(*) c FROM users u WHERE " + where, args)["c"]
+#        rows = self.store.q("SELECT u.* FROM users u WHERE %s ORDER BY %s LIMIT ? OFFSET ?"
+#                            % (where, USER_SORTS[sort]), args + (limit, (page - 1) * limit))
+#        return 200, {"ok": True, "total": total, "page": page, "limit": limit,
+#                     "users": [admin_user_view(self.store, r, self.relays) for r in rows]}
+#
+#    def own_plan(self, raw):
+#        return self.store.one("SELECT * FROM plans WHERE id = ? AND COALESCE(owner_admin, 0) = ?",
+#                              (whole(raw, 1, 2 ** 53) or 0, getattr(self, "_seller", None) or 0))
+#
+#    def api_admin_user_new(self, body):
+#        """An account opened by the operator: with nothing, with a plan, or
+#        with an allowance and days of its own. With a username it gets a
+#        password as well, said here once."""
+#        seller = None
+#        if getattr(self, "_seller", None):
+#            seller = self.store.one("SELECT * FROM admins WHERE id = ?", (self._seller,))
+#            if not seller or seller_full(self.store, seller):
+#                return 403, refused("seller_full", "ظرفیت ثبت‌نام این فروشنده پر است")
+#        tg = None
+#        if body.get("telegram_id") not in (None, ""):
+#            tg = whole(body["telegram_id"], 1, 2 ** 62)
+#            if not tg:
+#                return 400, refused("bad_telegram_id", "telegram_id باید عدد مثبت باشد")
+#            if self.store.user_by_telegram(tg):
+#                return 409, refused("telegram_in_use", "این تلگرام به حساب دیگری وصل است")
+#        name = one_line(unicodedata.normalize("NFC", str(body.get("name") or "")))[:60]
+#        username = normal_username(body["username"]) if body.get("username") else None
+#        if body.get("username") and not username:
+#            return 400, refused("bad_username", "نام کاربری ۳ تا ۳۲ حرف انگلیسی، عدد، نقطه، خط "
+#                                                "تیره یا زیرخط باشد")
+#        if username and self.store.user_by_username(username):
+#            return 409, refused("username_taken", "این نام کاربری گرفته شده؛ یکی دیگر بنویسید")
+#        if not (tg or name or username):
+#            return 400, refused("name_required", "دست‌کم یکی از telegram_id، name یا username لازم است")
+#        plan = quota = days = None
+#        if body.get("plan_id") not in (None, ""):
+#            plan = self.own_plan(body["plan_id"])
+#            if not plan:
+#                return 404, refused("plan_not_found", "این پلن پیدا نشد")
+#        elif any(body.get(k) not in (None, "", False) for k in ("quota_gb", "days", "unlimited")):
+#            if seller:
+#                return self.owner_only()
+#            days = whole(body.get("days"), 1, 3650)
+#            quota = 0 if body.get("unlimited") is True else whole(body.get("quota_gb"), 1, 100000)
+#            if not days or quota is None:
+#                return 400, refused("bad_allowance", "quota_gb (یا \"unlimited\": true) و days را "
+#                                                     "با هم بدهید")
+#        until = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(
+#            timespec="seconds") if days else None
+#        try:
+#            uid = self.store.run(
+#                "INSERT INTO users (telegram_id, first_name, created_at, status, quota_bytes,"
+#                " quota_mode, expires_at, owner_admin) VALUES (?, ?, ?, ?, ?, 'oneoff', ?, ?)",
+#                (tg, name or username, now(), "active" if days else "pending",
+#                 (quota or 0) * GB, until, seller["id"] if seller else None)).lastrowid
+#        except sqlite3.IntegrityError:
+#            return 409, refused("telegram_in_use", "این تلگرام به حساب دیگری وصل است")
+#        user = self.store.one("SELECT * FROM users WHERE id = ?", (uid,))
+#        out = {"ok": True, "message": "حساب ساخته شد"}
+#        if username:
+#            given = give_credentials(self.store, user, username, name)
+#            if not given["ok"]:          # taken in the moment between
+#                self.store.delete_user(uid)
+#                return 409, given
+#            out.update({k: given[k] for k in ("username", "password", "panel_url")})
+#        if plan:
+#            out["message"] = "حساب ساخته شد. %s" % apply_plan(self.store, uid, plan["id"])
+#        user = self.store.one("SELECT * FROM users WHERE id = ?", (uid,))
+#        self.admin_log("user #%d opened" % uid)
+#        emit_admin(self.store, "user.created", {
+#            "user_id": uid, "via": "api", "text": "مشتری تازه: %s" % who_label(user)})
+#        return 201, dict(out, user=admin_user_view(self.store, user, self.relays))
+#
+#    def api_admin_user_delete(self, body, uid):
+#        """An account and all that is its, for good. One with money in its
+#        wallet or a receipt waiting only with ?force=1."""
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        if (self.query.get("force") or [""])[0] != "1" and (
+#                (user["wallet"] or 0) > 0 or self.store.one(
+#                    "SELECT 1 FROM transactions WHERE user_id = ? AND status = 'pending'",
+#                    (user["id"],))):
+#            return 409, refused("has_money", "این حساب موجودی کیف پول یا رسید منتظر دارد؛ اگر "
+#                                             "مطمئنید force=1 بفرستید")
+#        if self.store.delete_user(user["id"]) is None:
+#            return 404, refused("user_not_found", "این کاربر پیدا نشد")
+#        self.admin_log("user #%d deleted" % user["id"])
+#        return 200, {"ok": True, "message": "کاربر حذف شد؛ تا ۳۰ ثانیه دیگر قطع می‌شود"}
+#
+#    def api_admin_reset_usage(self, body, uid):
+#        """Usage back to zero, as the panel's button does: the counters on the
+#        relays go on, and only what comes after is added."""
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        self.store.run("UPDATE users SET used_bytes = 0, warned = warned & ?,"
+#                       " status = CASE WHEN status = 'over_quota' THEN 'active'"
+#                       " ELSE status END WHERE id = ?", (WARNED_EXPIRING, user["id"]))
+#        self.admin_log("user #%d usage back to zero (was %d)" % (user["id"], user["used_bytes"]))
+#        fresh = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+#        return 200, {"ok": True, "message": "مصرف صفر شد", "was_bytes": user["used_bytes"],
+#                     "user": self.view(fresh)}
+#
+#    def api_admin_bulk(self, body):
+#        """One action on many accounts: the ones named, or all of a status,
+#        or the named ones of that status. Each goes the way it would alone,
+#        and one refused does not stop the rest."""
+#        action = str(body.get("action") or "")
+#        params = body.get("params") if isinstance(body.get("params"), dict) else {}
+#        act = {"extend": lambda uid: self.api_admin_extend(params, uid),
+#               "add_quota": lambda uid: self.api_admin_quota(params, uid),
+#               "reset_usage": lambda uid: self.api_admin_reset_usage(params, uid),
+#               "suspend": lambda uid: self.api_admin_status({"status": "suspended"}, uid),
+#               "activate": lambda uid: self.api_admin_status({"status": "active"}, uid)}.get(action)
+#        if not act:
+#            return 400, refused("bad_action", "action یکی از extend، add_quota، reset_usage، "
+#                                              "suspend یا activate است")
+#        if action == "extend" and not whole(params.get("days"), 1, 90):
+#            return 400, refused("bad_days", "days باید عددی از ۱ تا ۹۰ باشد")
+#        if action == "add_quota" and not whole(params.get("gb"), 1, 1000):
+#            return 400, refused("bad_gb", "gb باید عددی از ۱ تا ۱۰۰۰ باشد")
+#        ids = body.get("user_ids") or []
+#        status = body.get("filter") or {}
+#        status = status.get("status") if isinstance(status, dict) else None
+#        if not isinstance(ids, list) or not all(whole(i, 1, 2 ** 53) for i in ids):
+#            return 400, refused("bad_user_ids", "user_ids باید فهرست شمارهٔ حساب‌ها باشد")
+#        # Everybody has to be asked for by name: an empty filter is a mistake
+#        # to point out, not all the customers.
+#        if not ids and not status:
+#            return 400, refused("nobody_picked", "user_ids یا filter.status لازم است؛ برای همه "
+#                                                 "\"all\" بفرستید")
+#        found = self.user_filter("", str(status or ""))
+#        if not found:
+#            return 400, refused("bad_status", "status یکی از all، %s است" % "، ".join(USER_STATUSES))
+#        rows = [r["id"] for r in self.store.q("SELECT u.id FROM users u WHERE %s ORDER BY u.id"
+#                                              % found[0], found[1])]
+#        missing = []
+#        if ids:
+#            want = {int(i) for i in ids}
+#            missing = sorted(want - set(rows))
+#            rows = [i for i in rows if i in want]
+#        if len(rows) > BULK_MOST:
+#            return 400, refused("too_many", "در یک درخواست حداکثر %d حساب" % BULK_MOST)
+#        if body.get("dry_run"):
+#            return 200, {"ok": True, "dry_run": True, "matched": len(rows)}
+#        done, skipped = 0, [{"id": i, "error": "user_not_found"} for i in missing]
+#        self._bulk = True
+#        try:
+#            for uid in rows:
+#                code, res = act(uid)
+#                if code == 200:
+#                    done += 1
+#                else:
+#                    skipped.append({"id": uid, "error": res.get("error")})
+#        finally:
+#            self._bulk = False
+#        self.admin_log("bulk %s on %d user(s), %d skipped: %s" % (
+#            action, done, len(skipped), json.dumps(params, ensure_ascii=False)[:200]))
+#        return 200, {"ok": True, "action": action, "matched": len(rows), "done": done,
+#                     "skipped": len(skipped), "skipped_users": skipped[:200],
+#                     "message": "برای %d حساب انجام شد" % done}
+#
+#    # Plans, whole: the ones switched off too, and what the panel keeps of each.
+#    def plan_view(self, r):
+#        return {"id": r["id"], "name": r["name"], "price": r["price"], "days": r["days"],
+#                "quota_bytes": r["quota_bytes"], "unlimited": not r["quota_bytes"],
+#                "speed_kbps": r["speed_kbps"], "max_ips": r["devices"], "note": r["note"] or "",
+#                "template_id": r["template_id"], "games": games_in_template(self.store, r["template_id"]),
+#                "is_active": bool(r["active"]), "is_trial": bool(r["is_trial"]),
+#                "sort_order": r["sort_order"],
+#                "users": self.store.one("SELECT count(*) c FROM users WHERE plan_id = ?",
+#                                        (r["id"],))["c"]}
+#
+#    def api_admin_plans(self, body):
+#        rows = self.store.q("SELECT * FROM plans WHERE COALESCE(owner_admin, 0) = ?"
+#                            " ORDER BY COALESCE(sort_order, 1000000), template_id, price, id",
+#                            (getattr(self, "_seller", None) or 0,))
+#        return 200, {"ok": True, "plans": [self.plan_view(r) for r in rows],
+#                     "templates": [{"id": t["id"], "name": t["name"]} for t in self.store.q(
+#                         "SELECT id, name FROM templates WHERE COALESCE(owner_admin, 0) = ?"
+#                         " ORDER BY id", (getattr(self, "_seller", None) or 0,))]}
+#
+#    def plan_values(self, body, new):
+#        """({column: value}, None) of what was sent, checked as the panel's
+#        form checks it, or (None, the refusal)."""
+#        bad = lambda code, text: (None, (400, refused(code, text)))
+#        out = {}
+#        if "name" in body or new:
+#            out["name"] = one_line(body.get("name"))[:60]
+#            if not out["name"]:
+#                return bad("name_required", "اسم پلن لازم است")
+#        if "template_id" in body or new:
+#            tid = body.get("template_id")
+#            row = self.store.one(
+#                "SELECT id FROM templates WHERE " + ("id = ?" if tid else "is_default = ?")
+#                + " AND COALESCE(owner_admin, 0) = 0", (whole(tid, 1, 2 ** 53) if tid else 1,))
+#            if not row:
+#                return bad("template_not_found", "قالب پلن پیدا نشد")
+#            out["template_id"] = row["id"]
+#        # Unlimited only when it is said: a zero is a mistake, not a gift.
+#        if body.get("unlimited") is True:
+#            out["quota_bytes"] = 0
+#        elif "quota_bytes" in body or "quota_gb" in body or new or body.get("unlimited") is False:
+#            quota = (whole(body["quota_bytes"], 1, 10 ** 15) if "quota_bytes" in body
+#                     else (whole(body.get("quota_gb"), 1, 10 ** 5) or 0) * GB)
+#            if not quota:
+#                return bad("bad_quota", "quota_bytes یا quota_gb بیشتر از صفر، یا "
+#                                        "\"unlimited\": true")
+#            out["quota_bytes"] = quota
+#        for key, col, least, most, first, text in (
+#                ("days", "days", 1, 3650, None, "days از ۱ تا ۳۶۵۰ است"),
+#                ("price", "price", 0, 10 ** 12, None, "price عدد درست به تومان است"),
+#                ("speed_kbps", "speed_kbps", 0, 10 ** 8, 0, "speed_kbps عدد درست است؛ صفر یعنی بی‌حد"),
+#                ("max_ips", "devices", 1, 5, 1, "max_ips از ۱ تا ۵ است"),
+#                ("sort_order", "sort_order", 0, 10 ** 6, None, "sort_order عدد درست است")):
+#            if key in body:
+#                out[col] = whole(body[key], least, most)
+#                if out[col] is None:
+#                    return bad("bad_" + key, text)
+#            elif new and key != "sort_order":
+#                if first is None:
+#                    return bad("bad_" + key, text)
+#                out[col] = first
+#        if "note" in body or new:
+#            out["note"] = one_line(body.get("note"))[:120]
+#        if "is_active" in body or new:
+#            if not isinstance(body.get("is_active", True), bool):
+#                return bad("bad_is_active", "is_active باید true یا false باشد")
+#            out["active"] = 1 if body.get("is_active", True) else 0
+#        return out, None
+#
+#    def plan_target(self, pid):
+#        """A plan for sale of the operator's; the trial has its own address."""
+#        plan = self.own_plan(pid)
+#        return plan if plan and not plan["is_trial"] else None
+#
+#    def api_admin_plan_new(self, body):
+#        values, err = self.plan_values(body, True)
+#        if err:
+#            return err
+#        values["created_at"] = now()
+#        pid = self.store.run("INSERT INTO plans (%s) VALUES (%s)" % (
+#            ", ".join(values), ", ".join("?" * len(values))), tuple(values.values())).lastrowid
+#        self.admin_log("plan #%d made: %s" % (pid, values["name"]))
+#        return 201, {"ok": True, "message": "پلن ساخته شد", "plan": self.plan_view(self.own_plan(pid))}
+#
+#    def api_admin_plan_edit(self, body, pid):
+#        plan = self.plan_target(pid)
+#        if not plan:
+#            return 404, refused("plan_not_found", "این پلن پیدا نشد")
+#        values, err = self.plan_values(body, False)
+#        if err:
+#            return err
+#        if not values:
+#            return 400, refused("nothing_to_change", "چیزی برای تغییر نفرستاده‌اید")
+#        self.store.run("UPDATE plans SET %s WHERE id = ?" % ", ".join("%s = ?" % k for k in values),
+#                       tuple(values.values()) + (plan["id"],))
+#        self.admin_log("plan #%d changed: %s" % (plan["id"], ", ".join(values)))
+#        return 200, {"ok": True, "message": "پلن ذخیره شد؛ برای خریدهای بعدی",
+#                     "plan": self.plan_view(self.own_plan(pid))}
+#
+#    def api_admin_plan_delete(self, body, pid):
+#        """Deleted, or taken off sale when somebody holds it, has it reserved
+#        or waits for a receipt of it: their account must go on naming it."""
+#        plan = self.plan_target(pid)
+#        if not plan:
+#            return 404, refused("plan_not_found", "این پلن پیدا نشد")
+#        with self.store.tx() as db:
+#            held = db.execute(
+#                "SELECT EXISTS (SELECT 1 FROM users WHERE plan_id = ?1) OR EXISTS (SELECT 1 FROM"
+#                " reserved_plans WHERE plan_id = ?1) OR EXISTS (SELECT 1 FROM transactions"
+#                " WHERE plan_id = ?1 AND status = 'pending')", (plan["id"],)).fetchone()[0]
+#            db.execute("UPDATE plans SET active = 0 WHERE id = ?" if held
+#                       else "DELETE FROM plans WHERE id = ?", (plan["id"],))
+#        self.admin_log("plan #%d %s" % (plan["id"], "off sale" if held else "deleted"))
+#        return 200, {"ok": True, "archived": bool(held), "deleted": not held,
+#                     "message": "این پلن مشتری دارد؛ به جای حذف، از فروش برداشته شد" if held
+#                     else "پلن حذف شد"}
+#
+#    def trial_state(self):
+#        rows = self.store.q("SELECT * FROM plans WHERE is_trial = 1 AND COALESCE(owner_admin, 0) = 0"
+#                            " ORDER BY active DESC, id DESC")
+#        return {"ok": True, "enabled": bool(rows and rows[0]["active"]),
+#                "plan": self.plan_view(rows[0]) if rows else None,
+#                "plans": [{"id": r["id"], "name": r["name"], "is_active": bool(r["active"])}
+#                          for r in rows]}
+#
+#    def api_admin_trial(self, body):
+#        return self.owner_only() or (200, self.trial_state())
+#
+#    def api_admin_trial_edit(self, body):
+#        """The free trial: on or off, its size and days, and which of the
+#        trial plans it is. With none yet, one is made."""
+#        rows = self.trial_state()["plans"]
+#        fields = {k: body[k] for k in ("name", "quota_bytes", "quota_gb", "days", "speed_kbps",
+#                                       "template_id", "note") if k in body}
+#        if "enabled" in body and not isinstance(body["enabled"], bool):
+#            return 400, refused("bad_enabled", "enabled باید true یا false باشد")
+#        pid = rows[0]["id"] if rows else None
+#        if body.get("plan_id") not in (None, ""):
+#            pid = whole(body["plan_id"], 1, 2 ** 53)
+#            if pid not in [r["id"] for r in rows]:
+#                return 404, refused("plan_not_found", "این پلن تست رایگان نیست")
+#        elif not fields and "enabled" not in body:
+#            return 400, refused("nothing_to_change", "چیزی برای تغییر نفرستاده‌اید")
+#        if pid is None:
+#            fields = dict({"name": "تست رایگان"}, **fields, price=0)
+#        values, err = self.plan_values(fields, pid is None) if fields else ({}, None)
+#        if err:
+#            return err
+#        on = body.get("enabled", True if pid is None or body.get("plan_id") else rows[0]["is_active"])
+#        with self.store.tx() as db:
+#            if pid is None:
+#                values.update(is_trial=1, created_at=now())
+#                pid = db.execute("INSERT INTO plans (%s) VALUES (%s)" % (
+#                    ", ".join(values), ", ".join("?" * len(values))), tuple(values.values())).lastrowid
+#            elif values:
+#                db.execute("UPDATE plans SET %s WHERE id = ?" % ", ".join("%s = ?" % k for k in values),
+#                           tuple(values.values()) + (pid,))
+#            # One on offer at a time.
+#            db.execute("UPDATE plans SET active = (id = ? AND ?) WHERE is_trial = 1"
+#                       " AND COALESCE(owner_admin, 0) = 0", (pid, 1 if on else 0))
+#        self.admin_log("free trial %s, plan #%d" % ("on" if on else "off", pid))
+#        return 200, dict(self.trial_state(), message="تست رایگان ذخیره شد")
+#
+#    def api_admin_usage_summary(self, body):
+#        """All the traffic, day by day and today's hours beside yesterday's:
+#        one question in place of one per customer."""
+#        days = whole((self.query.get("days") or ["7"])[0], 1, 60)
+#        if not days:
+#            return 400, refused("bad_days", "days باید عددی از ۱ تا ۶۰ باشد")
+#        extra, more = self.mine()
+#        t = datetime.now(timezone.utc)
+#        day = lambda back: usage_buckets(t - timedelta(days=back))["1d"]
+#        first = day(days - 1)
+#        daily = {r["bucket"]: r["b"] for r in self.store.q(
+#            "SELECT s.bucket, SUM(s.up + s.down) b FROM usage s JOIN users u ON u.id = s.user_id"
+#            " WHERE s.grain = '1d' AND s.bucket >= ?" + extra + " GROUP BY s.bucket", (first,) + more)}
+#        hourly = {r["bucket"]: r["b"] for r in self.store.q(
+#            "SELECT s.bucket, SUM(s.up + s.down) b FROM usage s JOIN users u ON u.id = s.user_id"
+#            " WHERE s.grain = '1h' AND s.bucket >= ?" + extra + " GROUP BY s.bucket",
+#            (day(1),) + more)}
+#        hours = lambda d: [{"hour": h, "bytes": hourly.get("%sT%02d:00" % (d, h), 0)}
+#                           for h in range(24)]
+#        top = self.store.q(
+#            "SELECT u.*, SUM(s.up + s.down) b FROM usage s JOIN users u ON u.id = s.user_id"
+#            " WHERE s.grain = '1d' AND s.bucket >= ?" + extra
+#            + " GROUP BY u.id ORDER BY b DESC, u.id LIMIT 20", (first,) + more)
+#        return 200, {"ok": True, "days": days, "total_bytes": sum(daily.values()),
+#                     "daily": [{"day": day(n), "bytes": daily.get(day(n), 0)}
+#                               for n in range(days - 1, -1, -1)],
+#                     "hourly_today": hours(day(0)), "hourly_yesterday": hours(day(1)),
+#                     "top_users": [{"id": r["id"], "telegram_id": r["telegram_id"],
+#                                    "label": who_label(r), "bytes": r["b"]} for r in top],
+#                     "by_relay": usage_by_relay(self.store, self.relays, first, extra=extra,
+#                                                more=more)}
+#
+#    def api_admin_sessions_end(self, body, uid):
+#        """What lets this customer in without registering again: signed out
+#        of the web panel, a new DoH address - and with ?configs=1 the
+#        WireGuard, OpenVPN and L2TP ones taken away, to be made anew."""
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        out = {"web": self.store.run("DELETE FROM panel_sessions WHERE user_id = ?",
+#                                     (user["id"],)).rowcount}
+#        new_doh_token(self.store, user)
+#        configs = 0
+#        if (self.query.get("configs") or [""])[0] == "1":
+#            for table in ("wg_devices", "ovpn_devices", "l2tp_accounts"):
+#                configs += self.store.run("DELETE FROM %s WHERE user_id = ?" % table,
+#                                          (user["id"],)).rowcount
+#        self.admin_log("user #%d sessions ended, %d config(s) taken away" % (user["id"], configs))
+#        fresh = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+#        return 200, {"ok": True, "message": "نشست‌ها بسته شد و آدرس DoH تازه ساخته شد؛ تا یک دقیقه "
+#                     "دیگر اعمال می‌شود", "web_sessions": out["web"],
+#                     "doh_reset": True, "configs_removed": configs,
+#                     "user": admin_user_view(self.store, fresh, self.relays)}
+#
+#    def server_target(self, ip):
+#        return None if ip in self.relays else (404, refused("server_not_found",
+#                                                            "این سرور در فهرست نیست"))
+#
+#    def api_admin_server_restart(self, body, ip):
+#        """The relay's own services restarted, not the machine: asked for
+#        here, done at its next sync."""
+#        err = self.server_target(ip)
+#        if err:
+#            return err
+#        self.store.set_setting("relay_restart:" + ip, "%d-%s" % (time.time(), secrets.token_hex(4)))
+#        self.admin_log("server %s: restart asked" % ip)
+#        return 200, {"ok": True, "message": "سرویس‌های این سرور تا یک دقیقه دیگر ری‌استارت می‌شوند"}
+#
+#    def api_admin_server_maintenance(self, body, ip):
+#        """The panel's "hidden" tick: the server is not given to customers,
+#        and goes on serving those who have it already."""
+#        err = self.server_target(ip)
+#        if err:
+#            return err
+#        on = body.get("enabled")
+#        if not isinstance(on, bool):
+#            return 400, refused("bad_enabled", "enabled باید true یا false باشد")
+#        hidden = server_order(self.store, self.relays)[1]
+#        hidden = (hidden | {ip}) if on else (hidden - {ip})
+#        self.store.set_setting("server_hidden", json.dumps(sorted(hidden)))
+#        self.admin_log("server %s: %s customers" % (ip, "hidden from" if on else "shown to"))
+#        return 200, {"ok": True, "ip": ip, "maintenance": on,
+#                     "message": "این سرور به مشتری‌ها داده نمی‌شود" if on
+#                     else "این سرور دوباره به مشتری‌ها داده می‌شود"}
+#
+#    def api_custom_plan(self, body, tg):
+#        user, err = self.customer(tg)
+#        if err:
+#            return err
+#        res = buy_custom(self.store, user, body)
+#        if not res["ok"]:
+#            return {"wallet_short": 402, "unlimited": 409,
+#                    "telegram_required": 403}.get(res["error"], 400), res
+#        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+#        return 200, dict(res, user=user_view(self.store, user, self.relays))
 #
 #    def admin_target(self, uid):
 #        extra, more = self.mine()
@@ -16856,7 +17490,8 @@ exit 0
 #        user, err = self.admin_target(uid)
 #        if err:
 #            return err
-#        return 200, dict({"ok": True, "user_id": user["id"]},
+#        return 200, dict({"ok": True, "user_id": user["id"],
+#                          "sessions": sessions_view(self.store, user)},
 #                         **activity_view(self.store, user, CATALOGUE))
 #
 #    def api_admin_online(self, body):
@@ -16874,7 +17509,9 @@ exit 0
 #            return 400, refused("bad_day", "day باید به شکل YYYY-MM-DD (روز تهران) باشد")
 #        build_online(self.store, now_t)
 #        extra, more = self.mine()
-#        return 200, dict({"ok": True}, **activity_day(self.store, day, CATALOGUE, extra, more))
+#        return 200, dict({"ok": True, "by_relay": usage_by_relay(
+#            self.store, self.relays, day, day, extra=extra, more=more)},
+#            **activity_day(self.store, day, CATALOGUE, extra, more))
 #
 #    def api_admin_status(self, body, uid):
 #        user, err = self.admin_target(uid)
@@ -16890,7 +17527,7 @@ exit 0
 #        self.admin_log("user #%d -> %s" % (user["id"], to))
 #        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
 #        return 200, {"ok": True, "message": "کاربر مسدود شد" if to == "suspended"
-#                     else "کاربر برگشت", "user": admin_user_view(self.store, user, self.relays)}
+#                     else "کاربر برگشت", "user": self.view(user)}
 #
 #    def api_admin_plan(self, body, uid):
 #        user, err = self.admin_target(uid)
@@ -16990,7 +17627,7 @@ exit 0
 #                                                 "expires_at": new_end_s, "text": "🎁 " + message})
 #        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
 #        return 200, {"ok": True, "days": days, "revived": revived, "expires_at": new_end_s,
-#                     "message": message, "user": admin_user_view(self.store, user, self.relays)}
+#                     "message": message, "user": self.view(user)}
 #
 #    def api_admin_quota(self, body, uid):
 #        """Gigabytes added to the account's current allowance - an extra data
@@ -17029,7 +17666,7 @@ exit 0
 #        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
 #        return 200, {"ok": True, "gb": gb, "reactivated": reactivated, "quota_bytes": quota,
 #                     "used_bytes": user["used_bytes"], "message": message,
-#                     "user": admin_user_view(self.store, user, self.relays)}
+#                     "user": self.view(user)}
 #
 #    def api_admin_add_ip(self, body, uid):
 #        """An address put on any account by the operator - without the daily
@@ -17077,18 +17714,29 @@ exit 0
 #                return json.loads(self.store.setting(key) or "null")
 #            except ValueError:
 #                return None
-#        out = []
+#        out, labels = [], server_labels(self.store, self.relays)
+#        hidden = server_order(self.store, self.relays)[1]
 #        for relay in self.relays:
 #            up = kept("upstream_state:" + relay) or {}
 #            local = up.get("local") if isinstance(up.get("local"), dict) else None
 #            applied = up.get("applied") or []
 #            tunnel = kept("relay_tunnel_state:" + relay)
-#            seen = self.store.one("SELECT at FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1",
+#            seen = self.store.one("SELECT * FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1",
 #                                  (relay,))
+#            gauge = (lambda k: seen[k]) if seen else (lambda k: None)
 #            out.append({
 #                "ip": relay,
 #                "version": self.store.setting("version:" + relay) or "",
 #                "last_seen": seen["at"] if seen else None,
+#                "label": labels.get(relay), "maintenance": relay in hidden,
+#                "online_users": self.store.one(
+#                    "SELECT count(*) c FROM users WHERE last_seen >= ? AND last_server = ?",
+#                    (online_since(), relay))["c"],
+#                "cpu_pct": gauge("cpu"),
+#                "ram_pct": round(100.0 * seen["mem_used"] / seen["mem_total"], 1)
+#                if seen and seen["mem_used"] is not None and seen["mem_total"] else None,
+#                "rx_bps": gauge("rx_bps"), "tx_bps": gauge("tx_bps"),
+#                "uptime_sec": gauge("uptime"),
 #                "tunnel": tunnel if isinstance(tunnel, dict) else None,
 #                "resolver": {
 #                    # "own": unbound on the exit, through the tunnel.
@@ -17229,6 +17877,23 @@ exit 0
 #        ("POST", re.compile(r"/api/v1/admin/receipts/(\d{1,12})/(approve|reject)$"),
 #         "admin_decide"),
 #        ("GET", re.compile(r"/api/v1/admin/users$"), "admin_users"),
+#        ("POST", re.compile(r"/api/v1/admin/users$"), "admin_user_new"),
+#        ("POST", re.compile(r"/api/v1/admin/users/bulk$"), "admin_bulk"),
+#        ("DELETE", re.compile(r"/api/v1/admin/users/(\d{1,12})$"), "admin_user_delete"),
+#        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/reset-usage$"), "admin_reset_usage"),
+#        ("DELETE", re.compile(r"/api/v1/admin/users/(\d{1,12})/sessions$"), "admin_sessions_end"),
+#        ("GET", re.compile(r"/api/v1/admin/plans$"), "admin_plans"),
+#        ("POST", re.compile(r"/api/v1/admin/plans$"), "admin_plan_new"),
+#        ("PATCH", re.compile(r"/api/v1/admin/plans/(\d{1,12})$"), "admin_plan_edit"),
+#        ("DELETE", re.compile(r"/api/v1/admin/plans/(\d{1,12})$"), "admin_plan_delete"),
+#        ("GET", re.compile(r"/api/v1/admin/trial$"), "admin_trial"),
+#        ("PATCH", re.compile(r"/api/v1/admin/trial$"), "admin_trial_edit"),
+#        ("GET", re.compile(r"/api/v1/admin/usage/summary$"), "admin_usage_summary"),
+#        ("POST", re.compile(r"/api/v1/admin/servers/([0-9.]{7,15})/restart$"),
+#         "admin_server_restart"),
+#        ("POST", re.compile(r"/api/v1/admin/servers/([0-9.]{7,15})/maintenance$"),
+#         "admin_server_maintenance"),
+#        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/custom-plan$"), "custom_plan"),
 #        ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})$"), "admin_user"),
 #        # Online stats (lab branch, karimialireza36-cmd/doctor-dns).
 #        ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})/activity$"), "admin_activity_user"),
@@ -17250,6 +17915,17 @@ exit 0
 #        ("POST", re.compile(r"/api/v1/admin/tickets/(\d{1,12})/reply$"), "admin_reply"),
 #        ("POST", re.compile(r"/api/v1/admin/tickets/(\d{1,12})/close$"), "admin_close"),
 #    ]
+#
+#    # What cannot be undone, or sets its own price: an admin key made with
+#    # that permission as well, and the owner's own.
+#    MANAGE_ROUTES = frozenset((
+#        "admin_user_delete", "admin_plan_new", "admin_plan_edit", "admin_plan_delete",
+#        "admin_trial_edit", "admin_server_restart", "admin_server_maintenance", "custom_plan"))
+#
+#    def may_manage(self):
+#        key = self._key
+#        return bool("manage" in key.keys() and key["manage"] and key["scope"] == "admin"
+#                    and not self._seller)
 #
 #    def log_message(self, fmt, *args):
 #        log(INFO, "bot-api %s from %s" % (fmt % args, self.client_address[0]))
@@ -17281,6 +17957,9 @@ exit 0
 #
 #    def do_DELETE(self):
 #        self.handle_api("DELETE")
+#
+#    def do_PATCH(self):
+#        self.handle_api("PATCH")
 #
 #    # -- the door --------------------------------------------------------
 #    def key(self):
@@ -17348,7 +18027,7 @@ exit 0
 #            return self.reply(405, refused("method_not_allowed", "این کار با این روش نمی‌شود"))
 #
 #        body, raw = {}, b""
-#        if method == "POST":
+#        if method in ("POST", "PATCH"):
 #            try:
 #                length = int(self.headers.get("Content-Length") or 0)
 #            except ValueError:
@@ -17377,9 +18056,13 @@ exit 0
 #            if not isinstance(body, dict):
 #                return self.reply(400, refused("bad_json", "بدنهٔ درخواست باید یک شیء JSON باشد"))
 #
+#        # After the body, so a bot still sending it reads why, not a reset.
+#        if match[0] in self.MANAGE_ROUTES and not self.may_manage():
+#            return self.reply(403, refused("manage_only", MANAGE_WHY))
+#
 #        run = lambda: getattr(self, "api_" + match[0])(body, *match[1])
 #        idem = (self.headers.get("Idempotency-Key") or "").strip()
-#        if method != "POST" or not idem:
+#        if method not in ("POST", "PATCH") or not idem:
 #            code, obj = run()
 #            return self.reply(code, obj)
 #        if len(idem) > 100:
@@ -17580,6 +18263,9 @@ exit 0
 #        view = usage_view(self.store, user, CATALOGUE, with_services=False)
 #        view.pop("five", None)
 #        view["ok"] = True
+#        view["by_relay"] = usage_by_relay(
+#            self.store, self.relays,
+#            usage_buckets(datetime.now(timezone.utc) - timedelta(days=29))["1d"], uid=user["id"])
 #        view["hours"] = [{"hour": b, "up": u, "down": d} for b, u, d in view["hours"]]
 #        view["days"] = [{"day": b, "up": u, "down": d} for b, u, d in view["days"]]
 #        for k in ("week", "last_week", "month", "last_month"):
@@ -17699,7 +18385,20 @@ exit 0
 #        user, err = self.customer(tg)
 #        if err:
 #            return err
-#        res = buy_with_wallet(self.store, user, body.get("plan_id"), body.get("code"))
+#        # Another price is the bot's word for it, so only a key that may.
+#        less, to, note = body.get("discount_toman"), body.get("price_override"), ""
+#        if less is not None or to is not None:
+#            if not self.may_manage():
+#                return 403, refused("manage_only", MANAGE_WHY)
+#            if less is not None and to is not None or body.get("code"):
+#                return 400, refused("bad_price", "فقط یکی از code، discount_toman یا price_override")
+#            less = whole(less, 0, 10 ** 12) if less is not None else None
+#            to = whole(to, 0, 10 ** 12) if to is not None else None
+#            if less is None and to is None:
+#                return 400, refused("bad_price", "مبلغ باید عدد درست به تومان باشد")
+#            note = one_line(body.get("note"))[:120]
+#        res = buy_with_wallet(self.store, user, body.get("plan_id"), body.get("code"),
+#                              price_to=to, less=less, note=note)
 #        if not res["ok"]:
 #            return {"wallet_short": 402, "plan_not_on_sale": 409,
 #                    "telegram_required": 403}.get(res["error"], 400), res
@@ -20893,18 +21592,21 @@ exit 0
 ## C-Tunnel's methods, as the installer has them (test-ctunnel holds the two
 ## lists together): forwarding ports, then making a network of the two machines.
 #CTUNNEL_L4 = (
-#    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
-#    "quic-datagram")
+#    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "udp", "quic-datagram", "atlas",
+#    "helios", "faketcp", "pck", "udpmux", "game-kcp")
 #CTUNNEL_IFACE = (
-#    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec",
-#    "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4", "xgre",
-#    "xgre-ip", "eoip", "vxlan")
-## Marked legacy by C-Tunnel (2.1 on): offered no more. A tunnel that already
-## runs one keeps it until it is changed.
+#    "stealth-tcp", "stealth-ws", "game-udp", "game-fec", "game-dup", "gre", "ipip",
+#    "xgre", "eoip", "vxlan", "wireguard")
+## Their listener's TLS key is pinned, and both ends derive it.
+#CTUNNEL_PINNED = ("quic-datagram", "atlas", "helios")
+## Marked legacy by C-Tunnel (as of 2.2.1): offered no more. A tunnel that already
+## runs one keeps it until it is changed. Three forward ports, so CTUNNEL_L4
+## has them too.
 #CTUNNEL_LEGACY = (
-#    "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
-#    "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "wireguard", "xfrm-ipsec",
-#    "fou-gre", "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
+#    "pck", "udpmux", "game-kcp", "icmp", "wg-stealth", "rudp-fec", "game-dtls", "6to4",
+#    "xgre-ip", "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
+#    "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "xfrm-ipsec", "fou-gre",
+#    "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
 #
 #
 #def ctunnel_index(relay):
@@ -21105,7 +21807,7 @@ exit 0
 #
 ## Run by C-Tunnel's engine whichever way they go (the installer's list).
 #CTUNNEL_USERSPACE = (
-#    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+#    "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
 #    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
 #    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "eoip", "etherip")
 #
@@ -21133,7 +21835,7 @@ exit 0
 #            sh("env", "CT_DIR=" + CTUNNEL_DIR, CTUNNEL_KERNEL, "down", "ddns")
 #            os.unlink(CTUNNEL_ENV)
 #            changed = True
-#        if spec["transport"] == "quic-datagram":
+#        if spec["transport"] in CTUNNEL_PINNED:
 #            ident = os.path.join(TUNNEL_DIR, "transport-identity.pem")
 #            if changed or not os.path.exists(ident):
 #                ctunnel_helper("identity", spec, exit_ip, secret, ident)
@@ -21527,6 +22229,9 @@ exit 0
 #        return {"engine": "custom"}
 #    if spec.get("engine") == "ctunnel":
 #        transport, direction = spec.get("transport"), spec.get("direction")
+#        # Direct was possible until C-Tunnel 2.2.1, which made it forward ports.
+#        if transport == "faketcp":
+#            direction = "reverse"
 #        # A legacy method still runs: the panel only sends one a tunnel already had.
 #        if transport not in CTUNNEL_L4 + CTUNNEL_IFACE + CTUNNEL_LEGACY \
 #                or direction not in ("reverse", "direct"):
@@ -22856,6 +23561,26 @@ exit 0
 #        except OSError:
 #            kept[key] = ""
 #    return kept
+#
+#
+#RESTART_DONE = "/var/lib/smart-dns/restart-done"
+#
+#
+#def start_restart(token):
+#    """Restart this machine's own services once for each time it is asked. In
+#    a unit of its own, since this service is one of them; the asking is
+#    written down first, so the sync after it does not do it again."""
+#    if not isinstance(token, str) or not re.fullmatch(r"\d{9,12}-[0-9a-f]{8}", token):
+#        return
+#    if (read_text(RESTART_DONE) or "").strip() == token \
+#            or sh("systemctl", "is-active", "smartdns-upgrade").returncode == 0:
+#        return
+#    write_if_changed(RESTART_DONE, token + "\n", 0o600)
+#    r = sh("systemd-run", "--unit=smartdns-restart-asked", "--collect", "--quiet",
+#           "/usr/local/bin/smartdns-restart")
+#    if r.returncode != 0:
+#        raise RuntimeError("systemd-run: %s" % r.stderr.strip()[-200:])
+#    log(INFO, "restarting the services, as the operator asked through the API")
 #
 #
 #def start_upgrade(order):
@@ -24338,6 +25063,10 @@ exit 0
 #        follow_panel(answer.get("panel"))
 #    except Exception as e:
 #        log(WARN, "the panel's whereabouts not kept: %s" % e)
+#    try:
+#        start_restart(answer.get("restart"))
+#    except Exception as e:
+#        log(WARN, "restart not started: %s" % e)
 #    try:
 #        start_upgrade(answer.get("upgrade"))
 #    except Exception as e:
@@ -32598,20 +33327,21 @@ exit 0
 #CTUNNEL_DIR = "/etc/smart-dns/ctunnel"
 ## Its methods, as the installer has them (test-ctunnel holds them together).
 #CTUNNEL_L4 = (
-#    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
-#    "quic-datagram")
+#    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "udp", "quic-datagram", "atlas",
+#    "helios", "faketcp", "pck", "udpmux", "game-kcp")
 #CTUNNEL_IFACE = (
-#    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec",
-#    "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4", "xgre",
-#    "xgre-ip", "eoip", "vxlan")
-## Marked legacy by C-Tunnel (2.1 on): offered no more. A tunnel that already
-## runs one keeps it until it is changed.
+#    "stealth-tcp", "stealth-ws", "game-udp", "game-fec", "game-dup", "gre", "ipip",
+#    "xgre", "eoip", "vxlan", "wireguard")
+## Marked legacy by C-Tunnel (as of 2.2.1): offered no more. A tunnel that already
+## runs one keeps it until it is changed. Three forward ports, so CTUNNEL_L4
+## has them too.
 #CTUNNEL_LEGACY = (
-#    "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
-#    "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "wireguard", "xfrm-ipsec",
-#    "fou-gre", "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
+#    "pck", "udpmux", "game-kcp", "icmp", "wg-stealth", "rudp-fec", "game-dtls", "6to4",
+#    "xgre-ip", "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
+#    "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "xfrm-ipsec", "fou-gre",
+#    "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
 #CTUNNEL_USERSPACE = (
-#    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+#    "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
 #    "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
 #    "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "eoip", "etherip")
 #CTUNNEL_KERNEL_PORT = ("wireguard", "fou-gre", "gue-ipip", "bareudp", "vxlan", "geneve")
@@ -33188,7 +33918,13 @@ exit 0
 #        spec = json.loads(row["value"]) if row and row["value"] else {}
 #    except ValueError:
 #        spec = {}
-#    return spec if isinstance(spec, dict) and spec.get("transport") else {}
+#    if not isinstance(spec, dict) or not spec.get("transport"):
+#        return {}
+#    # C-Tunnel 2.2.1's faketcp forwards ports: reverse only, where the one
+#    # before it could run direct.
+#    if spec.get("engine") == "ctunnel" and spec["transport"] == "faketcp":
+#        spec["direction"] = "reverse"
+#    return spec
 #
 #
 ## Each node's tunnels end on the relay on ports of their own, from its slot:
@@ -34078,8 +34814,9 @@ exit 0
 #    """The tunnel form's C-Tunnel choice: its method and which end starts it.
 #    The fields under it (port) are shared with BackPack's."""
 #    ct = spec.get("engine") == "ctunnel"
-#    cur = spec.get("transport") if ct else "faketcp"
-#    groups = (("پورت‌ها — بدون شبکه", CTUNNEL_L4), ("شبکهٔ دو سرور", CTUNNEL_IFACE))
+#    cur = spec.get("transport") if ct else "wssmux"
+#    groups = (("پورت‌ها — بدون شبکه", tuple(m for m in CTUNNEL_L4 if m not in CTUNNEL_LEGACY)),
+#              ("شبکهٔ دو سرور", CTUNNEL_IFACE))
 #    # A legacy method only for the tunnel that already runs it.
 #    if cur in CTUNNEL_LEGACY:
 #        groups += (("قدیمی — دیگر انتخاب نمی‌شود", (cur,)),)
@@ -41252,7 +41989,7 @@ exit 0
 #        return None
 #    if mode == "first" and STORE.one(
 #            "SELECT 1 FROM transactions WHERE user_id = ? AND id != ? AND status = 'approved'"
-#            " AND plan_id IS NOT NULL AND kind != 'topup'", (buyer_id, tid)):
+#            " AND (plan_id IS NOT NULL OR kind = 'wallet') AND kind != 'topup'", (buyer_id, tid)):
 #        return None
 #    share = amount * pct // 100
 #    if share <= 0:
@@ -46272,7 +47009,9 @@ exit 0
 #                    "<td class='muted'>%s</td><td><code>%s</code></td><td class='%s'>%s</td>"
 #                    "<td class='acts'>%s</td></tr>"
 #                    % ("" if live else " class='off'", html.escape(r["name"]),
-#                       "<span class='warn'>ادمین</span>" if r["scope"] == "admin"
+#                       "<span class='warn'>ادمین%s</span>"
+#                       % (" + مدیریت کامل" if "manage" in r.keys() and r["manage"] else "")
+#                       if r["scope"] == "admin"
 #                       else "مشتری",
 #                       html.escape(show_date(r["created_at"], True)),
 #                       html.escape(show_date(r["last_used_at"] or "هرگز", True)),
@@ -46362,6 +47101,12 @@ exit 0
 #                   "<div class='muted'>ربات با این کلید رسید تأیید یا رد می‌کند، کاربر مسدود "
 #                   "می‌کند، پلن می‌دهد و به تیکت جواب می‌دهد، و رسید و تیکت تازه و گزارش "
 #                   "روزانه را خبر می‌گیرد. فقط برای ربات خودتان.</div></div>"
+#                   "<div class='f'><label style='display:inline'>"
+#                   "<input type='checkbox' name='manage' value='1'> مدیریت کامل</label>"
+#                   "<div class='muted'>علاوه بر دسترسی ادمین: حذف مشتری، ساختن و عوض کردن و حذف "
+#                   "پلن و تست رایگان، فروش با قیمت دلخواه، و ری‌استارت و پنهان کردن سرور. اگر این "
+#                   "کلید لو برود همهٔ این‌ها دست دیگری می‌افتد؛ فقط وقتی ربات واقعاً لازم دارد."
+#                   "</div></div>"
 #                   "<button>ساختن کلید</button></form>"
 #                   "<p class='muted'>اگر آی‌پی سرور ربات ثابت است، آن را بنویسید: کلیدی "
 #                   "که لو برود از جای دیگر کار نمی‌کند. برای کلید ادمین این کار را حتماً "
@@ -47771,13 +48516,15 @@ exit 0
 #                except ValueError:
 #                    return self.redirect("api?m=!«%s» آی‌پی درستی نیست" % a[:40])
 #            key = "dd_" + secrets.token_urlsafe(32)
-#            scope = "admin" if one("admin") == "1" else "customer"
+#            manage = one("manage") == "1"
+#            scope = "admin" if one("admin") == "1" or manage else "customer"
 #            STORE.run("INSERT INTO api_tokens (name, token_hash, allow_ips, created_at,"
-#                      " scope) VALUES (?, ?, ?, ?, ?)",
+#                      " scope, manage) VALUES (?, ?, ?, ?, ?, ?)",
 #                      (name, hashlib.sha256(key.encode("utf-8")).hexdigest(),
-#                       ",".join(allowed) or None, now(), scope))
+#                       ",".join(allowed) or None, now(), scope, 1 if manage else 0))
 #            log(INFO, "bot API key %r made%s%s" % (
-#                name, " with admin rights" if scope == "admin" else "",
+#                name, (" with full management" if manage else " with admin rights")
+#                if scope == "admin" else "",
 #                " for %s" % ",".join(allowed) if allowed else ""))
 #            # On this page and nowhere else, like a temporary password.
 #            return self.send(page("کلید API", api_key_card(name, key), CFG, "api"))
@@ -48951,8 +49698,8 @@ exit 0
 #            if one("on") == "ct":
 #                method, direction = one("ct_method"), one("ct_direction")
 #                kept = before.get("transport") if before.get("engine") == "ctunnel" else None
-#                if method not in CTUNNEL_L4 + CTUNNEL_IFACE and not (
-#                        method in CTUNNEL_LEGACY and method == kept):
+#                if method not in CTUNNEL_L4 + CTUNNEL_IFACE + CTUNNEL_LEGACY \
+#                        or method in CTUNNEL_LEGACY and method != kept:
 #                    return self.redirect("nodes?m=!روش C-Tunnel را از فهرست انتخاب کنید")
 #                if direction not in ("reverse", "direct"):
 #                    return self.redirect("nodes?m=!جهت تونل را انتخاب کنید")
@@ -51895,6 +52642,9 @@ exit 0
 #    resolvers=""
 #    for f in "$PROFILES"/*.conf; do
 #        [ -e "$f" ] || continue
+#        # The one for addresses not registered yet is no template's, and has a
+#        # service of its own.
+#        [ "$(basename "$f")" = gate.conf ] && { resolvers="$resolvers smartdns-dns-gate"; continue; }
 #        resolvers="$resolvers smartdns-dns@$(basename "$f" .conf)"
 #    done
 #    units="$units smartdns-sync smartdns-doh$resolvers dnsmasq coturn"
@@ -52651,7 +53401,7 @@ exit 0
 ##   smartdns-ctunnel userspace METHOD        exit 0 when the engine runs it
 ##   smartdns-ctunnel l4 SECRET               a layer-4 method's settings
 ##   smartdns-ctunnel iface SECRET            a network method's settings
-##   smartdns-ctunnel identity SECRET FILE    quic-datagram's listener identity
+##   smartdns-ctunnel identity SECRET FILE    a pinned method's listener identity
 ##   smartdns-ctunnel bridge                  the relay's nginx bridge
 ##
 ## Read from the environment: ROLE (relay or exit), RELAY_IP, EXIT_IP,
@@ -52666,11 +53416,12 @@ exit 0
 #TUNNEL_LOCAL_API=18843
 #TUNNEL_LOCAL_SPOTIFY=14070
 #TUNNEL_LOCAL_BLIZZARD=11119
-#CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws pck udpmux udp game-kcp quic-datagram"
-#CTUNNEL_IFACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec game-udp game-fec game-dup game-dtls gre ipip 6to4 xgre xgre-ip eoip vxlan"
-#CTUNNEL_LEGACY="quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco 6to4-gre ecmp-lanes wireguard xfrm-ipsec fou-gre gue-ipip bareudp gretap geneve l2tpv3 etherip"
+#CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws udp quic-datagram atlas helios faketcp pck udpmux game-kcp"
+#CTUNNEL_PINNED="quic-datagram atlas helios"
+#CTUNNEL_IFACE="stealth-tcp stealth-ws game-udp game-fec game-dup gre ipip xgre eoip vxlan wireguard"
+#CTUNNEL_LEGACY="pck udpmux game-kcp icmp wg-stealth rudp-fec game-dtls 6to4 xgre-ip quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco 6to4-gre ecmp-lanes xfrm-ipsec fou-gre gue-ipip bareudp gretap geneve l2tpv3 etherip"
 #CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE $CTUNNEL_LEGACY"
-#CTUNNEL_USERSPACE="faketcp icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
+#CTUNNEL_USERSPACE="icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
 #CTUNNEL_KERNEL_PORT="wireguard fou-gre gue-ipip bareudp vxlan geneve"
 #
 #l3_block() {
@@ -52685,6 +53436,8 @@ exit 0
 #ctunnel_transport_ok() { case " $CTUNNEL_TRANSPORTS " in *" $1 "*) return 0 ;; esac; return 1; }
 #
 #ctunnel_l4() { case " $CTUNNEL_L4 " in *" $1 "*) return 0 ;; esac; return 1; }
+#
+#ctunnel_pinned() { case " $CTUNNEL_PINNED " in *" $1 "*) return 0 ;; esac; return 1; }
 #
 #ctunnel_userspace() { case " $CTUNNEL_USERSPACE " in *" $1 "*) return 0 ;; esac; return 1; }
 #
@@ -52720,8 +53473,9 @@ exit 0
 #    printf '# written by doctor dns: the installer\n'
 #    printf 'NAME=doctor-dns\nDEV=ddns0\nKIND=%s\nROLE=%s\nREVERSE=1\n' "$TUNNEL_TRANSPORT" "$role"
 #    printf 'REMOTE_IP=%s\nPORT=%s\nSECRET=%s\n' "$peer" "$TUNNEL_PORT" "$(tunnel_token "$1")"
-#    if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then
-#        printf 'STREAM_TLS=1\nSTREAM_PIN=%s\nQUIC_CONGESTION=bbr\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
+#    if ctunnel_pinned "$TUNNEL_TRANSPORT"; then
+#        printf 'STREAM_TLS=1\nSTREAM_PIN=%s\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
+#        if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then printf 'QUIC_CONGESTION=bbr\n'; fi
 #    fi
 #    printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
 #           "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
@@ -52749,7 +53503,7 @@ exit 0
 #    case "$TUNNEL_TRANSPORT" in vxlan|geneve) printf 'VNI="%s"\n' "$((1000 + 16#${secret:0:6} % 16000000))" ;; esac
 #    case "$TUNNEL_TRANSPORT" in eoip|l2tpv3) printf 'TUNNEL_ID="101"\n' ;; esac
 #    case "$TUNNEL_TRANSPORT" in
-#        faketcp|icmp|stealth-tcp|stealth-ws|wg-stealth|rudp-fec|quic-v1|stun-turn|gtp-u|esp-udp|srtp-direct|dnscrypt-udp|ntp-direct|openvpn-dco|game-udp|game-fec|game-dup|game-dtls)
+#        icmp|stealth-tcp|stealth-ws|wg-stealth|rudp-fec|quic-v1|stun-turn|gtp-u|esp-udp|srtp-direct|dnscrypt-udp|ntp-direct|openvpn-dco|game-udp|game-fec|game-dup|game-dtls)
 #            printf 'PADDING="16"\n' ;;
 #    esac
 #    if [ "$TUNNEL_DIRECTION" = reverse ]; then printf 'REVERSE="1"\n'; else printf 'REVERSE="0"\n'; fi
@@ -66571,6 +67325,7 @@ exit 0
 #")، نه تونل ما؛ آن برنامه را روی رله خاموش کنید": "), not our tunnel; stop that program on the relay",
 #")؛ تا برگردد": "); until it returns",
 #"+ درگاه‌های اضافه:": "+ extra ports:",
+#"+ مدیریت کامل": "+ full management",
 #"+ پروفایل تازه": "+ New profile",
 #"+ کانفیگ تازه": "+ New config",
 #". Server، Account، Password و Secret را از بالا بگذارید و": ". Enter Server, Account, Password and Secret from above and",
@@ -66588,6 +67343,7 @@ exit 0
 #". یک بار، با یک کلیک، بدون رسید.": ". Once, with one click, no receipt.",
 #"50000 یا -50000": "50000 or -50000",
 #": true بفرستید": ": true",
+#": true) و days را با هم بدهید": ": true) and days together",
 #": آی‌پی‌ها دیده نشد —": ": the addresses were not seen —",
 #": این نوع تونل این پروفایل را ندارد": ": this kind of tunnel does not have this preset",
 #"API ربات": "Bot API",
@@ -66707,12 +67463,19 @@ exit 0
 #"Vungle و Liftoff": "Vungle and Liftoff",
 #"XVideos و XNXX": "XVideos and XNXX",
 #"\\2713  کپی شد": "\\2713  Copied",
+#"action یکی از extend، add_quota، reset_usage، suspend یا activate است": "action is one of extend, add_quota, reset_usage, suspend or activate",
 #"aggressive — بیشترین حافظه و سرعت": "aggressive - the most memory and speed",
 #"balance — کم‌مصرف، برای سرور کوچک": "balance - light, for a small server",
 #"day باید به شکل YYYY-MM-DD (روز تهران) باشد": "day must look like YYYY-MM-DD (a Tehran day)",
+#"days از ۱ تا ۳۶۵۰ است": "days is from 1 to 3650",
+#"days باید عددی از ۱ تا ۳۶۵۰ باشد": "days must be a number from 1 to 3650",
+#"days باید عددی از ۱ تا ۶۰ باشد": "days must be a number from 1 to 60",
 #"days باید عددی از ۱ تا ۹۰ باشد": "days must be a number from 1 to 90",
 #"dnsmasq نپذیرفت؛ همان قبلی ماند": "dnsmasq refused it; the previous one stayed",
+#"enabled باید true یا false باشد": "enabled must be true or false",
 #"gb باید عددی از ۱ تا ۱۰۰۰ باشد": "gb must be a number from 1 to 1000",
+#"is_active باید true یا false باشد": "is_active must be true or false",
+#"max_ips از ۱ تا ۵ است": "max_ips is from 1 to 5",
 #"nftables نپذیرفت:": "nftables refused it:",
 #"nginx راه تونل را نپذیرفت؛ رله مستقیم به سرور خارج می‌رود": "nginx refused the tunnel path; the relay goes straight to the exit server",
 #"nginx راه مستقیم را نپذیرفت": "nginx refused the direct path",
@@ -66723,9 +67486,19 @@ exit 0
 #"nginx — سرور خارج": "nginx — exit server",
 #"nginx.conf خوانده نشد:": "nginx.conf could not be read:",
 #"openvpn روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "openvpn is not installed on this relay; run the installer on the relay once more",
+#"page از ۱ و limit از ۱ تا ۱۰۰ است": "page starts at 1 and limit is from 1 to 100",
+#"price عدد درست به تومان است": "price is a whole number of toman",
+#"price_toman باید عدد درست به تومان باشد": "price_toman must be a whole number of toman",
+#"quota_bytes یا quota_gb بیشتر از صفر، یا": "quota_bytes or quota_gb above zero, or",
+#"quota_gb (یا": "Give quota_gb (or",
+#"quota_gb باید عدد درست و بیشتر از صفر باشد": "quota_gb must be a whole number above zero",
 #"s Encrypt داده می‌شود و دانلود کنسول‌ها همان مدت مکث می‌کند) و از آن به بعد آدرس DoH، DoT و DoQ مشتری‌ها با نام تازه نشان داده می‌شود. تا وقتی نام قبلی هنوز به رله اشاره کند، در همان گواهی می‌ماند و دستگاه‌هایی که با آن تنظیم شده‌اند از کار نمی‌افتند.": "s Encrypt, and console downloads pause for that long) and from then on customers are shown DoH, DoT and DoQ addresses with the new name. While the old name still points at the relay it stays on the same certificate, so devices set up with it keep working.",
 #"scrap — شبیه آپلود HTTP؛ هر غریبه جواب nginx می‌گیرد (فقط tcp و tcpmux)": "scrap - looks like an HTTP upload; any stranger gets nginx's answer (tcp and tcpmux only)",
+#"sort یکی از": "sort is one of",
+#"sort_order عدد درست است": "sort_order is a whole number",
+#"speed_kbps عدد درست است؛ صفر یعنی بی‌حد": "speed_kbps is a whole number; zero is no limit",
 #"status باید active یا suspended باشد": "status must be active or suspended",
+#"status یکی از all،": "status is one of all,",
 #"status یکی از open، answered، closed یا all است": "status is one of open, answered, closed or all",
 #"status یکی از pending، approved، rejected یا all است": "status is one of pending, approved, rejected or all",
 #"stealth — رمزنگاری Noise، توکن هیچ‌وقت روی سیم نمی‌رود": "stealth - Noise encryption, the token never on the wire",
@@ -66742,6 +67515,8 @@ exit 0
 #"unbound روی این سرور نصب نیست؛ نصب‌کننده را دوباره اجرا کنید": "unbound is not installed on this server; run the installer again",
 #"unbound روی همین سرور خارج هر جواب را خودش از ریشه پیدا می‌کند — بی‌واسطهٔ گوگل و Cloudflare — و رله‌ها از داخل تونل از آن می‌پرسند. سرویس‌ها آدرس سرور خارج را می‌بینند، نه ایران را، پس آن‌هایی که در DNS ایرانی‌ها را رد می‌کنند این‌جا رد نمی‌کنند. اگر جواب ندهد هر رله خودکار سراغ پشتیبان می‌رود و وقتی برگشت، برمی‌گردد. با آن پشتیبان لازم است.": "unbound on this exit finds every answer itself, from the root down - no Google or Cloudflare in between - and the relays ask it through the tunnel. Services see the exit's address, not Iran's, so those that turn Iranians away in their DNS do not here. If it does not answer, each relay turns to the backup on its own, and back when it returns. A backup is required with it.",
 #"unbound نپذیرفت:": "unbound refused:",
+#"user_ids باید فهرست شمارهٔ حساب‌ها باشد": "user_ids must be a list of account numbers",
+#"user_ids یا filter.status لازم است؛ برای همه": "user_ids or filter.status is needed; for everybody send",
 #"wg0 ساخته نشد:": "wg0 was not made:",
 #"wireguard-tools روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "wireguard-tools is not installed on this relay; run the installer on it once more",
 #"{days} جای «امروز» یا «۳ روز دیگر» را برای هر مشتری می‌گیرد. فقط به کسانی می‌رسد که تلگرامشان وصل است.": "{days} becomes \"today\" or \"in 3 days\" for each customer. Only customers with Telegram linked receive it.",
@@ -67016,6 +67791,7 @@ exit 0
 #"از همین مرورگر و همین اینترنت، با همان مسیری که ترافیک شما می‌رود. روی هر سرویس بزنید تا آدرس‌هایش را جدا ببینید. «در دسترس نیست» یعنی در ۵ ثانیه جوابی نیامد.": "From this browser and this connection, along the same path your traffic takes. Tap a service to see its addresses one by one. \"Unreachable\" means no answer came within 5 seconds.",
 #"از وقتی این پیشنهاد نوشته شد، این دامنه‌ها عوض شده‌اند؛ از دستیار بخواهید دوباره بررسی کند": "These domains have changed since this was proposed; ask the assistant to look again",
 #"از کیف پول": "from wallet",
+#"از کیف پول:": "From the wallet:",
 #"اساسینز کرید": "Assassin's Creed",
 #"است": "is",
 #"است (بکاپ": "is (backup",
@@ -67167,6 +67943,7 @@ exit 0
 #"این بکاپ رمزگذاری شده؛ رمزش را هم بنویسید": "This backup is encrypted; write its password too",
 #"این ترنسپورت در حالت معکوس نیست": "Reverse has no such transport",
 #"این تغییرات اعمال شود؟": "Apply these changes?",
+#"این تلگرام به حساب دیگری وصل است": "This Telegram is linked to another account",
 #"این تلگرام به حساب دیگری وصل است؛ از همان ربات استفاده کنید": "This Telegram is linked to another account; use that bot",
 #"این تلگرام به حساب دیگری وصل است؛ با پشتیبانی تماس بگیرید": "This Telegram is linked to another account; contact support",
 #"این تک‌سرور از پنل جدا می‌شود و مشتری‌هایی که DNS را رویش گذاشته‌اند قطع می‌شوند. ادامه؟": "This single server is detached from the panel and customers who set their DNS to it are cut off. Continue?",
@@ -67178,6 +67955,7 @@ exit 0
 #"این حساب فقط با تلگرام کار می‌کند و جدا کردنش یعنی دیگر کسی واردش نمی‌شود": "This account only works through Telegram, and unlinking it means nobody can get into it any more",
 #"این حساب فقط با تلگرام کار می‌کند؛ جدا کردنش یعنی دیگر کسی واردش نمی‌شود": "This account only works through Telegram; unlinking it means nobody can get into it any more",
 #"این حساب مسدود است": "This account is blocked",
+#"این حساب موجودی کیف پول یا رسید منتظر دارد؛ اگر مطمئنید force=1 بفرستید": "This account has wallet money or a waiting receipt; if you are sure, send force=1",
 #"این حساب نام کاربری دارد:": "This account has a username:",
 #"این حساب نام کاربری ندارد و از پنل وارد نمی‌شود": "This account has no username and does not sign in to the panel",
 #"این حساب هنوز نام کاربری ندارد": "This account has no username yet",
@@ -67204,10 +67982,12 @@ exit 0
 #"این سرور": "This server",
 #"این سرور از پنل جدا می‌شود و رله‌هایی که از آن می‌روند به این سرور برمی‌گردند. ادامه؟": "This server is detached from the panel and the relays that go through it come back to this server. Continue?",
 #"این سرور از پنل جدا می‌شود و مشتری‌هایی که DNS را رویش گذاشته‌اند قطع می‌شوند. ادامه؟": "This server leaves the panel and customers using it as their DNS are cut off. Continue?",
+#"این سرور به مشتری‌ها داده نمی‌شود": "This server is no longer given to customers",
 #"این سرور تک‌سرور است و رله جدا ندارد.": "This is a single server and has no separate relay.",
 #"این سرور تک‌سرور است و رلهٔ جدایی ندارد.": "This is a single server and has no separate relay.",
 #"این سرور خارج در فهرست نیست": "This exit server is not in the list",
 #"این سرور در فهرست نیست": "This server is not in the list",
+#"این سرور دوباره به مشتری‌ها داده می‌شود": "This server is given to customers again",
 #"این سرور هم رله است و هم خارج؛ وایرگارد و OpenVPN اینجا نیستند، پس این لیست کاری نمی‌کند.": "This server is relay and exit both; WireGuard and OpenVPN are not on it, so this list does nothing.",
 #"این سرور و بعد همهٔ رله‌ها، نودها و تک‌سرورها به نسخهٔ": "Upgrade this server, then every relay, node and single server, to",
 #"این سرور پیدا نشد.": "Server not found.",
@@ -67251,9 +68031,11 @@ exit 0
 #"این پروفایل پیدا نشد": "This profile was not found",
 #"این پلن با کیف پول خریدنی نیست": "This plan cannot be bought with the wallet",
 #"این پلن به این کاربر داده شود؟ اگر پلن فعلی‌اش هنوز تمام نشده، رزرو می‌شود و بعد از آن خودکار فعال می‌شود.": "Give this plan to this customer? If their current plan has not ended, it is reserved and starts by itself after it.",
+#"این پلن تست رایگان نیست": "This plan is not a free trial",
 #"این پلن دیگر فروخته نمی‌شود.": "This plan is no longer sold.",
 #"این پلن دیگر فروخته نمی‌شود، یکی دیگر را انتخاب کنید": "This plan is no longer sold; choose another one",
 #"این پلن مال شما نیست": "This plan is not yours",
+#"این پلن مشتری دارد؛ به جای حذف، از فروش برداشته شد": "Customers hold this plan; it was taken off sale instead of deleted",
 #"این پلن مشتری دارد؛ به جای حذف، خاموشش کنید": "This plan has customers; turn it off instead of deleting it",
 #"این پلن پیدا نشد": "Plan not found",
 #"این پنل هم دارد ری‌استارت می‌شود تا دیتابیس تازه را باز کند. چند ثانیه دیگر خودش برمی‌گردد.": "This panel is restarting too, to open the new database. It will be back by itself in a few seconds.",
@@ -67264,6 +68046,7 @@ exit 0
 #"این کار با این روش نمی‌شود": "This cannot be done this way",
 #"این کار در فهرست نیست": "This action is not on the list",
 #"این کار فقط با مالک پنل است": "Only the panel’s owner can do this",
+#"این کار کلیدی می‌خواهد که با تیک «مدیریت کامل» ساخته شده باشد (پنل ادمین، صفحهٔ API)": "This needs a key made with the “Full management” tick (admin panel, API page)",
 #"این کاربر برای این رله کانفیگ دارد": "This customer has a config for this relay",
 #"این کاربر برای همهٔ رله‌ها پروفایل دارد": "This user has a profile for every relay",
 #"این کاربر برای همهٔ رله‌ها کانفیگ دارد": "This customer has a config for every relay",
@@ -67461,6 +68244,7 @@ exit 0
 #"بعد برنامه یا بازی را باز کند. همهٔ اینترنتش در این مدت از رله رد می‌شود.": "Then they open the app or the game. All of their internet goes through the relay meanwhile.",
 #"بعد تونل‌های «مستقیم» رله‌ها به این سرور را از ستون «تونل» دوباره ذخیره کنید.": "Then save the relays’ “direct” tunnels to this server again from the “Tunnel” column.",
 #"بعدی:": "Next:",
+#"بفرستید": ".",
 #"بقیه": "Other",
 #"بلاد استرایک": "Blood Strike",
 #"بله، جایگزین کن": "Yes, replace it",
@@ -67476,6 +68260,7 @@ exit 0
 #"به تلگرام نرسیدیم:": "Could not reach Telegram:",
 #"به حالت قبل برگشت؛ تا یک دقیقه دیگر روی رله‌هاست": "Put back as it was; on the relays within a minute",
 #"به روی همه باز است": "is open to everyone",
+#"به سرویس شما اضافه شد": "added to your service",
 #"به سقف": "You have reached the limit of",
 #"به سقف ماهانه‌اش رسید": "reached its monthly cap",
 #"به نسخهٔ": "to version",
@@ -67560,6 +68345,7 @@ exit 0
 #"تست دامنه": "a domain test",
 #"تست رایگان": "Free trial",
 #"تست رایگان امروز:": "Free trials today:",
+#"تست رایگان ذخیره شد": "Free trial saved",
 #"تست رایگان را قبلاً گرفته‌اید": "You have already had the free trial",
 #"تست رایگان فقط با مالک پنل است": "Free trials are the panel owner’s only",
 #"تست رایگان:": "Free trial:",
@@ -67646,11 +68432,13 @@ exit 0
 #"تومان (": "toman (",
 #"تومان (به‌جای": "Toman (instead of",
 #"تومان از کیف پول برداشته شد؛ موجودی:": "Toman taken from the wallet; balance:",
+#"تومان است": "toman",
 #"تومان است —": "Toman —",
 #"تومان باشد": "Toman",
 #"تومان به کیف پول اضافه شد": "Toman added to the wallet",
 #"تومان به کیف پولتان اضافه شد.": "Toman has been added to your wallet.",
 #"تومان به کیف پولتان اضافه می‌شود": "Toman will be added to your wallet",
+#"تومان دارید و این سفارش": "toman, and this order is",
 #"تومان دارید و این پلن": "Toman and this plan is",
 #"تومان را واریز کنید و رسیدش را بفرستید؛ بعد از تأیید، یک دستگاه به حسابتان اضافه می‌شود.": "Toman and send the receipt; after it is approved, a device is added to your account.",
 #"تومان پورسانت به کیف پول دعوت‌کننده‌اش اضافه شد": "Toman commission added to their inviter’s wallet",
@@ -67806,11 +68594,13 @@ exit 0
 #"حذف گروه دامنه‌ها و آی‌پی‌های داخلش را هم پاک می‌کند.": "Deleting a group deletes the domains and addresses in it too.",
 #"حساب": "Account",
 #"حساب اضافه شد": "accounts",
+#"حساب انجام شد": "account(s) done",
 #"حساب این مشتری ←": "This customer’s account →",
 #"حساب حجمی فعال، این مقدار گیگ اضافه شود؟ پیام هم برایشان فرستاده می‌شود.": "active accounts with a data allowance, add this many GB? They are sent a message too.",
 #"حساب خود": "your account",
 #"حساب دارید؟": "Have an account?",
 #"حساب ساخته شد": "Account created",
+#"حساب ساخته شد.": "Account made.",
 #"حساب شما": "Your account",
 #"حساب شما از قبل به تلگرام وصل است": "Your account is already linked to Telegram",
 #"حساب شما به تلگرام وصل شد": "Your account is now linked to Telegram",
@@ -67992,6 +68782,7 @@ exit 0
 #"در کروم: تنظیمات ← حریم خصوصی و امنیت ← استفاده از DNS امن ← سفارشی، و آدرس DoH را بگذارید. یا برای کل گوشی: تنظیمات ← Private DNS ← نام میزبان، و نام DoT بالا را بگذارید.": "In Chrome: Settings ← Privacy and security ← Use secure DNS ← Custom, and enter the DoH address. Or for the whole phone: Settings ← Private DNS ← Hostname, and enter the DoT name above.",
 #"در کنسول، مودم یا گوشی، هم DNS اول و هم دوم را روی آدرس یکی از این سرورها بگذارید. اگر یکی کند یا فیلتر شد، سراغ دیگری بروید.": "On a console, modem or phone, set both the first and the second DNS to one of these servers. If one is slow or filtered, use another.",
 #"در گوشی باید «Send All Traffic» (آیفون و مک) یا «استفاده از Gateway شبکهٔ دور» (ویندوز) خاموش باشد، وگرنه بقیهٔ اینترنت مشتری قطع می‌شود. اندروید ۱۲ به بعد L2TP ندارد. هر حساب روی هر رله یک اتصال هم‌زمان دارد؛ اتصال تازه قبلی را قطع می‌کند. پورت‌های UDP ۵۰۰، ۴۵۰۰ و ۱۷۰۱ رله برای L2TP است. اگر آی‌پی مشتری به حساب دیگری ثبت باشد (مثلاً دو نفر پشت یک اینترنت)، برایش ثبت نمی‌شود.": "On the phone, \"Send All Traffic\" (iPhone and Mac) or \"Use default gateway on remote network\" (Windows) must be off, or the rest of the customer's internet stops. Android 12 and later have no L2TP. Each account has one connection at a time on each relay; a new connection ends the old one. The relay's UDP ports 500, 4500 and 1701 are for L2TP. If the customer's IP is registered to another account (two people behind one connection, say), it is not registered for them.",
+#"در یک درخواست حداکثر": "At most, in one request,",
 #"در ۲۴ ساعت گذشته": "In the last 24 hours you have registered a new IP",
 #"در ۷ روز اخیر کسی از DNS امن استفاده نکرده.": "Nobody has used secure DNS in the last 7 days.",
 #"درآمد ۷ روز:": "Income, 7 days:",
@@ -68055,6 +68846,7 @@ exit 0
 #"دست‌کم یک DNS لازم است": "At least one DNS server is needed",
 #"دست‌کم یک سرور باید پنل مشتری داشته باشد؛ مشتری‌ها از آن ثبت‌نام می‌کنند و آی‌پی ثبت می‌کنند": "At least one server must keep the customer panel; customers sign up and register their address there",
 #"دست‌کم یکی از UDP و TCP باید پورت داشته باشد": "At least one of UDP and TCP needs a port",
+#"دست‌کم یکی از telegram_id، name یا username لازم است": "At least one of telegram_id, name or username is needed",
 #"دست‌کم ۸ نویسه": "At least 8 characters",
 #"دعوت از دوستان خاموش شد": "Inviting friends turned off",
 #"دعوت از دوستان روشن شد:": "Inviting friends turned on:",
@@ -68533,6 +69325,7 @@ exit 0
 #"سرویس هوش مصنوعی کلید را قبول نکرد": "The AI service did not accept the key",
 #"سرویس‌ها": "Services",
 #"سرویس‌ها، DNS، تونل، گواهی، رله‌ها و جای خالی سرور را یکی‌یکی نگاه می‌کند. هوش مصنوعی لازم ندارد و خودش چیزی را عوض نمی‌کند. در ترمینال:": "Looks at the services, DNS, the tunnel, the certificate, the relays and the free space, one by one. It needs no AI and changes nothing by itself. In the terminal:",
+#"سرویس‌های این سرور تا یک دقیقه دیگر ری‌استارت می‌شوند": "This server's services restart within a minute",
 #"سرویس‌هایی که مشکل دارند بالاترند. «گواهی نامعتبر» یعنی جواب از جایی جز خود سرویس آمد — مثلاً صفحهٔ فیلتر. هر اسمی که خراب شد یک بار دیگر آرام‌تر آزموده می‌شود، و فقط اگر بار دوم هم خراب بود این‌جا می‌آید. گروه‌های «پیش‌فرض خاموش» فقط وقتی آزموده می‌شوند که در قالبی روشن باشند. یک دامنهٔ خراب در سرویسی بزرگ همیشه یعنی خرابی نیست؛ جزئیات هر سرویس را باز کنید.": "Services with problems are at the top. “Invalid certificate” means the answer came from somewhere other than the service itself — a filter page, for example. Every name that failed is tried once more, more slowly, and only shows here if it failed the second time too. “Off by default” groups are only tested when they are on in some template. One broken domain in a big service does not always mean an outage; open each service’s details.",
 #"سقف آی‌پی روزانه": "The daily address limit",
 #"سقف استفادهٔ کل": "Total use limit",
@@ -68612,6 +69405,7 @@ exit 0
 #"عددی از ۱ تا ۶۵۵۳۵ است و پورت‌های رله را نمی‌گیرد": "is a number from 1 to 65535 and cannot take the relay's ports",
 #"عددی بین ۰ تا ۱۴۴۰ دقیقه": "A number from 0 to 1440 minutes",
 #"عضویت اجباری در کانال (اختیاری)": "Channel to join first (optional)",
+#"علاوه بر دسترسی ادمین: حذف مشتری، ساختن و عوض کردن و حذف پلن و تست رایگان، فروش با قیمت دلخواه، و ری‌استارت و پنهان کردن سرور. اگر این کلید لو برود همهٔ این‌ها دست دیگری می‌افتد؛ فقط وقتی ربات واقعاً لازم دارد.": "On top of admin access: deleting customers, making, changing and deleting plans and the free trial, selling at any price, and restarting and hiding servers. If this key leaks, all of that is in somebody else's hands; only when the bot really needs it.",
 #"عنوان و دلیل لازم است": "A title and a reason are needed",
 #"عوض کردن": "Swap",
 #"عوض کن": "Swap",
@@ -68731,6 +69525,7 @@ exit 0
 #"فقط هشدار": "Alert only",
 #"فقط همین یک بار": "Only this once",
 #"فقط کلید صاحب سرویس": "The service owner's key only",
+#"فقط یکی از code، discount_toman یا price_override": "Only one of code, discount_toman or price_override",
 #"فهرست خروج از رله خالی شد": "the list of names leaving from the relay is empty now",
 #"فهرست کامل": "Full list",
 #"فور آنر": "For Honor",
@@ -68814,6 +69609,8 @@ exit 0
 #"ماینکرفت": "Minecraft",
 #"مبلغ": "Amount",
 #"مبلغ (تومان)": "Amount (Toman)",
+#"مبلغ باید از صفر تا قیمت پلن باشد": "The amount must be from zero to the plan's price",
+#"مبلغ باید عدد درست به تومان باشد": "The amount must be a whole number of toman",
 #"مبلغ درست نیست": "The amount is not valid",
 #"مبلغ درست نیست؛ مثلاً 50000 یا -50000": "The amount is not valid; for example 50000 or -50000",
 #"مبلغ را به کارت 6037-0000-0000-0000 به نام ... واریز کنید": "Pay the amount to card 6037-0000-0000-0000 in the name of ...",
@@ -68849,6 +69646,7 @@ exit 0
 #"مدت باید عدد درستِ روز باشد، از ۱ تا ۳۶۵۰": "The length must be a whole number of days, from 1 to 3650",
 #"مدل": "Model",
 #"مدیریت آی‌پی‌ها": "Manage IPs",
+#"مدیریت کامل": "Full management",
 #"مرتب‌سازی:": "Sort:",
 #"مرحله انجام شده — قدم‌به‌قدم تا اولین فروش": "steps done - step by step to your first sale",
 #"مستقیم": "Direct",
@@ -68882,6 +69680,7 @@ exit 0
 #"مشتری بتواند کیف پولش را شارژ کند": "Customers can top up their wallet",
 #"مشتری تازه از ربات:": "New customer from the bot:",
 #"مشتری تازه از پنل وب:": "New customer from the web panel:",
+#"مشتری تازه:": "New customer:",
 #"مشتری جواب را در پنل خودش یا در ربات می‌بیند. اگر در تیکت بسته بنویسد، دوباره باز می‌شود. عکس‌های تیکت بسته": "The customer sees the reply in their own panel or in the bot. If they write in a closed ticket, it reopens. Pictures of a closed ticket",
 #"مشتری سرورها را به همین ترتیب می‌بیند، با شماره و توضیح هر کدام (در ربات و پنل خودش، کنار DNS، DoT و DoH آن سرور)؛ اولی را معمولاً برمی‌دارد. «پنهان» سرور را از فهرست همهٔ مشتری‌ها برمی‌دارد، مثلاً وقتی در حال تعمیر است، بدون اینکه تیک مشتری‌ها عوض شود. سرور پنهان هنوز کار می‌کند؛ فقط نشان داده نمی‌شود. فروشنده‌ای که اجازهٔ انتخاب رله دارد، می‌تواند برای مشتری‌های خودش توضیح خودش را بنویسد.": "Customers see the servers in this order, each with its number and note (in the bot and in their panel, beside that server’s DNS, DoT and DoH); they usually take the first. “Hidden” takes a server off every customer’s list, for example while it is being repaired, without changing anyone’s ticks. A hidden server still works; it is only not shown. A seller allowed to pick relays can write their own notes for their own customers.",
 #"مشتری فعال در هر روز": "Active customers each day",
@@ -69041,6 +69840,7 @@ exit 0
 #"نشد؛ پیام‌های ربات را ببینید": "Failed; see the bot’s messages",
 #"نشست معتبر نیست": "The session is not valid",
 #"نشست منقضی شده": "Session expired",
+#"نشست‌ها بسته شد و آدرس DoH تازه ساخته شد؛ تا یک دقیقه دیگر اعمال می‌شود": "Sessions ended and a new DoH address made; it applies within a minute",
 #"نصب": "Installing",
 #"نصب دستی، بدون لینک": "Manual install, without the link",
 #"نصب شده بود و ماند — از صفحهٔ نود برش دارید": "was installed and stays - remove it from the Node page",
@@ -69386,6 +70186,7 @@ exit 0
 #"پلن را انتخاب کنید، مبلغش را واریز کنید و عکس رسید را بفرستید. بعد از تأیید، پلن خودکار روی حسابتان فعال می‌شود.": "Choose a plan, pay its price and send a photo of the receipt. After it is approved, the plan is activated on your account automatically.",
 #"پلن رزرو": "Reserved plan",
 #"پلن رزرو «": "Reserved plan “",
+#"پلن ساخته شد": "Plan made",
 #"پلن ساخته شد و در پنل مشتری دیده می‌شود": "Plan created; it shows in the customer panel",
 #"پلن فعال": "Active plans",
 #"پلن فعلی‌اش هنوز تمام نشده: با تأیید رزرو می‌شود و بعد از آن خودکار فعال می‌شود": "their current plan has not ended: approved, it is reserved and starts by itself after it",
@@ -69493,6 +70294,7 @@ exit 0
 #"چه کسی": "Who",
 #"چیزی از مشتری رد نشد؛ یعنی در این مدت با VPN وصل نبود یا همهٔ اینترنتش از آن نمی‌رفت": "nothing from the customer passed: they were not connected by VPN meanwhile, or not all of their internet went through it",
 #"چیزی برای بازگردانی نیست": "Nothing to restore",
+#"چیزی برای تغییر نفرستاده‌اید": "You sent nothing to change",
 #"چیزی ثبت نشده": "Nothing recorded",
 #"چیزی در حال ضبط نیست": "Nothing is being recorded",
 #"چیزی رد نشده": "Nothing refused",
@@ -69678,6 +70480,7 @@ exit 0
 #"گیگ": "GB",
 #"گیگ به": "GB added to",
 #"گیگ در ماه": "GB a month",
+#"گیگ،": "GB,",
 #"گیگابایت": "GB",
 #"گیگابایت به حجم شما اضافه شد": "GB were added to your allowance",
 #"گیگابایت، ۰=نامحدود": "GB, 0 = unlimited",

@@ -2663,18 +2663,21 @@ CTUNNEL_DIR = "/etc/smart-dns/ctunnel"
 # C-Tunnel's methods, as the installer has them (test-ctunnel holds the two
 # lists together): forwarding ports, then making a network of the two machines.
 CTUNNEL_L4 = (
-    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "pck", "udpmux", "udp", "game-kcp",
-    "quic-datagram")
+    "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "udp", "quic-datagram", "atlas",
+    "helios", "faketcp", "pck", "udpmux", "game-kcp")
 CTUNNEL_IFACE = (
-    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec",
-    "game-udp", "game-fec", "game-dup", "game-dtls", "gre", "ipip", "6to4", "xgre",
-    "xgre-ip", "eoip", "vxlan")
-# Marked legacy by C-Tunnel (2.1 on): offered no more. A tunnel that already
-# runs one keeps it until it is changed.
+    "stealth-tcp", "stealth-ws", "game-udp", "game-fec", "game-dup", "gre", "ipip",
+    "xgre", "eoip", "vxlan", "wireguard")
+# Their listener's TLS key is pinned, and both ends derive it.
+CTUNNEL_PINNED = ("quic-datagram", "atlas", "helios")
+# Marked legacy by C-Tunnel (as of 2.2.1): offered no more. A tunnel that already
+# runs one keeps it until it is changed. Three forward ports, so CTUNNEL_L4
+# has them too.
 CTUNNEL_LEGACY = (
-    "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
-    "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "wireguard", "xfrm-ipsec",
-    "fou-gre", "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
+    "pck", "udpmux", "game-kcp", "icmp", "wg-stealth", "rudp-fec", "game-dtls", "6to4",
+    "xgre-ip", "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
+    "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "xfrm-ipsec", "fou-gre",
+    "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
 
 
 def ctunnel_index(relay):
@@ -2875,7 +2878,7 @@ def ctunnel_dropin_text(spec):
 
 # Run by C-Tunnel's engine whichever way they go (the installer's list).
 CTUNNEL_USERSPACE = (
-    "faketcp", "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
+    "icmp", "stealth-tcp", "stealth-ws", "wg-stealth", "rudp-fec", "quic-v1",
     "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp", "ntp-direct",
     "openvpn-dco", "game-udp", "game-fec", "game-dup", "game-dtls", "eoip", "etherip")
 
@@ -2903,7 +2906,7 @@ def apply_ctunnel(spec, exit_ip):
             sh("env", "CT_DIR=" + CTUNNEL_DIR, CTUNNEL_KERNEL, "down", "ddns")
             os.unlink(CTUNNEL_ENV)
             changed = True
-        if spec["transport"] == "quic-datagram":
+        if spec["transport"] in CTUNNEL_PINNED:
             ident = os.path.join(TUNNEL_DIR, "transport-identity.pem")
             if changed or not os.path.exists(ident):
                 ctunnel_helper("identity", spec, exit_ip, secret, ident)
@@ -3297,6 +3300,9 @@ def clean_tunnel(spec):
         return {"engine": "custom"}
     if spec.get("engine") == "ctunnel":
         transport, direction = spec.get("transport"), spec.get("direction")
+        # Direct was possible until C-Tunnel 2.2.1, which made it forward ports.
+        if transport == "faketcp":
+            direction = "reverse"
         # A legacy method still runs: the panel only sends one a tunnel already had.
         if transport not in CTUNNEL_L4 + CTUNNEL_IFACE + CTUNNEL_LEGACY \
                 or direction not in ("reverse", "direct"):
@@ -4626,6 +4632,26 @@ def keep_standby(raw):
         except OSError:
             kept[key] = ""
     return kept
+
+
+RESTART_DONE = "/var/lib/smart-dns/restart-done"
+
+
+def start_restart(token):
+    """Restart this machine's own services once for each time it is asked. In
+    a unit of its own, since this service is one of them; the asking is
+    written down first, so the sync after it does not do it again."""
+    if not isinstance(token, str) or not re.fullmatch(r"\d{9,12}-[0-9a-f]{8}", token):
+        return
+    if (read_text(RESTART_DONE) or "").strip() == token \
+            or sh("systemctl", "is-active", "smartdns-upgrade").returncode == 0:
+        return
+    write_if_changed(RESTART_DONE, token + "\n", 0o600)
+    r = sh("systemd-run", "--unit=smartdns-restart-asked", "--collect", "--quiet",
+           "/usr/local/bin/smartdns-restart")
+    if r.returncode != 0:
+        raise RuntimeError("systemd-run: %s" % r.stderr.strip()[-200:])
+    log(INFO, "restarting the services, as the operator asked through the API")
 
 
 def start_upgrade(order):
@@ -6108,6 +6134,10 @@ def sync_once():
         follow_panel(answer.get("panel"))
     except Exception as e:
         log(WARN, "the panel's whereabouts not kept: %s" % e)
+    try:
+        start_restart(answer.get("restart"))
+    except Exception as e:
+        log(WARN, "restart not started: %s" % e)
     try:
         start_upgrade(answer.get("upgrade"))
     except Exception as e:

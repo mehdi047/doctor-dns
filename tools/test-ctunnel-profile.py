@@ -74,7 +74,7 @@ if BASH:
           and "profile auto" not in out)
     check("  TURBO and HYPER as picked",
           'PROFILE="turbo"' in helper("iface", "stealth-tcp", "reverse", CTUNNEL_PROFILE="turbo")
-          and 'PROFILE="hyper"' in helper("iface", "faketcp", "reverse", CTUNNEL_PROFILE="hyper"))
+          and 'PROFILE="hyper"' in helper("iface", "stealth-ws", "reverse", CTUNNEL_PROFILE="hyper"))
     out = helper("iface", "stealth-tcp", "reverse", CTUNNEL_PROFILE="auto", CTUNNEL_LIVE="hyper")
     check("  AUTO: the tier our agent picked, marked as AUTO's",
           'PROFILE="hyper"' in out and "# doctor dns: profile auto" in out, out)

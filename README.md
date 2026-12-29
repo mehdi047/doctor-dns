@@ -458,10 +458,11 @@ tunnel's card in the admin panel and written at both ends at once. None
 picked is the tunnel as it has always been.
 
 **C-Tunnel.** The second engine, with more ways to carry the same traffic:
-ports over websockets in TLS (**wssmux**, its recommended one), plain or
-hand-made TCP, UDP or QUIC; a small network of the two machines' own, inside
-ping, encrypted streams or UDP with error correction; or the kernel's own
-tunnels, such as GRE and VXLAN, which are fast but not encrypted. The port
+ports over websockets in TLS (**wssmux**, its recommended one), TCP, UDP,
+QUIC, or its newer **atlas**, **helios** and **faketcp**; a small network of the
+two machines' own, over encrypted streams or UDP with error correction; or the
+kernel's own tunnels, such as WireGuard, and GRE and VXLAN, which are fast but
+not encrypted. Both ends must run the same C-Tunnel version, so update both. The port
 methods are always dialled by the exit; for the rest you choose the end. Its
 profiles are **AUTO**, **ECO**, **TURBO** and **HYPER**.
 

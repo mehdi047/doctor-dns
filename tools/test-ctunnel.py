@@ -53,11 +53,17 @@ def function(name):
     return m.group(0) if m else ""
 
 
+def sync_direct_faketcp():
+    s = load("templates/smartdns-sync", "sync0").clean_tunnel(
+        {"on": True, "engine": "ctunnel", "transport": "faketcp", "direction": "direct", "port": 8461})
+    return bool(s) and s["direction"] == "reverse"
+
+
 print("the pins")
-check("C-Tunnel's engine is pinned to v2.2.0 with the hashes its release published",
-      'CTUNNEL_VERSION="v2.2.0"' in LOGIC
-      and "afcaec3753571b225a6ce7b0f539b3f11156480a3d5e3b0e1efc25edc33f9d0f" in LOGIC
-      and "03d17ef3ee8337c9cebc3111c6af50257f3b7045af4b9b2711e2bac33cd4dcf0" in LOGIC)
+check("C-Tunnel's engine is pinned to v2.2.1 with the hashes its release published",
+      'CTUNNEL_VERSION="v2.2.1"' in LOGIC
+      and "57867acc4d9599c66759e89c07e83204f43780ba033e0869485a27baed66c740" in LOGIC
+      and "c669a899f7f74a2b9e533aa54f3837e79d8f36b3553377ed2b31ce9277179206" in LOGIC)
 install = function("install_ctunnel")
 check("only the engine binary is fetched, from its own release, and refused on a wrong hash",
       "releases/download/$CTUNNEL_VERSION/ctunnel-engine-linux-$arch" in install
@@ -82,7 +88,7 @@ variables = "\n".join(re.findall(
     r"LOCAL_BLIZZARD|REVERSE_TRANSPORTS|DIRECT_TRANSPORTS|L3_TRANSPORTS|L3_REMOVED|DROPIN))=.*$",
     LOGIC, re.M))
 names = ["tunnel_on", "ctunnel_transport_ok", "ctunnel_l4", "ctunnel_userspace", "ctunnel_kernel_port", "ctunnel_legacy",
-         "ctunnel_quic_key",
+         "ctunnel_quic_key", "ctunnel_pinned",
          "ctunnel_needs_port", "tunnel_transport_ok", "tunnel_preset_ok", "tunnel_port_problem",
          "parse_tunnel_spec", "tunnel_token", "ctunnel_env", "ask_ctunnel", "l3_block",
          "ctunnel_wg_keys", "ctunnel_profile_lines", "ctunnel_iface_env", "ctunnel_bridge_text", "ctunnel_bridge"]
@@ -123,7 +129,7 @@ print("the questions on the exit")
 got = sh('ask_ctunnel >/dev/null; echo "$TUNNEL_DIRECTION $TUNNEL_TRANSPORT $TUNNEL_PORT"', "\n\n")
 check("enter twice: wssmux, reverse, on 8444", got == "reverse wssmux 8444", got)
 got = sh('ask_ctunnel >/dev/null; echo "$TUNNEL_TRANSPORT $TUNNEL_PORT"', "7\n9555\n")
-check("the seventh method is pck", got == "pck 9555", got)
+check("the seventh method is udp", got == "udp 9555", got)
 check("and it is the third choice of the first question",
       "3) TUNNEL=ctunnel" in function("ask_tunnel") and "ask_ctunnel; return 0" in function("ask_tunnel"))
 
@@ -143,20 +149,23 @@ check("the five local ports, each to the exit's own port",
       'FORWARDS="18443=443 18080=80 18843=8443 14070=4070 11119=1119"' in relay)
 
 print("every method")
-l4 = sh('echo $CTUNNEL_L4').split()
+l4_all = sh('echo $CTUNNEL_L4').split()
 iface = sh('echo $CTUNNEL_IFACE').split()
 legacy = sh('echo $CTUNNEL_LEGACY').split()
-check("C-Tunnel 2.2.0's IPv4 methods: 11 forward ports, 17 make a network", len(l4) == 11 and len(iface) == 17
+l4 = [m for m in l4_all if m not in legacy]
+check("C-Tunnel 2.2.1's 22 IPv4 methods: 11 forward ports, 11 make a network", len(l4) == 11 and len(iface) == 11
       and not set(l4) & set(iface), (len(l4), len(iface)))
-# pkg/catalog in v2.2.0: these carry Legacy: true (sit, ipip6, ip6ip6 and
+check("  what is offered is just those", set(sh('echo $CTUNNEL_OFFERED').split()) == set(l4 + iface))
+# pkg/catalog in v2.2.1: these carry Legacy: true (sit, ipip6, ip6ip6 and
 # ip6gretap too, IPv6 and never here).
-LEGACY_220 = {"6to4-gre", "wireguard", "xfrm-ipsec", "fou-gre", "gue-ipip", "ecmp-lanes",
+LEGACY_221 = {"6to4", "xgre-ip", "wg-stealth", "rudp-fec", "icmp", "pck", "udpmux", "game-kcp",
+              "game-dtls", "6to4-gre", "xfrm-ipsec", "fou-gre", "gue-ipip", "ecmp-lanes",
               "bareudp", "gretap", "geneve", "l2tpv3", "etherip", "quic-v1", "srtp-direct",
               "dnscrypt-udp", "ntp-direct", "openvpn-dco", "stun-turn", "gtp-u", "esp-udp"}
-check("  none of the ones C-Tunnel marks legacy is offered", not LEGACY_220 & set(l4 + iface),
-      sorted(LEGACY_220 & set(l4 + iface)))
-check("  they are kept apart, for a tunnel that already runs one", set(legacy) == LEGACY_220,
-      sorted(set(legacy) ^ LEGACY_220))
+check("  none of the ones C-Tunnel marks legacy is offered", not LEGACY_221 & set(l4 + iface),
+      sorted(LEGACY_221 & set(l4 + iface)))
+check("  they are kept apart, for a tunnel that already runs one", set(legacy) == LEGACY_221,
+      sorted(set(legacy) ^ LEGACY_221))
 check("  and none of the IPv6 ones",
       not {"sit", "ip6ip6", "ip6gre", "ipip6", "ip6gretap"} & set(l4 + iface) and "quic-datagram" in l4)
 menu = sh("ask_ctunnel", "\n\n")
@@ -176,8 +185,12 @@ check("a port-forwarding method is refused direct", sh("parse_tunnel_spec ct-pck
 def num(name):
     m = re.search(r"^\s*(\d+)\) %s " % re.escape(name), menu, re.M)
     return m.group(1) if m else "0"
-got = sh('ask_ctunnel >/dev/null; echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION $TUNNEL_PORT"', num("icmp") + "\n\n")
-check("icmp: reverse, and no port asked", got == "icmp reverse 0", got)
+got = sh('ask_ctunnel >/dev/null; echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION $TUNNEL_PORT"', num("faketcp") + "\n9556\n")
+check("faketcp: ports now, reverse without asking", got == "faketcp reverse 9556", got)
+check("  one paired direct before C-Tunnel 2.2.1 is read as reverse",
+      sh('parse_tunnel_spec ct-faketcp-8444-d && echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION"') == "faketcp reverse"
+      and sync_direct_faketcp())
+check("icmp still needs no port", sh("ctunnel_needs_port icmp reverse && echo y || echo n") == "n")
 got = sh('ask_ctunnel >/dev/null; echo "$TUNNEL_TRANSPORT $TUNNEL_DIRECTION $TUNNEL_PORT"', num("gre") + "\n2\n")
 check("gre direct: no port asked either", got == "gre direct 0", got)
 
@@ -242,7 +255,7 @@ check("the service brings the interface up first and down after, with no engine 
       "ExecStartPre=%s up %s" in apply and "ExecStopPost=%s down %s" in apply
       and 'run="/bin/sleep infinity"' in apply and "Environment=CT_DIR=%s" in apply)
 check("C-Tunnel's interface script is fetched from the same release and checked",
-      "CTUNNEL_KERNEL_SHA=\"69e7121d4a12809f74d88cb5a31e075fc6b6495947e3ca2dd08537ff7b1edfa9\"" in LOGIC
+      "CTUNNEL_KERNEL_SHA=\"7777ec45008c76ec5161bd59fec66b8d82df228114e2079cc64e805fab7f9339\"" in LOGIC
       and "ctunnel-kernel.sh" in function("install_ctunnel_kernel"))
 
 print("quic-datagram")
@@ -261,6 +274,12 @@ check("  the key the relay's identity is made from is on P-256",
       (y * y - (x ** 3 - 3 * x + B)) % P256 == 0)
 check("  and the exit's pin is that key's public half, the way C-Tunnel pins it",
       pin and _h.sha256(spki).hexdigest() == pin.group(1))
+for m in ("atlas", "helios"):
+    a = sh(env_line.replace("quic-datagram", m))
+    check("%s: the same pin, and none of QUIC's or FEC's options, which it refuses" % m,
+          "STREAM_TLS=1" in a and pin and "STREAM_PIN=" + pin.group(1) in a and "KIND=" + m in a
+          and "QUIC_" not in a and "FEC_" not in a, a)
+check("  a method with no pin has none", "STREAM_" not in sh(env_line.replace("quic-datagram", "faketcp")))
 check("the relay writes its identity beside the engine's settings, owner-only",
       'install -m 600 "$tmp/id.pem" "$TUNNEL_DIR/transport-identity.pem"' in function("apply_tunnel"))
 
@@ -274,17 +293,18 @@ admin.log = lambda *a, **k: None
 sync = load("templates/smartdns-sync", "sync")
 sync.log = lambda *a, **k: None
 check("the three method lists agree: installer, admin panel, relay",
-      list(admin.CTUNNEL_L4) == l4 == list(sync.CTUNNEL_L4)
+      list(admin.CTUNNEL_L4) == l4_all == list(sync.CTUNNEL_L4)
       and list(admin.CTUNNEL_IFACE) == iface == list(sync.CTUNNEL_IFACE)
       and list(admin.CTUNNEL_LEGACY) == legacy == list(sync.CTUNNEL_LEGACY)
+      and list(sync.CTUNNEL_PINNED) == sh("echo $CTUNNEL_PINNED").split()
       and list(admin.CTUNNEL_USERSPACE) == sh("echo $CTUNNEL_USERSPACE").split() == list(sync.CTUNNEL_USERSPACE))
 fresh = admin.ctunnel_fields({})
-kept = admin.ctunnel_fields({"engine": "ctunnel", "transport": "wireguard", "direction": "direct"})
+kept = admin.ctunnel_fields({"engine": "ctunnel", "transport": "game-kcp", "direction": "reverse"})
 check("the admin panel offers no legacy method to a new tunnel",
       not [m for m in legacy if "value='%s'" % m in fresh])
 check("  but shows the one a tunnel already runs, selected",
-      "value='wireguard' selected" in kept and "value='quic-v1'" not in kept)
-spec = {"on": True, "engine": "ctunnel", "transport": "wireguard", "direction": "direct", "port": 51820}
+      kept.count("value='game-kcp' selected") == 1 and "value='quic-v1'" not in kept)
+spec = {"on": True, "engine": "ctunnel", "transport": "icmp", "direction": "direct"}
 check("the relay keeps a legacy tunnel the panel still names", sync.clean_tunnel(spec) not in (None, {}),
       str(sync.clean_tunnel(spec)))
 idx =[admin.ctunnel_index("198.51.100.%d" % i) for i in range(1, 60)]
@@ -293,7 +313,7 @@ check("each relay's index: the same at both ends, never the installer's 1",
           for i in range(1, 60)) and min(idx) >= 2 and max(idx) <= 241)
 check("the exit's name for it fits C-Tunnel's names",
       re.fullmatch(r"[a-z0-9][a-z0-9-]{0,9}", admin.ctunnel_name("198.51.100.7")) is not None)
-for m in l4 + iface:
+for m in l4_all + iface + legacy:
     for d in ("reverse", "direct"):
         want = sh("ctunnel_needs_port %s %s && echo y || echo n" % (m, d)) == "y"
         if admin.ctunnel_needs_port(m, d) != want:
@@ -361,7 +381,7 @@ src = read("templates", "smartdns-admin")
 check("the admin panel's tunnel card offers C-Tunnel, every method, on the main exit's line",
       "value='ct'" in src and "ctunnel_fields(dict(spec, relay=ip)) if main else" in src and "name='ct_method'" in src)
 form = admin.ctunnel_fields({})
-check("  all 47 methods in the form", all(("<option value='%s'" % m) in form for m in l4 + iface))
+check("  all 22 methods in the form", all(("<option value='%s'" % m) in form for m in l4 + iface))
 check("the exit's end through the same helper, the engine picked for that relay by a drop-in",
       'ctunnel_helper("l4" if l4 else "iface", ip, spec, secret)' in src
       and "smartdns-tunnel@%s.service.d/engine.conf" in src)

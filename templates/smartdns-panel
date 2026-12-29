@@ -916,6 +916,9 @@ MIGRATIONS = [
     ("plans", "owner_admin", "INTEGER"),
     ("templates", "owner_admin", "INTEGER"),
     ("api_tokens", "admin_id", "INTEGER"),
+    # An admin key that may also do what cannot be undone or gives money away
+    # (MANAGE_ROUTES): ticked when the key is made, never on by itself.
+    ("api_tokens", "manage", "INTEGER NOT NULL DEFAULT 0"),
     ("broadcasts", "admin_id", "INTEGER"),
     # The photos and videos sent with the message, their kinds in order -
     # "photo,video" - the files themselves under BROADCAST_DIR.
@@ -1241,6 +1244,17 @@ def report_num(v, least=-2 ** 62, most=2 ** 62):
 def report_int(v, least=0, most=2 ** 62):
     v = report_num(v, least, most)
     return None if v is None else int(v)
+
+
+def whole(v, least, most):
+    """A whole number in this range, as a number or its digits, or None."""
+    if isinstance(v, bool) or not isinstance(v, (int, str)):
+        return None
+    try:
+        v = int(v)
+    except ValueError:
+        return None
+    return v if least <= v <= most else None
 
 
 def one_line(text):
@@ -1769,6 +1783,18 @@ class Store:
             (tg_id, username, one_line(first_name) or None, now()),
         )
         return self.user_by_telegram(tg_id)
+
+    def delete_user(self, uid):
+        """Delete an account and everything that is only its; the addresses
+        it had, or None when there was none. The admin panel's own, to the
+        letter: the readings are kept by address, so whoever is given one of
+        those addresses next starts from nothing."""
+        with self.tx() as db:
+            ips = [r["ip"] for r in db.execute("SELECT ip FROM ips WHERE user_id = ?", (uid,))]
+            if not db.execute("DELETE FROM users WHERE id = ?", (uid,)).rowcount:
+                return None
+            db.executemany("DELETE FROM ip_counters WHERE ip = ?", [(ip,) for ip in ips])
+        return ips
 
     def user_by_phone(self, phone):
         return self.one("SELECT * FROM users WHERE phone = ?", (phone,))
@@ -2646,7 +2672,7 @@ def pay_referral(store, buyer_id, amount, tid, kind="plan"):
         return None
     if mode == "first" and store.one(
             "SELECT 1 FROM transactions WHERE user_id = ? AND id != ? AND status = 'approved'"
-            " AND plan_id IS NOT NULL AND kind != 'topup'", (buyer_id, tid)):
+            " AND (plan_id IS NOT NULL OR kind = 'wallet') AND kind != 'topup'", (buyer_id, tid)):
         return None
     share = amount * pct // 100
     if share <= 0:
@@ -2974,9 +3000,10 @@ def discount_view(store, user, raw):
     return plans, why or "این کد تخفیف معتبر نیست", False
 
 
-def buy_with_wallet(store, user, plan_id, code=None):
+def buy_with_wallet(store, user, plan_id, code=None, price_to=None, less=None, note=""):
     """Pay for a plan from the wallet: no receipt, nobody to wait for. The
-    money leaves and the plan arrives in one transaction."""
+    money leaves and the plan arrives in one transaction. `price_to` or
+    `less` is another price, for a key that may set one."""
     off = seller_off(store, user)
     if off:
         return off
@@ -2995,23 +3022,29 @@ def buy_with_wallet(store, user, plan_id, code=None):
                                            "انتخاب کنید")
     if plan["price"] <= 0:
         return refused("not_for_wallet", "این پلن با کیف پول خریدنی نیست")
-    price, row, why = discount_for(store, user, plan, code)
-    if why:
-        return refused("bad_code", why)
+    if price_to is not None or less is not None:
+        price, row = (price_to if price_to is not None else plan["price"] - less), None
+        if not 0 <= price <= plan["price"]:
+            return refused("bad_price", "مبلغ باید از صفر تا قیمت پلن باشد")
+    else:
+        price, row, why = discount_for(store, user, plan, code)
+        if why:
+            return refused("bad_code", why)
     with store.tx():
         cur = store.db.execute(
             "INSERT INTO transactions (user_id, amount, kind, note, status, created_at,"
             " decided_at, plan_id, code_id, list_price)"
-            " VALUES (?, ?, 'wallet', 'از کیف پول', 'approved', ?, ?, ?, ?, ?)",
-            (user["id"], price, now(), now(), plan["id"], row["id"] if row else None,
-             plan["price"] if row else None))
+            " VALUES (?, ?, 'wallet', ?, 'approved', ?, ?, ?, ?, ?)",
+            (user["id"], price, "از کیف پول" + (" - " + note if note else ""), now(), now(),
+             plan["id"], row["id"] if row else None,
+             plan["price"] if row or price != plan["price"] else None))
         tid = cur.lastrowid
         if not use_discount(store.db, row["id"] if row else None, user["id"], tid, strict=True):
             store.db.rollback()
             return refused("bad_code", "این کد تخفیف را قبلاً استفاده کرده‌اید"
                            if row["once"] else "ظرفیت این کد تخفیف تمام شده")
         balance = move_wallet(store.db, user["id"], -price, "purchase",
-                              "پلن «%s»" % plan["name"], tid=tid)
+                              "پلن «%s»%s" % (plan["name"], " - " + note if note else ""), tid=tid)
         if balance is None:
             store.db.rollback()
             have = store.db.execute("SELECT wallet FROM users WHERE id = ?",
@@ -3036,6 +3069,72 @@ def buy_with_wallet(store, user, plan_id, code=None):
     return {"ok": True, "balance": balance,
             "message": "✅ %s. %s تومان از کیف پول برداشته شد؛ موجودی: %s تومان"
                        % (done, format(price, ","), format(balance, ","))}
+
+
+def buy_custom(store, user, body):
+    """Gigabytes and days at a price the bot worked out, from the wallet: the
+    money and the service in one transaction. On a running account they are
+    added to what it has; otherwise it starts afresh with just them."""
+    off = seller_off(store, user)
+    if off:
+        return off
+    if telegram_required(store, user):
+        return refused("telegram_required", "برای خرید، اول حسابتان را به تلگرام وصل کنید")
+    gb, days = whole(body.get("quota_gb"), 1, 100000), whole(body.get("days"), 1, 3650)
+    price = whole(body.get("price_toman"), 0, TOPUP_MAX)
+    if not gb:
+        return refused("bad_gb", "quota_gb باید عدد درست و بیشتر از صفر باشد")
+    if not days:
+        return refused("bad_days", "days باید عددی از ۱ تا ۳۶۵۰ باشد")
+    if price is None:
+        return refused("bad_price", "price_toman باید عدد درست به تومان باشد")
+    note = one_line(body.get("note"))[:120]
+    what = "%d گیگ، %d روز" % (gb, days)
+    with store.tx() as db:
+        stamp = datetime.now(timezone.utc)
+        was = db.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+        end = parse_ts(was["expires_at"])
+        running = bool(end and end > stamp and was["status"] != "pending")
+        if running and not was["quota_bytes"]:
+            db.rollback()
+            return refused("unlimited", "حجم این حساب نامحدود است")
+        tid = db.execute(
+            "INSERT INTO transactions (user_id, amount, kind, note, status, created_at, decided_at)"
+            " VALUES (?, ?, 'wallet', ?, 'approved', ?, ?)",
+            (user["id"], price, "از کیف پول: %s%s" % (what, " - " + note if note else ""),
+             now(), now())).lastrowid
+        balance = move_wallet(db, user["id"], -price, "purchase",
+                              "%s%s" % (what, " - " + note if note else ""), tid=tid)
+        if balance is None:
+            db.rollback()
+            return refused("wallet_short", "موجودی کیف پول کافی نیست: %s تومان دارید و این سفارش "
+                                           "%s تومان است" % (format(was["wallet"], ","),
+                                                             format(price, ",")))
+        until = (end if running else stamp) + timedelta(days=days)
+        quota = (was["quota_bytes"] if running else 0) + gb * GB
+        used = was["used_bytes"] if running else 0
+        reset = parse_ts(was["quota_reset_at"]) if running and was["quota_mode"] == "monthly" else None
+        db.execute(
+            "UPDATE users SET quota_bytes = ?, used_bytes = ?, expires_at = ?, warned = 0,"
+            " plan_id = CASE WHEN ? THEN plan_id ELSE NULL END,"
+            " quota_mode = CASE WHEN ? THEN quota_mode ELSE 'oneoff' END, quota_reset_at = ?,"
+            " status = CASE WHEN status = 'suspended' OR (status = 'over_quota' AND ? >= ?)"
+            " THEN status ELSE 'active' END WHERE id = ?",
+            (quota, used, until.isoformat(timespec="seconds"), running, running,
+             (reset + timedelta(days=days)).isoformat(timespec="seconds") if reset else None,
+             used, quota, user["id"]))
+    log(INFO, "user #%d bought %d GB, %d days from the wallet: %d, %d left"
+        % (user["id"], gb, days, price, balance))
+    emit_admin(store, "wallet.bought", {
+        "user_id": user["id"], "amount": price, "plan": None,
+        "text": "💰 خرید از کیف پول: %s — %s، %s تومان"
+                % (who_label(user), what, format(price, ","))})
+    pay_referral(store, user["id"], price, tid)
+    return {"ok": True, "balance": balance, "added": running,
+            "expires_at": until.isoformat(timespec="seconds"), "quota_bytes": quota,
+            "message": "✅ %s %s. %s تومان از کیف پول برداشته شد؛ موجودی: %s تومان"
+                       % (what, "به سرویس شما اضافه شد" if running else "فعال شد",
+                          format(price, ","), format(balance, ","))}
 
 
 def create_receipt(store, user, body):
@@ -5239,6 +5338,52 @@ def prune_usage(store):
     store.run("DELETE FROM doh_users WHERE day < ?", (cutoff,))
 
 
+def server_labels(store, relays):
+    """Each server's name as customers know it: its note, or its number."""
+    return {ip: store.setting("server_note:" + ip) or "سرور %d" % n
+            for n, ip in enumerate(server_order(store, relays)[0], 1)}
+
+
+def usage_by_relay(store, relays, first, last="9999", uid=None, extra="", more=()):
+    """The traffic of these Tehran days by the relay it went through - one
+    customer's, or everybody's this key reaches."""
+    label = server_labels(store, relays)
+    return [{"ip": r["server"], "label": label.get(r["server"]) or r["server"],
+             "up": r["up"], "down": r["down"]} for r in store.q(
+                 "SELECT s.server, SUM(s.up) up, SUM(s.down) down FROM user_server_usage s"
+                 " JOIN users u ON u.id = s.user_id WHERE s.kind = 'relay' AND s.day >= ?"
+                 " AND s.day <= ?" + (" AND u.id = ?" if uid else "") + extra
+                 + " GROUP BY s.server ORDER BY SUM(s.up + s.down) DESC, s.server",
+                 (first, last) + ((uid,) if uid else ()) + tuple(more))]
+
+
+SESSION_HOURS = 24
+SESSION_LIVE = 300
+
+
+def sessions_view(store, user):
+    """Where this customer was connected from in the last day, latest first.
+    DNS and DoH have no connection to speak of, so it is when each was last
+    used: through which server is not kept for those two."""
+    rows = [(i["ip"], "dns", None, i["dns_seen_at"]) for i in store.user_ips(user["id"])]
+    rows.append((None, "doh", None, user["doh_seen_at"]))
+    for table, proto, at, came in (("wg_devices", "wireguard", "last_handshake", "last_endpoint"),
+                                   ("ovpn_devices", "openvpn", "last_seen", "last_endpoint")):
+        rows += [((d[came] or "").rsplit(":", 1)[0] or None, proto, d["relay"], d[at])
+                 for d in store.q("SELECT * FROM %s WHERE user_id = ?" % table, (user["id"],))]
+    stamp = datetime.now(timezone.utc)
+    # An L2TP session is kept only while it is up.
+    rows += [(s["ip"], "l2tp", s["relay"], stamp.isoformat(timespec="seconds"))
+             for s in store.q("SELECT * FROM l2tp_sessions WHERE user_id = ?", (user["id"],))]
+    out = []
+    for ip, proto, relay, at in rows:
+        seen = parse_ts(at)
+        if seen and (stamp - seen).total_seconds() < SESSION_HOURS * 3600:
+            out.append({"ip": ip, "protocol": proto, "relay": relay, "last_seen_at": at,
+                        "active": (stamp - seen).total_seconds() < SESSION_LIVE})
+    return sorted(out, key=lambda s: s["last_seen_at"], reverse=True)
+
+
 def usage_view(store, user, catalogue, with_services=True):
     """Everything a usage page draws, in one dict: the customer's page and the
     admin's user page both build from this."""
@@ -6610,7 +6755,10 @@ def alert(store, key, ok, text):
     store.run("INSERT INTO alerts (at, key, ok, text) VALUES (?, ?, ?, ?)",
               (now(), key, 1 if ok else 0, text))
     log(WARN if not ok else INFO, "alert: %s" % text)
-    emit_admin(store, "server.%s" % ("up" if ok else "down"), {"text": text, "key": key})
+    # The server it is about: what the key ends with, when that is an address.
+    ip = key.rsplit(":", 1)[-1]
+    emit_admin(store, "server.%s" % ("up" if ok else "down"),
+               {"text": text, "key": key, "server": ip if valid_ip(ip) else None})
     return True
 
 
@@ -7029,6 +7177,15 @@ def upgrade_next(store, job):
     store.run("INSERT INTO alerts (at, key, ok, text) VALUES (?, 'upgrade', 1, ?)",
               (now(), alert_done))
     emit_admin(store, "server.up", {"text": alert_done, "key": "upgrade"})
+
+
+def restart_order(store, who):
+    """A restart the operator asked of this relay: its token, which the relay
+    does once, and only while it is fresh - one that was down for a day does
+    not restart for yesterday's asking."""
+    token = store.setting("relay_restart:" + who) or ""
+    asked = whole(token.split("-")[0], 1, 2 ** 40)
+    return token if asked and 0 <= time.time() - asked < 600 else None
 
 
 def upgrade_order(store, who):
@@ -8271,6 +8428,7 @@ class API(http.server.BaseHTTPRequestHandler):
                                                          self.nodes, exit_self()),
                                     # An upgrade, when it is this one's turn,
                                     # and word that its last result arrived.
+                                    "restart": restart_order(self.store, who),
                                     "upgrade": upgrade_order(self.store, who),
                                     "upgrade_ack": bool(body.get("upgrade_result")),
                                     # A domain the admin gave it, until it has it.
@@ -9150,6 +9308,14 @@ def admin_receipt(store, row):
                      "telegram_id": row["telegram_id"]}}
 
 
+USER_STATUSES = ("active", "expired", "over_quota", "suspended", "pending")
+USER_SORTS = {"created_desc": "u.id DESC", "created_asc": "u.id",
+              "usage_desc": "u.used_bytes DESC, u.id",
+              "expires_asc": "u.expires_at IS NULL, u.expires_at, u.id"}
+# Accounts in one bulk request.
+BULK_MOST = 2000
+
+
 RECEIPT_ROWS = ("SELECT t.id, t.status, t.amount, t.kind, t.created_at, t.decided_at,"
                 " t.plan_id,"
                 " t.user_id, t.receipt_blob IS NOT NULL AS has_image, p.name AS plan_name,"
@@ -9158,11 +9324,17 @@ RECEIPT_ROWS = ("SELECT t.id, t.status, t.amount, t.kind, t.created_at, t.decide
                 " LEFT JOIN plans p ON p.id = t.plan_id")
 
 
+MANAGE_WHY = ("این کار کلیدی می‌خواهد که با تیک «مدیریت کامل» ساخته شده باشد "
+              "(پنل ادمین، صفحهٔ API)")
+
+
 class AdminAPI:
     """The admin endpoints, mixed into BotAPI. Every action is logged with the
     key that did it, the way the admin panel logs its own."""
 
     def admin_log(self, what):
+        if getattr(self, "_bulk", False):
+            return                  # the bulk action writes one line for all
         log(INFO, "bot-api admin (key %r): %s" % (self._key["name"], what))
         audit(self.store, "api:%s" % self._key["name"], self.client_address[0],
               "api", what, "ok")
@@ -9225,22 +9397,473 @@ class AdminAPI:
         row = self.store.one(RECEIPT_ROWS + " WHERE t.id = ?", (int(rid),))
         return 200, dict(res, receipt=admin_receipt(self.store, row))
 
-    def api_admin_users(self, body):
-        q = (self.query.get("q") or [""])[0].strip()[:64]
+    # -- what #52 asked for: the customers' list and life, plans, money --
+    def view(self, user):
+        """The account in an answer - left out of a bulk action's, which would
+        build it for every customer and throw it away."""
+        if getattr(self, "_bulk", False):
+            return None
+        return admin_user_view(self.store, user, self.relays)
+
+    def owner_only(self):
+        if getattr(self, "_seller", None):
+            return 403, refused("owner_only", "فقط کلید صاحب سرویس")
+        return None
+
+    def user_filter(self, q="", status=""):
+        """(the SQL after WHERE, its arguments) for a search and a status,
+        among the customers this key reaches; None for no such status."""
+        where, args = "1 = 1", ()
+        if q:
+            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            where += (" AND (u.username LIKE ? ESCAPE '\\' OR u.first_name LIKE ? ESCAPE '\\'"
+                      " OR u.phone LIKE ? ESCAPE '\\' OR CAST(u.telegram_id AS TEXT) = ?"
+                      " OR CAST(u.id AS TEXT) = ?"
+                      " OR EXISTS (SELECT 1 FROM ips i WHERE i.user_id = u.id AND i.ip = ?))")
+            args += (like, like, like, q, q, q)
+        if status and status != "all":
+            if status not in USER_STATUSES:
+                return None
+            where += " AND u.status = ?"
+            args += (status,)
         extra, more = self.mine()
-        if not q:
-            rows = self.store.q("SELECT * FROM users u WHERE 1 = 1" + extra
-                                + " ORDER BY id DESC LIMIT 20", more)
-        else:
-            like = "%" + q.replace("%", "").replace("_", "") + "%"
-            rows = self.store.q(
-                "SELECT DISTINCT u.* FROM users u LEFT JOIN ips i ON i.user_id = u.id"
-                " WHERE (u.username LIKE ? OR u.first_name LIKE ? OR u.phone LIKE ?"
-                " OR CAST(u.telegram_id AS TEXT) = ? OR CAST(u.id AS TEXT) = ?"
-                " OR i.ip = ?)" + extra + " ORDER BY u.id DESC LIMIT 20",
-                (like, like, like, q, q, q) + more)
-        return 200, {"ok": True, "users": [admin_user_view(self.store, r, self.relays)
-                                           for r in rows]}
+        return where + extra, args + tuple(more)
+
+    def api_admin_users(self, body):
+        """The customers, a page at a time: searched, by status, sorted."""
+        get = lambda k: (self.query.get(k) or [""])[0].strip()
+        found = self.user_filter(get("q")[:64], get("status"))
+        if not found:
+            return 400, refused("bad_status", "status یکی از all، %s است" % "، ".join(USER_STATUSES))
+        sort = get("sort") or "created_desc"
+        if sort not in USER_SORTS:
+            return 400, refused("bad_sort", "sort یکی از %s است" % "، ".join(USER_SORTS))
+        page, limit = whole(get("page") or 1, 1, 10 ** 6), whole(get("limit") or 20, 1, 100)
+        if not page or not limit:
+            return 400, refused("bad_page", "page از ۱ و limit از ۱ تا ۱۰۰ است")
+        where, args = found
+        total = self.store.one("SELECT count(*) c FROM users u WHERE " + where, args)["c"]
+        rows = self.store.q("SELECT u.* FROM users u WHERE %s ORDER BY %s LIMIT ? OFFSET ?"
+                            % (where, USER_SORTS[sort]), args + (limit, (page - 1) * limit))
+        return 200, {"ok": True, "total": total, "page": page, "limit": limit,
+                     "users": [admin_user_view(self.store, r, self.relays) for r in rows]}
+
+    def own_plan(self, raw):
+        return self.store.one("SELECT * FROM plans WHERE id = ? AND COALESCE(owner_admin, 0) = ?",
+                              (whole(raw, 1, 2 ** 53) or 0, getattr(self, "_seller", None) or 0))
+
+    def api_admin_user_new(self, body):
+        """An account opened by the operator: with nothing, with a plan, or
+        with an allowance and days of its own. With a username it gets a
+        password as well, said here once."""
+        seller = None
+        if getattr(self, "_seller", None):
+            seller = self.store.one("SELECT * FROM admins WHERE id = ?", (self._seller,))
+            if not seller or seller_full(self.store, seller):
+                return 403, refused("seller_full", "ظرفیت ثبت‌نام این فروشنده پر است")
+        tg = None
+        if body.get("telegram_id") not in (None, ""):
+            tg = whole(body["telegram_id"], 1, 2 ** 62)
+            if not tg:
+                return 400, refused("bad_telegram_id", "telegram_id باید عدد مثبت باشد")
+            if self.store.user_by_telegram(tg):
+                return 409, refused("telegram_in_use", "این تلگرام به حساب دیگری وصل است")
+        name = one_line(unicodedata.normalize("NFC", str(body.get("name") or "")))[:60]
+        username = normal_username(body["username"]) if body.get("username") else None
+        if body.get("username") and not username:
+            return 400, refused("bad_username", "نام کاربری ۳ تا ۳۲ حرف انگلیسی، عدد، نقطه، خط "
+                                                "تیره یا زیرخط باشد")
+        if username and self.store.user_by_username(username):
+            return 409, refused("username_taken", "این نام کاربری گرفته شده؛ یکی دیگر بنویسید")
+        if not (tg or name or username):
+            return 400, refused("name_required", "دست‌کم یکی از telegram_id، name یا username لازم است")
+        plan = quota = days = None
+        if body.get("plan_id") not in (None, ""):
+            plan = self.own_plan(body["plan_id"])
+            if not plan:
+                return 404, refused("plan_not_found", "این پلن پیدا نشد")
+        elif any(body.get(k) not in (None, "", False) for k in ("quota_gb", "days", "unlimited")):
+            if seller:
+                return self.owner_only()
+            days = whole(body.get("days"), 1, 3650)
+            quota = 0 if body.get("unlimited") is True else whole(body.get("quota_gb"), 1, 100000)
+            if not days or quota is None:
+                return 400, refused("bad_allowance", "quota_gb (یا \"unlimited\": true) و days را "
+                                                     "با هم بدهید")
+        until = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(
+            timespec="seconds") if days else None
+        try:
+            uid = self.store.run(
+                "INSERT INTO users (telegram_id, first_name, created_at, status, quota_bytes,"
+                " quota_mode, expires_at, owner_admin) VALUES (?, ?, ?, ?, ?, 'oneoff', ?, ?)",
+                (tg, name or username, now(), "active" if days else "pending",
+                 (quota or 0) * GB, until, seller["id"] if seller else None)).lastrowid
+        except sqlite3.IntegrityError:
+            return 409, refused("telegram_in_use", "این تلگرام به حساب دیگری وصل است")
+        user = self.store.one("SELECT * FROM users WHERE id = ?", (uid,))
+        out = {"ok": True, "message": "حساب ساخته شد"}
+        if username:
+            given = give_credentials(self.store, user, username, name)
+            if not given["ok"]:          # taken in the moment between
+                self.store.delete_user(uid)
+                return 409, given
+            out.update({k: given[k] for k in ("username", "password", "panel_url")})
+        if plan:
+            out["message"] = "حساب ساخته شد. %s" % apply_plan(self.store, uid, plan["id"])
+        user = self.store.one("SELECT * FROM users WHERE id = ?", (uid,))
+        self.admin_log("user #%d opened" % uid)
+        emit_admin(self.store, "user.created", {
+            "user_id": uid, "via": "api", "text": "مشتری تازه: %s" % who_label(user)})
+        return 201, dict(out, user=admin_user_view(self.store, user, self.relays))
+
+    def api_admin_user_delete(self, body, uid):
+        """An account and all that is its, for good. One with money in its
+        wallet or a receipt waiting only with ?force=1."""
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        if (self.query.get("force") or [""])[0] != "1" and (
+                (user["wallet"] or 0) > 0 or self.store.one(
+                    "SELECT 1 FROM transactions WHERE user_id = ? AND status = 'pending'",
+                    (user["id"],))):
+            return 409, refused("has_money", "این حساب موجودی کیف پول یا رسید منتظر دارد؛ اگر "
+                                             "مطمئنید force=1 بفرستید")
+        if self.store.delete_user(user["id"]) is None:
+            return 404, refused("user_not_found", "این کاربر پیدا نشد")
+        self.admin_log("user #%d deleted" % user["id"])
+        return 200, {"ok": True, "message": "کاربر حذف شد؛ تا ۳۰ ثانیه دیگر قطع می‌شود"}
+
+    def api_admin_reset_usage(self, body, uid):
+        """Usage back to zero, as the panel's button does: the counters on the
+        relays go on, and only what comes after is added."""
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        self.store.run("UPDATE users SET used_bytes = 0, warned = warned & ?,"
+                       " status = CASE WHEN status = 'over_quota' THEN 'active'"
+                       " ELSE status END WHERE id = ?", (WARNED_EXPIRING, user["id"]))
+        self.admin_log("user #%d usage back to zero (was %d)" % (user["id"], user["used_bytes"]))
+        fresh = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+        return 200, {"ok": True, "message": "مصرف صفر شد", "was_bytes": user["used_bytes"],
+                     "user": self.view(fresh)}
+
+    def api_admin_bulk(self, body):
+        """One action on many accounts: the ones named, or all of a status,
+        or the named ones of that status. Each goes the way it would alone,
+        and one refused does not stop the rest."""
+        action = str(body.get("action") or "")
+        params = body.get("params") if isinstance(body.get("params"), dict) else {}
+        act = {"extend": lambda uid: self.api_admin_extend(params, uid),
+               "add_quota": lambda uid: self.api_admin_quota(params, uid),
+               "reset_usage": lambda uid: self.api_admin_reset_usage(params, uid),
+               "suspend": lambda uid: self.api_admin_status({"status": "suspended"}, uid),
+               "activate": lambda uid: self.api_admin_status({"status": "active"}, uid)}.get(action)
+        if not act:
+            return 400, refused("bad_action", "action یکی از extend، add_quota، reset_usage، "
+                                              "suspend یا activate است")
+        if action == "extend" and not whole(params.get("days"), 1, 90):
+            return 400, refused("bad_days", "days باید عددی از ۱ تا ۹۰ باشد")
+        if action == "add_quota" and not whole(params.get("gb"), 1, 1000):
+            return 400, refused("bad_gb", "gb باید عددی از ۱ تا ۱۰۰۰ باشد")
+        ids = body.get("user_ids") or []
+        status = body.get("filter") or {}
+        status = status.get("status") if isinstance(status, dict) else None
+        if not isinstance(ids, list) or not all(whole(i, 1, 2 ** 53) for i in ids):
+            return 400, refused("bad_user_ids", "user_ids باید فهرست شمارهٔ حساب‌ها باشد")
+        # Everybody has to be asked for by name: an empty filter is a mistake
+        # to point out, not all the customers.
+        if not ids and not status:
+            return 400, refused("nobody_picked", "user_ids یا filter.status لازم است؛ برای همه "
+                                                 "\"all\" بفرستید")
+        found = self.user_filter("", str(status or ""))
+        if not found:
+            return 400, refused("bad_status", "status یکی از all، %s است" % "، ".join(USER_STATUSES))
+        rows = [r["id"] for r in self.store.q("SELECT u.id FROM users u WHERE %s ORDER BY u.id"
+                                              % found[0], found[1])]
+        missing = []
+        if ids:
+            want = {int(i) for i in ids}
+            missing = sorted(want - set(rows))
+            rows = [i for i in rows if i in want]
+        if len(rows) > BULK_MOST:
+            return 400, refused("too_many", "در یک درخواست حداکثر %d حساب" % BULK_MOST)
+        if body.get("dry_run"):
+            return 200, {"ok": True, "dry_run": True, "matched": len(rows)}
+        done, skipped = 0, [{"id": i, "error": "user_not_found"} for i in missing]
+        self._bulk = True
+        try:
+            for uid in rows:
+                code, res = act(uid)
+                if code == 200:
+                    done += 1
+                else:
+                    skipped.append({"id": uid, "error": res.get("error")})
+        finally:
+            self._bulk = False
+        self.admin_log("bulk %s on %d user(s), %d skipped: %s" % (
+            action, done, len(skipped), json.dumps(params, ensure_ascii=False)[:200]))
+        return 200, {"ok": True, "action": action, "matched": len(rows), "done": done,
+                     "skipped": len(skipped), "skipped_users": skipped[:200],
+                     "message": "برای %d حساب انجام شد" % done}
+
+    # Plans, whole: the ones switched off too, and what the panel keeps of each.
+    def plan_view(self, r):
+        return {"id": r["id"], "name": r["name"], "price": r["price"], "days": r["days"],
+                "quota_bytes": r["quota_bytes"], "unlimited": not r["quota_bytes"],
+                "speed_kbps": r["speed_kbps"], "max_ips": r["devices"], "note": r["note"] or "",
+                "template_id": r["template_id"], "games": games_in_template(self.store, r["template_id"]),
+                "is_active": bool(r["active"]), "is_trial": bool(r["is_trial"]),
+                "sort_order": r["sort_order"],
+                "users": self.store.one("SELECT count(*) c FROM users WHERE plan_id = ?",
+                                        (r["id"],))["c"]}
+
+    def api_admin_plans(self, body):
+        rows = self.store.q("SELECT * FROM plans WHERE COALESCE(owner_admin, 0) = ?"
+                            " ORDER BY COALESCE(sort_order, 1000000), template_id, price, id",
+                            (getattr(self, "_seller", None) or 0,))
+        return 200, {"ok": True, "plans": [self.plan_view(r) for r in rows],
+                     "templates": [{"id": t["id"], "name": t["name"]} for t in self.store.q(
+                         "SELECT id, name FROM templates WHERE COALESCE(owner_admin, 0) = ?"
+                         " ORDER BY id", (getattr(self, "_seller", None) or 0,))]}
+
+    def plan_values(self, body, new):
+        """({column: value}, None) of what was sent, checked as the panel's
+        form checks it, or (None, the refusal)."""
+        bad = lambda code, text: (None, (400, refused(code, text)))
+        out = {}
+        if "name" in body or new:
+            out["name"] = one_line(body.get("name"))[:60]
+            if not out["name"]:
+                return bad("name_required", "اسم پلن لازم است")
+        if "template_id" in body or new:
+            tid = body.get("template_id")
+            row = self.store.one(
+                "SELECT id FROM templates WHERE " + ("id = ?" if tid else "is_default = ?")
+                + " AND COALESCE(owner_admin, 0) = 0", (whole(tid, 1, 2 ** 53) if tid else 1,))
+            if not row:
+                return bad("template_not_found", "قالب پلن پیدا نشد")
+            out["template_id"] = row["id"]
+        # Unlimited only when it is said: a zero is a mistake, not a gift.
+        if body.get("unlimited") is True:
+            out["quota_bytes"] = 0
+        elif "quota_bytes" in body or "quota_gb" in body or new or body.get("unlimited") is False:
+            quota = (whole(body["quota_bytes"], 1, 10 ** 15) if "quota_bytes" in body
+                     else (whole(body.get("quota_gb"), 1, 10 ** 5) or 0) * GB)
+            if not quota:
+                return bad("bad_quota", "quota_bytes یا quota_gb بیشتر از صفر، یا "
+                                        "\"unlimited\": true")
+            out["quota_bytes"] = quota
+        for key, col, least, most, first, text in (
+                ("days", "days", 1, 3650, None, "days از ۱ تا ۳۶۵۰ است"),
+                ("price", "price", 0, 10 ** 12, None, "price عدد درست به تومان است"),
+                ("speed_kbps", "speed_kbps", 0, 10 ** 8, 0, "speed_kbps عدد درست است؛ صفر یعنی بی‌حد"),
+                ("max_ips", "devices", 1, 5, 1, "max_ips از ۱ تا ۵ است"),
+                ("sort_order", "sort_order", 0, 10 ** 6, None, "sort_order عدد درست است")):
+            if key in body:
+                out[col] = whole(body[key], least, most)
+                if out[col] is None:
+                    return bad("bad_" + key, text)
+            elif new and key != "sort_order":
+                if first is None:
+                    return bad("bad_" + key, text)
+                out[col] = first
+        if "note" in body or new:
+            out["note"] = one_line(body.get("note"))[:120]
+        if "is_active" in body or new:
+            if not isinstance(body.get("is_active", True), bool):
+                return bad("bad_is_active", "is_active باید true یا false باشد")
+            out["active"] = 1 if body.get("is_active", True) else 0
+        return out, None
+
+    def plan_target(self, pid):
+        """A plan for sale of the operator's; the trial has its own address."""
+        plan = self.own_plan(pid)
+        return plan if plan and not plan["is_trial"] else None
+
+    def api_admin_plan_new(self, body):
+        values, err = self.plan_values(body, True)
+        if err:
+            return err
+        values["created_at"] = now()
+        pid = self.store.run("INSERT INTO plans (%s) VALUES (%s)" % (
+            ", ".join(values), ", ".join("?" * len(values))), tuple(values.values())).lastrowid
+        self.admin_log("plan #%d made: %s" % (pid, values["name"]))
+        return 201, {"ok": True, "message": "پلن ساخته شد", "plan": self.plan_view(self.own_plan(pid))}
+
+    def api_admin_plan_edit(self, body, pid):
+        plan = self.plan_target(pid)
+        if not plan:
+            return 404, refused("plan_not_found", "این پلن پیدا نشد")
+        values, err = self.plan_values(body, False)
+        if err:
+            return err
+        if not values:
+            return 400, refused("nothing_to_change", "چیزی برای تغییر نفرستاده‌اید")
+        self.store.run("UPDATE plans SET %s WHERE id = ?" % ", ".join("%s = ?" % k for k in values),
+                       tuple(values.values()) + (plan["id"],))
+        self.admin_log("plan #%d changed: %s" % (plan["id"], ", ".join(values)))
+        return 200, {"ok": True, "message": "پلن ذخیره شد؛ برای خریدهای بعدی",
+                     "plan": self.plan_view(self.own_plan(pid))}
+
+    def api_admin_plan_delete(self, body, pid):
+        """Deleted, or taken off sale when somebody holds it, has it reserved
+        or waits for a receipt of it: their account must go on naming it."""
+        plan = self.plan_target(pid)
+        if not plan:
+            return 404, refused("plan_not_found", "این پلن پیدا نشد")
+        with self.store.tx() as db:
+            held = db.execute(
+                "SELECT EXISTS (SELECT 1 FROM users WHERE plan_id = ?1) OR EXISTS (SELECT 1 FROM"
+                " reserved_plans WHERE plan_id = ?1) OR EXISTS (SELECT 1 FROM transactions"
+                " WHERE plan_id = ?1 AND status = 'pending')", (plan["id"],)).fetchone()[0]
+            db.execute("UPDATE plans SET active = 0 WHERE id = ?" if held
+                       else "DELETE FROM plans WHERE id = ?", (plan["id"],))
+        self.admin_log("plan #%d %s" % (plan["id"], "off sale" if held else "deleted"))
+        return 200, {"ok": True, "archived": bool(held), "deleted": not held,
+                     "message": "این پلن مشتری دارد؛ به جای حذف، از فروش برداشته شد" if held
+                     else "پلن حذف شد"}
+
+    def trial_state(self):
+        rows = self.store.q("SELECT * FROM plans WHERE is_trial = 1 AND COALESCE(owner_admin, 0) = 0"
+                            " ORDER BY active DESC, id DESC")
+        return {"ok": True, "enabled": bool(rows and rows[0]["active"]),
+                "plan": self.plan_view(rows[0]) if rows else None,
+                "plans": [{"id": r["id"], "name": r["name"], "is_active": bool(r["active"])}
+                          for r in rows]}
+
+    def api_admin_trial(self, body):
+        return self.owner_only() or (200, self.trial_state())
+
+    def api_admin_trial_edit(self, body):
+        """The free trial: on or off, its size and days, and which of the
+        trial plans it is. With none yet, one is made."""
+        rows = self.trial_state()["plans"]
+        fields = {k: body[k] for k in ("name", "quota_bytes", "quota_gb", "days", "speed_kbps",
+                                       "template_id", "note") if k in body}
+        if "enabled" in body and not isinstance(body["enabled"], bool):
+            return 400, refused("bad_enabled", "enabled باید true یا false باشد")
+        pid = rows[0]["id"] if rows else None
+        if body.get("plan_id") not in (None, ""):
+            pid = whole(body["plan_id"], 1, 2 ** 53)
+            if pid not in [r["id"] for r in rows]:
+                return 404, refused("plan_not_found", "این پلن تست رایگان نیست")
+        elif not fields and "enabled" not in body:
+            return 400, refused("nothing_to_change", "چیزی برای تغییر نفرستاده‌اید")
+        if pid is None:
+            fields = dict({"name": "تست رایگان"}, **fields, price=0)
+        values, err = self.plan_values(fields, pid is None) if fields else ({}, None)
+        if err:
+            return err
+        on = body.get("enabled", True if pid is None or body.get("plan_id") else rows[0]["is_active"])
+        with self.store.tx() as db:
+            if pid is None:
+                values.update(is_trial=1, created_at=now())
+                pid = db.execute("INSERT INTO plans (%s) VALUES (%s)" % (
+                    ", ".join(values), ", ".join("?" * len(values))), tuple(values.values())).lastrowid
+            elif values:
+                db.execute("UPDATE plans SET %s WHERE id = ?" % ", ".join("%s = ?" % k for k in values),
+                           tuple(values.values()) + (pid,))
+            # One on offer at a time.
+            db.execute("UPDATE plans SET active = (id = ? AND ?) WHERE is_trial = 1"
+                       " AND COALESCE(owner_admin, 0) = 0", (pid, 1 if on else 0))
+        self.admin_log("free trial %s, plan #%d" % ("on" if on else "off", pid))
+        return 200, dict(self.trial_state(), message="تست رایگان ذخیره شد")
+
+    def api_admin_usage_summary(self, body):
+        """All the traffic, day by day and today's hours beside yesterday's:
+        one question in place of one per customer."""
+        days = whole((self.query.get("days") or ["7"])[0], 1, 60)
+        if not days:
+            return 400, refused("bad_days", "days باید عددی از ۱ تا ۶۰ باشد")
+        extra, more = self.mine()
+        t = datetime.now(timezone.utc)
+        day = lambda back: usage_buckets(t - timedelta(days=back))["1d"]
+        first = day(days - 1)
+        daily = {r["bucket"]: r["b"] for r in self.store.q(
+            "SELECT s.bucket, SUM(s.up + s.down) b FROM usage s JOIN users u ON u.id = s.user_id"
+            " WHERE s.grain = '1d' AND s.bucket >= ?" + extra + " GROUP BY s.bucket", (first,) + more)}
+        hourly = {r["bucket"]: r["b"] for r in self.store.q(
+            "SELECT s.bucket, SUM(s.up + s.down) b FROM usage s JOIN users u ON u.id = s.user_id"
+            " WHERE s.grain = '1h' AND s.bucket >= ?" + extra + " GROUP BY s.bucket",
+            (day(1),) + more)}
+        hours = lambda d: [{"hour": h, "bytes": hourly.get("%sT%02d:00" % (d, h), 0)}
+                           for h in range(24)]
+        top = self.store.q(
+            "SELECT u.*, SUM(s.up + s.down) b FROM usage s JOIN users u ON u.id = s.user_id"
+            " WHERE s.grain = '1d' AND s.bucket >= ?" + extra
+            + " GROUP BY u.id ORDER BY b DESC, u.id LIMIT 20", (first,) + more)
+        return 200, {"ok": True, "days": days, "total_bytes": sum(daily.values()),
+                     "daily": [{"day": day(n), "bytes": daily.get(day(n), 0)}
+                               for n in range(days - 1, -1, -1)],
+                     "hourly_today": hours(day(0)), "hourly_yesterday": hours(day(1)),
+                     "top_users": [{"id": r["id"], "telegram_id": r["telegram_id"],
+                                    "label": who_label(r), "bytes": r["b"]} for r in top],
+                     "by_relay": usage_by_relay(self.store, self.relays, first, extra=extra,
+                                                more=more)}
+
+    def api_admin_sessions_end(self, body, uid):
+        """What lets this customer in without registering again: signed out
+        of the web panel, a new DoH address - and with ?configs=1 the
+        WireGuard, OpenVPN and L2TP ones taken away, to be made anew."""
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        out = {"web": self.store.run("DELETE FROM panel_sessions WHERE user_id = ?",
+                                     (user["id"],)).rowcount}
+        new_doh_token(self.store, user)
+        configs = 0
+        if (self.query.get("configs") or [""])[0] == "1":
+            for table in ("wg_devices", "ovpn_devices", "l2tp_accounts"):
+                configs += self.store.run("DELETE FROM %s WHERE user_id = ?" % table,
+                                          (user["id"],)).rowcount
+        self.admin_log("user #%d sessions ended, %d config(s) taken away" % (user["id"], configs))
+        fresh = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+        return 200, {"ok": True, "message": "نشست‌ها بسته شد و آدرس DoH تازه ساخته شد؛ تا یک دقیقه "
+                     "دیگر اعمال می‌شود", "web_sessions": out["web"],
+                     "doh_reset": True, "configs_removed": configs,
+                     "user": admin_user_view(self.store, fresh, self.relays)}
+
+    def server_target(self, ip):
+        return None if ip in self.relays else (404, refused("server_not_found",
+                                                            "این سرور در فهرست نیست"))
+
+    def api_admin_server_restart(self, body, ip):
+        """The relay's own services restarted, not the machine: asked for
+        here, done at its next sync."""
+        err = self.server_target(ip)
+        if err:
+            return err
+        self.store.set_setting("relay_restart:" + ip, "%d-%s" % (time.time(), secrets.token_hex(4)))
+        self.admin_log("server %s: restart asked" % ip)
+        return 200, {"ok": True, "message": "سرویس‌های این سرور تا یک دقیقه دیگر ری‌استارت می‌شوند"}
+
+    def api_admin_server_maintenance(self, body, ip):
+        """The panel's "hidden" tick: the server is not given to customers,
+        and goes on serving those who have it already."""
+        err = self.server_target(ip)
+        if err:
+            return err
+        on = body.get("enabled")
+        if not isinstance(on, bool):
+            return 400, refused("bad_enabled", "enabled باید true یا false باشد")
+        hidden = server_order(self.store, self.relays)[1]
+        hidden = (hidden | {ip}) if on else (hidden - {ip})
+        self.store.set_setting("server_hidden", json.dumps(sorted(hidden)))
+        self.admin_log("server %s: %s customers" % (ip, "hidden from" if on else "shown to"))
+        return 200, {"ok": True, "ip": ip, "maintenance": on,
+                     "message": "این سرور به مشتری‌ها داده نمی‌شود" if on
+                     else "این سرور دوباره به مشتری‌ها داده می‌شود"}
+
+    def api_custom_plan(self, body, tg):
+        user, err = self.customer(tg)
+        if err:
+            return err
+        res = buy_custom(self.store, user, body)
+        if not res["ok"]:
+            return {"wallet_short": 402, "unlimited": 409,
+                    "telegram_required": 403}.get(res["error"], 400), res
+        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+        return 200, dict(res, user=user_view(self.store, user, self.relays))
 
     def admin_target(self, uid):
         extra, more = self.mine()
@@ -9261,7 +9884,8 @@ class AdminAPI:
         user, err = self.admin_target(uid)
         if err:
             return err
-        return 200, dict({"ok": True, "user_id": user["id"]},
+        return 200, dict({"ok": True, "user_id": user["id"],
+                          "sessions": sessions_view(self.store, user)},
                          **activity_view(self.store, user, CATALOGUE))
 
     def api_admin_online(self, body):
@@ -9279,7 +9903,9 @@ class AdminAPI:
             return 400, refused("bad_day", "day باید به شکل YYYY-MM-DD (روز تهران) باشد")
         build_online(self.store, now_t)
         extra, more = self.mine()
-        return 200, dict({"ok": True}, **activity_day(self.store, day, CATALOGUE, extra, more))
+        return 200, dict({"ok": True, "by_relay": usage_by_relay(
+            self.store, self.relays, day, day, extra=extra, more=more)},
+            **activity_day(self.store, day, CATALOGUE, extra, more))
 
     def api_admin_status(self, body, uid):
         user, err = self.admin_target(uid)
@@ -9295,7 +9921,7 @@ class AdminAPI:
         self.admin_log("user #%d -> %s" % (user["id"], to))
         user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
         return 200, {"ok": True, "message": "کاربر مسدود شد" if to == "suspended"
-                     else "کاربر برگشت", "user": admin_user_view(self.store, user, self.relays)}
+                     else "کاربر برگشت", "user": self.view(user)}
 
     def api_admin_plan(self, body, uid):
         user, err = self.admin_target(uid)
@@ -9395,7 +10021,7 @@ class AdminAPI:
                                                  "expires_at": new_end_s, "text": "🎁 " + message})
         user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
         return 200, {"ok": True, "days": days, "revived": revived, "expires_at": new_end_s,
-                     "message": message, "user": admin_user_view(self.store, user, self.relays)}
+                     "message": message, "user": self.view(user)}
 
     def api_admin_quota(self, body, uid):
         """Gigabytes added to the account's current allowance - an extra data
@@ -9434,7 +10060,7 @@ class AdminAPI:
         user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
         return 200, {"ok": True, "gb": gb, "reactivated": reactivated, "quota_bytes": quota,
                      "used_bytes": user["used_bytes"], "message": message,
-                     "user": admin_user_view(self.store, user, self.relays)}
+                     "user": self.view(user)}
 
     def api_admin_add_ip(self, body, uid):
         """An address put on any account by the operator - without the daily
@@ -9482,18 +10108,29 @@ class AdminAPI:
                 return json.loads(self.store.setting(key) or "null")
             except ValueError:
                 return None
-        out = []
+        out, labels = [], server_labels(self.store, self.relays)
+        hidden = server_order(self.store, self.relays)[1]
         for relay in self.relays:
             up = kept("upstream_state:" + relay) or {}
             local = up.get("local") if isinstance(up.get("local"), dict) else None
             applied = up.get("applied") or []
             tunnel = kept("relay_tunnel_state:" + relay)
-            seen = self.store.one("SELECT at FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1",
+            seen = self.store.one("SELECT * FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1",
                                   (relay,))
+            gauge = (lambda k: seen[k]) if seen else (lambda k: None)
             out.append({
                 "ip": relay,
                 "version": self.store.setting("version:" + relay) or "",
                 "last_seen": seen["at"] if seen else None,
+                "label": labels.get(relay), "maintenance": relay in hidden,
+                "online_users": self.store.one(
+                    "SELECT count(*) c FROM users WHERE last_seen >= ? AND last_server = ?",
+                    (online_since(), relay))["c"],
+                "cpu_pct": gauge("cpu"),
+                "ram_pct": round(100.0 * seen["mem_used"] / seen["mem_total"], 1)
+                if seen and seen["mem_used"] is not None and seen["mem_total"] else None,
+                "rx_bps": gauge("rx_bps"), "tx_bps": gauge("tx_bps"),
+                "uptime_sec": gauge("uptime"),
                 "tunnel": tunnel if isinstance(tunnel, dict) else None,
                 "resolver": {
                     # "own": unbound on the exit, through the tunnel.
@@ -9634,6 +10271,23 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         ("POST", re.compile(r"/api/v1/admin/receipts/(\d{1,12})/(approve|reject)$"),
          "admin_decide"),
         ("GET", re.compile(r"/api/v1/admin/users$"), "admin_users"),
+        ("POST", re.compile(r"/api/v1/admin/users$"), "admin_user_new"),
+        ("POST", re.compile(r"/api/v1/admin/users/bulk$"), "admin_bulk"),
+        ("DELETE", re.compile(r"/api/v1/admin/users/(\d{1,12})$"), "admin_user_delete"),
+        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/reset-usage$"), "admin_reset_usage"),
+        ("DELETE", re.compile(r"/api/v1/admin/users/(\d{1,12})/sessions$"), "admin_sessions_end"),
+        ("GET", re.compile(r"/api/v1/admin/plans$"), "admin_plans"),
+        ("POST", re.compile(r"/api/v1/admin/plans$"), "admin_plan_new"),
+        ("PATCH", re.compile(r"/api/v1/admin/plans/(\d{1,12})$"), "admin_plan_edit"),
+        ("DELETE", re.compile(r"/api/v1/admin/plans/(\d{1,12})$"), "admin_plan_delete"),
+        ("GET", re.compile(r"/api/v1/admin/trial$"), "admin_trial"),
+        ("PATCH", re.compile(r"/api/v1/admin/trial$"), "admin_trial_edit"),
+        ("GET", re.compile(r"/api/v1/admin/usage/summary$"), "admin_usage_summary"),
+        ("POST", re.compile(r"/api/v1/admin/servers/([0-9.]{7,15})/restart$"),
+         "admin_server_restart"),
+        ("POST", re.compile(r"/api/v1/admin/servers/([0-9.]{7,15})/maintenance$"),
+         "admin_server_maintenance"),
+        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/custom-plan$"), "custom_plan"),
         ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})$"), "admin_user"),
         # Online stats (lab branch, karimialireza36-cmd/doctor-dns).
         ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})/activity$"), "admin_activity_user"),
@@ -9655,6 +10309,17 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         ("POST", re.compile(r"/api/v1/admin/tickets/(\d{1,12})/reply$"), "admin_reply"),
         ("POST", re.compile(r"/api/v1/admin/tickets/(\d{1,12})/close$"), "admin_close"),
     ]
+
+    # What cannot be undone, or sets its own price: an admin key made with
+    # that permission as well, and the owner's own.
+    MANAGE_ROUTES = frozenset((
+        "admin_user_delete", "admin_plan_new", "admin_plan_edit", "admin_plan_delete",
+        "admin_trial_edit", "admin_server_restart", "admin_server_maintenance", "custom_plan"))
+
+    def may_manage(self):
+        key = self._key
+        return bool("manage" in key.keys() and key["manage"] and key["scope"] == "admin"
+                    and not self._seller)
 
     def log_message(self, fmt, *args):
         log(INFO, "bot-api %s from %s" % (fmt % args, self.client_address[0]))
@@ -9686,6 +10351,9 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self.handle_api("DELETE")
+
+    def do_PATCH(self):
+        self.handle_api("PATCH")
 
     # -- the door --------------------------------------------------------
     def key(self):
@@ -9753,7 +10421,7 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
             return self.reply(405, refused("method_not_allowed", "این کار با این روش نمی‌شود"))
 
         body, raw = {}, b""
-        if method == "POST":
+        if method in ("POST", "PATCH"):
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -9782,9 +10450,13 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 return self.reply(400, refused("bad_json", "بدنهٔ درخواست باید یک شیء JSON باشد"))
 
+        # After the body, so a bot still sending it reads why, not a reset.
+        if match[0] in self.MANAGE_ROUTES and not self.may_manage():
+            return self.reply(403, refused("manage_only", MANAGE_WHY))
+
         run = lambda: getattr(self, "api_" + match[0])(body, *match[1])
         idem = (self.headers.get("Idempotency-Key") or "").strip()
-        if method != "POST" or not idem:
+        if method not in ("POST", "PATCH") or not idem:
             code, obj = run()
             return self.reply(code, obj)
         if len(idem) > 100:
@@ -9985,6 +10657,9 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         view = usage_view(self.store, user, CATALOGUE, with_services=False)
         view.pop("five", None)
         view["ok"] = True
+        view["by_relay"] = usage_by_relay(
+            self.store, self.relays,
+            usage_buckets(datetime.now(timezone.utc) - timedelta(days=29))["1d"], uid=user["id"])
         view["hours"] = [{"hour": b, "up": u, "down": d} for b, u, d in view["hours"]]
         view["days"] = [{"day": b, "up": u, "down": d} for b, u, d in view["days"]]
         for k in ("week", "last_week", "month", "last_month"):
@@ -10104,7 +10779,20 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         user, err = self.customer(tg)
         if err:
             return err
-        res = buy_with_wallet(self.store, user, body.get("plan_id"), body.get("code"))
+        # Another price is the bot's word for it, so only a key that may.
+        less, to, note = body.get("discount_toman"), body.get("price_override"), ""
+        if less is not None or to is not None:
+            if not self.may_manage():
+                return 403, refused("manage_only", MANAGE_WHY)
+            if less is not None and to is not None or body.get("code"):
+                return 400, refused("bad_price", "فقط یکی از code، discount_toman یا price_override")
+            less = whole(less, 0, 10 ** 12) if less is not None else None
+            to = whole(to, 0, 10 ** 12) if to is not None else None
+            if less is None and to is None:
+                return 400, refused("bad_price", "مبلغ باید عدد درست به تومان باشد")
+            note = one_line(body.get("note"))[:120]
+        res = buy_with_wallet(self.store, user, body.get("plan_id"), body.get("code"),
+                              price_to=to, less=less, note=note)
         if not res["ok"]:
             return {"wallet_short": 402, "plan_not_on_sale": 409,
                     "telegram_required": 403}.get(res["error"], 400), res
