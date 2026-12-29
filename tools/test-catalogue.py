@@ -120,11 +120,6 @@ for d in [x for s in cat["services"] for g in s["groups"] if g.get("section") ==
     if alias:
         check("%s is routed by no name of its CDN's" % d, False, str(alias))
 check("the Xbox home's collections are in", where.get("collections.dds.microsoft.com") == "xbox/online")
-# Direct, Microsoft saw an Iranian address at sign-in: a region error, before
-# the console had asked for anything of the Xbox's own.
-signin = ("login.live.com", "account.live.com", "signup.live.com", "logincdn.msftauth.net")
-check("and so is its sign-in", all(where.get(d) == "xbox/online" for d in signin),
-      str([where.get(d) for d in signin]))
 
 groups = {s["key"]: s for s in cat["services"]}
 heavy = [("linux", "download"), ("storage", "main")]
