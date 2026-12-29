@@ -102,6 +102,8 @@ TEXT = {
     "server.cert": ("its certificate runs out in %(days)d days",
                     "گواهی HTTPSش تا %(days)d روز دیگر تمام می‌شود"),
     "forwards": ("Separate DNS", "DNS جداگانهٔ دامنه‌ها"),
+    "server.vpn": ("%(what)s did not come up there: %(why)s",
+                   "%(what)s آنجا بالا نیامده: %(why)s"),
     "forwards.ok": ("every one answers", "همه جواب می‌دهند"),
     "forwards.warn": ("no answer for: %(names)s", "برای این‌ها جواب نمی‌دهد: %(names)s"),
     "broken": ("could not be checked: %(why)s", "بررسی نشد: %(why)s"),
@@ -474,6 +476,18 @@ def check_servers(kind):
                 here = unit_states([unit]).get(unit, (False,))[0]
                 wrong.append(finding("bad", "server", "server.tunnel", name_values=name,
                                      fix=("restart", unit) if here else None, tip="tip.relay"))
+            for key, what in (("wg", "WireGuard"), ("ovpn", "OpenVPN"), ("l2tp", "L2TP")):
+                why = settings.get("%s_error:%s" % (key, ip))
+                if why and settings.get(key + "_on") == "1":
+                    wrong.append(finding("warn", "server", "server.vpn", name_values=name,
+                                         what=what, why=why[:200]))
+            try:
+                why = json.loads(settings.get("proxy_state:" + ip) or "{}").get("error")
+            except (ValueError, AttributeError):
+                why = ""
+            if why and settings.get("proxy_port"):
+                wrong.append(finding("warn", "server", "server.vpn", name_values=name,
+                                     what="console proxy", why=str(why)[:200]))
             if m["disk_total"]:
                 pct = int(100 * (m["disk_used"] or 0) / m["disk_total"])
                 if pct >= 90:

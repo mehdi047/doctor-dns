@@ -632,7 +632,7 @@ def servers_alerts():
 
 
 # ----------------------------------------------------------------- vpn, bot
-VPN = {"wireguard": "wg", "openvpn": "ovpn", "l2tp": "l2tp"}
+VPN = {"wireguard": "wg", "openvpn": "ovpn", "l2tp": "l2tp", "console-proxy": "proxy"}
 SOLD = {"wireguard": "wg_devices", "openvpn": "ovpn_devices", "l2tp": "l2tp_accounts"}
 # What each can be told: the form's field, and what it is.
 VPN_FIELDS = {
@@ -652,7 +652,19 @@ VPN_FIELDS = {
     "l2tp": {"ipsec": ("ipsec", "on or off"),
              "mtu": ("mtu", "1200 to 1460, or off for the usual 1280"),
              "dns": ("dns", "one or two addresses with a comma, or off for the relay's own"),
-             "key": ("psk", "the shared key of IPsec; asked for, never shown while typed")}}
+             "key": ("psk", "the shared key of IPsec; asked for, never shown while typed"),
+             "all-traffic": ("through", "all of the customer's internet through the relay: on or off")},
+    "console-proxy": {"port": ("port", "TCP port, 1024 to 65535"),
+                      "connections": ("max", "at once from one address, 20 to 2000, or off for the usual 400"),
+                      "guide": ("guide", "customers see its address and steps: on or off"),
+                      "other-sites": ("other", "names outside the template: direct or block")}}
+
+
+def vpn_in_use(name):
+    """The customers' configs of it there are; for the proxy, who is on it now."""
+    if name in SOLD:
+        return A.STORE.one("SELECT count(*) c FROM " + SOLD[name])["c"]
+    return sum(len(A.proxy_state_of(r).get("on") or []) for r in A.relay_list())
 
 
 def vpn_named(name):
@@ -667,26 +679,8 @@ def vpn_plans():
 
 
 def vpn_form(name):
-    """The panel's form for this VPN as it would be drawn now."""
-    key, s = VPN[name], A.setting
-    plans, relays = A.wg_list(key + "_plans"), A.wg_list(key + "_relays")
-    form = {"on": s(key + "_on"),
-            "relay": [r for r in A.relay_list() if relays is None or r in relays],
-            "plan": [str(p["id"]) for p in vpn_plans()] if plans is None else plans,
-            "plans_mode": "all" if plans is None else "some",
-            "mtu": s(key + "_mtu").strip(), "dns": s(key + "_dns")}
-    if name == "wireguard":
-        form.update(port=A.wg_port(), ips=s("wg_ips_per_day").strip(),
-                    keepalive=A.wg_keepalive(), unused=s("wg_unused_days").strip(), name=A.wg_name(),
-                    endpoint=s("wg_endpoint") or "ip",
-                    self="0" if s("wg_self") == "0" else "1", bind="0" if s("wg_bind_ip") == "0" else "1")
-    elif name == "openvpn":
-        form.update(udp=A.ovpn_port(A.STORE, "udp"), tcp=A.ovpn_port(A.STORE, "tcp"),
-                    endpoint=s("ovpn_endpoint") or "ip")
-    else:
-        form.update(ipsec="0" if s("l2tp_ipsec") == "0" else "1", psk=s("l2tp_psk"),
-                    through="1" if s("l2tp_through") == "1" else "0")
-    return form
+    """The panel's form for this one as it would be drawn now."""
+    return A.vpn_form(name)
 
 
 def vpn_save(name, **new):
@@ -704,10 +698,11 @@ def vpn_list():
         f = vpn_form(name)
         port = {"wireguard": lambda: "%s udp" % f["port"],
                 "openvpn": lambda: ", ".join("%s %s" % (f[x], x) for x in ("udp", "tcp") if f[x]),
-                "l2tp": lambda: "1701 udp" + (", IPsec" if f["ipsec"] == "1" else "")}[name]()
+                "l2tp": lambda: "1701 udp" + (", IPsec" if f["ipsec"] == "1" else ""),
+                "console-proxy": lambda: "%s tcp" % f["port"]}[name]()
         rows.append([name, "on" if f["on"] == "1" else "off", port,
                      "all" if f["plans_mode"] == "all" else len(f["plan"]), len(f["relay"]),
-                     A.STORE.one("SELECT count(*) c FROM " + SOLD[name])["c"]])
+                     vpn_in_use(name)])
     table(["VPN", "", "PORT", "PLANS", "RELAYS", "CONFIGS"], rows)
     print("\n " + grey("one in full:  d-dns vpn show <name>"))
 
@@ -716,7 +711,9 @@ def vpn_value(name, field, form):
     v = form[VPN_FIELDS[name][field][0]]
     if field == "key":
         return "set" if v else "not set"
-    if field in ("self", "bind", "ipsec"):
+    if field == "connections" and not v:
+        return "the usual"
+    if field in ("self", "bind", "ipsec", "all-traffic", "guide"):
         return "on" if v == "1" else "off"
     if field in ("mtu", "dns") and not v:
         return "the usual" if field == "mtu" else "the relay's own"
@@ -738,7 +735,7 @@ def vpn_power(name, on):
     key = vpn_named(name)
     if not on:
         # Off must work whatever else is wrong with its settings.
-        A.put_setting(key + "_on", "0")
+        A.put_setting(*((key + "_on", "0") if key != "proxy" else ("proxy_port", "")))
         A.audit("terminal", "", key + "-save", "on=0", "ok")
         print(" %s is off; on the relays within a minute" % name)
         return
@@ -763,11 +760,14 @@ def vpn_set(name, field, value):
             print(" the new key: %s" % bold(value))
     elif not value:
         raise Stop("missing: value - %s" % about)
-    elif field in ("self", "bind", "ipsec"):
+    elif field in ("self", "bind", "ipsec", "all-traffic", "guide"):
         value = "1" if on_off(value) else "0"
     elif field == "endpoint":
         if value not in ("ip", "domain"):
             raise Stop("ip or domain")
+    elif field == "other-sites":
+        if value not in ("direct", "block"):
+            raise Stop("direct or block")
     elif field == "dns":
         value = "" if value == "off" else value
     elif field != "name":
@@ -775,7 +775,7 @@ def vpn_set(name, field, value):
         value = "0" if not value and field in ("udp", "tcp", "keepalive") else value
     # Each of these is written into what the customers already have.
     if field in ("port", "udp", "tcp", "key", "ipsec"):
-        n = A.STORE.one("SELECT count(*) c FROM " + SOLD[name])["c"]
+        n = vpn_in_use(name)
         if n and not sure("the %d customers' configs there are now need changing too; go ahead?" % n):
             return
     vpn_save(name, **{form_key: value})
@@ -1426,7 +1426,7 @@ COMMANDS = {
         "alerts": (servers_alerts, [], "the latest alerts"),
     },
     "vpn": {
-        "list": (vpn_list, [], "WireGuard, OpenVPN and L2TP"),
+        "list": (vpn_list, [], "WireGuard, OpenVPN, L2TP and the console proxy"),
         "on": (lambda n: vpn_power(n, True), [("vpn", "which: " + ", ".join(VPN), None)], "turn on"),
         "off": (lambda n: sure("%s stops for everyone on it; go ahead?" % n) and vpn_power(n, False),
                 [("vpn", "which: " + ", ".join(VPN), None)], "turn off"),
@@ -1571,7 +1571,7 @@ def picks(kind, of=""):
                  "exits": [A.exit_address()] + A.node_list()}[kind]
         return [(h, h, A.setting("server_name:" + h) or "") for h in hosts]
     if kind == "vpn":
-        return [(n, n, "on" if A.setting(k + "_on") == "1" else "off") for n, k in VPN.items()]
+        return [(n, n, "on" if vpn_form(n)["on"] == "1" else "off") for n in VPN]
     raise Stop("no such list")
 
 

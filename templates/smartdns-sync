@@ -7700,7 +7700,8 @@ def site_sub_values(info, token, user=None):
                   profile_url="/doh-setup/%s.mobileconfig" % token,
                   dns=html.escape("، ".join(i for i in (user or {}).get("dns") or [] if is_ipv4(i))
                                   or answer_ip()),
-                  setup=dns_box(user) + SUB_NOTE + doh_box(info, profile="/doh-setup/%s.mobileconfig" % token, setup=True))
+                  setup=dns_box(user) + SUB_NOTE + doh_box(info, profile="/doh-setup/%s.mobileconfig" % token, setup=True)
+                  + proxy_box(user))
     if user and user.get("ok"):
         used, quota = int(user.get("used_bytes") or 0), int(user.get("quota_bytes") or 0)
         exp = user.get("expires_at") or ""
@@ -9331,7 +9332,8 @@ def proxy_box(info):
         if len(rows) > 1:
             out.append("<h3>%s</h3>" % html.escape(
                 str(s.get("note") or "")[:120] or "سرور %d" % int(s.get("n") or 0)))
-        out.append(copy_field(s["ip"], "آدرس (Address)") + copy_field(str(port), "پورت (Port)"))
+        at = str(s.get("address") or "")
+        out.append(copy_field(at if is_ipv4(at) else s["ip"], "آدرس (Address)") + copy_field(str(port), "پورت (Port)"))
     out.append("<h3>روی PS5</h3>"
                "<p class='note'>Settings ← Network ← Settings ← Set Up Internet Connection؛ روی شبکهٔ "
                "خودتان دکمهٔ Options را بزنید ← Advanced Settings ← Proxy Server را روی Use بگذارید "
@@ -9367,6 +9369,9 @@ def l2tp_box(info):
             s.get("server") or s["relay"], " (%s)" % s["note"] if s.get("note") else "")))
     out.append(copy_field(lt.get("name") or "", "Account — نام کاربری"))
     out.append(copy_field(lt.get("password") or "", "Password — رمز"))
+    out.append("<form method='post' action='/l2tp-reset' style='margin:0 16px 4px' onsubmit="
+               "\"return confirm('رمز فعلی از کار می‌افتد و باید رمز تازه را در دستگاهتان بگذارید. "
+               "ادامه می‌دهید؟')\"><button class='ghost small'>ساختن رمز تازه</button></form>")
     if lt.get("psk"):
         out.append(copy_field(lt["psk"], "Secret — کلید مشترک (PSK)"))
         out.append((L2TP_FULL_HELP if full else L2TP_HELP) + "</details>")
@@ -9392,6 +9397,10 @@ def ovpn_all_page(res):
             if proto in (c.get("files") or {}):
                 out.append("<a class='btn%s' href='/ovpn/%d-%s.ovpn'>دانلود فایل %s</a>"
                            % ("" if proto == "udp" else " ghost", c["id"], proto, proto.upper()))
+        out.append("<form method='post' action='/ovpn-renew' style='margin:0 16px 4px' onsubmit="
+                   "\"return confirm('فایل فعلی این سرور از کار می‌افتد و باید فایل تازه را در برنامه "
+                   "بگذارید. ادامه می‌دهید؟')\"><input type='hidden' name='id' value='%d'>"
+                   "<button class='ghost small'>ساختن فایل تازه</button></form>" % c["id"])
         out.append("</div>")
     return "".join(out) + OVPN_HELP + "<a class='btn ghost' href='/#ovpn'>برگشت</a>"
 
@@ -10310,6 +10319,16 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
                 return self.redirect("/", "الان نشد، چند دقیقه دیگر", bad=True)
             return self.redirect("/", res.get("message", ""), bad=not res.get("ok"))
 
+        if path in ("/ovpn-renew", "/l2tp-reset"):
+            if not self.session():
+                return self.redirect("/login")
+            raw = self.form().get("id") or ""
+            res = self.ask_panel("/user-" + path[1:], {"id": int(raw) if raw.isdigit() else 0})
+            if res is None:
+                return self.redirect("/", "الان نشد، چند دقیقه دیگر", bad=True)
+            return self.redirect("/ovpn" if path == "/ovpn-renew" and res.get("ok") else "/",
+                                 res.get("message", ""), bad=not res.get("ok"))
+
         if path in ("/wg-new", "/wg-del"):
             if not self.session():
                 return self.redirect("/login")
@@ -10685,6 +10704,7 @@ class UserPanel(http.server.BaseHTTPRequestHandler):
             "<h1>آدرس‌های DNS شما</h1><div class='sub'>%s</div>" % html.escape(brand())
             + dns_box(user) + SUB_NOTE
             + doh_box(info, profile="/doh-setup/%s.mobileconfig" % token, setup=True)
+            + proxy_box(user)
             + "<p class='alt'><a href='/'>ورود به حساب</a></p>")
 
     def send_site(self, kind, values):

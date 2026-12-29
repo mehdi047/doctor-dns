@@ -696,7 +696,21 @@ WG_HELP = ("🛡 وایرگارد\n\n"
            "دیگری را روشن کنید. در اندروید اگر «Private DNS» روشن است خاموشش کنید. کانفیگ را "
            "به کسی ندهید.")
 B_OVPN = "🔒 OpenVPN"
+# As the admin's own list names the four.
+VPN_NAMES = {"wireguard": "وایرگارد", "openvpn": "OpenVPN", "l2tp": "L2TP",
+             "console-proxy": "پروکسی کنسول"}
 B_L2TP = "🔐 L2TP"
+B_PROXY = "🎮 پروکسی کنسول"
+PROXY_HELP = ("🎮 پروکسی کنسول (PS5 و PS4)\n\n"
+              "اگر عوض کردن DNS روی کنسولتان جواب نداد، این را امتحان کنید. آی‌پی اینترنتتان باید "
+              "ثبت باشد؛ نام کاربری و رمز ندارد.\n\n"
+              "PS5: Settings ← Network ← Settings ← Set Up Internet Connection؛ روی شبکهٔ خودتان "
+              "دکمهٔ Options ← Advanced Settings ← Proxy Server را روی Use بگذارید و آدرس و پورت "
+              "پیام بعد را بنویسید.\n"
+              "PS4: Settings ← Network ← Set Up Internet Connection ← Custom؛ در مرحلهٔ Proxy "
+              "Server گزینهٔ Use.\n\n"
+              "برای ورود، فروشگاه و دانلود است؛ خود بازی آنلاین از آن رد نمی‌شود، پس پینگ را کم "
+              "نمی‌کند. DNS سرویس را هم روی کنسول نگه دارید. مصرفش از حجم شما کم می‌شود.")
 L2TP_HELP = ("🔐 L2TP — ثبت خودکار آی‌پی\n\n"
              "آی‌پی اینترنتتان مدام عوض می‌شود؟ با L2TP به سرور وصل شوید: تا وقتی وصل هستید، "
              "آی‌پی فعلی‌تان خودکار ثبت است (حدود یک دقیقه بعد از وصل شدن). سرویس‌ها مثل همیشه "
@@ -1113,6 +1127,8 @@ class Bot:
             buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
         if u.get("l2tp_on"):
             buttons.append({"text": B_L2TP, "callback_data": "l2tp"})
+        if u.get("proxy_on"):
+            buttons.append({"text": B_PROXY, "callback_data": "proxy"})
         lines.append("")
         lines.append("همهٔ این‌ها فقط روی اینترنتی کار می‌کنند که آی‌پی‌اش را ثبت کرده‌اید.")
         if not u["ips"]:
@@ -1155,6 +1171,8 @@ class Bot:
             buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
         if u.get("l2tp_on"):
             buttons.append({"text": B_L2TP, "callback_data": "l2tp"})
+        if u.get("proxy_on"):
+            buttons.append({"text": B_PROXY, "callback_data": "proxy"})
         self.say(chat, "\n".join(lines), {"inline_keyboard": self.dns_rows(buttons)})
 
     @staticmethod
@@ -1225,7 +1243,11 @@ class Bot:
         except ApiError as e:
             return self.say(chat, "⚠️ " + str(e))
         self.say(chat, self.t(OVPN_HELP))
-        for c in res.get("configs") or []:
+        self.send_ovpn_files(chat, res.get("configs") or [])
+
+    def send_ovpn_files(self, chat, configs):
+        """These profiles' files, and a button to have each made anew."""
+        for c in configs:
             head = "🔒 %s" % (c.get("server") or "OpenVPN") + (
                 "\n%s" % c["note"] if c.get("note") else "")
             for proto, f in sorted((c.get("files") or {}).items(), key=lambda kv: kv[0] != "udp"):
@@ -1236,6 +1258,24 @@ class Bot:
                     log("OpenVPN profile not sent to %s: %s" % (chat, e))
                     return self.say(chat, "⚠️ فایل فرستاده نشد؛ کمی بعد دوباره بزنید، یا از "
                                     "پنل وب بگیریدش.")
+        rows = [[{"text": "🔄 فایل تازه — %s" % (c.get("server") or c["relay"]),
+                  "callback_data": "ovpnnew:%d" % c["id"]}] for c in configs]
+        if rows:
+            self.say(chat, "اگر فایل به دست کس دیگری افتاده، تازه‌اش کنید؛ فایل قبلی از کار می‌افتد.",
+                     {"inline_keyboard": rows})
+
+    def send_proxy(self, chat, sender):
+        """The console proxy: how to set it, then each server's address and
+        port."""
+        try:
+            res = self.panel.call("GET", "/users/%d/proxy" % sender["id"])
+        except ApiError as e:
+            return self.say(chat, "⚠️ " + str(e))
+        self.say(chat, self.t(PROXY_HELP))
+        blocks = ["%s%s\nAddress: %s\nPort: %d" % (
+            s.get("server") or s["relay"], " — %s" % s["note"] if s.get("note") else "",
+            s["address"], s["port"]) for s in res.get("servers") or []]
+        self.say(chat, "\n\n".join(blocks))
 
     def send_l2tp(self, chat, sender):
         """The customer's L2TP sign-in: each server, their name and password,
@@ -1255,7 +1295,8 @@ class Bot:
             lines += ["", "بدون IPsec و بدون کلید مشترک: نوع اتصال L2TP ساده است و Secret خالی "
                       "می‌ماند. آیفون، مک و اندروید این حالت را ندارند؛ روی روتر، MikroTik یا "
                       "ویندوز وصل شوید."]
-        self.say(chat, "\n".join(lines))
+        self.say(chat, "\n".join(lines), {"inline_keyboard": [[
+            {"text": "🔄 رمز تازه", "callback_data": "l2tpnew"}]]})
 
     def send_wg_all(self, chat, configs):
         """Every config, one after another, each under its server's name."""
@@ -1272,7 +1313,8 @@ class Bot:
                 "🎁 دعوت از دوستان: لینک دعوت و پورسانت\n"
                 "🌐 ثبت آی‌پی: سرویس فقط روی آی‌پی ثبت‌شده کار می‌کند\n"
                 "🎫 پشتیبانی: تیکت و گفتگو با پشتیبانی\n"
-                "📡 DNSها: آدرس DNS معمولی، DoH و DoT\n"
+                "📡 DNSها: آدرس DNS معمولی، DoH و DoT؛ و هر کدام از وایرگارد، OpenVPN، L2TP و پروکسی "
+                "کنسول که پلنتان دارد\n"
                 "🔑 پنل وب: نام کاربری، ورود با یک کلیک و رمز تازه\n\n"
                 "حساب پنل وب دارید؟ در پنل «اتصال حساب به تلگرام» را بزنید و کد را "
                 "همین‌جا بفرستید." + ("\n\n" + self.cfg["support"] if self.cfg["support"] else ""))
@@ -1636,7 +1678,21 @@ class Bot:
                 return self.admin_command(chat, "/stats")
             if arg == "receipts":
                 return self.admin_command(chat, "/receipts")
+            if arg == "vpn":
+                try:
+                    return self.admin_vpn(chat)
+                except ApiError as e:
+                    return self.say(chat, "⚠️ " + str(e))
             return self.admin_menu(chat)
+        if kind == "admvpn":
+            if not self.is_admin(sender["id"]):
+                return
+            name, _, on = arg.partition(":")
+            try:
+                res = self.panel.call("PATCH", "/admin/vpn/" + name, {"on": on == "1"})
+                return self.admin_vpn(chat, "✅ " + res["message"])
+            except ApiError as e:
+                return self.say(chat, "⚠️ " + str(e))
         if kind == "joined":
             self.members.pop(sender["id"], None)
             if not self.in_channel(sender["id"]):
@@ -1698,6 +1754,18 @@ class Bot:
             return self.send_ovpn(chat, sender)
         if kind == "l2tp":
             return self.send_l2tp(chat, sender)
+        if kind == "proxy":
+            return self.send_proxy(chat, sender)
+        if kind in ("ovpnnew", "l2tpnew"):
+            try:
+                res = self.panel.call("POST", "/users/%d/ovpn/%d/renew" % (sender["id"], int(arg))
+                                      if kind == "ovpnnew" else "/users/%d/l2tp/reset" % sender["id"])
+            except ApiError as e:
+                return self.say(chat, "⚠️ " + str(e))
+            self.say(chat, "✅ " + res.get("message", ""))
+            if kind == "l2tpnew":
+                return self.send_l2tp(chat, sender)
+            return self.send_ovpn_files(chat, res.get("configs") or [])
         if kind in ("wgget", "wgnew", "wgall"):
             try:
                 res = (self.panel.call("POST", "/users/%d/wg" % sender["id"],
@@ -1768,7 +1836,32 @@ class Bot:
                  "", "👇 یکی از گزینه‌ها را انتخاب کنید"]
         rows = [[{"text": "🧾 رسیدها (%d)" % pending, "callback_data": "adm:receipts"},
                  {"text": "📊 آمار کامل", "callback_data": "adm:stats"}],
-                [{"text": "🔄 به‌روزرسانی", "callback_data": "adm:menu"}]]
+                [{"text": "🛡 VPN و پروکسی", "callback_data": "adm:vpn"},
+                 {"text": "🔄 به‌روزرسانی", "callback_data": "adm:menu"}]]
+        return self.say(chat, "\n".join(lines), {"inline_keyboard": rows})
+
+    def admin_vpn(self, chat, said=""):
+        """WireGuard, OpenVPN, L2TP and the console proxy: which are on, and
+        a relay where one did not come up; a switch for each when the bot's
+        key may change settings."""
+        res = self.panel.call("GET", "/admin/vpn")
+        lines, rows = ([said, ""] if said else []) + ["🛡 VPN و پروکسی", ""], []
+        for v in res["vpn"]:
+            name = VPN_NAMES.get(v["name"], v["name"])
+            ports = [str(v[k]) for k in ("port", "udp_port", "tcp_port") if v.get(k)]
+            used = ("وصل الان: %d" % sum(s.get("connected") or 0 for s in v["state"])
+                    if v["name"] == "console-proxy" else "کانفیگ‌ها: %d" % (v.get("configs") or 0))
+            lines.append("%s %s%s — %s" % ("🟢" if v["on"] else "⚪️", self.t(name),
+                                           " (%s)" % ", ".join(ports) if ports else "", self.t(used)))
+            if v["on"]:
+                lines += ["   ⚠️ %s: %s" % (s["relay"], s["error"]) for s in v["state"]
+                          if s.get("error")]
+            rows.append([{"text": ("خاموش کردن %s" if v["on"] else "روشن کردن %s") % name,
+                          "callback_data": "admvpn:%s:%d" % (v["name"], 0 if v["on"] else 1)}])
+        if not res.get("can_change"):
+            rows = []
+            lines += ["", "برای روشن و خاموش کردن، کلید ربات باید تیک «مدیریت کامل» داشته باشد."]
+        rows.append([{"text": "↩️ برگشت", "callback_data": "adm:menu"}])
         return self.say(chat, "\n".join(lines), {"inline_keyboard": rows})
 
     def admin_command(self, chat, text):

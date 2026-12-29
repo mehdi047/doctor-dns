@@ -6093,6 +6093,7 @@ def forget_server(ip):
             STORE.run("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 3",
                       (r["user_id"], r["ip"]))
     STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("l2tp_error:" + ip, "l2tp_seen:" + ip))
+    STORE.run("DELETE FROM settings WHERE key = ?", ("proxy_state:" + ip,))
     # And the last log it sent, which the logs page kept showing for good.
     STORE.run("DELETE FROM relay_logs WHERE relay = ?", (ip,))
     # A join command that would still let it in, and the name it was given.
@@ -6938,6 +6939,43 @@ def exit_port_problem(port, public, current):
     if port_listened(port):
         return "روی پورت %d سرویس دیگری گوش می‌دهد" % port
     return ""
+
+
+# The four that a customer connects with besides DNS, by what the command line
+# and the API call them, and how their settings' names begin.
+VPN_KEYS = {"wireguard": "wg", "openvpn": "ovpn", "l2tp": "l2tp", "console-proxy": "proxy"}
+
+
+def vpn_form(name):
+    """The panel's form for one of them as it would be drawn now: what the
+    command line and the API change and send back."""
+    key, s = VPN_KEYS[name], setting
+    plans, relays = wg_list(key + "_plans"), wg_list(key + "_relays")
+    form = {"on": "1" if s(key + "_on") == "1" else "0",
+            "relay": [r for r in relay_list() if relays is None or r in relays],
+            "plan": [str(p["id"]) for p in vpn_plans()] if plans is None else plans,
+            "plans_mode": "all" if plans is None else "some"}
+    if key == "proxy":
+        port = proxy_port_now()
+        form.update(on="1" if port else "0",
+                    port=port or int(s("proxy_port_last") or PROXY_DEFAULT),
+                    max=s("proxy_max") or "", guide="0" if s("proxy_guide") == "0" else "1",
+                    other="block" if s("proxy_other") == "block" else "direct")
+        return form
+    form.update(mtu=s(key + "_mtu").strip(), dns=s(key + "_dns"))
+    if key == "wg":
+        form.update(port=wg_port(), ips=s("wg_ips_per_day").strip(),
+                    keepalive=wg_keepalive(), unused=s("wg_unused_days").strip(), name=wg_name(),
+                    endpoint=s("wg_endpoint") or "ip",
+                    self="0" if s("wg_self") == "0" else "1",
+                    bind="0" if s("wg_bind_ip") == "0" else "1")
+    elif key == "ovpn":
+        form.update(udp=ovpn_port(STORE, "udp"), tcp=ovpn_port(STORE, "tcp"),
+                    endpoint=s("ovpn_endpoint") or "ip")
+    else:
+        form.update(ipsec="0" if s("l2tp_ipsec") == "0" else "1", psk=s("l2tp_psk"),
+                    through="1" if s("l2tp_through") == "1" else "0")
+    return form
 
 
 PROXY_DEFAULT = 3128
@@ -9772,6 +9810,12 @@ def devices_cell(p, r):
     if profiles or ovpn_on(STORE):
         wg += ("<label><a href='/%s/ovpn?u=%d'>🔒 پروفایل OpenVPN: %d</a></label>"
                % (p, r["id"], profiles))
+    if setting("l2tp_on") == "1" and STORE.one("SELECT 1 FROM l2tp_accounts WHERE user_id = ?",
+                                               (r["id"],)):
+        wg += "<label><a href='/%s/l2tp'>🔐 حساب L2TP</a></label>" % p
+    if proxy_port_now() and ips and any(x[0] in ips for relay in relay_list()
+                                        for x in proxy_state_of(relay).get("on") or []):
+        wg += "<label><a href='/%s/proxy'>🎮 پروکسی کنسول: وصل</a></label>" % p
     # A device has an address for the DNS and a WireGuard config both: the
     # count beside it is the addresses'.
     return ("<details><summary title='دستگاه‌ها'>📱 %d/%d</summary>%s%s"

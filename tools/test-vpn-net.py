@@ -186,6 +186,8 @@ manage.A = admin
 sent = {}
 manage.tell = lambda what, **form: sent.update({what: form})
 for name, kind in manage.VPN.items():
+    if name == "console-proxy":           # it has neither
+        continue
     manage.vpn_set(name, "dns", "1.1.1.1,8.8.8.8")
     manage.vpn_set(name, "mtu", "1300")
     check("%s: mtu and dns set there too" % name, sent[kind + "-save"]["mtu"] in ("1300", 1300)

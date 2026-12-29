@@ -8708,6 +8708,18 @@ exit 0
 #    return proxy_on(store, ip)
 #
 #
+#def proxy_view(store, user, relays):
+#    """The customer's console proxy, for their page and the bot: each of
+#    their servers that has it on now, with its address and port."""
+#    shown = shown_relays(store, user, relays) if user["status"] != "suspended" else []
+#    servers = [{"relay": ip, "server": wg_server_label(store, ip, relays, shown),
+#                "note": server_note(store, user, ip), "port": port,
+#                # The spare one while its own is filtered, as for the DNS.
+#                "address": relay_dns(store, [ip])[0]}
+#               for ip, port in ((ip, proxy_shown(store, user, ip)) for ip in shown) if port]
+#    return {"on": bool(servers), "servers": servers}
+#
+#
 #def proxy_spec(store, who, never):
 #    """What this relay does with the console proxy."""
 #    only, plans = wg_list(store, "proxy_relays"), wg_list(store, "proxy_plans")
@@ -11738,10 +11750,13 @@ exit 0
 #    return store.q("SELECT * FROM ovpn_devices WHERE user_id = ? ORDER BY id", (uid,))
 #
 #
-#def ovpn_new_device(store, uid, relay):
+#def ovpn_new_device(store, uid, relay, instead_of=None):
 #    """A profile for a customer on a relay: its addresses and its certificate.
+#    instead_of is the profile it takes the place of, gone only once this one
+#    is made, and whose addresses it does not take.
 #    {"ok", "device_id"} or {"ok": False, "error", "message"}."""
-#    if store.one("SELECT id FROM ovpn_devices WHERE user_id = ? AND relay = ?", (uid, relay)):
+#    if store.one("SELECT id FROM ovpn_devices WHERE user_id = ? AND relay = ? AND id != ?",
+#                 (uid, relay, instead_of or 0)):
 #        return {"ok": False, "error": "ovpn_have", "message": "برای این سرور پروفایل OpenVPN دارید"}
 #    try:
 #        pki = ovpn_pki(store)
@@ -11762,6 +11777,9 @@ exit 0
 #                     and ovpn_addresses(n)[1] not in taken), None)
 #        if pair is None:
 #            return {"ok": False, "error": "ovpn_full", "message": "جای پروفایل تازه نمانده است"}
+#        if instead_of:
+#            store.db.execute("DELETE FROM ovpn_devices WHERE id = ? AND user_id = ?",
+#                             (instead_of, uid))
 #        cur = store.db.execute(
 #            "INSERT INTO ovpn_devices (user_id, relay, address, address_tcp, cn, cert,"
 #            " private_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -11872,6 +11890,40 @@ exit 0
 #    if not configs:
 #        return refused("ovpn_not_ready", "OpenVPN هنوز روی هیچ سروری آماده نیست")
 #    return {"ok": True, "configs": configs}
+#
+#
+#OVPN_RENEW_EVERY = 60
+#
+#
+#def ovpn_renew(store, user, device_id):
+#    """A profile made anew on its server, for a file that is lost or in
+#    somebody else's hands: the old one stops within a minute."""
+#    dev = store.one("SELECT * FROM ovpn_devices WHERE id = ? AND user_id = ?",
+#                    (device_id, user["id"]))
+#    if not dev:
+#        return refused("ovpn_not_found", "این پروفایل پیدا نشد")
+#    if not ovpn_on(store):
+#        return refused("ovpn_off", "OpenVPN روی این سرویس روشن نیست")
+#    if user["status"] == "suspended":
+#        return refused("suspended", "این حساب مسدود است")
+#    if not ovpn_plan_allows(store, user):
+#        return refused("ovpn_plan", "پلن این حساب OpenVPN ندارد")
+#    made = parse_ts(dev["created_at"])
+#    if made and (datetime.now(timezone.utc) - made).total_seconds() < OVPN_RENEW_EVERY:
+#        return refused("ovpn_fresh", "این پروفایل همین الان ساخته شده؛ یک دقیقه بعد دوباره بزنید")
+#    res = ovpn_new_device(store, user["id"], dev["relay"], instead_of=dev["id"])
+#    if res.get("ok"):
+#        log(INFO, "OpenVPN profile %d for user %d made anew" % (res["device_id"], user["id"]))
+#        res["message"] = ("پروفایل تازه ساخته شد؛ تا یک دقیقه دیگر کار می‌کند و فایل قبلی دیگر نه. "
+#                          "فایل تازه را در برنامه بگذارید")
+#    return res
+#
+#
+#def delete_ovpn_device(store, uid, device_id):
+#    if not store.run("DELETE FROM ovpn_devices WHERE id = ? AND user_id = ?",
+#                     (device_id, uid)).rowcount:
+#        return refused("ovpn_not_found", "این پروفایل پیدا نشد")
+#    return {"ok": True, "message": "پروفایل OpenVPN حذف شد"}
 #
 #
 #def ovpn_handout(store, uid, device_id, proto):
@@ -12086,6 +12138,18 @@ exit 0
 #                        for r in l2tp_relays_for(store, user, relays)],
 #            "online": bool(row["last_seen"] and row["last_seen"] > recent),
 #            "endpoint": row["last_endpoint"] or ""}
+#
+#
+#def l2tp_new_password(store, user, relays):
+#    """Another password for the customer's L2TP; the old one stops within a
+#    minute."""
+#    if not l2tp_offered(store, user, relays):
+#        return refused("l2tp_off", "L2TP برای این حساب روشن نیست")
+#    l2tp_account(store, user["id"])         # made, where there is none yet
+#    store.run("UPDATE l2tp_accounts SET password = ? WHERE user_id = ?",
+#              (seal(l2tp_random(L2TP_PASS_LEN).encode("ascii")), user["id"]))
+#    return {"ok": True, "message": "رمز تازهٔ L2TP ساخته شد؛ تا یک دقیقه دیگر کار می‌کند و رمز "
+#                                   "قبلی دیگر نه. رمز تازه را در دستگاهتان بگذارید"}
 #
 #
 #def l2tp_spec(store, relay):
@@ -13070,6 +13134,14 @@ exit 0
 #                 for d in store.q("SELECT * FROM %s WHERE user_id = ?" % table, (user["id"],))]
 #    stamp = datetime.now(timezone.utc)
 #    # An L2TP session is kept only while it is up.
+#    mine = {r["ip"] for r in store.q("SELECT ip FROM ips WHERE user_id = ?", (user["id"],))}
+#    for r in store.q("SELECT key, value FROM settings WHERE key LIKE 'proxy_state:%'"):
+#        try:
+#            on = json.loads(r["value"]).get("on") or []
+#        except (ValueError, AttributeError):
+#            continue
+#        rows += [(x[0], "proxy", r["key"].partition(":")[2], stamp.isoformat(timespec="seconds"))
+#                 for x in on if x[0] in mine]
 #    rows += [(s["ip"], "l2tp", s["relay"], stamp.isoformat(timespec="seconds"))
 #             for s in store.q("SELECT * FROM l2tp_sessions WHERE user_id = ?", (user["id"],))]
 #    out = []
@@ -13552,6 +13624,9 @@ exit 0
 #                    if host and store.setting("doq:" + ip) == "1" else None,
 #                    # The console proxy there: its port, at the same address.
 #                    "proxy": proxy_shown(store, user, ip)})
+#        spare = relay_dns(store, [ip])[0]
+#        if spare != ip:                     # its own address is filtered
+#            out[-1]["address"] = spare
 #    return out
 #
 #
@@ -15315,8 +15390,10 @@ exit 0
 #    shown = shown_relays(store, u, relays)
 #    return dict({k: u[k] for k in ("status", "used_bytes", "quota_bytes", "expires_at")},
 #                ok=True, dns=relay_dns(store, shown),
-#                servers=[{"ip": relay_dns(store, [ip])[0], "note": server_note(store, u, ip)}
-#                         for ip in shown])
+#                servers=[{"ip": relay_dns(store, [ip])[0], "note": server_note(store, u, ip),
+#                          "n": n, "proxy": proxy_shown(store, u, ip)
+#                          if u["status"] != "suspended" else None}
+#                         for n, ip in enumerate(shown, 1)])
 #
 #
 #def keep_tunnel_health(store, relay, health):
@@ -16260,6 +16337,15 @@ exit 0
 #                   else ovpn_handout(self.store, user["id"], dev, str(body.get("proto") or "")))
 #            res.pop("error", None)
 #            return self.reply(200, res)
+#        if self.path in ("/user-ovpn-renew", "/user-l2tp-reset"):
+#            user = self._session_user(body.get("session"))
+#            if not user:
+#                return self.reply(200, {"ok": False, "message": "نشست معتبر نیست"})
+#            res = (l2tp_new_password(self.store, user, self.relays)
+#                   if self.path == "/user-l2tp-reset"
+#                   else ovpn_renew(self.store, user, whole(body.get("id"), 1, 2 ** 53) or 0))
+#            res.pop("error", None)
+#            return self.reply(200, res)
 #        if self.path == "/user-doh-reset":
 #            user = self._session_user(body.get("session"))
 #            if not user:
@@ -16948,6 +17034,7 @@ exit 0
 #        "ovpn_on": bool(ovpn_on(store) and ovpn_plan_allows(store, user)
 #                        and (ovpn_offered(store, user, relays) or ovpn_devices_of(store, user["id"]))),
 #        "l2tp_on": l2tp_offered(store, user, relays),
+#        "proxy_on": proxy_view(store, user, relays)["on"],
 #        "max_ips": user["max_ips"],
 #        "extra_devices": user["extra_devices"] or 0,
 #        "device_offer": device_offer(store, user),
@@ -17030,6 +17117,114 @@ exit 0
 #
 #MANAGE_WHY = ("این کار کلیدی می‌خواهد که با تیک «مدیریت کامل» ساخته شده باشد "
 #              "(پنل ادمین، صفحهٔ API)")
+#
+#
+#ADMIN_BIN = "/usr/local/bin/smartdns-admin"
+#ADMIN_CODE, ADMIN_CODE_LOCK = [None], threading.Lock()
+#
+#
+#def admin_code():
+#    """The admin panel's code, loaded once, when first asked: its forms and
+#    their checks are the only ones the VPNs' settings have."""
+#    with ADMIN_CODE_LOCK:
+#        if ADMIN_CODE[0] is None:
+#            import importlib.machinery
+#            import importlib.util
+#            loader = importlib.machinery.SourceFileLoader("smartdns_admin_code", ADMIN_BIN)
+#            mod = importlib.util.module_from_spec(
+#                importlib.util.spec_from_loader("smartdns_admin_code", loader))
+#            loader.exec_module(mod)
+#            mod.log = lambda level, msg: None
+#            mod.CFG = mod.load_config()
+#            mod.STORE = mod.Store(mod.DB)
+#            ADMIN_CODE[0] = mod
+#    return ADMIN_CODE[0]
+#
+#
+## The admin form's fields as the API names them: on or off, a number (null
+## for off or the usual), or one of some words.
+#VPN_SWITCHES = {"on": "on", "self": "customers_make", "bind": "registered_ips_only",
+#                "ipsec": "ipsec", "through": "all_traffic", "guide": "guide"}
+#VPN_NUMBERS = {"port": "port", "udp": "udp_port", "tcp": "tcp_port", "mtu": "mtu",
+#               "keepalive": "keepalive", "ips": "ips_per_day", "unused": "unused_days",
+#               "max": "max_connections"}
+#VPN_WORDS = {"dns": "dns", "endpoint": "endpoint", "name": "tunnel_name", "other": "other_sites",
+#             "psk": "psk"}
+#VPN_CHOICES = {"endpoint": ("ip", "domain"), "other": ("direct", "block")}
+#
+#
+#def vpn_settings(store, name):
+#    """One of them as the API shows it. The L2TP key is only said to be set."""
+#    A = admin_code()
+#    form, key = A.vpn_form(name), A.VPN_KEYS[name]
+#    out = {"name": name}
+#    for k, v in form.items():
+#        if k in VPN_SWITCHES:
+#            out[VPN_SWITCHES[k]] = str(v) == "1"
+#        elif k in VPN_NUMBERS:
+#            out[VPN_NUMBERS[k]] = int(v) if str(v).isdigit() and (int(v) or k == "keepalive") else None
+#        elif k == "psk":
+#            out["psk_set"] = bool(v)
+#        elif k in VPN_WORDS:
+#            out[VPN_WORDS[k]] = v
+#    out["plans"] = "all" if form["plans_mode"] == "all" else [int(x) for x in form["plan"]]
+#    known = A.relay_list()
+#    out["relays"] = "all" if set(form["relay"]) == set(known) else form["relay"]
+#    if key == "proxy":
+#        states = {ip: A.proxy_state_of(ip) for ip in known}
+#        out["state"] = [{"relay": ip, "running": bool(out["on"] and s.get("port") == out["port"]),
+#                         "error": str(s.get("error") or ""), "connected": len(s.get("on") or [])}
+#                        for ip, s in states.items()]
+#    else:
+#        out["state"] = [{"relay": ip, "error": store.setting("%s_error:%s" % (key, ip)) or ""}
+#                        for ip in known]
+#        out["configs"] = store.one("SELECT count(*) c FROM " + {
+#            "wg": "wg_devices", "ovpn": "ovpn_devices", "l2tp": "l2tp_accounts"}[key])["c"]
+#    return out
+#
+#
+#def vpn_form_with(A, name, body):
+#    """(the admin form as it is now with these changes, "") or (None, why)."""
+#    form = A.vpn_form(name)
+#    names = {api: k for part in (VPN_SWITCHES, VPN_NUMBERS, VPN_WORDS) for k, api in part.items()
+#             if k in form}
+#    if not body:
+#        return None, "چیزی برای تغییر نفرستاده‌اید"
+#    for field, value in body.items():
+#        k = names.get(field)
+#        if field == "plans":
+#            ids = {str(p["id"]) for p in A.vpn_plans()}
+#            if value == "all":
+#                form.update(plans_mode="all", plan=[])
+#            elif isinstance(value, list) and all(str(x) in ids for x in value):
+#                form.update(plans_mode="some", plan=[str(x) for x in value])
+#            else:
+#                return None, "plans باید \"all\" یا فهرست شناسهٔ پلن‌ها باشد"
+#        elif field == "relays":
+#            known = A.relay_list()
+#            if value == "all":
+#                form["relay"] = known
+#            elif isinstance(value, list) and all(x in known for x in value):
+#                form["relay"] = value
+#            else:
+#                return None, "relays باید \"all\" یا فهرست آی‌پی رله‌ها باشد"
+#        elif k is None:
+#            return None, "«%s» اینجا نیست؛ یکی از این‌ها: %s" % (
+#                str(field)[:40], "، ".join(sorted(names) + ["plans", "relays"]))
+#        elif k in VPN_SWITCHES:
+#            if not isinstance(value, bool):
+#                return None, "%s باید true یا false باشد" % field
+#            form[k] = "1" if value else "0"
+#        elif k in VPN_NUMBERS:
+#            if value is not None and (isinstance(value, bool) or not isinstance(value, int)
+#                                      or not 0 <= value <= 99999):
+#                return None, "%s باید عدد یا null باشد" % field
+#            form[k] = "" if value is None and k not in ("udp", "tcp", "keepalive") else str(value or 0)
+#        elif not isinstance(value, str) or k in VPN_CHOICES and value not in VPN_CHOICES[k]:
+#            return None, "%s باید %s باشد" % (field, " یا ".join(VPN_CHOICES.get(k) or ("متن",)))
+#        else:
+#            form[k] = value
+#    return form, ""
 #
 #
 #class AdminAPI:
@@ -17527,6 +17722,110 @@ exit 0
 #                     "doh_reset": True, "configs_removed": configs,
 #                     "user": admin_user_view(self.store, fresh, self.relays)}
 #
+#    # What a customer connects with besides DNS, for the operator: by account
+#    # number, so for those with no Telegram too.
+#    def api_admin_connections(self, body, uid):
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        return 200, {"ok": True, "wireguard": wg_view(self.store, user, self.relays),
+#                     "openvpn": ovpn_view(self.store, user, self.relays),
+#                     "l2tp": l2tp_view(self.store, user, self.relays),
+#                     "console_proxy": proxy_view(self.store, user, self.relays)}
+#
+#    def api_admin_wg_new(self, body, uid):
+#        """The operator's own making, so whatever customers may do."""
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        relay, made = str(body.get("relay") or "").strip() or None, []
+#        while True:
+#            res = create_wg_device(self.store, user["id"], self.relays, relay=relay)
+#            if not res.get("ok"):
+#                break
+#            made.append(res["device_id"])
+#            if relay:
+#                break
+#        if not made:
+#            return (409 if res["error"] == "wg_have" else 400), res
+#        self.admin_log("%d WireGuard config(s) made for user #%d" % (len(made), user["id"]))
+#        every = wg_handout_all(self.store, user, self.relays)["configs"]
+#        return 201, {"ok": True, "message": "کانفیگ وایرگارد ساخته شد؛ تا یک دقیقهٔ دیگر روی سرور "
+#                     "فعال می‌شود", "device_ids": made,
+#                     "configs": [c for c in every if c["id"] in made]}
+#
+#    def api_admin_wg_get(self, body, uid, dev):
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        res = wg_handout(self.store, user["id"], int(dev))
+#        return (200 if res.get("ok") else 404), res
+#
+#    def api_admin_wg_delete(self, body, uid, dev):
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        res = delete_wg_device(self.store, user["id"], int(dev))
+#        if res.get("ok"):
+#            self.admin_log("WireGuard config %s of user #%d deleted" % (dev, user["id"]))
+#        return (200 if res.get("ok") else 404), res
+#
+#    def api_admin_ovpn_all(self, body, uid):
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        res = ovpn_handout_all(self.store, user, self.relays)
+#        return (200 if res.get("ok") else 409), res
+#
+#    def api_admin_ovpn_delete(self, body, uid, dev):
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        res = delete_ovpn_device(self.store, user["id"], int(dev))
+#        if res.get("ok"):
+#            self.admin_log("OpenVPN profile %s of user #%d deleted" % (dev, user["id"]))
+#        return (200 if res.get("ok") else 404), res
+#
+#    def api_admin_ovpn_renew(self, body, uid, dev):
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        self.admin_log("OpenVPN profile %s of user #%d made anew" % (dev, user["id"]))
+#        return self.ovpn_renewed(user, dev)
+#
+#    def api_admin_l2tp_reset(self, body, uid):
+#        user, err = self.admin_target(uid)
+#        if err:
+#            return err
+#        self.admin_log("a new L2TP password for user #%d" % user["id"])
+#        return self.l2tp_renewed(user)
+#
+#    def api_admin_vpn(self, body):
+#        """WireGuard, OpenVPN, L2TP and the console proxy: every setting of
+#        each, and how it is on each relay. The owner's key only."""
+#        if getattr(self, "_seller", None):
+#            return 403, refused("owner_only", "فقط کلید صاحب سرویس")
+#        return 200, {"ok": True, "can_change": self.may_manage(),
+#                     "vpn": [vpn_settings(self.store, n) for n in admin_code().VPN_KEYS]}
+#
+#    def api_admin_vpn_edit(self, body, name):
+#        """Changed as the admin panel's own form would: what is sent on top of
+#        what is set, through its checks, all of it or none."""
+#        A = admin_code()
+#        if name not in A.VPN_KEYS:
+#            return 404, refused("vpn_not_found", "یکی از این‌ها: " + "، ".join(A.VPN_KEYS))
+#        form, why = vpn_form_with(A, name, body)
+#        if why:
+#            return 400, refused("bad_field", why)
+#        doer = A._Doer()
+#        doer.action(A.VPN_KEYS[name] + "-save", {
+#            k: [str(x) for x in v] if isinstance(v, list) else [str(v)] for k, v in form.items()})
+#        said = doer.said.lstrip("!")
+#        if doer.said.startswith("!"):
+#            return 400, refused("refused", said)
+#        self.admin_log("%s settings changed: %s" % (name, ", ".join(sorted(body))))
+#        return 200, {"ok": True, "message": said, "vpn": vpn_settings(self.store, name)}
+#
 #    def server_target(self, ip):
 #        return None if ip in self.relays else (404, refused("server_not_found",
 #                                                            "این سرور در فهرست نیست"))
@@ -17952,7 +18251,10 @@ exit 0
 #        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_get"),
 #        ("DELETE", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_delete"),
 #        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/ovpn$"), "ovpn_all"),
+#        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/ovpn/(\d{1,12})/renew$"), "ovpn_renew"),
 #        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/l2tp$"), "l2tp"),
+#        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/l2tp/reset$"), "l2tp_reset"),
+#        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/proxy$"), "proxy"),
 #        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/credentials$"), "credentials"),
 #        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/password$"), "password"),
 #        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/login-link$"), "login_link"),
@@ -18005,6 +18307,18 @@ exit 0
 #        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/ips$"), "admin_add_ip"),
 #        ("DELETE", re.compile(r"/api/v1/admin/users/(\d{1,12})/ips/([0-9.]{7,15})$"),
 #         "admin_remove_ip"),
+#        ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})/connections$"), "admin_connections"),
+#        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/wg$"), "admin_wg_new"),
+#        ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})/wg/(\d{1,12})$"), "admin_wg_get"),
+#        ("DELETE", re.compile(r"/api/v1/admin/users/(\d{1,12})/wg/(\d{1,12})$"), "admin_wg_delete"),
+#        ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})/ovpn$"), "admin_ovpn_all"),
+#        ("DELETE", re.compile(r"/api/v1/admin/users/(\d{1,12})/ovpn/(\d{1,12})$"),
+#         "admin_ovpn_delete"),
+#        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/ovpn/(\d{1,12})/renew$"),
+#         "admin_ovpn_renew"),
+#        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/l2tp/reset$"), "admin_l2tp_reset"),
+#        ("GET", re.compile(r"/api/v1/admin/vpn$"), "admin_vpn"),
+#        ("PATCH", re.compile(r"/api/v1/admin/vpn/([a-z0-9-]{1,20})$"), "admin_vpn_edit"),
 #        ("GET", re.compile(r"/api/v1/admin/servers$"), "admin_servers"),
 #        ("GET", re.compile(r"/api/v1/admin/tickets$"), "admin_tickets"),
 #        ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})$"), "admin_ticket"),
@@ -18018,7 +18332,8 @@ exit 0
 #    # that permission as well, and the owner's own.
 #    MANAGE_ROUTES = frozenset((
 #        "admin_user_delete", "admin_plan_new", "admin_plan_edit", "admin_plan_delete",
-#        "admin_trial_edit", "admin_server_restart", "admin_server_maintenance", "custom_plan"))
+#        "admin_trial_edit", "admin_server_restart", "admin_server_maintenance", "custom_plan",
+#        "admin_vpn_edit"))
 #
 #    def may_manage(self):
 #        key = self._key
@@ -18416,6 +18731,39 @@ exit 0
 #            return err
 #        res = ovpn_handout_all(self.store, user, self.relays)
 #        return (200 if res.get("ok") else 409), res
+#
+#    def api_ovpn_renew(self, body, tg, dev):
+#        user, err = self.customer(tg)
+#        return err or self.ovpn_renewed(user, dev)
+#
+#    def ovpn_renewed(self, user, dev):
+#        res = ovpn_renew(self.store, user, int(dev))
+#        if not res.get("ok"):
+#            return {"ovpn_not_found": 404, "ovpn_fresh": 429, "ovpn_pki": 500,
+#                    "ovpn_full": 500}.get(res["error"], 409), res
+#        res["configs"] = [c for c in ovpn_handout_all(self.store, user, self.relays).get("configs")
+#                          or [] if c["id"] == res["device_id"]]
+#        return 200, res
+#
+#    def api_l2tp_reset(self, body, tg):
+#        user, err = self.customer(tg)
+#        return err or self.l2tp_renewed(user)
+#
+#    def l2tp_renewed(self, user):
+#        res = l2tp_new_password(self.store, user, self.relays)
+#        return (200, dict(l2tp_view(self.store, user, self.relays), **res)) if res.get("ok") \
+#            else (409, res)
+#
+#    def api_proxy(self, body, tg):
+#        """The console proxy: each server's address and port. It asks for no
+#        password; the registered address is what lets the customer in."""
+#        user, err = self.customer(tg)
+#        if err:
+#            return err
+#        view = proxy_view(self.store, user, self.relays)
+#        if not view["on"]:
+#            return 409, refused("proxy_off", "پروکسی کنسول برای این حساب روشن نیست")
+#        return 200, dict(view, ok=True)
 #
 #    def api_l2tp(self, body, tg):
 #        """The customer's L2TP sign-in: servers, name, password and key - the
@@ -26727,7 +27075,8 @@ exit 0
 #                  profile_url="/doh-setup/%s.mobileconfig" % token,
 #                  dns=html.escape("، ".join(i for i in (user or {}).get("dns") or [] if is_ipv4(i))
 #                                  or answer_ip()),
-#                  setup=dns_box(user) + SUB_NOTE + doh_box(info, profile="/doh-setup/%s.mobileconfig" % token, setup=True))
+#                  setup=dns_box(user) + SUB_NOTE + doh_box(info, profile="/doh-setup/%s.mobileconfig" % token, setup=True)
+#                  + proxy_box(user))
 #    if user and user.get("ok"):
 #        used, quota = int(user.get("used_bytes") or 0), int(user.get("quota_bytes") or 0)
 #        exp = user.get("expires_at") or ""
@@ -28358,7 +28707,8 @@ exit 0
 #        if len(rows) > 1:
 #            out.append("<h3>%s</h3>" % html.escape(
 #                str(s.get("note") or "")[:120] or "سرور %d" % int(s.get("n") or 0)))
-#        out.append(copy_field(s["ip"], "آدرس (Address)") + copy_field(str(port), "پورت (Port)"))
+#        at = str(s.get("address") or "")
+#        out.append(copy_field(at if is_ipv4(at) else s["ip"], "آدرس (Address)") + copy_field(str(port), "پورت (Port)"))
 #    out.append("<h3>روی PS5</h3>"
 #               "<p class='note'>Settings ← Network ← Settings ← Set Up Internet Connection؛ روی شبکهٔ "
 #               "خودتان دکمهٔ Options را بزنید ← Advanced Settings ← Proxy Server را روی Use بگذارید "
@@ -28394,6 +28744,9 @@ exit 0
 #            s.get("server") or s["relay"], " (%s)" % s["note"] if s.get("note") else "")))
 #    out.append(copy_field(lt.get("name") or "", "Account — نام کاربری"))
 #    out.append(copy_field(lt.get("password") or "", "Password — رمز"))
+#    out.append("<form method='post' action='/l2tp-reset' style='margin:0 16px 4px' onsubmit="
+#               "\"return confirm('رمز فعلی از کار می‌افتد و باید رمز تازه را در دستگاهتان بگذارید. "
+#               "ادامه می‌دهید؟')\"><button class='ghost small'>ساختن رمز تازه</button></form>")
 #    if lt.get("psk"):
 #        out.append(copy_field(lt["psk"], "Secret — کلید مشترک (PSK)"))
 #        out.append((L2TP_FULL_HELP if full else L2TP_HELP) + "</details>")
@@ -28419,6 +28772,10 @@ exit 0
 #            if proto in (c.get("files") or {}):
 #                out.append("<a class='btn%s' href='/ovpn/%d-%s.ovpn'>دانلود فایل %s</a>"
 #                           % ("" if proto == "udp" else " ghost", c["id"], proto, proto.upper()))
+#        out.append("<form method='post' action='/ovpn-renew' style='margin:0 16px 4px' onsubmit="
+#                   "\"return confirm('فایل فعلی این سرور از کار می‌افتد و باید فایل تازه را در برنامه "
+#                   "بگذارید. ادامه می‌دهید؟')\"><input type='hidden' name='id' value='%d'>"
+#                   "<button class='ghost small'>ساختن فایل تازه</button></form>" % c["id"])
 #        out.append("</div>")
 #    return "".join(out) + OVPN_HELP + "<a class='btn ghost' href='/#ovpn'>برگشت</a>"
 #
@@ -29337,6 +29694,16 @@ exit 0
 #                return self.redirect("/", "الان نشد، چند دقیقه دیگر", bad=True)
 #            return self.redirect("/", res.get("message", ""), bad=not res.get("ok"))
 #
+#        if path in ("/ovpn-renew", "/l2tp-reset"):
+#            if not self.session():
+#                return self.redirect("/login")
+#            raw = self.form().get("id") or ""
+#            res = self.ask_panel("/user-" + path[1:], {"id": int(raw) if raw.isdigit() else 0})
+#            if res is None:
+#                return self.redirect("/", "الان نشد، چند دقیقه دیگر", bad=True)
+#            return self.redirect("/ovpn" if path == "/ovpn-renew" and res.get("ok") else "/",
+#                                 res.get("message", ""), bad=not res.get("ok"))
+#
 #        if path in ("/wg-new", "/wg-del"):
 #            if not self.session():
 #                return self.redirect("/login")
@@ -29712,6 +30079,7 @@ exit 0
 #            "<h1>آدرس‌های DNS شما</h1><div class='sub'>%s</div>" % html.escape(brand())
 #            + dns_box(user) + SUB_NOTE
 #            + doh_box(info, profile="/doh-setup/%s.mobileconfig" % token, setup=True)
+#            + proxy_box(user)
 #            + "<p class='alt'><a href='/'>ورود به حساب</a></p>")
 #
 #    def send_site(self, kind, values):
@@ -37388,6 +37756,7 @@ exit 0
 #            STORE.run("DELETE FROM ips WHERE user_id = ? AND ip = ? AND wg = 3",
 #                      (r["user_id"], r["ip"]))
 #    STORE.run("DELETE FROM settings WHERE key IN (?, ?)", ("l2tp_error:" + ip, "l2tp_seen:" + ip))
+#    STORE.run("DELETE FROM settings WHERE key = ?", ("proxy_state:" + ip,))
 #    # And the last log it sent, which the logs page kept showing for good.
 #    STORE.run("DELETE FROM relay_logs WHERE relay = ?", (ip,))
 #    # A join command that would still let it in, and the name it was given.
@@ -38233,6 +38602,43 @@ exit 0
 #    if port_listened(port):
 #        return "روی پورت %d سرویس دیگری گوش می‌دهد" % port
 #    return ""
+#
+#
+## The four that a customer connects with besides DNS, by what the command line
+## and the API call them, and how their settings' names begin.
+#VPN_KEYS = {"wireguard": "wg", "openvpn": "ovpn", "l2tp": "l2tp", "console-proxy": "proxy"}
+#
+#
+#def vpn_form(name):
+#    """The panel's form for one of them as it would be drawn now: what the
+#    command line and the API change and send back."""
+#    key, s = VPN_KEYS[name], setting
+#    plans, relays = wg_list(key + "_plans"), wg_list(key + "_relays")
+#    form = {"on": "1" if s(key + "_on") == "1" else "0",
+#            "relay": [r for r in relay_list() if relays is None or r in relays],
+#            "plan": [str(p["id"]) for p in vpn_plans()] if plans is None else plans,
+#            "plans_mode": "all" if plans is None else "some"}
+#    if key == "proxy":
+#        port = proxy_port_now()
+#        form.update(on="1" if port else "0",
+#                    port=port or int(s("proxy_port_last") or PROXY_DEFAULT),
+#                    max=s("proxy_max") or "", guide="0" if s("proxy_guide") == "0" else "1",
+#                    other="block" if s("proxy_other") == "block" else "direct")
+#        return form
+#    form.update(mtu=s(key + "_mtu").strip(), dns=s(key + "_dns"))
+#    if key == "wg":
+#        form.update(port=wg_port(), ips=s("wg_ips_per_day").strip(),
+#                    keepalive=wg_keepalive(), unused=s("wg_unused_days").strip(), name=wg_name(),
+#                    endpoint=s("wg_endpoint") or "ip",
+#                    self="0" if s("wg_self") == "0" else "1",
+#                    bind="0" if s("wg_bind_ip") == "0" else "1")
+#    elif key == "ovpn":
+#        form.update(udp=ovpn_port(STORE, "udp"), tcp=ovpn_port(STORE, "tcp"),
+#                    endpoint=s("ovpn_endpoint") or "ip")
+#    else:
+#        form.update(ipsec="0" if s("l2tp_ipsec") == "0" else "1", psk=s("l2tp_psk"),
+#                    through="1" if s("l2tp_through") == "1" else "0")
+#    return form
 #
 #
 #PROXY_DEFAULT = 3128
@@ -41067,6 +41473,12 @@ exit 0
 #    if profiles or ovpn_on(STORE):
 #        wg += ("<label><a href='/%s/ovpn?u=%d'>🔒 پروفایل OpenVPN: %d</a></label>"
 #               % (p, r["id"], profiles))
+#    if setting("l2tp_on") == "1" and STORE.one("SELECT 1 FROM l2tp_accounts WHERE user_id = ?",
+#                                               (r["id"],)):
+#        wg += "<label><a href='/%s/l2tp'>🔐 حساب L2TP</a></label>" % p
+#    if proxy_port_now() and ips and any(x[0] in ips for relay in relay_list()
+#                                        for x in proxy_state_of(relay).get("on") or []):
+#        wg += "<label><a href='/%s/proxy'>🎮 پروکسی کنسول: وصل</a></label>" % p
 #    # A device has an address for the DNS and a WireGuard config both: the
 #    # count beside it is the addresses'.
 #    return ("<details><summary title='دستگاه‌ها'>📱 %d/%d</summary>%s%s"
@@ -54188,7 +54600,7 @@ exit 0
 #    line "routes [...]" "domains: through the exit, another DNS, blocked"
 #    line "templates [...]" "the templates, and which services each opens"
 #    line "servers [...]" "how each is; add, install, upgrade, cap, logs"
-#    line "vpn [...]" "WireGuard, OpenVPN, L2TP: on, off, ports, plans"
+#    line "vpn [...]" "WireGuard, OpenVPN, L2TP, console-proxy: on, off, ports, plans"
 #    line "bot [...]" "the Telegram bot: setup, on, off, test, send"
 #    line "stats [days]" "customers, traffic, services, money"
 #    line "admins [...]" "the other admins, and what was done"
@@ -54986,7 +55398,7 @@ exit 0
 #}
 #part_vpn() {
 #    part "VPN" \
-#        'WireGuard, OpenVPN and L2TP|on or off, port, configs - d-dns vpn|run vpn list' \
+#        'WireGuard, OpenVPN, L2TP and the console proxy|on or off, port, configs - d-dns vpn|run vpn list' \
 #        'One with all its settings|d-dns vpn show|on_one vpn "Which one?" vpn show' \
 #        'Turn one on|d-dns vpn on|on_one vpn "Which one?" vpn on' \
 #        '!Turn one off|d-dns vpn off|on_one vpn "Which one?" vpn off' \
@@ -55294,6 +55706,8 @@ exit 0
 #    "server.cert": ("its certificate runs out in %(days)d days",
 #                    "گواهی HTTPSش تا %(days)d روز دیگر تمام می‌شود"),
 #    "forwards": ("Separate DNS", "DNS جداگانهٔ دامنه‌ها"),
+#    "server.vpn": ("%(what)s did not come up there: %(why)s",
+#                   "%(what)s آنجا بالا نیامده: %(why)s"),
 #    "forwards.ok": ("every one answers", "همه جواب می‌دهند"),
 #    "forwards.warn": ("no answer for: %(names)s", "برای این‌ها جواب نمی‌دهد: %(names)s"),
 #    "broken": ("could not be checked: %(why)s", "بررسی نشد: %(why)s"),
@@ -55666,6 +56080,18 @@ exit 0
 #                here = unit_states([unit]).get(unit, (False,))[0]
 #                wrong.append(finding("bad", "server", "server.tunnel", name_values=name,
 #                                     fix=("restart", unit) if here else None, tip="tip.relay"))
+#            for key, what in (("wg", "WireGuard"), ("ovpn", "OpenVPN"), ("l2tp", "L2TP")):
+#                why = settings.get("%s_error:%s" % (key, ip))
+#                if why and settings.get(key + "_on") == "1":
+#                    wrong.append(finding("warn", "server", "server.vpn", name_values=name,
+#                                         what=what, why=why[:200]))
+#            try:
+#                why = json.loads(settings.get("proxy_state:" + ip) or "{}").get("error")
+#            except (ValueError, AttributeError):
+#                why = ""
+#            if why and settings.get("proxy_port"):
+#                wrong.append(finding("warn", "server", "server.vpn", name_values=name,
+#                                     what="console proxy", why=str(why)[:200]))
 #            if m["disk_total"]:
 #                pct = int(100 * (m["disk_used"] or 0) / m["disk_total"])
 #                if pct >= 90:
@@ -58486,7 +58912,7 @@ exit 0
 #
 #
 ## ----------------------------------------------------------------- vpn, bot
-#VPN = {"wireguard": "wg", "openvpn": "ovpn", "l2tp": "l2tp"}
+#VPN = {"wireguard": "wg", "openvpn": "ovpn", "l2tp": "l2tp", "console-proxy": "proxy"}
 #SOLD = {"wireguard": "wg_devices", "openvpn": "ovpn_devices", "l2tp": "l2tp_accounts"}
 ## What each can be told: the form's field, and what it is.
 #VPN_FIELDS = {
@@ -58506,7 +58932,19 @@ exit 0
 #    "l2tp": {"ipsec": ("ipsec", "on or off"),
 #             "mtu": ("mtu", "1200 to 1460, or off for the usual 1280"),
 #             "dns": ("dns", "one or two addresses with a comma, or off for the relay's own"),
-#             "key": ("psk", "the shared key of IPsec; asked for, never shown while typed")}}
+#             "key": ("psk", "the shared key of IPsec; asked for, never shown while typed"),
+#             "all-traffic": ("through", "all of the customer's internet through the relay: on or off")},
+#    "console-proxy": {"port": ("port", "TCP port, 1024 to 65535"),
+#                      "connections": ("max", "at once from one address, 20 to 2000, or off for the usual 400"),
+#                      "guide": ("guide", "customers see its address and steps: on or off"),
+#                      "other-sites": ("other", "names outside the template: direct or block")}}
+#
+#
+#def vpn_in_use(name):
+#    """The customers' configs of it there are; for the proxy, who is on it now."""
+#    if name in SOLD:
+#        return A.STORE.one("SELECT count(*) c FROM " + SOLD[name])["c"]
+#    return sum(len(A.proxy_state_of(r).get("on") or []) for r in A.relay_list())
 #
 #
 #def vpn_named(name):
@@ -58521,26 +58959,8 @@ exit 0
 #
 #
 #def vpn_form(name):
-#    """The panel's form for this VPN as it would be drawn now."""
-#    key, s = VPN[name], A.setting
-#    plans, relays = A.wg_list(key + "_plans"), A.wg_list(key + "_relays")
-#    form = {"on": s(key + "_on"),
-#            "relay": [r for r in A.relay_list() if relays is None or r in relays],
-#            "plan": [str(p["id"]) for p in vpn_plans()] if plans is None else plans,
-#            "plans_mode": "all" if plans is None else "some",
-#            "mtu": s(key + "_mtu").strip(), "dns": s(key + "_dns")}
-#    if name == "wireguard":
-#        form.update(port=A.wg_port(), ips=s("wg_ips_per_day").strip(),
-#                    keepalive=A.wg_keepalive(), unused=s("wg_unused_days").strip(), name=A.wg_name(),
-#                    endpoint=s("wg_endpoint") or "ip",
-#                    self="0" if s("wg_self") == "0" else "1", bind="0" if s("wg_bind_ip") == "0" else "1")
-#    elif name == "openvpn":
-#        form.update(udp=A.ovpn_port(A.STORE, "udp"), tcp=A.ovpn_port(A.STORE, "tcp"),
-#                    endpoint=s("ovpn_endpoint") or "ip")
-#    else:
-#        form.update(ipsec="0" if s("l2tp_ipsec") == "0" else "1", psk=s("l2tp_psk"),
-#                    through="1" if s("l2tp_through") == "1" else "0")
-#    return form
+#    """The panel's form for this one as it would be drawn now."""
+#    return A.vpn_form(name)
 #
 #
 #def vpn_save(name, **new):
@@ -58558,10 +58978,11 @@ exit 0
 #        f = vpn_form(name)
 #        port = {"wireguard": lambda: "%s udp" % f["port"],
 #                "openvpn": lambda: ", ".join("%s %s" % (f[x], x) for x in ("udp", "tcp") if f[x]),
-#                "l2tp": lambda: "1701 udp" + (", IPsec" if f["ipsec"] == "1" else "")}[name]()
+#                "l2tp": lambda: "1701 udp" + (", IPsec" if f["ipsec"] == "1" else ""),
+#                "console-proxy": lambda: "%s tcp" % f["port"]}[name]()
 #        rows.append([name, "on" if f["on"] == "1" else "off", port,
 #                     "all" if f["plans_mode"] == "all" else len(f["plan"]), len(f["relay"]),
-#                     A.STORE.one("SELECT count(*) c FROM " + SOLD[name])["c"]])
+#                     vpn_in_use(name)])
 #    table(["VPN", "", "PORT", "PLANS", "RELAYS", "CONFIGS"], rows)
 #    print("\n " + grey("one in full:  d-dns vpn show <name>"))
 #
@@ -58570,7 +58991,9 @@ exit 0
 #    v = form[VPN_FIELDS[name][field][0]]
 #    if field == "key":
 #        return "set" if v else "not set"
-#    if field in ("self", "bind", "ipsec"):
+#    if field == "connections" and not v:
+#        return "the usual"
+#    if field in ("self", "bind", "ipsec", "all-traffic", "guide"):
 #        return "on" if v == "1" else "off"
 #    if field in ("mtu", "dns") and not v:
 #        return "the usual" if field == "mtu" else "the relay's own"
@@ -58592,7 +59015,7 @@ exit 0
 #    key = vpn_named(name)
 #    if not on:
 #        # Off must work whatever else is wrong with its settings.
-#        A.put_setting(key + "_on", "0")
+#        A.put_setting(*((key + "_on", "0") if key != "proxy" else ("proxy_port", "")))
 #        A.audit("terminal", "", key + "-save", "on=0", "ok")
 #        print(" %s is off; on the relays within a minute" % name)
 #        return
@@ -58617,11 +59040,14 @@ exit 0
 #            print(" the new key: %s" % bold(value))
 #    elif not value:
 #        raise Stop("missing: value - %s" % about)
-#    elif field in ("self", "bind", "ipsec"):
+#    elif field in ("self", "bind", "ipsec", "all-traffic", "guide"):
 #        value = "1" if on_off(value) else "0"
 #    elif field == "endpoint":
 #        if value not in ("ip", "domain"):
 #            raise Stop("ip or domain")
+#    elif field == "other-sites":
+#        if value not in ("direct", "block"):
+#            raise Stop("direct or block")
 #    elif field == "dns":
 #        value = "" if value == "off" else value
 #    elif field != "name":
@@ -58629,7 +59055,7 @@ exit 0
 #        value = "0" if not value and field in ("udp", "tcp", "keepalive") else value
 #    # Each of these is written into what the customers already have.
 #    if field in ("port", "udp", "tcp", "key", "ipsec"):
-#        n = A.STORE.one("SELECT count(*) c FROM " + SOLD[name])["c"]
+#        n = vpn_in_use(name)
 #        if n and not sure("the %d customers' configs there are now need changing too; go ahead?" % n):
 #            return
 #    vpn_save(name, **{form_key: value})
@@ -59280,7 +59706,7 @@ exit 0
 #        "alerts": (servers_alerts, [], "the latest alerts"),
 #    },
 #    "vpn": {
-#        "list": (vpn_list, [], "WireGuard, OpenVPN and L2TP"),
+#        "list": (vpn_list, [], "WireGuard, OpenVPN, L2TP and the console proxy"),
 #        "on": (lambda n: vpn_power(n, True), [("vpn", "which: " + ", ".join(VPN), None)], "turn on"),
 #        "off": (lambda n: sure("%s stops for everyone on it; go ahead?" % n) and vpn_power(n, False),
 #                [("vpn", "which: " + ", ".join(VPN), None)], "turn off"),
@@ -59425,7 +59851,7 @@ exit 0
 #                 "exits": [A.exit_address()] + A.node_list()}[kind]
 #        return [(h, h, A.setting("server_name:" + h) or "") for h in hosts]
 #    if kind == "vpn":
-#        return [(n, n, "on" if A.setting(k + "_on") == "1" else "off") for n, k in VPN.items()]
+#        return [(n, n, "on" if vpn_form(n)["on"] == "1" else "off") for n in VPN]
 #    raise Stop("no such list")
 #
 #
@@ -60501,7 +60927,21 @@ exit 0
 #           "دیگری را روشن کنید. در اندروید اگر «Private DNS» روشن است خاموشش کنید. کانفیگ را "
 #           "به کسی ندهید.")
 #B_OVPN = "🔒 OpenVPN"
+## As the admin's own list names the four.
+#VPN_NAMES = {"wireguard": "وایرگارد", "openvpn": "OpenVPN", "l2tp": "L2TP",
+#             "console-proxy": "پروکسی کنسول"}
 #B_L2TP = "🔐 L2TP"
+#B_PROXY = "🎮 پروکسی کنسول"
+#PROXY_HELP = ("🎮 پروکسی کنسول (PS5 و PS4)\n\n"
+#              "اگر عوض کردن DNS روی کنسولتان جواب نداد، این را امتحان کنید. آی‌پی اینترنتتان باید "
+#              "ثبت باشد؛ نام کاربری و رمز ندارد.\n\n"
+#              "PS5: Settings ← Network ← Settings ← Set Up Internet Connection؛ روی شبکهٔ خودتان "
+#              "دکمهٔ Options ← Advanced Settings ← Proxy Server را روی Use بگذارید و آدرس و پورت "
+#              "پیام بعد را بنویسید.\n"
+#              "PS4: Settings ← Network ← Set Up Internet Connection ← Custom؛ در مرحلهٔ Proxy "
+#              "Server گزینهٔ Use.\n\n"
+#              "برای ورود، فروشگاه و دانلود است؛ خود بازی آنلاین از آن رد نمی‌شود، پس پینگ را کم "
+#              "نمی‌کند. DNS سرویس را هم روی کنسول نگه دارید. مصرفش از حجم شما کم می‌شود.")
 #L2TP_HELP = ("🔐 L2TP — ثبت خودکار آی‌پی\n\n"
 #             "آی‌پی اینترنتتان مدام عوض می‌شود؟ با L2TP به سرور وصل شوید: تا وقتی وصل هستید، "
 #             "آی‌پی فعلی‌تان خودکار ثبت است (حدود یک دقیقه بعد از وصل شدن). سرویس‌ها مثل همیشه "
@@ -60918,6 +61358,8 @@ exit 0
 #            buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
 #        if u.get("l2tp_on"):
 #            buttons.append({"text": B_L2TP, "callback_data": "l2tp"})
+#        if u.get("proxy_on"):
+#            buttons.append({"text": B_PROXY, "callback_data": "proxy"})
 #        lines.append("")
 #        lines.append("همهٔ این‌ها فقط روی اینترنتی کار می‌کنند که آی‌پی‌اش را ثبت کرده‌اید.")
 #        if not u["ips"]:
@@ -60960,6 +61402,8 @@ exit 0
 #            buttons.append({"text": B_OVPN, "callback_data": "ovpn"})
 #        if u.get("l2tp_on"):
 #            buttons.append({"text": B_L2TP, "callback_data": "l2tp"})
+#        if u.get("proxy_on"):
+#            buttons.append({"text": B_PROXY, "callback_data": "proxy"})
 #        self.say(chat, "\n".join(lines), {"inline_keyboard": self.dns_rows(buttons)})
 #
 #    @staticmethod
@@ -61030,7 +61474,11 @@ exit 0
 #        except ApiError as e:
 #            return self.say(chat, "⚠️ " + str(e))
 #        self.say(chat, self.t(OVPN_HELP))
-#        for c in res.get("configs") or []:
+#        self.send_ovpn_files(chat, res.get("configs") or [])
+#
+#    def send_ovpn_files(self, chat, configs):
+#        """These profiles' files, and a button to have each made anew."""
+#        for c in configs:
 #            head = "🔒 %s" % (c.get("server") or "OpenVPN") + (
 #                "\n%s" % c["note"] if c.get("note") else "")
 #            for proto, f in sorted((c.get("files") or {}).items(), key=lambda kv: kv[0] != "udp"):
@@ -61041,6 +61489,24 @@ exit 0
 #                    log("OpenVPN profile not sent to %s: %s" % (chat, e))
 #                    return self.say(chat, "⚠️ فایل فرستاده نشد؛ کمی بعد دوباره بزنید، یا از "
 #                                    "پنل وب بگیریدش.")
+#        rows = [[{"text": "🔄 فایل تازه — %s" % (c.get("server") or c["relay"]),
+#                  "callback_data": "ovpnnew:%d" % c["id"]}] for c in configs]
+#        if rows:
+#            self.say(chat, "اگر فایل به دست کس دیگری افتاده، تازه‌اش کنید؛ فایل قبلی از کار می‌افتد.",
+#                     {"inline_keyboard": rows})
+#
+#    def send_proxy(self, chat, sender):
+#        """The console proxy: how to set it, then each server's address and
+#        port."""
+#        try:
+#            res = self.panel.call("GET", "/users/%d/proxy" % sender["id"])
+#        except ApiError as e:
+#            return self.say(chat, "⚠️ " + str(e))
+#        self.say(chat, self.t(PROXY_HELP))
+#        blocks = ["%s%s\nAddress: %s\nPort: %d" % (
+#            s.get("server") or s["relay"], " — %s" % s["note"] if s.get("note") else "",
+#            s["address"], s["port"]) for s in res.get("servers") or []]
+#        self.say(chat, "\n\n".join(blocks))
 #
 #    def send_l2tp(self, chat, sender):
 #        """The customer's L2TP sign-in: each server, their name and password,
@@ -61060,7 +61526,8 @@ exit 0
 #            lines += ["", "بدون IPsec و بدون کلید مشترک: نوع اتصال L2TP ساده است و Secret خالی "
 #                      "می‌ماند. آیفون، مک و اندروید این حالت را ندارند؛ روی روتر، MikroTik یا "
 #                      "ویندوز وصل شوید."]
-#        self.say(chat, "\n".join(lines))
+#        self.say(chat, "\n".join(lines), {"inline_keyboard": [[
+#            {"text": "🔄 رمز تازه", "callback_data": "l2tpnew"}]]})
 #
 #    def send_wg_all(self, chat, configs):
 #        """Every config, one after another, each under its server's name."""
@@ -61077,7 +61544,8 @@ exit 0
 #                "🎁 دعوت از دوستان: لینک دعوت و پورسانت\n"
 #                "🌐 ثبت آی‌پی: سرویس فقط روی آی‌پی ثبت‌شده کار می‌کند\n"
 #                "🎫 پشتیبانی: تیکت و گفتگو با پشتیبانی\n"
-#                "📡 DNSها: آدرس DNS معمولی، DoH و DoT\n"
+#                "📡 DNSها: آدرس DNS معمولی، DoH و DoT؛ و هر کدام از وایرگارد، OpenVPN، L2TP و پروکسی "
+#                "کنسول که پلنتان دارد\n"
 #                "🔑 پنل وب: نام کاربری، ورود با یک کلیک و رمز تازه\n\n"
 #                "حساب پنل وب دارید؟ در پنل «اتصال حساب به تلگرام» را بزنید و کد را "
 #                "همین‌جا بفرستید." + ("\n\n" + self.cfg["support"] if self.cfg["support"] else ""))
@@ -61441,7 +61909,21 @@ exit 0
 #                return self.admin_command(chat, "/stats")
 #            if arg == "receipts":
 #                return self.admin_command(chat, "/receipts")
+#            if arg == "vpn":
+#                try:
+#                    return self.admin_vpn(chat)
+#                except ApiError as e:
+#                    return self.say(chat, "⚠️ " + str(e))
 #            return self.admin_menu(chat)
+#        if kind == "admvpn":
+#            if not self.is_admin(sender["id"]):
+#                return
+#            name, _, on = arg.partition(":")
+#            try:
+#                res = self.panel.call("PATCH", "/admin/vpn/" + name, {"on": on == "1"})
+#                return self.admin_vpn(chat, "✅ " + res["message"])
+#            except ApiError as e:
+#                return self.say(chat, "⚠️ " + str(e))
 #        if kind == "joined":
 #            self.members.pop(sender["id"], None)
 #            if not self.in_channel(sender["id"]):
@@ -61503,6 +61985,18 @@ exit 0
 #            return self.send_ovpn(chat, sender)
 #        if kind == "l2tp":
 #            return self.send_l2tp(chat, sender)
+#        if kind == "proxy":
+#            return self.send_proxy(chat, sender)
+#        if kind in ("ovpnnew", "l2tpnew"):
+#            try:
+#                res = self.panel.call("POST", "/users/%d/ovpn/%d/renew" % (sender["id"], int(arg))
+#                                      if kind == "ovpnnew" else "/users/%d/l2tp/reset" % sender["id"])
+#            except ApiError as e:
+#                return self.say(chat, "⚠️ " + str(e))
+#            self.say(chat, "✅ " + res.get("message", ""))
+#            if kind == "l2tpnew":
+#                return self.send_l2tp(chat, sender)
+#            return self.send_ovpn_files(chat, res.get("configs") or [])
 #        if kind in ("wgget", "wgnew", "wgall"):
 #            try:
 #                res = (self.panel.call("POST", "/users/%d/wg" % sender["id"],
@@ -61573,7 +62067,32 @@ exit 0
 #                 "", "👇 یکی از گزینه‌ها را انتخاب کنید"]
 #        rows = [[{"text": "🧾 رسیدها (%d)" % pending, "callback_data": "adm:receipts"},
 #                 {"text": "📊 آمار کامل", "callback_data": "adm:stats"}],
-#                [{"text": "🔄 به‌روزرسانی", "callback_data": "adm:menu"}]]
+#                [{"text": "🛡 VPN و پروکسی", "callback_data": "adm:vpn"},
+#                 {"text": "🔄 به‌روزرسانی", "callback_data": "adm:menu"}]]
+#        return self.say(chat, "\n".join(lines), {"inline_keyboard": rows})
+#
+#    def admin_vpn(self, chat, said=""):
+#        """WireGuard, OpenVPN, L2TP and the console proxy: which are on, and
+#        a relay where one did not come up; a switch for each when the bot's
+#        key may change settings."""
+#        res = self.panel.call("GET", "/admin/vpn")
+#        lines, rows = ([said, ""] if said else []) + ["🛡 VPN و پروکسی", ""], []
+#        for v in res["vpn"]:
+#            name = VPN_NAMES.get(v["name"], v["name"])
+#            ports = [str(v[k]) for k in ("port", "udp_port", "tcp_port") if v.get(k)]
+#            used = ("وصل الان: %d" % sum(s.get("connected") or 0 for s in v["state"])
+#                    if v["name"] == "console-proxy" else "کانفیگ‌ها: %d" % (v.get("configs") or 0))
+#            lines.append("%s %s%s — %s" % ("🟢" if v["on"] else "⚪️", self.t(name),
+#                                           " (%s)" % ", ".join(ports) if ports else "", self.t(used)))
+#            if v["on"]:
+#                lines += ["   ⚠️ %s: %s" % (s["relay"], s["error"]) for s in v["state"]
+#                          if s.get("error")]
+#            rows.append([{"text": ("خاموش کردن %s" if v["on"] else "روشن کردن %s") % name,
+#                          "callback_data": "admvpn:%s:%d" % (v["name"], 0 if v["on"] else 1)}])
+#        if not res.get("can_change"):
+#            rows = []
+#            lines += ["", "برای روشن و خاموش کردن، کلید ربات باید تیک «مدیریت کامل» داشته باشد."]
+#        rows.append([{"text": "↩️ برگشت", "callback_data": "adm:menu"}])
 #        return self.say(chat, "\n".join(lines), {"inline_keyboard": rows})
 #
 #    def admin_command(self, chat, text):
@@ -68304,6 +68823,8 @@ exit 0
 #"OpenVPN کاربر": "User's OpenVPN",
 #"PNG بزرگ‌تر از ۵۱۲×۵۱۲ است": "the PNG is larger than 512×512",
 #"PNG بیشتر از ۶۴ کیلوبایت است": "the PNG is over 64 KB",
+#"PS4: Settings ← Network ← Set Up Internet Connection ← Custom؛ در مرحلهٔ Proxy Server گزینهٔ Use.": "PS4: Settings → Network → Set Up Internet Connection → Custom; at the Proxy Server step choose Use.",
+#"PS5: Settings ← Network ← Settings ← Set Up Internet Connection؛ روی شبکهٔ خودتان دکمهٔ Options ← Advanced Settings ← Proxy Server را روی Use بگذارید و آدرس و پورت پیام بعد را بنویسید.": "PS5: Settings → Network → Settings → Set Up Internet Connection; on your own network press Options → Advanced Settings → set Proxy Server to Use and enter the address and port from the next message.",
 #"Pangle (تبلیغات تیک‌تاک)": "Pangle (TikTok’s ads)",
 #"Password — رمز": "Password",
 #"PlayStation — STUN و API": "PlayStation — STUN and API",
@@ -68361,11 +68882,13 @@ exit 0
 #"nginx.conf خوانده نشد:": "nginx.conf could not be read:",
 #"openvpn روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "openvpn is not installed on this relay; run the installer on the relay once more",
 #"page از ۱ و limit از ۱ تا ۱۰۰ است": "page starts at 1 and limit is from 1 to 100",
+#"plans باید": "plans must be",
 #"price عدد درست به تومان است": "price is a whole number of toman",
 #"price_toman باید عدد درست به تومان باشد": "price_toman must be a whole number of toman",
 #"quota_bytes یا quota_gb بیشتر از صفر، یا": "quota_bytes or quota_gb above zero, or",
 #"quota_gb (یا": "Give quota_gb (or",
 #"quota_gb باید عدد درست و بیشتر از صفر باشد": "quota_gb must be a whole number above zero",
+#"relays باید": "relays must be",
 #"s Encrypt داده می‌شود و دانلود کنسول‌ها همان مدت مکث می‌کند) و از آن به بعد آدرس DoH، DoT و DoQ مشتری‌ها با نام تازه نشان داده می‌شود. تا وقتی نام قبلی هنوز به رله اشاره کند، در همان گواهی می‌ماند و دستگاه‌هایی که با آن تنظیم شده‌اند از کار نمی‌افتند.": "s Encrypt, and console downloads pause for that long) and from then on customers are shown DoH, DoT and DoQ addresses with the new name. While the old name still points at the relay it stays on the same certificate, so devices set up with it keep working.",
 #"scrap — شبیه آپلود HTTP؛ هر غریبه جواب nginx می‌گیرد (فقط tcp و tcpmux)": "scrap - looks like an HTTP upload; any stranger gets nginx's answer (tcp and tcpmux only)",
 #"sort یکی از": "sort is one of",
@@ -68411,6 +68934,7 @@ exit 0
 #"» آی‌پی یا رنج IPv4 درست نیست": "\" is not a valid IPv4 address or range",
 #"» اسم خود سرویس است": "» is the service's own name",
 #"» اعمال شد": "” applied",
+#"» اینجا نیست؛ یکی از این‌ها:": "\" is not here; one of these:",
 #"» باطل شود؟ رباتی که با آن کار می‌کند فوراً قطع می‌شود.": "” be revoked? A bot using it is cut off at once.",
 #"» برای همیشه حذف شود؟ آی‌پی‌ها و رسیدهایش هم پاک می‌شوند و برنمی‌گردند.": "” be deleted for good? Their IPs and receipts are deleted too and cannot be brought back.",
 #"» جدا شود؟ بعد از آن بازیابی رمز با تلگرام کار نمی‌کند تا دوباره وصل کند.": "” be unlinked? After that, password recovery by Telegram will not work until they link again.",
@@ -68793,6 +69317,7 @@ exit 0
 #"اگر روی سرورها VPN یا سرویس دیگری هم دارید که ۴۴۳ یا ۸۰ می‌خواهد.": "If you also run a VPN or another service on the servers that needs 443 or 80.",
 #"اگر سرویس کلید نمی‌خواهد خالی بگذارید": "Leave it empty if the service wants no key",
 #"اگر عوض کردن DNS روی کنسولتان جواب نداد، این را امتحان کنید. آی‌پی اینترنتتان باید ثبت باشد؛ نام کاربری و رمز ندارد.": "If changing the DNS on your console did not work, try this. Your internet IP must be registered; there is no username or password.",
+#"اگر فایل به دست کس دیگری افتاده، تازه‌اش کنید؛ فایل قبلی از کار می‌افتد.": "If the file is in somebody else's hands, make it anew; the old file stops working.",
 #"اگر نمی‌دانید خالی بگذارید؛ بعد از ذخیرهٔ کلید، فهرست مدل‌ها همین‌جا می‌آید. مدل باید بتواند از ابزار استفاده کند.": "Not sure? Leave it empty; once the key is saved, the models are listed here. It has to be a model that can use tools.",
 #"اگر کانال بنویسید، هر مشتری اول باید عضو آن شود تا ربات برایش کار کند. ربات را در کانال": "With a channel here, every customer has to join it before the bot works for them. Make the bot an",
 #"اگر گوشی گم شد، به جای کد اپ یکی از این‌ها را بزنید. هر کدام فقط یک بار کار می‌کند.": "If the phone is lost, type one of these in place of the app's code. Each works only once.",
@@ -68907,6 +69432,7 @@ exit 0
 #"این نام کاربری مال مالک است": "This username is the owner’s",
 #"این نام کاربری گرفته شده؛ یکی دیگر بنویسید": "This username is taken; write another one",
 #"این پروفایل حذف شود؟ گوشی‌ای که با آن وصل است قطع می‌شود.": "Delete this profile? A phone connected with it will be cut off.",
+#"این پروفایل همین الان ساخته شده؛ یک دقیقه بعد دوباره بزنید": "This profile was made just now; try again in a minute",
 #"این پروفایل پیدا نشد": "This profile was not found",
 #"این پلن با کیف پول خریدنی نیست": "This plan cannot be bought with the wallet",
 #"این پلن به این کاربر داده شود؟ اگر پلن فعلی‌اش هنوز تمام نشده، رزرو می‌شود و بعد از آن خودکار فعال می‌شود.": "Give this plan to this customer? If their current plan has not ended, it is reserved and starts by itself after it.",
@@ -69008,6 +69534,9 @@ exit 0
 #"بالاتر": "Up",
 #"بالایی‌ها دامنه‌ای نپرسیده‌اند؛ آی‌پی یک بازی معمولاً آنجاست، اغلب با UDP و حجم زیاد.": "The ones on top asked no name; a game's address is usually there, often UDP with a lot of data.",
 #"بایت": "bytes",
+#"باید": "must be",
+#"باید true یا false باشد": "must be true or false",
+#"باید عدد یا null باشد": "must be a number or null",
 #"باید عددی از": "must be a number from",
 #"بتسدا": "Bethesda",
 #"بتلفیلد": "Battlefield",
@@ -69051,6 +69580,7 @@ exit 0
 #"برای دیدن حساب و ثبت آی‌پی وارد شوید.": "Sign in to see your account and register your IP.",
 #"برای روزی که نام فعلی در ایران فیلتر شود. اول یک رکورد A برای نام تازه بسازید که به آی‌پی رله اشاره کند؛ بعد اینجا ذخیره کنید. رله برای نام تازه گواهی می‌گیرد (حدود بیست ثانیه پورت ۸۰ به Let": "For the day the current name is filtered in Iran. First make an A record for the new name pointing at the relay’s IP; then save it here. The relay gets a certificate for the new name (for about twenty seconds port 80 is given to Let’",
 #"برای روش پرداخت با پشتیبانی تماس بگیرید.": "Contact support for how to pay.",
+#"برای روشن و خاموش کردن، کلید ربات باید تیک «مدیریت کامل» داشته باشد.": "To turn them on and off, the bot's key needs the \"Full management\" tick.",
 #"برای شارژ کیف پول": "to top up the wallet",
 #"برای شروع «اندازه‌گیری» را بزنید": "Press \"Measure\" to start",
 #"برای صفحهٔ ثبت آی‌پی مشتری با HTTPS و DNS امن (DoH/DoT). اول یک رکورد A به آی‌پی سرور ایران بسازید و پورت ۸۰ آن باز باشد؛ گواهی خودکار گرفته می‌شود. خالی = بدون دامنه.": "For the customers' IP page over HTTPS and secure DNS (DoH/DoT). First make an A record to the Iran server's IP, with its port 80 open; the certificate is fetched by itself. Empty = no domain.",
@@ -69064,6 +69594,7 @@ exit 0
 #"برای همه باز است، مشتری باشند یا نه. VPNهایی که روی ۴۴۳ اسم ندارند (OpenVPN با TCP، SSH) این‌طور کار نمی‌کنند. اسم جعلی Reality نباید از سایت‌هایی باشد که سرویس رد می‌کند، وگرنه آن سایت برای مشتری‌ها هم به VPN می‌رود.": "Open to everyone, customers or not. VPNs with no name on 443 (OpenVPN over TCP, SSH) do not work this way. Reality's borrowed name must not be one of the sites the service routes, or that site goes to the VPN for customers too.",
 #"برای همهٔ سرورها کانفیگ دارید": "You have a config for every server",
 #"برای همهٔ قالب‌ها مسدود است (": "is blocked for every template (",
+#"برای ورود، فروشگاه و دانلود است؛ خود بازی آنلاین از آن رد نمی‌شود، پس پینگ را کم نمی‌کند. DNS سرویس را هم روی کنسول نگه دارید. مصرفش از حجم شما کم می‌شود.": "It is for sign-in, the store and downloads; online play itself does not go through it, so it does not lower ping. Keep the service's DNS on the console too. What it uses counts toward your volume.",
 #"برای وقتی که این سرور خودش به بیرون راه ندارد، مثلاً پنل فقط روی سرور ایران نصب است و خودتان با تونل دیگری یک SOCKS5 از سرور خارج آورده‌اید. سایت‌ها و بازی‌های مشتری‌ها که از این سرور رد می‌شوند از آن بیرون می‌روند؛ ربات تلگرام و بکاپش نه.": "For a server that cannot reach the outside itself: the panel is only on a server in Iran, say, and a tunnel of your own brings it a SOCKS5 proxy from a server abroad. The customers' sites and games that pass through this server go out by it; the Telegram bot and its backup do not.",
 #"برای پیدا کردن اینکه یک سرویس چه دامنه‌ای لازم دارد: مشتری را انتخاب کنید، دکمه را بزنید و از او بخواهید در همین مدت سرویسی را که کار نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت (اگر سرویس ایران را قبول نمی‌کند، همین دامنه‌ها را در صفحهٔ دامنه‌ها اضافه کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT و DoQ هم دیده می‌شوند، با علامت (DOH)، (DOT) یا (DOQ) جلویشان.": "To find which domain a service needs: pick the customer, press the button and ask them to open the service that does not work during that time. “via relay” means it went through the server, “direct” means it went directly (if the service does not accept Iran, add those domains on the domains page), “filtered” means Iran’s own filter. DoH, DoT and DoQ queries show too, marked (DOH), (DOT) or (DOQ).",
 #"برای چند کنسول در یک خانه کافی است": "is enough for several consoles in one home",
@@ -69965,6 +70496,7 @@ exit 0
 #"رمز تازه ساخته شد؛ مشتری آن را در پنل و ربات می‌بیند": "New password made; the customer sees it in the panel and the bot",
 #"رمز تازه ساخته شود؟ اتصال فعلی این مشتری قطع می‌شود و باید رمز تازه را در گوشی بگذارد.": "Make a new password? This customer's current connection ends and they have to put the new password on their phone.",
 #"رمز تازه نباید همان رمز موقت باشد": "The new password must not be the temporary one",
+#"رمز تازهٔ L2TP ساخته شد؛ تا یک دقیقه دیگر کار می‌کند و رمز قبلی دیگر نه. رمز تازه را در دستگاهتان بگذارید": "The new L2TP password is made; it works within a minute and the old one stops. Enter the new password on your device",
 #"رمز خودتان را انتخاب کنید": "Choose your own password",
 #"رمز درست بود، کد دو مرحله‌ای نه": "The password was right, the two-step code was not",
 #"رمز درست نیست، یا این فایل بکاپ پنل نیست": "The password is wrong, or this file is not a panel backup",
@@ -69980,6 +70512,7 @@ exit 0
 #"رمز عوض شد. اگر جای دیگری وارد بودید، خارج شدید": "Password changed. If you were signed in anywhere else, you were signed out",
 #"رمز عوض شد؛ از بقیهٔ دستگاه‌ها بیرون آمدید": "Password changed; you were signed out of other devices",
 #"رمز فعلی": "Current password",
+#"رمز فعلی از کار می‌افتد و باید رمز تازه را در دستگاهتان بگذارید. ادامه می‌دهید؟": "The current password stops working and you must enter the new one on your device. Go on?",
 #"رمز فعلی حساب": "Current account password",
 #"رمز فعلی درست نیست": "The current password is not correct",
 #"رمز فعلی پنل": "The panel's current password",
@@ -70112,7 +70645,9 @@ exit 0
 #"ساخت سریع DNS": "Quick DNS",
 #"ساختن": "Create",
 #"ساختن آدرس تازه": "Make a new address",
+#"ساختن رمز تازه": "Make a new password",
 #"ساختن رمز موقت برای این کاربر": "Make a temporary password for this user",
+#"ساختن فایل تازه": "Make a new file",
 #"ساختن قالب برای حساب شما باز نیست": "Making templates is not open to your account",
 #"ساختن و حذف کانفیگ توسط خود مشتری": "Customers create and delete their own configs",
 #"ساختن کد": "Create code",
@@ -70349,6 +70884,7 @@ exit 0
 #"فایل را باز کنید ← دکمهٔ اشتراک‌گذاری ← «Save to Files». بعد در برنامهٔ Files روی فایل بزنید، و در تنظیمات ← «Profile Downloaded» ← Install را بزنید.": "Open the file → the share button → “Save to Files”. Then tap the file in the Files app, and in Settings → “Profile Downloaded” → tap Install.",
 #"فایل ربات روی این سرور نیست. نصب‌کننده را یک بار دیگر روی همین سرور اجرا کنید تا اضافه شود.": "The bot file is not on this server. Run the installer on this server once more to add it.",
 #"فایل ربات روی این سرور نیست؛ نصب‌کننده را دوباره اجرا کنید": "The bot file is not on this server; run the installer again",
+#"فایل فعلی این سرور از کار می‌افتد و باید فایل تازه را در برنامه بگذارید. ادامه می‌دهید؟": "This server's current file stops working and you must put the new one in the app. Go on?",
 #"فایل، روی هم تا ۵۰ مگابایت؛ چند فایل با هم به شکل یک آلبوم می‌رسند. متن زیر عکس یا فیلم می‌آید؛ اگر بیشتر از": "files, 50 MB together; several files arrive together as one album. The text goes under the photo or video; if it is longer than",
 #"فایلی انتخاب نشده بود": "No file was chosen",
 #"فایلی برای بازگردانی منتظر نیست. از": "No file is waiting to be restored. From",
@@ -70976,6 +71512,7 @@ exit 0
 #"وصل است": "Connected",
 #"وصل الان": "Connected now",
 #"وصل الان (": "On it now (",
+#"وصل الان:": "On it now:",
 #"وصل باشد؛ اگر تا یک دقیقه خودش دوباره وصل نشد، یک بار قطع و وصل کند.": "stay connected; if it does not reconnect by itself within a minute, disconnect and connect once.",
 #"وصل شد و ذخیره شد": "Connected and saved",
 #"وصل شد، بی جواب HTTP": "Connected, no HTTP answer",
@@ -71048,8 +71585,10 @@ exit 0
 #"پروتکل": "Protocol",
 #"پروفایل": "Profile",
 #"پروفایل C-Tunnel را از فهرست انتخاب کنید": "Pick a C-Tunnel profile from the list",
+#"پروفایل OpenVPN حذف شد": "The OpenVPN profile is deleted",
 #"پروفایل OpenVPN ساخته شد؛ تا یک دقیقه دیگر روی رله فعال می‌شود": "OpenVPN profile made; it works on the relay within a minute",
 #"پروفایل آیفون این سرور": "iPhone profile for this server",
+#"پروفایل تازه ساخته شد؛ تا یک دقیقه دیگر کار می‌کند و فایل قبلی دیگر نه. فایل تازه را در برنامه بگذارید": "The new profile is made; it works within a minute and the old file stops. Put the new file in the app",
 #"پروفایل حذف شد": "Profile deleted",
 #"پروفایل را از فهرست انتخاب کنید": "Pick a preset from the list",
 #"پروفایل سرعت": "Speed profile",
@@ -71063,6 +71602,7 @@ exit 0
 #"پروکسی برای ورود، فروشگاه و دانلود است. خود بازی آنلاین از آن رد نمی‌شود، پس پینگ را کم نمی‌کند. بهتر است DNS سرویس را هم روی کنسول نگه دارید. همهٔ چیزی که کنسول از پروکسی می‌فرستد از حجم شما کم می‌شود.": "The proxy is for sign-in, the store and downloads. Online play itself does not go through it, so it does not lower ping. It is best to keep the service's DNS on the console too. Everything the console sends through the proxy counts toward your volume.",
 #"پروکسی روی رله‌های انتخاب‌شده": "The proxy on the picked relays",
 #"پروکسی کنسول": "Console proxy",
+#"پروکسی کنسول برای این حساب روشن نیست": "The console proxy is not on for this account",
 #"پروکسی کنسول خاموش شد؛ رله‌ها ظرف یک دقیقه می‌گیرند": "The console proxy is off; the relays take it within a minute",
 #"پشتیبان": "Standby",
 #"پشتیبان باید یکی از نودها باشد": "The standby must be one of the nodes",
@@ -71250,6 +71790,7 @@ exit 0
 #"کانفیگ وایرگارد ساخته شد؛ تا یک دقیقهٔ دیگر روی سرور فعال می‌شود": "WireGuard config made; it works on the server within a minute",
 #"کانفیگ،": "configs,",
 #"کانفیگ‌ها (": "Configs (",
+#"کانفیگ‌ها:": "Configs:",
 #"کانفیگ‌های وایرگارد": "WireGuard configs",
 #"کانفیگ‌های وایرگارد مشتری‌ها و تنظیمات آن": "Customers' WireGuard configs and its settings",
 #"کجا رفت": "Where it went",
@@ -71392,10 +71933,13 @@ exit 0
 #"گیگابایت": "GB",
 #"گیگابایت به حجم شما اضافه شد": "GB were added to your allowance",
 #"گیگابایت، ۰=نامحدود": "GB, 0 = unlimited",
+#"یا": "or",
 #"یا آی‌پی دلخواه": "or a custom IP",
 #"یا آی‌پی را همین‌جا بفرستید.": "Or send the IP here.",
 #"یا این کلید را دستی در اپ وارد کنید:": "Or type this key into the app by hand:",
 #"یا تازه‌تر را دارند": "or newer",
+#"یا فهرست آی‌پی رله‌ها باشد": "or a list of the relays' addresses",
+#"یا فهرست شناسهٔ پلن‌ها باشد": "or a list of plan ids",
 #"یا لینک اتصال — گزینهٔ ۵ نصب‌کننده": "Or the join link - installer option 5",
 #"یا چندتا با فاصله بنویسید. گروه و تیک قالب‌ها مثل دامنه‌هاست. بعد از عوض کردن لیست، مشتری وایرگارد باید کانفیگ را دوباره بگیرد و مشتری OpenVPN یک بار قطع و وصل کند. روی L2TP فقط وقتی کار می‌کند که در تنظیماتش «همهٔ اینترنت مشتری از رله برود» روشن باشد.": "or several with a space between them. Groups and the templates' ticks work as they do for domains. After a change to the list, a WireGuard customer has to take the config again and an OpenVPN customer has to disconnect and connect once. Over L2TP it works only while \"All of a customer's internet goes through the relay\" is on in its settings.",
 #"یادآوری برای": "Reminder queued for",
@@ -71430,6 +71974,7 @@ exit 0
 #"یک پروکسی HTTP روی رله‌ها. مشتری در تنظیمات شبکهٔ کنسول فقط آدرس رله و پورت را می‌نویسد. برای ورود، فروشگاه و دانلود است؛ خود مسابقه UDP است و از آن رد نمی‌شود، پس پینگ را کم نمی‌کند.": "An HTTP proxy on the relays. In the console's network settings the customer enters only the relay's address and the port. It is for sign-in, the store and downloads; the match itself is UDP and does not go through it, so it does not lower ping.",
 #"یک پلن تست رایگانِ روشن دیگر هست؛ اول آن را خاموش کنید": "Another free trial plan is on; turn it off first",
 #"یک پلن کوچک رایگان تا مشتری قبل از خرید امتحان کند": "A small free plan to try before buying",
+#"یکی از این‌ها:": "One of these:",
 #"یکی از رله‌هاست": "is one of the relays",
 #"یکی از رله‌هاست، نه سرور خارج": "is one of the relays, not a server abroad",
 #"یکی از سرورهای خارج است": "is one of the exit servers",
@@ -71520,6 +72065,7 @@ exit 0
 #"‹ برگشت به نود": "‹ Back to nodes",
 #"‹ برگشت به کاربران": "‹ Back to users",
 #"← آمار کل": "← All stats",
+#"↩️ برگشت": "↩️ Back",
 #"↪ مستقیم": "↪ Direct",
 #"↺ جا داد به آی‌پی تازه": "↺ made way for a new address",
 #"↺ جایش را به آی‌پی تازه داد": "↺ made way for a new address",
@@ -71628,7 +72174,9 @@ exit 0
 #"🎫 پشتیبانی: تیکت و گفتگو با پشتیبانی": "🎫 Support: tickets and chat with support",
 #"🎮 تنظیمات پروکسی": "🎮 Proxy settings",
 #"🎮 شامل:": "🎮 Includes:",
+#"🎮 پروکسی کنسول": "🎮 Console proxy",
 #"🎮 پروکسی کنسول (PS5 و PS4)": "🎮 Console proxy (PS5 and PS4)",
+#"🎮 پروکسی کنسول: وصل": "🎮 Console proxy: connected",
 #"🏷 اعمال کد تخفیف": "🏷 Apply a discount code",
 #"🏷 با کد تخفیف": "🏷 With discount code",
 #"🏷 قیمت پلن:": "🏷 Plan price:",
@@ -71671,7 +72219,7 @@ exit 0
 #"📝 کپی مبلغ (ریال)": "📝 Copy sum (rial)",
 #"📝 یادداشت مشتری:": "📝 Customer's note:",
 #"📡 DNSها": "📡 DNS",
-#"📡 DNSها: آدرس DNS معمولی، DoH و DoT": "📡 DNS: the plain DNS address, DoH and DoT",
+#"📡 DNSها: آدرس DNS معمولی، DoH و DoT؛ و هر کدام از وایرگارد، OpenVPN، L2TP و پروکسی کنسول که پلنتان دارد": "📡 DNS: the plain DNS address, DoH and DoT; and whichever of WireGuard, OpenVPN, L2TP and the console proxy your plan has",
 #"📡 DNSهای شما": "📡 Your DNS",
 #"📢 تبلیغات": "📢 Ads",
 #"📢 عضویت در کانال": "📢 Join the channel",
@@ -71696,11 +72244,13 @@ exit 0
 #"🔄 به‌روزرسانی": "🔄 Refresh",
 #"🔄 رمز تازه": "🔄 New password",
 #"🔄 رمز تازهٔ پنل:": "🔄 New panel password:",
+#"🔄 فایل تازه —": "🔄 New file —",
 #"🔋 حجم:": "🔋 Data:",
 #"🔌 ثبت‌نام کرده‌اند ولی هیچ‌وقت وصل نشده‌اند": "🔌 Signed up but never connected",
 #"🔎 گزارش DNS برای پشتیبانی": "🔎 DNS report for support",
 #"🔐 L2TP — ثبت خودکار آی‌پی": "🔐 L2TP — automatic IP registration",
 #"🔐 تنظیمات L2TP": "🔐 L2TP settings",
+#"🔐 حساب L2TP": "🔐 L2TP account",
 #"🔑 پنل وب": "🔑 Web panel",
 #"🔑 پنل وب: نام کاربری، ورود با یک کلیک و رمز تازه": "🔑 Web panel: username, one-click sign-in and new password",
 #"🔒 DNS امن (رمزگذاری‌شده)": "🔒 Secure DNS (encrypted)",
@@ -71726,6 +72276,7 @@ exit 0
 #"🛒 خرید / تمدید": "🛒 Buy / Renew",
 #"🛒 خرید / تمدید: انتخاب پلن و فرستادن رسید": "🛒 Buy / Renew: choose a plan and send the receipt",
 #"🛒 خرید پلن": "🛒 Buy a plan",
+#"🛡 VPN و پروکسی": "🛡 VPN and proxy",
 #"🛡 تنظیمات وایرگارد": "🛡 WireGuard settings",
 #"🛡 وایرگارد": "🛡 WireGuard",
 #"🛡 کانفیگ وایرگارد": "🛡 WireGuard config",

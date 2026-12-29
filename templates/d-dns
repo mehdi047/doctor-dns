@@ -104,7 +104,7 @@ usage() {
     line "routes [...]" "domains: through the exit, another DNS, blocked"
     line "templates [...]" "the templates, and which services each opens"
     line "servers [...]" "how each is; add, install, upgrade, cap, logs"
-    line "vpn [...]" "WireGuard, OpenVPN, L2TP: on, off, ports, plans"
+    line "vpn [...]" "WireGuard, OpenVPN, L2TP, console-proxy: on, off, ports, plans"
     line "bot [...]" "the Telegram bot: setup, on, off, test, send"
     line "stats [days]" "customers, traffic, services, money"
     line "admins [...]" "the other admins, and what was done"
@@ -902,7 +902,7 @@ part_servers() {
 }
 part_vpn() {
     part "VPN" \
-        'WireGuard, OpenVPN and L2TP|on or off, port, configs - d-dns vpn|run vpn list' \
+        'WireGuard, OpenVPN, L2TP and the console proxy|on or off, port, configs - d-dns vpn|run vpn list' \
         'One with all its settings|d-dns vpn show|on_one vpn "Which one?" vpn show' \
         'Turn one on|d-dns vpn on|on_one vpn "Which one?" vpn on' \
         '!Turn one off|d-dns vpn off|on_one vpn "Which one?" vpn off' \

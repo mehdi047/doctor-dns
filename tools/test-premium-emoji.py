@@ -141,7 +141,7 @@ chat, text, markup = said[-1]
 datas = [x["callback_data"] for row in markup["inline_keyboard"] for x in row]
 check("the admin's panel: the day's figures, and buttons for what waits",
       "پنل مدیریت" in text and "کاربرها: 40" in text and "رسید در انتظار: 2" in text
-      and datas == ["adm:receipts", "adm:stats", "adm:menu"])
+      and datas == ["adm:receipts", "adm:stats", "adm:vpn", "adm:menu"])
 b.say(7, "x", bot.MENU)
 b.say(8, "x", bot.MENU)
 check("  an admin's keyboard has the way to it, a customer's does not",

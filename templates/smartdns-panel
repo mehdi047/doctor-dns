@@ -1069,6 +1069,18 @@ def proxy_shown(store, user, ip):
     return proxy_on(store, ip)
 
 
+def proxy_view(store, user, relays):
+    """The customer's console proxy, for their page and the bot: each of
+    their servers that has it on now, with its address and port."""
+    shown = shown_relays(store, user, relays) if user["status"] != "suspended" else []
+    servers = [{"relay": ip, "server": wg_server_label(store, ip, relays, shown),
+                "note": server_note(store, user, ip), "port": port,
+                # The spare one while its own is filtered, as for the DNS.
+                "address": relay_dns(store, [ip])[0]}
+               for ip, port in ((ip, proxy_shown(store, user, ip)) for ip in shown) if port]
+    return {"on": bool(servers), "servers": servers}
+
+
 def proxy_spec(store, who, never):
     """What this relay does with the console proxy."""
     only, plans = wg_list(store, "proxy_relays"), wg_list(store, "proxy_plans")
@@ -4099,10 +4111,13 @@ def ovpn_devices_of(store, uid):
     return store.q("SELECT * FROM ovpn_devices WHERE user_id = ? ORDER BY id", (uid,))
 
 
-def ovpn_new_device(store, uid, relay):
+def ovpn_new_device(store, uid, relay, instead_of=None):
     """A profile for a customer on a relay: its addresses and its certificate.
+    instead_of is the profile it takes the place of, gone only once this one
+    is made, and whose addresses it does not take.
     {"ok", "device_id"} or {"ok": False, "error", "message"}."""
-    if store.one("SELECT id FROM ovpn_devices WHERE user_id = ? AND relay = ?", (uid, relay)):
+    if store.one("SELECT id FROM ovpn_devices WHERE user_id = ? AND relay = ? AND id != ?",
+                 (uid, relay, instead_of or 0)):
         return {"ok": False, "error": "ovpn_have", "message": "برای این سرور پروفایل OpenVPN دارید"}
     try:
         pki = ovpn_pki(store)
@@ -4123,6 +4138,9 @@ def ovpn_new_device(store, uid, relay):
                      and ovpn_addresses(n)[1] not in taken), None)
         if pair is None:
             return {"ok": False, "error": "ovpn_full", "message": "جای پروفایل تازه نمانده است"}
+        if instead_of:
+            store.db.execute("DELETE FROM ovpn_devices WHERE id = ? AND user_id = ?",
+                             (instead_of, uid))
         cur = store.db.execute(
             "INSERT INTO ovpn_devices (user_id, relay, address, address_tcp, cn, cert,"
             " private_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -4233,6 +4251,40 @@ def ovpn_handout_all(store, user, relays):
     if not configs:
         return refused("ovpn_not_ready", "OpenVPN هنوز روی هیچ سروری آماده نیست")
     return {"ok": True, "configs": configs}
+
+
+OVPN_RENEW_EVERY = 60
+
+
+def ovpn_renew(store, user, device_id):
+    """A profile made anew on its server, for a file that is lost or in
+    somebody else's hands: the old one stops within a minute."""
+    dev = store.one("SELECT * FROM ovpn_devices WHERE id = ? AND user_id = ?",
+                    (device_id, user["id"]))
+    if not dev:
+        return refused("ovpn_not_found", "این پروفایل پیدا نشد")
+    if not ovpn_on(store):
+        return refused("ovpn_off", "OpenVPN روی این سرویس روشن نیست")
+    if user["status"] == "suspended":
+        return refused("suspended", "این حساب مسدود است")
+    if not ovpn_plan_allows(store, user):
+        return refused("ovpn_plan", "پلن این حساب OpenVPN ندارد")
+    made = parse_ts(dev["created_at"])
+    if made and (datetime.now(timezone.utc) - made).total_seconds() < OVPN_RENEW_EVERY:
+        return refused("ovpn_fresh", "این پروفایل همین الان ساخته شده؛ یک دقیقه بعد دوباره بزنید")
+    res = ovpn_new_device(store, user["id"], dev["relay"], instead_of=dev["id"])
+    if res.get("ok"):
+        log(INFO, "OpenVPN profile %d for user %d made anew" % (res["device_id"], user["id"]))
+        res["message"] = ("پروفایل تازه ساخته شد؛ تا یک دقیقه دیگر کار می‌کند و فایل قبلی دیگر نه. "
+                          "فایل تازه را در برنامه بگذارید")
+    return res
+
+
+def delete_ovpn_device(store, uid, device_id):
+    if not store.run("DELETE FROM ovpn_devices WHERE id = ? AND user_id = ?",
+                     (device_id, uid)).rowcount:
+        return refused("ovpn_not_found", "این پروفایل پیدا نشد")
+    return {"ok": True, "message": "پروفایل OpenVPN حذف شد"}
 
 
 def ovpn_handout(store, uid, device_id, proto):
@@ -4447,6 +4499,18 @@ def l2tp_view(store, user, relays):
                         for r in l2tp_relays_for(store, user, relays)],
             "online": bool(row["last_seen"] and row["last_seen"] > recent),
             "endpoint": row["last_endpoint"] or ""}
+
+
+def l2tp_new_password(store, user, relays):
+    """Another password for the customer's L2TP; the old one stops within a
+    minute."""
+    if not l2tp_offered(store, user, relays):
+        return refused("l2tp_off", "L2TP برای این حساب روشن نیست")
+    l2tp_account(store, user["id"])         # made, where there is none yet
+    store.run("UPDATE l2tp_accounts SET password = ? WHERE user_id = ?",
+              (seal(l2tp_random(L2TP_PASS_LEN).encode("ascii")), user["id"]))
+    return {"ok": True, "message": "رمز تازهٔ L2TP ساخته شد؛ تا یک دقیقه دیگر کار می‌کند و رمز "
+                                   "قبلی دیگر نه. رمز تازه را در دستگاهتان بگذارید"}
 
 
 def l2tp_spec(store, relay):
@@ -5431,6 +5495,14 @@ def sessions_view(store, user):
                  for d in store.q("SELECT * FROM %s WHERE user_id = ?" % table, (user["id"],))]
     stamp = datetime.now(timezone.utc)
     # An L2TP session is kept only while it is up.
+    mine = {r["ip"] for r in store.q("SELECT ip FROM ips WHERE user_id = ?", (user["id"],))}
+    for r in store.q("SELECT key, value FROM settings WHERE key LIKE 'proxy_state:%'"):
+        try:
+            on = json.loads(r["value"]).get("on") or []
+        except (ValueError, AttributeError):
+            continue
+        rows += [(x[0], "proxy", r["key"].partition(":")[2], stamp.isoformat(timespec="seconds"))
+                 for x in on if x[0] in mine]
     rows += [(s["ip"], "l2tp", s["relay"], stamp.isoformat(timespec="seconds"))
              for s in store.q("SELECT * FROM l2tp_sessions WHERE user_id = ?", (user["id"],))]
     out = []
@@ -5913,6 +5985,9 @@ def customer_servers(store, user, relays):
                     if host and store.setting("doq:" + ip) == "1" else None,
                     # The console proxy there: its port, at the same address.
                     "proxy": proxy_shown(store, user, ip)})
+        spare = relay_dns(store, [ip])[0]
+        if spare != ip:                     # its own address is filtered
+            out[-1]["address"] = spare
     return out
 
 
@@ -7676,8 +7751,10 @@ def sub_info(store, token, relays=()):
     shown = shown_relays(store, u, relays)
     return dict({k: u[k] for k in ("status", "used_bytes", "quota_bytes", "expires_at")},
                 ok=True, dns=relay_dns(store, shown),
-                servers=[{"ip": relay_dns(store, [ip])[0], "note": server_note(store, u, ip)}
-                         for ip in shown])
+                servers=[{"ip": relay_dns(store, [ip])[0], "note": server_note(store, u, ip),
+                          "n": n, "proxy": proxy_shown(store, u, ip)
+                          if u["status"] != "suspended" else None}
+                         for n, ip in enumerate(shown, 1)])
 
 
 def keep_tunnel_health(store, relay, health):
@@ -8621,6 +8698,15 @@ class API(http.server.BaseHTTPRequestHandler):
                    else ovpn_handout(self.store, user["id"], dev, str(body.get("proto") or "")))
             res.pop("error", None)
             return self.reply(200, res)
+        if self.path in ("/user-ovpn-renew", "/user-l2tp-reset"):
+            user = self._session_user(body.get("session"))
+            if not user:
+                return self.reply(200, {"ok": False, "message": "نشست معتبر نیست"})
+            res = (l2tp_new_password(self.store, user, self.relays)
+                   if self.path == "/user-l2tp-reset"
+                   else ovpn_renew(self.store, user, whole(body.get("id"), 1, 2 ** 53) or 0))
+            res.pop("error", None)
+            return self.reply(200, res)
         if self.path == "/user-doh-reset":
             user = self._session_user(body.get("session"))
             if not user:
@@ -9309,6 +9395,7 @@ def user_view(store, user, relays):
         "ovpn_on": bool(ovpn_on(store) and ovpn_plan_allows(store, user)
                         and (ovpn_offered(store, user, relays) or ovpn_devices_of(store, user["id"]))),
         "l2tp_on": l2tp_offered(store, user, relays),
+        "proxy_on": proxy_view(store, user, relays)["on"],
         "max_ips": user["max_ips"],
         "extra_devices": user["extra_devices"] or 0,
         "device_offer": device_offer(store, user),
@@ -9391,6 +9478,114 @@ RECEIPT_ROWS = ("SELECT t.id, t.status, t.amount, t.kind, t.created_at, t.decide
 
 MANAGE_WHY = ("این کار کلیدی می‌خواهد که با تیک «مدیریت کامل» ساخته شده باشد "
               "(پنل ادمین، صفحهٔ API)")
+
+
+ADMIN_BIN = "/usr/local/bin/smartdns-admin"
+ADMIN_CODE, ADMIN_CODE_LOCK = [None], threading.Lock()
+
+
+def admin_code():
+    """The admin panel's code, loaded once, when first asked: its forms and
+    their checks are the only ones the VPNs' settings have."""
+    with ADMIN_CODE_LOCK:
+        if ADMIN_CODE[0] is None:
+            import importlib.machinery
+            import importlib.util
+            loader = importlib.machinery.SourceFileLoader("smartdns_admin_code", ADMIN_BIN)
+            mod = importlib.util.module_from_spec(
+                importlib.util.spec_from_loader("smartdns_admin_code", loader))
+            loader.exec_module(mod)
+            mod.log = lambda level, msg: None
+            mod.CFG = mod.load_config()
+            mod.STORE = mod.Store(mod.DB)
+            ADMIN_CODE[0] = mod
+    return ADMIN_CODE[0]
+
+
+# The admin form's fields as the API names them: on or off, a number (null
+# for off or the usual), or one of some words.
+VPN_SWITCHES = {"on": "on", "self": "customers_make", "bind": "registered_ips_only",
+                "ipsec": "ipsec", "through": "all_traffic", "guide": "guide"}
+VPN_NUMBERS = {"port": "port", "udp": "udp_port", "tcp": "tcp_port", "mtu": "mtu",
+               "keepalive": "keepalive", "ips": "ips_per_day", "unused": "unused_days",
+               "max": "max_connections"}
+VPN_WORDS = {"dns": "dns", "endpoint": "endpoint", "name": "tunnel_name", "other": "other_sites",
+             "psk": "psk"}
+VPN_CHOICES = {"endpoint": ("ip", "domain"), "other": ("direct", "block")}
+
+
+def vpn_settings(store, name):
+    """One of them as the API shows it. The L2TP key is only said to be set."""
+    A = admin_code()
+    form, key = A.vpn_form(name), A.VPN_KEYS[name]
+    out = {"name": name}
+    for k, v in form.items():
+        if k in VPN_SWITCHES:
+            out[VPN_SWITCHES[k]] = str(v) == "1"
+        elif k in VPN_NUMBERS:
+            out[VPN_NUMBERS[k]] = int(v) if str(v).isdigit() and (int(v) or k == "keepalive") else None
+        elif k == "psk":
+            out["psk_set"] = bool(v)
+        elif k in VPN_WORDS:
+            out[VPN_WORDS[k]] = v
+    out["plans"] = "all" if form["plans_mode"] == "all" else [int(x) for x in form["plan"]]
+    known = A.relay_list()
+    out["relays"] = "all" if set(form["relay"]) == set(known) else form["relay"]
+    if key == "proxy":
+        states = {ip: A.proxy_state_of(ip) for ip in known}
+        out["state"] = [{"relay": ip, "running": bool(out["on"] and s.get("port") == out["port"]),
+                         "error": str(s.get("error") or ""), "connected": len(s.get("on") or [])}
+                        for ip, s in states.items()]
+    else:
+        out["state"] = [{"relay": ip, "error": store.setting("%s_error:%s" % (key, ip)) or ""}
+                        for ip in known]
+        out["configs"] = store.one("SELECT count(*) c FROM " + {
+            "wg": "wg_devices", "ovpn": "ovpn_devices", "l2tp": "l2tp_accounts"}[key])["c"]
+    return out
+
+
+def vpn_form_with(A, name, body):
+    """(the admin form as it is now with these changes, "") or (None, why)."""
+    form = A.vpn_form(name)
+    names = {api: k for part in (VPN_SWITCHES, VPN_NUMBERS, VPN_WORDS) for k, api in part.items()
+             if k in form}
+    if not body:
+        return None, "چیزی برای تغییر نفرستاده‌اید"
+    for field, value in body.items():
+        k = names.get(field)
+        if field == "plans":
+            ids = {str(p["id"]) for p in A.vpn_plans()}
+            if value == "all":
+                form.update(plans_mode="all", plan=[])
+            elif isinstance(value, list) and all(str(x) in ids for x in value):
+                form.update(plans_mode="some", plan=[str(x) for x in value])
+            else:
+                return None, "plans باید \"all\" یا فهرست شناسهٔ پلن‌ها باشد"
+        elif field == "relays":
+            known = A.relay_list()
+            if value == "all":
+                form["relay"] = known
+            elif isinstance(value, list) and all(x in known for x in value):
+                form["relay"] = value
+            else:
+                return None, "relays باید \"all\" یا فهرست آی‌پی رله‌ها باشد"
+        elif k is None:
+            return None, "«%s» اینجا نیست؛ یکی از این‌ها: %s" % (
+                str(field)[:40], "، ".join(sorted(names) + ["plans", "relays"]))
+        elif k in VPN_SWITCHES:
+            if not isinstance(value, bool):
+                return None, "%s باید true یا false باشد" % field
+            form[k] = "1" if value else "0"
+        elif k in VPN_NUMBERS:
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)
+                                      or not 0 <= value <= 99999):
+                return None, "%s باید عدد یا null باشد" % field
+            form[k] = "" if value is None and k not in ("udp", "tcp", "keepalive") else str(value or 0)
+        elif not isinstance(value, str) or k in VPN_CHOICES and value not in VPN_CHOICES[k]:
+            return None, "%s باید %s باشد" % (field, " یا ".join(VPN_CHOICES.get(k) or ("متن",)))
+        else:
+            form[k] = value
+    return form, ""
 
 
 class AdminAPI:
@@ -9888,6 +10083,110 @@ class AdminAPI:
                      "doh_reset": True, "configs_removed": configs,
                      "user": admin_user_view(self.store, fresh, self.relays)}
 
+    # What a customer connects with besides DNS, for the operator: by account
+    # number, so for those with no Telegram too.
+    def api_admin_connections(self, body, uid):
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        return 200, {"ok": True, "wireguard": wg_view(self.store, user, self.relays),
+                     "openvpn": ovpn_view(self.store, user, self.relays),
+                     "l2tp": l2tp_view(self.store, user, self.relays),
+                     "console_proxy": proxy_view(self.store, user, self.relays)}
+
+    def api_admin_wg_new(self, body, uid):
+        """The operator's own making, so whatever customers may do."""
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        relay, made = str(body.get("relay") or "").strip() or None, []
+        while True:
+            res = create_wg_device(self.store, user["id"], self.relays, relay=relay)
+            if not res.get("ok"):
+                break
+            made.append(res["device_id"])
+            if relay:
+                break
+        if not made:
+            return (409 if res["error"] == "wg_have" else 400), res
+        self.admin_log("%d WireGuard config(s) made for user #%d" % (len(made), user["id"]))
+        every = wg_handout_all(self.store, user, self.relays)["configs"]
+        return 201, {"ok": True, "message": "کانفیگ وایرگارد ساخته شد؛ تا یک دقیقهٔ دیگر روی سرور "
+                     "فعال می‌شود", "device_ids": made,
+                     "configs": [c for c in every if c["id"] in made]}
+
+    def api_admin_wg_get(self, body, uid, dev):
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        res = wg_handout(self.store, user["id"], int(dev))
+        return (200 if res.get("ok") else 404), res
+
+    def api_admin_wg_delete(self, body, uid, dev):
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        res = delete_wg_device(self.store, user["id"], int(dev))
+        if res.get("ok"):
+            self.admin_log("WireGuard config %s of user #%d deleted" % (dev, user["id"]))
+        return (200 if res.get("ok") else 404), res
+
+    def api_admin_ovpn_all(self, body, uid):
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        res = ovpn_handout_all(self.store, user, self.relays)
+        return (200 if res.get("ok") else 409), res
+
+    def api_admin_ovpn_delete(self, body, uid, dev):
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        res = delete_ovpn_device(self.store, user["id"], int(dev))
+        if res.get("ok"):
+            self.admin_log("OpenVPN profile %s of user #%d deleted" % (dev, user["id"]))
+        return (200 if res.get("ok") else 404), res
+
+    def api_admin_ovpn_renew(self, body, uid, dev):
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        self.admin_log("OpenVPN profile %s of user #%d made anew" % (dev, user["id"]))
+        return self.ovpn_renewed(user, dev)
+
+    def api_admin_l2tp_reset(self, body, uid):
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        self.admin_log("a new L2TP password for user #%d" % user["id"])
+        return self.l2tp_renewed(user)
+
+    def api_admin_vpn(self, body):
+        """WireGuard, OpenVPN, L2TP and the console proxy: every setting of
+        each, and how it is on each relay. The owner's key only."""
+        if getattr(self, "_seller", None):
+            return 403, refused("owner_only", "فقط کلید صاحب سرویس")
+        return 200, {"ok": True, "can_change": self.may_manage(),
+                     "vpn": [vpn_settings(self.store, n) for n in admin_code().VPN_KEYS]}
+
+    def api_admin_vpn_edit(self, body, name):
+        """Changed as the admin panel's own form would: what is sent on top of
+        what is set, through its checks, all of it or none."""
+        A = admin_code()
+        if name not in A.VPN_KEYS:
+            return 404, refused("vpn_not_found", "یکی از این‌ها: " + "، ".join(A.VPN_KEYS))
+        form, why = vpn_form_with(A, name, body)
+        if why:
+            return 400, refused("bad_field", why)
+        doer = A._Doer()
+        doer.action(A.VPN_KEYS[name] + "-save", {
+            k: [str(x) for x in v] if isinstance(v, list) else [str(v)] for k, v in form.items()})
+        said = doer.said.lstrip("!")
+        if doer.said.startswith("!"):
+            return 400, refused("refused", said)
+        self.admin_log("%s settings changed: %s" % (name, ", ".join(sorted(body))))
+        return 200, {"ok": True, "message": said, "vpn": vpn_settings(self.store, name)}
+
     def server_target(self, ip):
         return None if ip in self.relays else (404, refused("server_not_found",
                                                             "این سرور در فهرست نیست"))
@@ -10313,7 +10612,10 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         ("GET", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_get"),
         ("DELETE", re.compile(r"/api/v1/users/(\d{1,20})/wg/(\d{1,12})$"), "wg_delete"),
         ("GET", re.compile(r"/api/v1/users/(\d{1,20})/ovpn$"), "ovpn_all"),
+        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/ovpn/(\d{1,12})/renew$"), "ovpn_renew"),
         ("GET", re.compile(r"/api/v1/users/(\d{1,20})/l2tp$"), "l2tp"),
+        ("POST", re.compile(r"/api/v1/users/(\d{1,20})/l2tp/reset$"), "l2tp_reset"),
+        ("GET", re.compile(r"/api/v1/users/(\d{1,20})/proxy$"), "proxy"),
         ("POST", re.compile(r"/api/v1/users/(\d{1,20})/credentials$"), "credentials"),
         ("POST", re.compile(r"/api/v1/users/(\d{1,20})/password$"), "password"),
         ("POST", re.compile(r"/api/v1/users/(\d{1,20})/login-link$"), "login_link"),
@@ -10366,6 +10668,18 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
         ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/ips$"), "admin_add_ip"),
         ("DELETE", re.compile(r"/api/v1/admin/users/(\d{1,12})/ips/([0-9.]{7,15})$"),
          "admin_remove_ip"),
+        ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})/connections$"), "admin_connections"),
+        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/wg$"), "admin_wg_new"),
+        ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})/wg/(\d{1,12})$"), "admin_wg_get"),
+        ("DELETE", re.compile(r"/api/v1/admin/users/(\d{1,12})/wg/(\d{1,12})$"), "admin_wg_delete"),
+        ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})/ovpn$"), "admin_ovpn_all"),
+        ("DELETE", re.compile(r"/api/v1/admin/users/(\d{1,12})/ovpn/(\d{1,12})$"),
+         "admin_ovpn_delete"),
+        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/ovpn/(\d{1,12})/renew$"),
+         "admin_ovpn_renew"),
+        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/l2tp/reset$"), "admin_l2tp_reset"),
+        ("GET", re.compile(r"/api/v1/admin/vpn$"), "admin_vpn"),
+        ("PATCH", re.compile(r"/api/v1/admin/vpn/([a-z0-9-]{1,20})$"), "admin_vpn_edit"),
         ("GET", re.compile(r"/api/v1/admin/servers$"), "admin_servers"),
         ("GET", re.compile(r"/api/v1/admin/tickets$"), "admin_tickets"),
         ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})$"), "admin_ticket"),
@@ -10379,7 +10693,8 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
     # that permission as well, and the owner's own.
     MANAGE_ROUTES = frozenset((
         "admin_user_delete", "admin_plan_new", "admin_plan_edit", "admin_plan_delete",
-        "admin_trial_edit", "admin_server_restart", "admin_server_maintenance", "custom_plan"))
+        "admin_trial_edit", "admin_server_restart", "admin_server_maintenance", "custom_plan",
+        "admin_vpn_edit"))
 
     def may_manage(self):
         key = self._key
@@ -10777,6 +11092,39 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
             return err
         res = ovpn_handout_all(self.store, user, self.relays)
         return (200 if res.get("ok") else 409), res
+
+    def api_ovpn_renew(self, body, tg, dev):
+        user, err = self.customer(tg)
+        return err or self.ovpn_renewed(user, dev)
+
+    def ovpn_renewed(self, user, dev):
+        res = ovpn_renew(self.store, user, int(dev))
+        if not res.get("ok"):
+            return {"ovpn_not_found": 404, "ovpn_fresh": 429, "ovpn_pki": 500,
+                    "ovpn_full": 500}.get(res["error"], 409), res
+        res["configs"] = [c for c in ovpn_handout_all(self.store, user, self.relays).get("configs")
+                          or [] if c["id"] == res["device_id"]]
+        return 200, res
+
+    def api_l2tp_reset(self, body, tg):
+        user, err = self.customer(tg)
+        return err or self.l2tp_renewed(user)
+
+    def l2tp_renewed(self, user):
+        res = l2tp_new_password(self.store, user, self.relays)
+        return (200, dict(l2tp_view(self.store, user, self.relays), **res)) if res.get("ok") \
+            else (409, res)
+
+    def api_proxy(self, body, tg):
+        """The console proxy: each server's address and port. It asks for no
+        password; the registered address is what lets the customer in."""
+        user, err = self.customer(tg)
+        if err:
+            return err
+        view = proxy_view(self.store, user, self.relays)
+        if not view["on"]:
+            return 409, refused("proxy_off", "پروکسی کنسول برای این حساب روشن نیست")
+        return 200, dict(view, ok=True)
 
     def api_l2tp(self, body, tg):
         """The customer's L2TP sign-in: servers, name, password and key - the

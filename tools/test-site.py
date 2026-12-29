@@ -88,7 +88,7 @@ store.set_setting("server_note:198.51.100.9", "برای بازی")
 got = panel.sub_info(store, "TokTokTok123", ["198.51.100.7", "198.51.100.9"])
 check("the sub page is told the DNS addresses this customer is given",
       got["dns"] == ["198.51.100.8", "198.51.100.9"]
-      and got["servers"][1] == {"ip": "198.51.100.9", "note": "برای بازی"}, got)
+      and got["servers"][1] == {"ip": "198.51.100.9", "note": "برای بازی", "n": 2, "proxy": None}, got)
 check("the sub page's customer, by the link's own token",
       got["ok"] and "first_name" not in got and "username" not in got
       and got["quota_bytes"] == 50000000000
