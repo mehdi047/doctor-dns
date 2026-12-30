@@ -1018,6 +1018,116 @@ def resolver_spec(store):
     return out
 
 
+def own_resolver_exit(store, exits):
+    """Whose unbound the relays ask first, when the admin picked one of these
+    exits; "" for the exit each relay goes through."""
+    picked = store.setting("own_dns_exit") or ""
+    return picked if picked in exits else ""
+
+
+# Each node's way out through a SOCKS5 proxy: the admin panel's file, root's
+# own and in no backup. The node is told of its own only.
+OUT_NODES = "/etc/smart-dns/out-nodes.json"
+OUT_HERE = "/etc/smart-dns/out-proxy.json"
+
+
+def out_order(node):
+    """{"id", "conf"} for this node, or None when nothing was ever set."""
+    try:
+        with open(OUT_NODES, encoding="utf-8") as fh:
+            got = json.load(fh).get(node)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return got if isinstance(got, dict) and got.get("id") else None
+
+
+def note_out(store, who, got):
+    if not isinstance(got, dict):
+        return
+    ok = got.get("ok")
+    store.set_setting("out_state:" + who, json.dumps({
+        "id": str(got.get("id") or "")[:40], "error": str(got.get("error") or "")[:200],
+        "ok": ok if isinstance(ok, bool) else None, "ms": report_int(got.get("ms"), most=600000),
+        "why": str(got.get("why") or "")[:40], "at": now()}, sort_keys=True))
+
+
+def leaves_by_proxy(ip):
+    """Whether this exit's sites leave through a proxy - where Google places
+    the machine itself says nothing then."""
+    if ip == exit_self():
+        return os.path.exists(OUT_HERE)
+    return bool((out_order(ip) or {}).get("conf"))
+
+
+GOOGLE_COUNTRY = re.compile(r"[A-Za-z][A-Za-z .,'()ü-]{0,39}")
+
+
+def note_google(store, who, got):
+    """Where Google places an exit's two addresses, as smartdns-google there
+    found it: kept for the servers page and for the relays."""
+    if not isinstance(got, dict):
+        return
+    def side(raw):
+        raw = raw if isinstance(raw, dict) else {}
+        where = str(raw.get("country") or "")
+        return {"reach": raw.get("reach") is True,
+                "country": where if GOOGLE_COUNTRY.fullmatch(where) else "",
+                "ok": raw.get("ok") if isinstance(raw.get("ok"), bool) else None}
+    out = {"at": report_int(got.get("at"), most=time.time() + 86400) or 0,
+           "v4": side(got.get("v4")), "v6": side(got.get("v6")),
+           "can6": got.get("can6") is True,
+           "mode": got.get("mode") if got.get("mode") in ("4", "6") else "auto",
+           "way": "6" if got.get("way") == "6" else "4",
+           "error": str(got.get("error") or "")[:200]}
+    out["ok"] = out["v" + out["way"]]["ok"]
+    text = json.dumps(out, sort_keys=True)
+    if store.setting("google_state:" + who) != text:
+        store.set_setting("google_state:" + who, text)
+
+
+def google_state(store, ip):
+    try:
+        got = json.loads(store.setting("google_state:" + ip) or "{}")
+    except ValueError:
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def google_order(store, ip):
+    """What an exit is told: the way picked for it, and when it was last asked
+    to look again."""
+    mode = store.setting("google_way:" + ip) or "auto"
+    return {"mode": mode if mode in ("4", "6") else "auto",
+            "asked": store.setting("google_asked") or ""}
+
+
+def google_exits(store, exits):
+    """{exit: another} for each exit whose way to Google is placed in a country
+    without Gemini, while another's is not - none for an exit whose way the
+    admin picked by hand."""
+    seen = {ip: None if leaves_by_proxy(ip) else google_state(store, ip).get("ok")
+            for ip in exits}
+    good = [ip for ip in exits if seen[ip] is True]
+    return {ip: good[0] for ip in exits if good and seen[ip] is False
+            and google_order(store, ip)["mode"] == "auto"}
+
+
+def check_google(store, exits):
+    """The operator told when Google places an exit in a refused country and
+    nothing here gets round it."""
+    round_ = google_exits(store, exits)
+    for ip in exits:
+        ok = google_state(store, ip).get("ok")
+        if ok is None or leaves_by_proxy(ip):
+            continue
+        ok = ok or ip in round_
+        alert(store, "google:" + ip, ok,
+              "✅ گوگل و Gemini از سرور خارج %s دوباره درست می‌روند." % ip if ok else
+              "⚠️ گوگل سرور خارج %s را در کشوری می‌بیند که Gemini ندارد، و راه دیگری هم "
+              "نیست؛ Gemini برای مشتری‌هایش باز نمی‌شود. یک سرور خارج دیگر اضافه کنید یا "
+              "آی‌پی این سرور را عوض کنید." % ip)
+
+
 def share_spec(store):
     """The admin panel's port sharing, for the relays: [{kind, name, port}]."""
     try:
@@ -7637,6 +7747,14 @@ PROBE_FRESH = 1200
 INSTALL_STATE = "/var/lib/smart-dns/install-state"
 
 
+def installed_version():
+    try:
+        with open(VERSION_FILE, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
 def exit_self():
     """This exit's own public address, as the installer recorded it."""
     try:
@@ -7660,6 +7778,12 @@ def relay_exits(store, relay, relays, nodes, main):
     return {"main": main, "order": [first] + [ip for ip in every if ip != first],
             # Exits past their monthly cap, to be kept for when nothing else answers.
             "capped": capped_exits(store, nodes)}
+
+
+def picked_exit(store, relay, exits, main):
+    """The exit the admin put this relay on."""
+    picked = store.setting("relay_exit:" + relay)
+    return picked if picked in exits else main
 
 
 def user_relay_exits(raw):
@@ -7757,7 +7881,33 @@ def sub_info(store, token, relays=()):
                          for n, ip in enumerate(shown, 1)])
 
 
-def keep_tunnel_health(store, relay, health):
+def keep_engines(store, who, body):
+    """What a server can run of a relay's tunnel to an exit that is not the
+    panel's: its engines, and its BackPack's version."""
+    said = str(body.get("engines") or "")
+    said = said if re.fullmatch(r"[a-z ]{0,60}", said) else ""
+    if (store.setting("tunnel_engines:" + who) or "") != said:
+        store.set_setting("tunnel_engines:" + who, said)
+    # v2.1.0's options need that BackPack at both ends.
+    have = str(body.get("backpack") or "")
+    if re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}", have) \
+            and store.setting("relay_backpack:" + who) != have:
+        store.set_setting("relay_backpack:" + who, have)
+
+
+def keep_probe(store, who, probed):
+    """What a service check found from this server."""
+    if not isinstance(probed, dict) or not isinstance(probed.get("results"), dict):
+        return
+    clean = {str(h)[:253]: [str(v[0])[:8], str(v[1])[:40], report_int(v[2])]
+             for h, v in list(probed["results"].items())[:2000]
+             if isinstance(v, list) and len(v) == 3 and report_int(v[2]) is not None}
+    store.run("INSERT OR REPLACE INTO probe_results (source, job_id, at, data)"
+              " VALUES (?, ?, ?, ?)", (who, str(probed.get("id"))[:40], now(),
+                                       json.dumps(clean)))
+
+
+def keep_tunnel_health(store, relay, health, node=None):
     def stamp(v):
         return str(v)[:32] if v and parse_ts(str(v)) else None
     try:
@@ -7767,7 +7917,7 @@ def keep_tunnel_health(store, relay, health):
     new = {"down": bool(health.get("down")), "ms": ms,
            "checked_at": stamp(health.get("checked_at")),
            "down_since": stamp(health.get("down_since")), "at": now()}
-    key = "relay_tunnel_health:" + relay
+    key = "relay_tunnel_health:" + relay + (":" + node if node else "")
     try:
         old = json.loads(store.setting(key) or "{}")
     except ValueError:
@@ -8314,15 +8464,7 @@ class API(http.server.BaseHTTPRequestHandler):
                                 errors[-20000:] if isinstance(errors, str) else None,
                                 clean_log_parts(body.get("log_parts"))))
             # What the service check found from here, the customer's way.
-            probed = body.get("probe_result")
-            if isinstance(probed, dict) and isinstance(probed.get("results"), dict):
-                clean = {str(h)[:253]: [str(v[0])[:8], str(v[1])[:40], report_int(v[2])]
-                         for h, v in list(probed["results"].items())[:2000]
-                         if isinstance(v, list) and len(v) == 3
-                         and report_int(v[2]) is not None}
-                self.store.run("INSERT OR REPLACE INTO probe_results (source, job_id, at, data)"
-                               " VALUES (?, ?, ?, ?)", (who, str(probed.get("id"))[:40], now(),
-                                                        json.dumps(clean)))
+            keep_probe(self.store, who, body.get("probe_result"))
             # What smartdns-watch saw, when the admin panel asked for it.
             done = body.get("watch_result")
             if isinstance(done, dict) and isinstance(done.get("text"), str):
@@ -8397,11 +8539,7 @@ class API(http.server.BaseHTTPRequestHandler):
                     same = False
                 if not same:
                     self.store.set_setting("relay_custom_tunnel:" + who, text)
-            # Which BackPack the relay has: v2.1.0's options need it at both ends.
-            have = str(body.get("backpack") or "")
-            if re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}", have) \
-                    and self.store.setting("relay_backpack:" + who) != have:
-                self.store.set_setting("relay_backpack:" + who, have)
+            keep_engines(self.store, who, body)
             # How the tunnel the admin panel set for this relay is going.
             state = body.get("tunnel_state")
             if isinstance(state, dict):
@@ -8416,6 +8554,12 @@ class API(http.server.BaseHTTPRequestHandler):
             health = body.get("tunnel_health")
             if isinstance(health, dict):
                 keep_tunnel_health(self.store, who, health)
+            # And each of its tunnels to the other exits.
+            nodes_health = body.get("node_tunnel_health")
+            if isinstance(nodes_health, dict):
+                for n_ip, h in list(nodes_health.items())[:16]:
+                    if n_ip in self.nodes and isinstance(h, dict):
+                        keep_tunnel_health(self.store, who, h, n_ip)
             state = body.get("doh_name")
             if isinstance(state, dict):
                 text = json.dumps({k: str(state.get(k) or "")[:400]
@@ -8459,6 +8603,8 @@ class API(http.server.BaseHTTPRequestHandler):
                 text = json.dumps(report, ensure_ascii=False, sort_keys=True)[:2000]
                 if self.store.setting("upstream_state:" + who) != text:
                     self.store.set_setting("upstream_state:" + who, text)
+            if self.store.setting("single:" + who) == "1":
+                note_google(self.store, who, body.get("google"))
             # The relay names itself by the address it connected from, so a
             # second relay appears on its own without any configuration.
             self.store.record_metrics(who, body.get("host") or {})
@@ -8537,6 +8683,15 @@ class API(http.server.BaseHTTPRequestHandler):
                                     # unbound's TTLs and buffers, when it is
                                     # the servers' own resolver.
                                     "resolver": resolver_spec(self.store),
+                                    "resolver_exit": own_resolver_exit(
+                                        self.store, [exit_self()] + list(self.nodes)),
+                                    # Google's names through another exit, from
+                                    # one Google places badly.
+                                    "google_exits": google_exits(
+                                        self.store, [ip for ip in [exit_self()]
+                                                     + list(self.nodes) if ip]),
+                                    # A single machine's own way to Google.
+                                    "google": google_order(self.store, who),
                                     # The operator's own service sharing 443
                                     # and 80 with the customers.
                                     "shares": share_spec(self.store),
@@ -8803,6 +8958,15 @@ class API(http.server.BaseHTTPRequestHandler):
             if self.store.setting("node_resolvers:" + who) != text:
                 self.store.set_setting("node_resolvers:" + who, text)
         note_bench(self.store, who, body.get("resolver_bench"))
+        note_google(self.store, who, body.get("google"))
+        keep_engines(self.store, who, body)
+        note_out(self.store, who, body.get("out"))
+        keep_probe(self.store, who, body.get("probe_result"))
+        own = body.get("unbound")
+        if isinstance(own, dict):
+            text = json.dumps({"on": own.get("on") is True, "ms": report_int(own.get("ms"), most=60000),
+                               "at": now()}, sort_keys=True)
+            self.store.set_setting("unbound_state:" + who, text)
         if isinstance(body.get("version"), str) and \
                 self.store.setting("version:" + who) != body["version"][:20]:
             self.store.set_setting("version:" + who, body["version"][:20])
@@ -8824,6 +8988,11 @@ class API(http.server.BaseHTTPRequestHandler):
                      "ip_way": ipway_exit_spec(self.store, who, self.relays),
                      "upstream": (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split(),
                      "resolver": resolver_spec(self.store),
+                     "google": google_order(self.store, who),
+                     # Its way out through a proxy of the operator's.
+                     "out": out_order(who),
+                     # The service check, from this exit too.
+                     "probe": probe_job(self.store),
                      # Where 443 and 80 moved to, on every exit.
                      "exit_ports": exit_ports_spec(self.store),
                      # The resolvers to time from here, as the relays do.
@@ -10472,6 +10641,8 @@ class AdminAPI:
                 return json.loads(self.store.setting(key) or "null")
             except ValueError:
                 return None
+        here = exit_self()
+        exits = [ip for ip in [here] + list(self.nodes) if ip]
         out, labels = [], server_labels(self.store, self.relays)
         hidden = server_order(self.store, self.relays)[1]
         for relay in self.relays:
@@ -10479,6 +10650,32 @@ class AdminAPI:
             local = up.get("local") if isinstance(up.get("local"), dict) else None
             applied = up.get("applied") or []
             tunnel = kept("relay_tunnel_state:" + relay)
+            # One for each exit it has a tunnel to.
+            tunnels = []
+            for ip in exits:
+                main = ip == here
+                spec = kept("relay_tunnel:" + relay + ("" if main else ":" + ip))
+                state = tunnel if main else kept("relay_tunnel_state:%s:%s" % (relay, ip))
+                health = kept("relay_tunnel_health:" + relay + ("" if main else ":" + ip))
+                on = isinstance(state, dict) and state.get("on") or (
+                    not main and isinstance(spec, dict) and bool(spec.get("transport")))
+                if main and not on and isinstance(health, dict):
+                    # The installer's own, which has no setting here.
+                    seen_at = parse_ts(health.get("at") or "")
+                    on = bool(seen_at) and (datetime.now(timezone.utc) - seen_at) \
+                        < timedelta(seconds=600)
+                if not on:
+                    continue
+                spec = spec if isinstance(spec, dict) else {}
+                state = state if isinstance(state, dict) else {}
+                health = health if isinstance(health, dict) else {}
+                tunnels.append({
+                    "exit": ip, "engine": spec.get("engine") or ("backpack" if spec else None),
+                    "transport": spec.get("transport"),
+                    "running": state.get("running"), "error": state.get("error") or "",
+                    "carries": not health["down"] if "down" in health else None,
+                    "ms": health.get("ms"), "checked_at": health.get("checked_at")})
+            route = kept("relay_exit_now:" + relay)
             seen = self.store.one("SELECT * FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1",
                                   (relay,))
             gauge = (lambda k: seen[k]) if seen else (lambda k: None)
@@ -10496,17 +10693,43 @@ class AdminAPI:
                 "rx_bps": gauge("rx_bps"), "tx_bps": gauge("tx_bps"),
                 "uptime_sec": gauge("uptime"),
                 "tunnel": tunnel if isinstance(tunnel, dict) else None,
+                "tunnels": tunnels,
+                "exit": picked_exit(self.store, relay, exits, here),
                 "resolver": {
                     # "own": unbound on the exit, through the tunnel.
                     "using": "own" if applied == ["127.0.0.1#5335"] else "public",
                     "servers": [] if applied == ["127.0.0.1#5335"] else applied,
                     "ms": local.get("ms") if local else None,
+                    # Whose unbound answers it now, and each exit's time.
+                    "exit": (local.get("exit") or None) if local else None,
+                    "exits": local.get("exits") or {} if local else {},
                     "error": str(up.get("error") or "")},
                 "doh": self.store.setting("doh_host:" + relay) or "",
                 "doq": self.store.setting("doq:" + relay) == "1"})
         pick = (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split()
+        round_ = google_exits(self.store, exits)
+        servers = []
+        for ip in exits:
+            seen = self.store.one("SELECT * FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1",
+                                  ("exit" if ip == here else ip,))
+            own, google = kept("unbound_state:" + ip) or {}, google_state(self.store, ip)
+            way = str(google.get("way") or "4")
+            servers.append({
+                "ip": ip, "main": ip == here,
+                "version": (self.store.setting("version:" + ip) or "") if ip != here
+                else installed_version(),
+                "last_seen": seen["at"] if seen else None,
+                "cpu_pct": seen["cpu"] if seen else None,
+                "rx_bps": seen["rx_bps"] if seen else None,
+                "tx_bps": seen["tx_bps"] if seen else None,
+                "unbound": {"on": own.get("on"), "ms": own.get("ms")},
+                "google": {"country": (google.get("v" + way) or {}).get("country"),
+                           "way": "IPv" + way, "ok": google.get("ok"),
+                           "through": round_.get(ip)} if google else None})
         return 200, {"ok": True, "resolver_pick": "own" if pick[:1] == ["local"] else "public",
-                     "upstream": [x for x in pick if x != "local"], "relays": out}
+                     "resolver_exit": own_resolver_exit(self.store, exits) or "auto",
+                     "upstream": [x for x in pick if x != "local"], "relays": out,
+                     "exits": servers}
 
     def api_admin_tickets(self, body):
         which = (self.query.get("status") or ["open"])[0]
@@ -10586,6 +10809,7 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
     store = None
     relays = ()
+    nodes = ()
     _seller = None
 
     ROUTES = [
@@ -11373,6 +11597,7 @@ def serve_bot_api(cfg, store):
         return
     BotAPI.store = store
     BotAPI.relays = tuple(x.strip() for x in cfg["RELAY_IP"].split(",") if x.strip())
+    BotAPI.nodes = tuple(x.strip() for x in (cfg.get("NODE_IP") or "").split(",") if x.strip())
     cert, key = bot_api_cert()
     try:
         server = BotServer(("0.0.0.0", port), cert, key)
@@ -11397,6 +11622,7 @@ def watch_self(store):
             store.record_metrics("exit", health.sample())
             store.prune_metrics()
             check_servers(store, API.relays, API.nodes)
+            check_google(store, [ip for ip in [exit_self()] + list(API.nodes) if ip])
             check_health(store, API.relays, API.nodes)
             check_caps(store, API.relays, API.nodes)
             check_sellers(store)

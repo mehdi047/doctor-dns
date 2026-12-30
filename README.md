@@ -112,9 +112,10 @@ certificate naming no console host at all.
 | **OpenVPN** | the same split as WireGuard, for where WireGuard does not get through: over UDP, TCP or both, on the ports, relays and plans you pick; each customer downloads their own profile; off until the admin turns it on |
 | **L2TP/IPsec** | with a shared key you choose, on the relays and plans you pick: by default it only signs a customer in, keeping their address registered while they are connected, for those whose address keeps changing; Android 12 and later has no L2TP; off until the admin turns it on |
 | **IP addresses beside the domains** | for a game that connects straight to an address and never asks a name: add addresses or ranges on the domains page, in a group if you like, and tick them in each template as you do a domain; the customers' WireGuard and OpenVPN send just those through the relay to the exit; counted, speed-limited, and closed to every other address, so it is never a VPN; the way between the servers picks its fastest port and comes back by itself where a filter shuts it. L2TP can carry all of a customer's internet, if you tick it |
-| **The servers' own DNS** | instead of a public resolver: unbound on the exit finds every answer from the root, and the relays ask it, falling back to the public pick if it stops |
+| **The servers' own DNS** | instead of a public resolver: unbound on the exit finds every answer from the root, and the relays ask it, falling back to the public pick if it stops; with several exits, the next exit's before that |
+| **Google's country** | Google guesses a country from each exit's address, and gets some wrong, which closes Gemini; each exit asks Google and sends its names over IPv6, IPv4 or another exit, whichever is right |
 | **MTU and DNS of the VPNs** | each of WireGuard, OpenVPN and L2TP can be given its own MTU and DNS, for a connection that stalls; empty, nothing changes |
-| **Out through a SOCKS5** | for a server that cannot reach the outside itself: its own connections go through a SOCKS5 proxy of yours; off until you set it |
+| **Out through a SOCKS5** | for a server that cannot reach the outside itself: its own connections go through a SOCKS5 proxy of yours, one for each exit; off until you set it |
 | **Port sharing** | for operators who also sell a VPN: free the exit's 443 and 80 for it, and share the relays' by name |
 | **Console proxy** | an HTTP proxy on the relays for a PS5 or PS4, turned on from the admin panel's Console proxy page, for the relays and plans you pick: the customer types the relay's address and the port, no password; only registered addresses are let in, and it counts towards their volume. For sign-in, the store and downloads - the match itself is UDP and does not go through it |
 | **Tunnels** | BackPack, C-Tunnel or a tool of your own between the relay and the exit, for where the direct path is filtered |
@@ -453,6 +454,10 @@ kind BackPack has since dropped - its first direct engine, or a direct tunnel
 over udp or quic - has to be changed to another before upgrading: the installer
 says so and stops before it changes anything. A relay's tunnel to a node can be direct too, beside its tunnel to the exit, and
 while it carries nothing the relay goes straight to the node.
+
+With more than one exit, each relay has a tunnel of its own to each of them,
+set in the admin panel, and every kind here works for every exit: BackPack with
+all its options, C-Tunnel, or a tool of your own. Both ends need this version.
 
 Each BackPack tunnel can take one of its performance presets - **balance**,
 **turbo**, **aggressive** or **throughput** - picked on the exit or on the

@@ -153,6 +153,8 @@ check("a node is told the relays to let in, the resolvers to ask and to time",
                                 "tunnels": {}, "upgrade": None, "upgrade_ack": False,
                                 "ip_way": {"role": "exit", "relays": [], "nets": []},
                                 "panel": {"host": panel.exit_self(), "standby": ""},
+                                "google": {"mode": "auto", "asked": ""},
+                                "out": None, "probe": None,
                                 "standby": None}, reply)
 check("  and its health, logs and resolvers are kept",
       store.one("SELECT cpu FROM metrics WHERE host = '93.184.216.20'")["cpu"] == 12.5
@@ -857,6 +859,8 @@ check("the relay goes to a node through the tunnel to it first, the node itself 
       "    server 93.184.216.20:443 backup;\n    server 127.0.0.1:18443 backup;" in text
       and "upstream to_ip_93_184_216_20_blizzard {\n    server 127.0.0.1:20013;" in text, text)
 sync.RELAY_TUNNEL_DIR = os.path.join(tmp, "relay-tunnels")
+sync.NODE_TUNNELS_FILE = os.path.join(tmp, "node-tunnels.json")
+sync.CTUNNEL_NODES = os.path.join(tmp, "ctunnel-nodes.conf")
 sync.BACKPACK_BIN = sys.executable
 sync.TUNNEL_INSTANCE_FILE = os.path.join(tmp, "unit")
 open(sync.TUNNEL_INSTANCE_FILE, "w").close()

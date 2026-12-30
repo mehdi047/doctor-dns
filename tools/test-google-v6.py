@@ -60,7 +60,8 @@ check("$upstream is chosen from $target, so the blackholes still apply first",
       "map $target $upstream {" in stream and "map $ssl_preread_server_name $target {" in stream)
 check("everything else leaves as before, $target:443", "default  $target:443;" in stream)
 check("Google's names go to the loopback hop",
-      re.search(r"google\\.com\|googleapis\\.com.*\$\s+127\.0\.0\.1:8446;", stream) is not None)
+      "include /etc/nginx/smartdns-google.map;" in stream
+      and logic.count(r"'~(^|\.)(google\.com|googleapis\.com|") == 1 and "127.0.0.1:8446;' \\\n" in logic)
 check("the hop is on loopback only", "listen 127.0.0.1:8446;" in stream
       and not re.search(r"listen\s+8446", stream))
 check("and asks its resolver for AAAA records only", "resolver __RESOLVERS__ ipv4=off;" in stream)
@@ -96,7 +97,7 @@ print("where it does not")
 gs = gone[gone.index("stream {"):]
 check("sed accepts the expression either way", rc1 == 0 and rc2 == 0)
 check("no IPv6 hop is left", "8446" not in gone and "ipv4=off" not in gone, gs)
-check("no Google rule is left", r"google\.com" not in gs, gs)
+check("no Google rule is left", "smartdns-google.map" not in gs, gs)
 check("what remains sends everything to $target:443 - the old behaviour",
       re.search(r"map \$target \$upstream \{\s*default  \$target:443;\s*(#[^\n]*\s*)*resolver\.doctor-dns\.invalid  127\.0\.0\.1:8653;\s*(#[^\n]*\s*)*include  /etc/nginx/smartdns-out-tls\.map;\s*\}", gs) is not None, gs)
 check("the braces still balance", gone.count("{") == gone.count("}"),

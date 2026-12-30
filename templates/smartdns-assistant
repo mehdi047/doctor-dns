@@ -262,6 +262,10 @@ class Desk:
             if host in relays:
                 try:
                     s["tunnel"] = json.loads(self.setting("relay_tunnel_health:" + host) or "null")
+                    s["tunnels_to_other_exits"] = {
+                        r["key"].rsplit(":", 1)[1]: json.loads(r["value"] or "null")
+                        for r in self.q("SELECT key, value FROM settings WHERE key LIKE ?",
+                                        "relay_tunnel_health:%s:%%" % host)}
                 except ValueError:
                     pass
             servers.append(s)

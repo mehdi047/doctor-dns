@@ -67,7 +67,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # What this file is. Written to the machine once an install finishes, so the
 # next run can tell whether it is an upgrade, a re-run, or somebody about to
 # put an older version over a newer one by accident.
-VERSION="1.1.1"
+VERSION="1.1.2"
 
 # What this install did, so uninstall can undo exactly that and nothing more.
 # Without it, removal would be guesswork: whether dnsmasq was ours or already
@@ -345,6 +345,15 @@ listen [::]:80 default_server backlog=4096;
         printf '# The way out through SOCKS5 - kept by the admin panel.\n' > "/etc/nginx/smartdns-out-$f.map"
     done
     chmod 644 /etc/nginx/smartdns-out-*.map
+    # Google's names over IPv6, as always, until smartdns-google finds this
+    # machine's IPv6 placed badly - and what it found stays through an upgrade.
+    if [ ! -f /etc/nginx/smartdns-google.map ]; then
+        note_file /etc/nginx/smartdns-google.map
+        printf '%s\n' "# Google's names over IPv6, or nothing here for IPv4 - kept by smartdns-google." \
+            '~(^|\.)(google\.com|googleapis\.com|gstatic\.com|googleusercontent\.com|google|withgoogle\.com|googlevideo\.com|ggpht\.com|gvt1\.com)$  127.0.0.1:8446;' \
+            > /etc/nginx/smartdns-google.map
+        chmod 644 /etc/nginx/smartdns-google.map
+    fi
     # On a new machine there is no such table: that is not a failure.
     if [ "$ROLE" = single ]; then nft delete table ip smartdns_exitports >/dev/null 2>&1 || true; fi
     for f in smartdns-share-tls.map smartdns-share-gate.map smartdns-share-http.conf; do
@@ -1275,7 +1284,7 @@ PY
 # the panel know them already), a conservative MTU, and what the method needs.
 ctunnel_iface_env() {
     local secret="$1" role me peer tl tr peerrole wg kin kout
-    l3_block "$RELAY_IP"
+    l3_block "${CTUNNEL_PAIR:-$RELAY_IP}"
     if [ "$ROLE" = relay ]; then role=iran; peerrole=kharej; me="${LISTEN_IP:-$RELAY_IP}"; peer="$EXIT_IP"; tl="$L3_RELAY"; tr="$L3_EXIT"
     else role=kharej; peerrole=iran; me="${LISTEN_IP:-$EXIT_IP}"; peer="$RELAY_IP"; tl="$L3_EXIT"; tr="$L3_RELAY"; fi
     secret="$(printf 'doctor-dns-ctunnel:%s' "$secret" | sha256sum | cut -c1-64)"
@@ -1318,18 +1327,19 @@ ctunnel_bridge_text() {
     local line
     printf '# written by doctor dns: C-Tunnel network methods carry the local ports here\n'
     if [ "${TUNNEL:-}" = ctunnel ] && ! ctunnel_l4 "${TUNNEL_TRANSPORT:-}"; then
-        l3_block "$RELAY_IP"
+        l3_block "${CTUNNEL_PAIR:-$RELAY_IP}"
         for line in "$TUNNEL_LOCAL_HTTPS 443" "$TUNNEL_LOCAL_HTTP 80" "$TUNNEL_LOCAL_API 8443" \
                     "$TUNNEL_LOCAL_SPOTIFY 4070" "$TUNNEL_LOCAL_BLIZZARD 1119"; do
             set -- $line
+            [ $# = 2 ] || continue      # a node has no sync API to carry
             # Across the tunnel first, the exit's own address when that does
             # not connect: nginx listens on the local port itself, so the
             # backup in smartdns-exit.conf never sees the tunnel down - this
             # one does. A failed try keeps the tunnel's side off for 15s.
-            printf 'upstream ct_bridge_%s {\n    server %s:%s max_fails=1 fail_timeout=15s;\n    server %s:%s backup;\n}\n' \
-                   "$2" "$L3_EXIT" "$2" "$EXIT_IP" "$2"
-            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 4s;\n    proxy_timeout 10m;\n    proxy_pass ct_bridge_%s;\n}\n' \
-                   "$1" "$2"
+            printf 'upstream ct_bridge%s_%s {\n    server %s:%s max_fails=1 fail_timeout=15s;\n    server %s:%s backup;\n}\n' \
+                   "${CTUNNEL_BASE:+_$CTUNNEL_BASE}" "$2" "$L3_EXIT" "$2" "$EXIT_IP" "$2"
+            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 4s;\n    proxy_timeout 10m;\n    proxy_pass ct_bridge%s_%s;\n}\n' \
+                   "$1" "${CTUNNEL_BASE:+_$CTUNNEL_BASE}" "$2"
         done
     fi
 }
@@ -1337,6 +1347,13 @@ ctunnel_bridge() {
     note_file "$CTUNNEL_BRIDGE"
     ctunnel_bridge_text > "$CTUNNEL_BRIDGE"
     chmod 644 "$CTUNNEL_BRIDGE"
+    # The same for the tunnels to the other exits: smartdns-sync's.
+    if [ ! -f /etc/nginx/smartdns-ctunnel-nodes.conf ]; then
+        note_file /etc/nginx/smartdns-ctunnel-nodes.conf
+        printf '# written by doctor dns: C-Tunnel network methods to the other exits\n' \
+            > /etc/nginx/smartdns-ctunnel-nodes.conf
+        chmod 644 /etc/nginx/smartdns-ctunnel-nodes.conf
+    fi
 }
 
 # A network method's interface and firewall rules away, when moving off it.
@@ -1426,8 +1443,9 @@ ctunnel_env() {
         printf 'STREAM_TLS=1\nSTREAM_PIN=%s\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
         if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then printf 'QUIC_CONGESTION=bbr\n'; fi
     fi
-    printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
-           "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
+    printf 'FORWARDS="%s=443 %s=80 %s%s=4070 %s=1119"\n' \
+           "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "${TUNNEL_LOCAL_API:+$TUNNEL_LOCAL_API=8443 }" \
+           "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
     ctunnel_profile_lines l4
 }
 
@@ -1460,6 +1478,24 @@ exit_upstreams() {
     printf '# Customers the admin panel sent through another exit than this relay'"'"'s:\n# written by the installer (empty) and smartdns-sync.\n' \
         > "$CUSTOMER_EXITS"
     chmod 644 "$CUSTOMER_EXITS"
+    # The servers' own resolver goes the same way, to this exit's unbound;
+    # smartdns-sync adds the other exits' after it.
+    note_file /etc/nginx/smartdns-resolver-exit.conf
+    {
+        printf '# Whose unbound this relay'"'"'s asks, first to last - written by doctor dns: the\n# installer, and smartdns-sync.\n'
+        if tunnel_on; then
+            printf 'upstream to_resolver {\n    server 127.0.0.1:%s;\n    server %s:443 backup;\n}\n' "$TUNNEL_LOCAL_HTTPS" "$EXIT_IP"
+        else
+            printf 'upstream to_resolver {\n    server %s:443;\n}\n' "$EXIT_IP"
+        fi
+    } > /etc/nginx/smartdns-resolver-exit.conf
+    chmod 644 /etc/nginx/smartdns-resolver-exit.conf
+    if [ ! -f /etc/nginx/smartdns-google-exit.map ]; then
+        note_file /etc/nginx/smartdns-google-exit.map
+        printf '# Google'"'"'s names through another exit, where the panel found this one'"'"'s\n# country refused: written by the installer (empty) and smartdns-sync.\n' \
+            > /etc/nginx/smartdns-google-exit.map
+        chmod 644 /etc/nginx/smartdns-google-exit.map
+    fi
     note_file "$EXIT_CONF"
     if [ -f "$EXIT_CONF" ] && cmp -s "$tmp" "$EXIT_CONF"; then rm -f "$tmp"; return 0; fi
     mv "$tmp" "$EXIT_CONF"; chmod 644 "$EXIT_CONF"
@@ -2008,6 +2044,10 @@ uninstall() {
         systemctl disable --now "$t" >/dev/null 2>&1 || true
         info "stopped $t"
     done
+    # Which engine each ran on, for those on C-Tunnel.
+    rm -rf /etc/systemd/system/smartdns-tunnel@*.service.d
+    rm -f /var/lib/smart-dns/node-tunnels.json /var/lib/smart-dns/out-id
+    systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl disable --now smartdns-tunnel.service >/dev/null 2>&1 || true
     systemctl disable --now smartdns-dns-gate.service >/dev/null 2>&1 || true
     nft delete chain inet smartdns gatedns >/dev/null 2>&1 || true
@@ -2942,7 +2982,7 @@ elif [ "$TUNNEL" != backpack ] && [ "$ROLE" != single ]; then
 fi
 # C-Tunnel likewise, its engine and its interface script both, for a tunnel
 # the admin panel sets on C-Tunnel.
-if [ "$TUNNEL" != ctunnel ] && [ "$ROLE" != single ] && [ "$ROLE" != node ]; then
+if [ "$TUNNEL" != ctunnel ] && [ "$ROLE" != single ]; then
     { install_ctunnel && install_ctunnel_kernel; } >/dev/null 2>&1 \
         || info "C-Tunnel could not be installed now - a C-Tunnel tunnel from the admin panel needs it"
 fi
@@ -3354,6 +3394,23 @@ note_file /usr/local/bin/d-dns
 payload SMARTDNS_IPWAY > /usr/local/bin/smartdns-ipway
 chmod +x /usr/local/bin/smartdns-ipway
 note_file /usr/local/bin/smartdns-ipway
+# Which way Google's names leave an exit: smartdns-sync runs it on a node, the
+# admin panel on the main exit - and this run, once, below.
+if is_exit; then
+    payload SMARTDNS_GOOGLE > /usr/local/bin/smartdns-google
+    chmod +x /usr/local/bin/smartdns-google
+    note_file /usr/local/bin/smartdns-google
+    # The way out through a SOCKS5 proxy, for a server that cannot reach
+    # the outside itself. Off until the admin panel's settings turn it on.
+    payload SMARTDNS_OUT > /usr/local/bin/smartdns-out
+    chmod +x /usr/local/bin/smartdns-out
+    note_file /usr/local/bin/smartdns-out
+    install_payload SMARTDNS_OUT_SERVICE /etc/systemd/system/smartdns-out.service || true
+    # In the background: it waits on Google's answers, and nothing here on it.
+    if [ -z "${SMARTDNS_NO_GOOGLE:-}" ]; then
+        (/usr/local/bin/smartdns-google check >/dev/null 2>&1 &) || true
+    fi
+fi
 payload SMARTDNS_OPTIMIZE > /usr/local/bin/smartdns-optimize
 chmod +x /usr/local/bin/smartdns-optimize
 note_file /usr/local/bin/smartdns-optimize
@@ -3458,6 +3515,7 @@ EOF
     systemctl daemon-reload
     enable_service smartdns-node.service
     systemctl restart smartdns-node.service
+    systemctl try-restart smartdns-out.service >/dev/null 2>&1 || true
 fi
 
 # ----------------------------------------------------------------- panel
@@ -3590,12 +3648,6 @@ EOF
         payload SMARTDNS_ACCESS > /usr/local/bin/smartdns-access
         chmod +x /usr/local/bin/smartdns-access
         note_file /usr/local/bin/smartdns-access
-        # The way out through a SOCKS5 proxy, for a server that cannot reach
-        # the outside itself. Off until the admin panel's settings turn it on.
-        payload SMARTDNS_OUT > /usr/local/bin/smartdns-out
-        chmod +x /usr/local/bin/smartdns-out
-        note_file /usr/local/bin/smartdns-out
-        install_payload SMARTDNS_OUT_SERVICE /etc/systemd/system/smartdns-out.service || true
         payload SMARTDNS_ASSISTANT > /usr/local/bin/smartdns-assistant
         chmod +x /usr/local/bin/smartdns-assistant
         note_file /usr/local/bin/smartdns-assistant

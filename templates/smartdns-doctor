@@ -68,6 +68,10 @@ TEXT = {
     "tunnel.ok": ("carrying traffic", "ترافیک را رد می‌کند"),
     "tunnel.bad": ("on, but carrying nothing - traffic goes straight to the exit",
                    "روشن است ولی چیزی رد نمی‌کند؛ ترافیک مستقیم به سرور خارج می‌رود"),
+    "tunnel.ok2": ("to %(exit)s: carrying traffic, %(ms)d ms",
+                   "به %(exit)s: ترافیک را رد می‌کند، %(ms)d میلی‌ثانیه"),
+    "tunnel.bad2": ("to %(exit)s: on, but carrying nothing - traffic goes straight to it",
+                    "به %(exit)s: روشن است ولی چیزی رد نمی‌کند؛ ترافیک مستقیم به آن می‌رود"),
     "tunnel.off": ("set up, but switched off", "ساخته شده ولی خاموش است"),
     "ipway": ("IP addresses", "آی‌پی‌ها"),
     "ipway.ok": ("the way between the servers is up", "راه بین سرورها وصل است"),
@@ -98,6 +102,8 @@ TEXT = {
     "server.never": ("has never reported", "هنوز هیچ گزارشی نداده"),
     "server.tunnel": ("its tunnel is on, but carries nothing",
                       "تونلش روشن است ولی چیزی رد نمی‌کند"),
+    "server.tunnel2": ("its tunnel to %(exit)s is on, but carries nothing",
+                       "تونلش به %(exit)s روشن است ولی چیزی رد نمی‌کند"),
     "server.disk": ("its disk is %(pct)d%% used", "دیسکش %(pct)d٪ پر است"),
     "server.cert": ("its certificate runs out in %(days)d days",
                     "گواهی HTTPSش تا %(days)d روز دیگر تمام می‌شود"),
@@ -317,7 +323,31 @@ def check_path(kind):
     return [finding("ok", "path", "path.ok", ms=ms)]
 
 
+NODE_TUNNELS_FILE = os.environ.get("SMARTDNS_NODE_TUNNELS", "/var/lib/smart-dns/node-tunnels.json")
+
+
 def check_tunnel(kind):
+    """A relay's tunnels: to the panel's exit, and to each other one."""
+    out = main_tunnel(kind)
+    if kind != "relay":
+        return out
+    try:
+        with open(NODE_TUNNELS_FILE, encoding="utf-8") as fh:
+            others = json.load(fh)
+        others = {str(x): (str(a), int(p)) for x, (a, p) in others.items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        others = {}
+    for exit_, (addr, port) in sorted(others.items()):
+        ms = first_open(addr, port)
+        unit = "smartdns-tunnel@" + exit_
+        out.append(finding("ok", "tunnel", "tunnel.ok2", exit=exit_, ms=ms) if ms is not None
+                   else finding("bad", "tunnel", "tunnel.bad2", exit=exit_,
+                                fix=("restart", unit)
+                                if unit_states([unit]).get(unit, (False,))[0] else None))
+    return out
+
+
+def main_tunnel(kind):
     if kind not in ("relay", "exit"):
         return []
     env = env_file("sync.env" if kind == "relay" else "panel.env")
@@ -476,6 +506,18 @@ def check_servers(kind):
                 here = unit_states([unit]).get(unit, (False,))[0]
                 wrong.append(finding("bad", "server", "server.tunnel", name_values=name,
                                      fix=("restart", unit) if here else None, tip="tip.relay"))
+            # Its tunnels to the other exits: nothing of them runs here.
+            for key, value in sorted(settings.items()):
+                if not key.startswith("relay_tunnel_health:%s:" % ip):
+                    continue
+                try:
+                    other = json.loads(value or "{}")
+                    old = stamp(other.get("at") or "")
+                except (ValueError, AttributeError):
+                    continue
+                if other.get("down") and old and (now - old).total_seconds() < TUNNEL_STALE:
+                    wrong.append(finding("bad", "server", "server.tunnel2", name_values=name,
+                                         exit=key.rsplit(":", 1)[1], tip="tip.relay"))
             for key, what in (("wg", "WireGuard"), ("ovpn", "OpenVPN"), ("l2tp", "L2TP")):
                 why = settings.get("%s_error:%s" % (key, ip))
                 if why and settings.get(key + "_on") == "1":

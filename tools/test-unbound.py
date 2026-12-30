@@ -106,7 +106,8 @@ tuning = open(sync.UNBOUND_TUNING).read()
 check("the panel's TTLs and buffers", "cache-min-ttl: 60" in tuning and "so-rcvbuf: 8m" in tuning
       and "cache-max-ttl: 86400" in tuning and "sndbuf" not in tuning, tuning)
 rep = sync.upstream_report()
-check("reported: in use, and how long", rep["local"] == {"using": True, "ms": 40, "error": ""}, rep)
+check("reported: in use, and how long", rep["local"] == {
+      "using": True, "ms": 40, "error": "", "exit": "", "exits": {}}, rep)
 reset()
 check("nothing again when nothing changed",
       not sync.apply_upstream(["local", "9.9.9.9"], {"min_ttl": 60, "rcvbuf": 8})
@@ -173,7 +174,7 @@ check("the exit hands our name to its unbound",
       and "listen 127.0.0.1:8653 ssl;" in exit_conf and "proxy_pass 127.0.0.1:5335;" in exit_conf)
 check("the relay's door: loopback, TLS, the tunnel-first way",
       "listen 127.0.0.1:15353;" in relay_conf and "proxy_ssl_name resolver.doctor-dns.invalid;" in relay_conf
-      and re.search(r"listen 127\.0\.0\.1:15353;.*?proxy_pass to_exit_https;", relay_conf, re.S))
+      and re.search(r"listen 127\.0\.0\.1:15353;.*?proxy_pass to_resolver;", relay_conf, re.S))
 
 print("\nthe admin panel and the panel")
 admin, panel = read("templates/smartdns-admin"), read("templates/smartdns-panel")

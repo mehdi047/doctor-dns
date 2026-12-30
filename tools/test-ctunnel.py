@@ -378,8 +378,8 @@ nft_text = sync.tunnel_nft_text(8460, "203.0.113.2", (18443, 18080))
 check("  its local ports answer loopback only", 'iif != "lo" tcp dport { 18443, 18080 } drop' in nft_text)
 
 src = read("templates", "smartdns-admin")
-check("the admin panel's tunnel card offers C-Tunnel, every method, on the main exit's line",
-      "value='ct'" in src and "ctunnel_fields(dict(spec, relay=ip)) if main else" in src and "name='ct_method'" in src)
+check("the admin panel's tunnel card offers C-Tunnel, every method, for every exit",
+      "value='ct'" in src and "ctunnel_fields(dict(spec, relay=ip if main else \"\"))" in src and "name='ct_method'" in src)
 form = admin.ctunnel_fields({})
 check("  all 22 methods in the form", all(("<option value='%s'" % m) in form for m in l4 + iface))
 check("the exit's end through the same helper, the engine picked for that relay by a drop-in",

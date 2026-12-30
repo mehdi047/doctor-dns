@@ -28,7 +28,15 @@ vars_ = ["TUNNEL_LOCAL_HTTPS", "TUNNEL_LOCAL_HTTP", "TUNNEL_LOCAL_API", "TUNNEL_
 funcs = ["l3_block", "tunnel_token", "ctunnel_transport_ok", "ctunnel_l4", "ctunnel_pinned", "ctunnel_userspace",
          "ctunnel_kernel_port", "ctunnel_needs_port", "ctunnel_profile_lines", "ctunnel_env", "ctunnel_iface_env",
          "ctunnel_wg_keys", "ctunnel_quic_key", "ctunnel_bridge_text"]
-body = "\n".join(var(v) for v in vars_) + "\n\n" + "\n".join(func(f) for f in funcs)
+own_ports = '''if [ -n "${CTUNNEL_BASE:-}" ]; then
+    TUNNEL_LOCAL_HTTPS=$CTUNNEL_BASE
+    TUNNEL_LOCAL_HTTP=$((CTUNNEL_BASE + 1))
+    TUNNEL_LOCAL_SPOTIFY=$((CTUNNEL_BASE + 2))
+    TUNNEL_LOCAL_BLIZZARD=$((CTUNNEL_BASE + 3))
+    TUNNEL_LOCAL_API=""
+fi
+'''
+body = "\n".join(var(v) for v in vars_) + "\n" + own_ports + "\n" + "\n".join(func(f) for f in funcs)
 helper = '''#!/bin/bash
 # smartdns-ctunnel - C-Tunnel's settings for one end of a relay's tunnel, for
 # the admin panel (the exit's end) and smartdns-sync (the relay's end) when
@@ -47,7 +55,10 @@ helper = '''#!/bin/bash
 #
 # Read from the environment: ROLE (relay or exit), RELAY_IP, EXIT_IP,
 # TUNNEL_TRANSPORT, TUNNEL_DIRECTION, TUNNEL_PORT, CTUNNEL_NAME, CTUNNEL_INDEX,
-# CTUNNEL_PROFILE and CTUNNEL_LIVE (the profile, and AUTO's tier now).
+# CTUNNEL_PROFILE and CTUNNEL_LIVE (the profile, and AUTO's tier now). For a
+# relay's tunnel to another exit than the panel's, CTUNNEL_PAIR (what the two
+# machines' small network is picked by) and CTUNNEL_BASE (the first of its
+# four ports on the relay), so that it shares nothing with the main one.
 set -euo pipefail
 CTUNNEL_NAME="${CTUNNEL_NAME:-ddns}"
 TUNNEL=ctunnel
@@ -69,7 +80,7 @@ case "${1:-}" in
         cat "$tmp/c.pem" "$tmp/k.pem" > "$tmp/id.pem"
         install -m 600 "$tmp/id.pem" "$3"; rm -rf "$tmp" ;;
     bridge) ctunnel_bridge_text ;;
-    *) sed -n '2,20p' "$0" | sed 's/^# \\{0,1\\}//'; exit 1 ;;
+    *) sed -n '2,23p' "$0" | sed 's/^# \\{0,1\\}//'; exit 1 ;;
 esac
 '''
 if __name__ == "__main__":

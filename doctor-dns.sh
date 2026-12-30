@@ -67,7 +67,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # What this file is. Written to the machine once an install finishes, so the
 # next run can tell whether it is an upgrade, a re-run, or somebody about to
 # put an older version over a newer one by accident.
-VERSION="1.1.1"
+VERSION="1.1.2"
 
 # What this install did, so uninstall can undo exactly that and nothing more.
 # Without it, removal would be guesswork: whether dnsmasq was ours or already
@@ -345,6 +345,15 @@ listen [::]:80 default_server backlog=4096;
         printf '# The way out through SOCKS5 - kept by the admin panel.\n' > "/etc/nginx/smartdns-out-$f.map"
     done
     chmod 644 /etc/nginx/smartdns-out-*.map
+    # Google's names over IPv6, as always, until smartdns-google finds this
+    # machine's IPv6 placed badly - and what it found stays through an upgrade.
+    if [ ! -f /etc/nginx/smartdns-google.map ]; then
+        note_file /etc/nginx/smartdns-google.map
+        printf '%s\n' "# Google's names over IPv6, or nothing here for IPv4 - kept by smartdns-google." \
+            '~(^|\.)(google\.com|googleapis\.com|gstatic\.com|googleusercontent\.com|google|withgoogle\.com|googlevideo\.com|ggpht\.com|gvt1\.com)$  127.0.0.1:8446;' \
+            > /etc/nginx/smartdns-google.map
+        chmod 644 /etc/nginx/smartdns-google.map
+    fi
     # On a new machine there is no such table: that is not a failure.
     if [ "$ROLE" = single ]; then nft delete table ip smartdns_exitports >/dev/null 2>&1 || true; fi
     for f in smartdns-share-tls.map smartdns-share-gate.map smartdns-share-http.conf; do
@@ -1275,7 +1284,7 @@ PY
 # the panel know them already), a conservative MTU, and what the method needs.
 ctunnel_iface_env() {
     local secret="$1" role me peer tl tr peerrole wg kin kout
-    l3_block "$RELAY_IP"
+    l3_block "${CTUNNEL_PAIR:-$RELAY_IP}"
     if [ "$ROLE" = relay ]; then role=iran; peerrole=kharej; me="${LISTEN_IP:-$RELAY_IP}"; peer="$EXIT_IP"; tl="$L3_RELAY"; tr="$L3_EXIT"
     else role=kharej; peerrole=iran; me="${LISTEN_IP:-$EXIT_IP}"; peer="$RELAY_IP"; tl="$L3_EXIT"; tr="$L3_RELAY"; fi
     secret="$(printf 'doctor-dns-ctunnel:%s' "$secret" | sha256sum | cut -c1-64)"
@@ -1318,18 +1327,19 @@ ctunnel_bridge_text() {
     local line
     printf '# written by doctor dns: C-Tunnel network methods carry the local ports here\n'
     if [ "${TUNNEL:-}" = ctunnel ] && ! ctunnel_l4 "${TUNNEL_TRANSPORT:-}"; then
-        l3_block "$RELAY_IP"
+        l3_block "${CTUNNEL_PAIR:-$RELAY_IP}"
         for line in "$TUNNEL_LOCAL_HTTPS 443" "$TUNNEL_LOCAL_HTTP 80" "$TUNNEL_LOCAL_API 8443" \
                     "$TUNNEL_LOCAL_SPOTIFY 4070" "$TUNNEL_LOCAL_BLIZZARD 1119"; do
             set -- $line
+            [ $# = 2 ] || continue      # a node has no sync API to carry
             # Across the tunnel first, the exit's own address when that does
             # not connect: nginx listens on the local port itself, so the
             # backup in smartdns-exit.conf never sees the tunnel down - this
             # one does. A failed try keeps the tunnel's side off for 15s.
-            printf 'upstream ct_bridge_%s {\n    server %s:%s max_fails=1 fail_timeout=15s;\n    server %s:%s backup;\n}\n' \
-                   "$2" "$L3_EXIT" "$2" "$EXIT_IP" "$2"
-            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 4s;\n    proxy_timeout 10m;\n    proxy_pass ct_bridge_%s;\n}\n' \
-                   "$1" "$2"
+            printf 'upstream ct_bridge%s_%s {\n    server %s:%s max_fails=1 fail_timeout=15s;\n    server %s:%s backup;\n}\n' \
+                   "${CTUNNEL_BASE:+_$CTUNNEL_BASE}" "$2" "$L3_EXIT" "$2" "$EXIT_IP" "$2"
+            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 4s;\n    proxy_timeout 10m;\n    proxy_pass ct_bridge%s_%s;\n}\n' \
+                   "$1" "${CTUNNEL_BASE:+_$CTUNNEL_BASE}" "$2"
         done
     fi
 }
@@ -1337,6 +1347,13 @@ ctunnel_bridge() {
     note_file "$CTUNNEL_BRIDGE"
     ctunnel_bridge_text > "$CTUNNEL_BRIDGE"
     chmod 644 "$CTUNNEL_BRIDGE"
+    # The same for the tunnels to the other exits: smartdns-sync's.
+    if [ ! -f /etc/nginx/smartdns-ctunnel-nodes.conf ]; then
+        note_file /etc/nginx/smartdns-ctunnel-nodes.conf
+        printf '# written by doctor dns: C-Tunnel network methods to the other exits\n' \
+            > /etc/nginx/smartdns-ctunnel-nodes.conf
+        chmod 644 /etc/nginx/smartdns-ctunnel-nodes.conf
+    fi
 }
 
 # A network method's interface and firewall rules away, when moving off it.
@@ -1426,8 +1443,9 @@ ctunnel_env() {
         printf 'STREAM_TLS=1\nSTREAM_PIN=%s\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
         if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then printf 'QUIC_CONGESTION=bbr\n'; fi
     fi
-    printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
-           "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
+    printf 'FORWARDS="%s=443 %s=80 %s%s=4070 %s=1119"\n' \
+           "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "${TUNNEL_LOCAL_API:+$TUNNEL_LOCAL_API=8443 }" \
+           "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
     ctunnel_profile_lines l4
 }
 
@@ -1460,6 +1478,24 @@ exit_upstreams() {
     printf '# Customers the admin panel sent through another exit than this relay'"'"'s:\n# written by the installer (empty) and smartdns-sync.\n' \
         > "$CUSTOMER_EXITS"
     chmod 644 "$CUSTOMER_EXITS"
+    # The servers' own resolver goes the same way, to this exit's unbound;
+    # smartdns-sync adds the other exits' after it.
+    note_file /etc/nginx/smartdns-resolver-exit.conf
+    {
+        printf '# Whose unbound this relay'"'"'s asks, first to last - written by doctor dns: the\n# installer, and smartdns-sync.\n'
+        if tunnel_on; then
+            printf 'upstream to_resolver {\n    server 127.0.0.1:%s;\n    server %s:443 backup;\n}\n' "$TUNNEL_LOCAL_HTTPS" "$EXIT_IP"
+        else
+            printf 'upstream to_resolver {\n    server %s:443;\n}\n' "$EXIT_IP"
+        fi
+    } > /etc/nginx/smartdns-resolver-exit.conf
+    chmod 644 /etc/nginx/smartdns-resolver-exit.conf
+    if [ ! -f /etc/nginx/smartdns-google-exit.map ]; then
+        note_file /etc/nginx/smartdns-google-exit.map
+        printf '# Google'"'"'s names through another exit, where the panel found this one'"'"'s\n# country refused: written by the installer (empty) and smartdns-sync.\n' \
+            > /etc/nginx/smartdns-google-exit.map
+        chmod 644 /etc/nginx/smartdns-google-exit.map
+    fi
     note_file "$EXIT_CONF"
     if [ -f "$EXIT_CONF" ] && cmp -s "$tmp" "$EXIT_CONF"; then rm -f "$tmp"; return 0; fi
     mv "$tmp" "$EXIT_CONF"; chmod 644 "$EXIT_CONF"
@@ -2008,6 +2044,10 @@ uninstall() {
         systemctl disable --now "$t" >/dev/null 2>&1 || true
         info "stopped $t"
     done
+    # Which engine each ran on, for those on C-Tunnel.
+    rm -rf /etc/systemd/system/smartdns-tunnel@*.service.d
+    rm -f /var/lib/smart-dns/node-tunnels.json /var/lib/smart-dns/out-id
+    systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl disable --now smartdns-tunnel.service >/dev/null 2>&1 || true
     systemctl disable --now smartdns-dns-gate.service >/dev/null 2>&1 || true
     nft delete chain inet smartdns gatedns >/dev/null 2>&1 || true
@@ -2942,7 +2982,7 @@ elif [ "$TUNNEL" != backpack ] && [ "$ROLE" != single ]; then
 fi
 # C-Tunnel likewise, its engine and its interface script both, for a tunnel
 # the admin panel sets on C-Tunnel.
-if [ "$TUNNEL" != ctunnel ] && [ "$ROLE" != single ] && [ "$ROLE" != node ]; then
+if [ "$TUNNEL" != ctunnel ] && [ "$ROLE" != single ]; then
     { install_ctunnel && install_ctunnel_kernel; } >/dev/null 2>&1 \
         || info "C-Tunnel could not be installed now - a C-Tunnel tunnel from the admin panel needs it"
 fi
@@ -3354,6 +3394,23 @@ note_file /usr/local/bin/d-dns
 payload SMARTDNS_IPWAY > /usr/local/bin/smartdns-ipway
 chmod +x /usr/local/bin/smartdns-ipway
 note_file /usr/local/bin/smartdns-ipway
+# Which way Google's names leave an exit: smartdns-sync runs it on a node, the
+# admin panel on the main exit - and this run, once, below.
+if is_exit; then
+    payload SMARTDNS_GOOGLE > /usr/local/bin/smartdns-google
+    chmod +x /usr/local/bin/smartdns-google
+    note_file /usr/local/bin/smartdns-google
+    # The way out through a SOCKS5 proxy, for a server that cannot reach
+    # the outside itself. Off until the admin panel's settings turn it on.
+    payload SMARTDNS_OUT > /usr/local/bin/smartdns-out
+    chmod +x /usr/local/bin/smartdns-out
+    note_file /usr/local/bin/smartdns-out
+    install_payload SMARTDNS_OUT_SERVICE /etc/systemd/system/smartdns-out.service || true
+    # In the background: it waits on Google's answers, and nothing here on it.
+    if [ -z "${SMARTDNS_NO_GOOGLE:-}" ]; then
+        (/usr/local/bin/smartdns-google check >/dev/null 2>&1 &) || true
+    fi
+fi
 payload SMARTDNS_OPTIMIZE > /usr/local/bin/smartdns-optimize
 chmod +x /usr/local/bin/smartdns-optimize
 note_file /usr/local/bin/smartdns-optimize
@@ -3458,6 +3515,7 @@ EOF
     systemctl daemon-reload
     enable_service smartdns-node.service
     systemctl restart smartdns-node.service
+    systemctl try-restart smartdns-out.service >/dev/null 2>&1 || true
 fi
 
 # ----------------------------------------------------------------- panel
@@ -3590,12 +3648,6 @@ EOF
         payload SMARTDNS_ACCESS > /usr/local/bin/smartdns-access
         chmod +x /usr/local/bin/smartdns-access
         note_file /usr/local/bin/smartdns-access
-        # The way out through a SOCKS5 proxy, for a server that cannot reach
-        # the outside itself. Off until the admin panel's settings turn it on.
-        payload SMARTDNS_OUT > /usr/local/bin/smartdns-out
-        chmod +x /usr/local/bin/smartdns-out
-        note_file /usr/local/bin/smartdns-out
-        install_payload SMARTDNS_OUT_SERVICE /etc/systemd/system/smartdns-out.service || true
         payload SMARTDNS_ASSISTANT > /usr/local/bin/smartdns-assistant
         chmod +x /usr/local/bin/smartdns-assistant
         note_file /usr/local/bin/smartdns-assistant
@@ -4746,10 +4798,12 @@ exit 0
 #        # Google refuses Gemini, AI Studio, NotebookLM and Labs to some exits'
 #        # IPv4 addresses: 403 over IPv4 and the real page over IPv6, from the
 #        # same machine a second apart - most likely because it has come to
-#        # place that address in a sanctioned country. Only Google's names,
-#        # because most of the rest of the list has no IPv6 at all. The
-#        # installer leaves this out on an exit without working IPv6.
-#        ~(^|\.)(google\.com|googleapis\.com|gstatic\.com|googleusercontent\.com|google|withgoogle\.com|googlevideo\.com|ggpht\.com|gvt1\.com)$  127.0.0.1:8446;
+#        # place that address in a sanctioned country. On other exits it is
+#        # the IPv6 that is placed badly, so the line is in a file of its own,
+#        # which smartdns-google empties there. Only Google's names, because
+#        # most of the rest of the list has no IPv6 at all. The installer
+#        # leaves this out on an exit without working IPv6.
+#        include /etc/nginx/smartdns-google.map;
 #        # google-v6 end
 #    }
 #
@@ -4973,9 +5027,12 @@ exit 0
 #    # the tunnel is down. Written by the installer, and by smartdns-sync when
 #    # the admin panel turns this relay's tunnel on or off.
 #    include /etc/nginx/smartdns-exit.conf;
+#    # The same for the servers' own resolver: whose unbound is asked first.
+#    include /etc/nginx/smartdns-resolver-exit.conf;
 #    # With a C-Tunnel network method, the local ports above carried across its
 #    # tunnel to the exit by nginx itself - empty otherwise. Kept by the installer.
 #    include /etc/nginx/smartdns-ctunnel-bridge.conf;
+#    include /etc/nginx/smartdns-ctunnel-nodes.conf;
 #    # Which exit each customer goes through: this relay's own - to_exit -
 #    # unless the admin panel sent them through another, whose upstreams put
 #    # it first. By their address; kept by smartdns-sync.
@@ -5011,9 +5068,20 @@ exit 0
 #        include /etc/nginx/smartdns-local-names.map;
 #        default 0;
 #    }
+#    # Google's names, for a customer whose exit Google places in a country it
+#    # does not offer Gemini in: through another exit it places well, when the
+#    # panel knows of one. Kept by smartdns-sync; empty, nothing changes.
+#    map $ssl_preread_server_name $google_name {
+#        ~(^|\.)(google\.com|googleapis\.com|gstatic\.com|googleusercontent\.com|google|withgoogle\.com|googlevideo\.com|ggpht\.com|gvt1\.com)$  1;
+#        default 0;
+#    }
+#    map "$sni_routed$google_name $to_exit" $sni_way {
+#        include /etc/nginx/smartdns-google-exit.map;
+#        default $sni_dest;
+#    }
 #    map $local_name $sni_out {
 #        1       $ssl_preread_server_name:443;
-#        default $sni_dest;
+#        default $sni_way;
 #    }
 #    # Sharing 443 (the admin panel's "port sharing"): the names of the
 #    # operator's own service on this machine - a VPN, say - go to its port
@@ -5167,7 +5235,8 @@ exit 0
 #    # here, and nginx wraps it in TLS under a name only our servers use and
 #    # sends it the way every other connection to the exit goes - through the
 #    # tunnel, straight when it is down. The exit's 443 hands that name to its
-#    # unbound. Loopback only; nobody's usage.
+#    # unbound. Which exit's, and the ones after it, is in to_resolver, kept by
+#    # smartdns-sync. Loopback only; nobody's usage.
 #    server {
 #        listen 127.0.0.1:15353;
 #        access_log off;
@@ -5177,7 +5246,7 @@ exit 0
 #        proxy_ssl_protocols TLSv1.2 TLSv1.3;
 #        proxy_connect_timeout 5s;
 #        proxy_timeout 2m;
-#        proxy_pass to_exit_https;
+#        proxy_pass to_resolver;
 #    }
 #
 #    # Battle.net on 1119 - see the exit's config for why.
@@ -7343,6 +7412,227 @@ exit 0
 #    raise SystemExit(main())
 #__END_SMARTDNS_IPWAY__
 
+#__BEGIN_SMARTDNS_GOOGLE__
+##!/usr/bin/env python3
+#"""d-dns-google - which way Google's names leave this exit, IPv4 or IPv6.
+#
+#usage: d-dns-google status            what was found last, and the way in use
+#       d-dns-google check [auto|4|6]  look again, and take the better way
+#
+#Google decides by the address it sees where a visitor is, and it is wrong
+#about many datacentres: one exit's IPv6 was "Russia" while its IPv4 was
+#"Luxembourg", another's only address was "Russia" with the machine in Turkey.
+#Gemini, AI Studio and the like are not offered in such a country, so the way
+#Google leaves by has to be the one Google places well.
+#
+#Both are asked: which country YouTube's own page says it is serving (its terms
+#page when that says nothing), and whether Gemini opens. The way is one file
+#that nginx includes; an upgrade leaves it alone. An answer that is not clear
+#changes nothing.
+#"""
+#import json
+#import os
+#import re
+#import socket
+#import ssl
+#import subprocess
+#import sys
+#import time
+#
+#MAP = os.environ.get("SMARTDNS_GOOGLE_MAP", "/etc/nginx/smartdns-google.map")
+#STATE = os.environ.get("SMARTDNS_GOOGLE_STATE", "/var/lib/smart-dns/google.json")
+#NGINX_CONF = os.environ.get("SMARTDNS_NGINX_CONF", "/etc/nginx/nginx.conf")
+#HEAD = "# Google's names over IPv6, or nothing here for IPv4 - kept by smartdns-google.\n"
+#V6_LINE = (r"~(^|\.)(google\.com|googleapis\.com|gstatic\.com|googleusercontent\.com|google|"
+#           r"withgoogle\.com|googlevideo\.com|ggpht\.com|gvt1\.com)$  127.0.0.1:8446;" "\n")
+## Where Google does not offer Gemini.
+#REFUSED = {"RU": "Russia", "BY": "Belarus", "IR": "Iran", "CN": "China", "HK": "Hong Kong",
+#           "MO": "Macao", "KP": "North Korea", "SY": "Syria", "CU": "Cuba"}
+#AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+#         "Chrome/143.0.0.0 Safari/537.36")
+#FAMILY = {"4": socket.AF_INET, "6": socket.AF_INET6}
+#
+#
+#def fetch(host, path, family, until=None, most=1500000, timeout=8, total=20):
+#    """(status, body) over this family only; (0, "") when there is no way.
+#    Reading stops at the first match of `until`."""
+#    end = time.monotonic() + total
+#    try:
+#        found = socket.getaddrinfo(host, 443, FAMILY[family], socket.SOCK_STREAM)
+#        raw = socket.create_connection(found[0][4][:2], timeout=timeout)
+#    except (OSError, IndexError):
+#        return 0, ""
+#    try:
+#        with ssl.create_default_context().wrap_socket(raw, server_hostname=host) as s:
+#            s.sendall(("GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\nAccept-Language: en\r\n"
+#                       "Cookie: SOCS=CAI\r\nConnection: close\r\n\r\n"
+#                       % (path, host, AGENT)).encode())
+#            data = b""
+#            while len(data) < most and time.monotonic() < end:
+#                part = s.recv(65536)
+#                if not part:
+#                    break
+#                data += part
+#                if until and until.search(data[-len(part) - 200:].decode("utf-8", "replace")):
+#                    break
+#    except (OSError, ValueError):
+#        return 0, ""
+#    text = data.decode("utf-8", "replace")
+#    m = re.match(r"HTTP/\d\.\d (\d{3})", text)
+#    return (int(m.group(1)) if m else 0), text
+#
+#
+#GL = re.compile(r'"(?:INNERTUBE_CONTEXT_GL|GL|countryCode)":"([A-Z]{2})"')
+#TERMS = re.compile(r"Country version:?(?:</[a-z]+>)?[^<]{0,5}(?:<[^>]+>)?\s*([^<]{2,40})", re.I)
+#
+#
+#def country(family):
+#    """The country Google places this machine's address in: two letters, a
+#    name when only that is known, or ""."""
+#    m = GL.search(fetch("www.youtube.com", "/", family, GL)[1])
+#    if m:
+#        return m.group(1)
+#    m = TERMS.search(fetch("policies.google.com", "/terms?hl=en", family, TERMS)[1])
+#    if not m:
+#        return ""
+#    name = m.group(1).strip()
+#    return next((c for c, n in REFUSED.items() if n.lower() == name.lower()), name)
+#
+#
+#def look(family):
+#    """{"reach", "country", "ok"}: ok is None while it is not clear."""
+#    status, _ = fetch("gemini.google.com", "/app", family, most=4000)
+#    if not status:
+#        # Once more: one lost packet is not "no IPv6 here".
+#        status, _ = fetch("gemini.google.com", "/app", family, most=4000)
+#    if not status:
+#        return {"reach": False, "country": "", "ok": None}
+#    where = country(family)
+#    if where in REFUSED or status in (403, 451):
+#        ok = False
+#    else:
+#        ok = True if where and status < 400 else None
+#    return {"reach": True, "country": where, "ok": ok}
+#
+#
+#def can_v6():
+#    """Whether nginx here has the way over IPv6 at all."""
+#    try:
+#        with open(NGINX_CONF, encoding="utf-8") as fh:
+#            return "smartdns-google.map" in fh.read()
+#    except OSError:
+#        return False
+#
+#
+#def way_now():
+#    try:
+#        with open(MAP, encoding="utf-8") as fh:
+#            return "6" if "127.0.0.1:8446" in fh.read() and can_v6() else "4"
+#    except OSError:
+#        return "4"
+#
+#
+#def choose(mode, v4, v6, possible, now):
+#    """Which way to take. By itself: IPv6 while it is good, IPv4 when IPv6 is
+#    not and IPv4 is; anything less clear leaves it as it is."""
+#    if not possible:
+#        return "4"
+#    if mode in FAMILY:
+#        return mode
+#    if v6["ok"]:
+#        return "6"
+#    if v4["ok"] and (v6["ok"] is False or not v6["reach"]):
+#        return "4"
+#    if not v6["reach"] and v4["reach"]:
+#        return "4"
+#    return now
+#
+#
+#def write(path, text):
+#    os.makedirs(os.path.dirname(path), exist_ok=True)
+#    with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as fh:
+#        fh.write(text)
+#    os.chmod(path + ".tmp", 0o644)
+#    os.replace(path + ".tmp", path)
+#
+#
+#def take(way):
+#    """nginx on this way, checked first and put back if refused: "" or why."""
+#    text = HEAD + (V6_LINE if way == "6" else "")
+#    try:
+#        with open(MAP, encoding="utf-8") as fh:
+#            old = fh.read()
+#    except OSError:
+#        old = None
+#    if old == text or (old is None and way == "4"):
+#        return ""
+#    write(MAP, text)
+#    run = lambda *a: subprocess.run(a, capture_output=True, text=True, timeout=60)
+#    test = run("nginx", "-t")
+#    if test.returncode != 0:
+#        if old is None:
+#            os.unlink(MAP)
+#        else:
+#            write(MAP, old)
+#        return "nginx: " + test.stderr.strip()[-200:]
+#    run("systemctl", "reload", "nginx")
+#    return ""
+#
+#
+#def saved():
+#    try:
+#        with open(STATE, encoding="utf-8") as fh:
+#            got = json.load(fh)
+#        return got if isinstance(got, dict) else {}
+#    except (OSError, ValueError):
+#        return {}
+#
+#
+#def check(mode):
+#    v4, v6 = look("4"), look("6")
+#    possible = can_v6()
+#    way = choose(mode, v4, v6, possible, way_now())
+#    error = take(way)
+#    if error:
+#        way = way_now()
+#    used = v6 if way == "6" else v4
+#    state = {"at": int(time.time()), "mode": mode, "v4": v4, "v6": v6, "can6": possible,
+#             "way": way, "ok": used["ok"], "error": error}
+#    write(STATE, json.dumps(state, sort_keys=True) + "\n")
+#    return state
+#
+#
+#def main():
+#    args = sys.argv[1:] or ["status"]
+#    if args[0] == "status":
+#        state = saved()
+#    elif args[0] == "check":
+#        mode = args[1].lstrip("v") if len(args) > 1 else saved().get("mode") or "auto"
+#        if mode not in ("auto", "4", "6"):
+#            sys.exit("auto, 4 or 6")
+#        state = check(mode)
+#    else:
+#        sys.exit(__doc__)
+#    if "--json" in args or not sys.stdout.isatty():
+#        print(json.dumps(state, sort_keys=True))
+#        return
+#    if not state:
+#        print("not looked yet: d-dns-google check")
+#        return
+#    for k in ("v4", "v6"):
+#        got = state[k]
+#        print("  IP%s   %-20s %s" % (k, (REFUSED.get(got["country"], got["country"]) or "-")
+#                                     if got["reach"] else "no way out",
+#                                     {True: "good", False: "Gemini is not offered there",
+#                                      None: ""}[got["ok"]]))
+#    print("  Google leaves over IPv%s%s" % (state["way"], "" if state["mode"] == "auto"
+#                                           else " (set by hand)"))
+#
+#
+#if __name__ == "__main__":
+#    main()
+#__END_SMARTDNS_GOOGLE__
+
 #__BEGIN_SMARTDNS_OPTIMIZE__
 ##!/usr/bin/env python3
 #"""Tune this server's kernel for many customers and long links - d-dns optimize.
@@ -8674,6 +8964,116 @@ exit 0
 #        if value.isdigit():
 #            out[key] = int(value)
 #    return out
+#
+#
+#def own_resolver_exit(store, exits):
+#    """Whose unbound the relays ask first, when the admin picked one of these
+#    exits; "" for the exit each relay goes through."""
+#    picked = store.setting("own_dns_exit") or ""
+#    return picked if picked in exits else ""
+#
+#
+## Each node's way out through a SOCKS5 proxy: the admin panel's file, root's
+## own and in no backup. The node is told of its own only.
+#OUT_NODES = "/etc/smart-dns/out-nodes.json"
+#OUT_HERE = "/etc/smart-dns/out-proxy.json"
+#
+#
+#def out_order(node):
+#    """{"id", "conf"} for this node, or None when nothing was ever set."""
+#    try:
+#        with open(OUT_NODES, encoding="utf-8") as fh:
+#            got = json.load(fh).get(node)
+#    except (OSError, ValueError, AttributeError):
+#        return None
+#    return got if isinstance(got, dict) and got.get("id") else None
+#
+#
+#def note_out(store, who, got):
+#    if not isinstance(got, dict):
+#        return
+#    ok = got.get("ok")
+#    store.set_setting("out_state:" + who, json.dumps({
+#        "id": str(got.get("id") or "")[:40], "error": str(got.get("error") or "")[:200],
+#        "ok": ok if isinstance(ok, bool) else None, "ms": report_int(got.get("ms"), most=600000),
+#        "why": str(got.get("why") or "")[:40], "at": now()}, sort_keys=True))
+#
+#
+#def leaves_by_proxy(ip):
+#    """Whether this exit's sites leave through a proxy - where Google places
+#    the machine itself says nothing then."""
+#    if ip == exit_self():
+#        return os.path.exists(OUT_HERE)
+#    return bool((out_order(ip) or {}).get("conf"))
+#
+#
+#GOOGLE_COUNTRY = re.compile(r"[A-Za-z][A-Za-z .,'()ü-]{0,39}")
+#
+#
+#def note_google(store, who, got):
+#    """Where Google places an exit's two addresses, as smartdns-google there
+#    found it: kept for the servers page and for the relays."""
+#    if not isinstance(got, dict):
+#        return
+#    def side(raw):
+#        raw = raw if isinstance(raw, dict) else {}
+#        where = str(raw.get("country") or "")
+#        return {"reach": raw.get("reach") is True,
+#                "country": where if GOOGLE_COUNTRY.fullmatch(where) else "",
+#                "ok": raw.get("ok") if isinstance(raw.get("ok"), bool) else None}
+#    out = {"at": report_int(got.get("at"), most=time.time() + 86400) or 0,
+#           "v4": side(got.get("v4")), "v6": side(got.get("v6")),
+#           "can6": got.get("can6") is True,
+#           "mode": got.get("mode") if got.get("mode") in ("4", "6") else "auto",
+#           "way": "6" if got.get("way") == "6" else "4",
+#           "error": str(got.get("error") or "")[:200]}
+#    out["ok"] = out["v" + out["way"]]["ok"]
+#    text = json.dumps(out, sort_keys=True)
+#    if store.setting("google_state:" + who) != text:
+#        store.set_setting("google_state:" + who, text)
+#
+#
+#def google_state(store, ip):
+#    try:
+#        got = json.loads(store.setting("google_state:" + ip) or "{}")
+#    except ValueError:
+#        return {}
+#    return got if isinstance(got, dict) else {}
+#
+#
+#def google_order(store, ip):
+#    """What an exit is told: the way picked for it, and when it was last asked
+#    to look again."""
+#    mode = store.setting("google_way:" + ip) or "auto"
+#    return {"mode": mode if mode in ("4", "6") else "auto",
+#            "asked": store.setting("google_asked") or ""}
+#
+#
+#def google_exits(store, exits):
+#    """{exit: another} for each exit whose way to Google is placed in a country
+#    without Gemini, while another's is not - none for an exit whose way the
+#    admin picked by hand."""
+#    seen = {ip: None if leaves_by_proxy(ip) else google_state(store, ip).get("ok")
+#            for ip in exits}
+#    good = [ip for ip in exits if seen[ip] is True]
+#    return {ip: good[0] for ip in exits if good and seen[ip] is False
+#            and google_order(store, ip)["mode"] == "auto"}
+#
+#
+#def check_google(store, exits):
+#    """The operator told when Google places an exit in a refused country and
+#    nothing here gets round it."""
+#    round_ = google_exits(store, exits)
+#    for ip in exits:
+#        ok = google_state(store, ip).get("ok")
+#        if ok is None or leaves_by_proxy(ip):
+#            continue
+#        ok = ok or ip in round_
+#        alert(store, "google:" + ip, ok,
+#              "✅ گوگل و Gemini از سرور خارج %s دوباره درست می‌روند." % ip if ok else
+#              "⚠️ گوگل سرور خارج %s را در کشوری می‌بیند که Gemini ندارد، و راه دیگری هم "
+#              "نیست؛ Gemini برای مشتری‌هایش باز نمی‌شود. یک سرور خارج دیگر اضافه کنید یا "
+#              "آی‌پی این سرور را عوض کنید." % ip)
 #
 #
 #def share_spec(store):
@@ -15295,6 +15695,14 @@ exit 0
 #INSTALL_STATE = "/var/lib/smart-dns/install-state"
 #
 #
+#def installed_version():
+#    try:
+#        with open(VERSION_FILE, encoding="utf-8") as fh:
+#            return fh.read().strip()
+#    except OSError:
+#        return ""
+#
+#
 #def exit_self():
 #    """This exit's own public address, as the installer recorded it."""
 #    try:
@@ -15318,6 +15726,12 @@ exit 0
 #    return {"main": main, "order": [first] + [ip for ip in every if ip != first],
 #            # Exits past their monthly cap, to be kept for when nothing else answers.
 #            "capped": capped_exits(store, nodes)}
+#
+#
+#def picked_exit(store, relay, exits, main):
+#    """The exit the admin put this relay on."""
+#    picked = store.setting("relay_exit:" + relay)
+#    return picked if picked in exits else main
 #
 #
 #def user_relay_exits(raw):
@@ -15415,7 +15829,33 @@ exit 0
 #                         for n, ip in enumerate(shown, 1)])
 #
 #
-#def keep_tunnel_health(store, relay, health):
+#def keep_engines(store, who, body):
+#    """What a server can run of a relay's tunnel to an exit that is not the
+#    panel's: its engines, and its BackPack's version."""
+#    said = str(body.get("engines") or "")
+#    said = said if re.fullmatch(r"[a-z ]{0,60}", said) else ""
+#    if (store.setting("tunnel_engines:" + who) or "") != said:
+#        store.set_setting("tunnel_engines:" + who, said)
+#    # v2.1.0's options need that BackPack at both ends.
+#    have = str(body.get("backpack") or "")
+#    if re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}", have) \
+#            and store.setting("relay_backpack:" + who) != have:
+#        store.set_setting("relay_backpack:" + who, have)
+#
+#
+#def keep_probe(store, who, probed):
+#    """What a service check found from this server."""
+#    if not isinstance(probed, dict) or not isinstance(probed.get("results"), dict):
+#        return
+#    clean = {str(h)[:253]: [str(v[0])[:8], str(v[1])[:40], report_int(v[2])]
+#             for h, v in list(probed["results"].items())[:2000]
+#             if isinstance(v, list) and len(v) == 3 and report_int(v[2]) is not None}
+#    store.run("INSERT OR REPLACE INTO probe_results (source, job_id, at, data)"
+#              " VALUES (?, ?, ?, ?)", (who, str(probed.get("id"))[:40], now(),
+#                                       json.dumps(clean)))
+#
+#
+#def keep_tunnel_health(store, relay, health, node=None):
 #    def stamp(v):
 #        return str(v)[:32] if v and parse_ts(str(v)) else None
 #    try:
@@ -15425,7 +15865,7 @@ exit 0
 #    new = {"down": bool(health.get("down")), "ms": ms,
 #           "checked_at": stamp(health.get("checked_at")),
 #           "down_since": stamp(health.get("down_since")), "at": now()}
-#    key = "relay_tunnel_health:" + relay
+#    key = "relay_tunnel_health:" + relay + (":" + node if node else "")
 #    try:
 #        old = json.loads(store.setting(key) or "{}")
 #    except ValueError:
@@ -15972,15 +16412,7 @@ exit 0
 #                                errors[-20000:] if isinstance(errors, str) else None,
 #                                clean_log_parts(body.get("log_parts"))))
 #            # What the service check found from here, the customer's way.
-#            probed = body.get("probe_result")
-#            if isinstance(probed, dict) and isinstance(probed.get("results"), dict):
-#                clean = {str(h)[:253]: [str(v[0])[:8], str(v[1])[:40], report_int(v[2])]
-#                         for h, v in list(probed["results"].items())[:2000]
-#                         if isinstance(v, list) and len(v) == 3
-#                         and report_int(v[2]) is not None}
-#                self.store.run("INSERT OR REPLACE INTO probe_results (source, job_id, at, data)"
-#                               " VALUES (?, ?, ?, ?)", (who, str(probed.get("id"))[:40], now(),
-#                                                        json.dumps(clean)))
+#            keep_probe(self.store, who, body.get("probe_result"))
 #            # What smartdns-watch saw, when the admin panel asked for it.
 #            done = body.get("watch_result")
 #            if isinstance(done, dict) and isinstance(done.get("text"), str):
@@ -16055,11 +16487,7 @@ exit 0
 #                    same = False
 #                if not same:
 #                    self.store.set_setting("relay_custom_tunnel:" + who, text)
-#            # Which BackPack the relay has: v2.1.0's options need it at both ends.
-#            have = str(body.get("backpack") or "")
-#            if re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}", have) \
-#                    and self.store.setting("relay_backpack:" + who) != have:
-#                self.store.set_setting("relay_backpack:" + who, have)
+#            keep_engines(self.store, who, body)
 #            # How the tunnel the admin panel set for this relay is going.
 #            state = body.get("tunnel_state")
 #            if isinstance(state, dict):
@@ -16074,6 +16502,12 @@ exit 0
 #            health = body.get("tunnel_health")
 #            if isinstance(health, dict):
 #                keep_tunnel_health(self.store, who, health)
+#            # And each of its tunnels to the other exits.
+#            nodes_health = body.get("node_tunnel_health")
+#            if isinstance(nodes_health, dict):
+#                for n_ip, h in list(nodes_health.items())[:16]:
+#                    if n_ip in self.nodes and isinstance(h, dict):
+#                        keep_tunnel_health(self.store, who, h, n_ip)
 #            state = body.get("doh_name")
 #            if isinstance(state, dict):
 #                text = json.dumps({k: str(state.get(k) or "")[:400]
@@ -16117,6 +16551,8 @@ exit 0
 #                text = json.dumps(report, ensure_ascii=False, sort_keys=True)[:2000]
 #                if self.store.setting("upstream_state:" + who) != text:
 #                    self.store.set_setting("upstream_state:" + who, text)
+#            if self.store.setting("single:" + who) == "1":
+#                note_google(self.store, who, body.get("google"))
 #            # The relay names itself by the address it connected from, so a
 #            # second relay appears on its own without any configuration.
 #            self.store.record_metrics(who, body.get("host") or {})
@@ -16195,6 +16631,15 @@ exit 0
 #                                    # unbound's TTLs and buffers, when it is
 #                                    # the servers' own resolver.
 #                                    "resolver": resolver_spec(self.store),
+#                                    "resolver_exit": own_resolver_exit(
+#                                        self.store, [exit_self()] + list(self.nodes)),
+#                                    # Google's names through another exit, from
+#                                    # one Google places badly.
+#                                    "google_exits": google_exits(
+#                                        self.store, [ip for ip in [exit_self()]
+#                                                     + list(self.nodes) if ip]),
+#                                    # A single machine's own way to Google.
+#                                    "google": google_order(self.store, who),
 #                                    # The operator's own service sharing 443
 #                                    # and 80 with the customers.
 #                                    "shares": share_spec(self.store),
@@ -16461,6 +16906,15 @@ exit 0
 #            if self.store.setting("node_resolvers:" + who) != text:
 #                self.store.set_setting("node_resolvers:" + who, text)
 #        note_bench(self.store, who, body.get("resolver_bench"))
+#        note_google(self.store, who, body.get("google"))
+#        keep_engines(self.store, who, body)
+#        note_out(self.store, who, body.get("out"))
+#        keep_probe(self.store, who, body.get("probe_result"))
+#        own = body.get("unbound")
+#        if isinstance(own, dict):
+#            text = json.dumps({"on": own.get("on") is True, "ms": report_int(own.get("ms"), most=60000),
+#                               "at": now()}, sort_keys=True)
+#            self.store.set_setting("unbound_state:" + who, text)
 #        if isinstance(body.get("version"), str) and \
 #                self.store.setting("version:" + who) != body["version"][:20]:
 #            self.store.set_setting("version:" + who, body["version"][:20])
@@ -16482,6 +16936,11 @@ exit 0
 #                     "ip_way": ipway_exit_spec(self.store, who, self.relays),
 #                     "upstream": (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split(),
 #                     "resolver": resolver_spec(self.store),
+#                     "google": google_order(self.store, who),
+#                     # Its way out through a proxy of the operator's.
+#                     "out": out_order(who),
+#                     # The service check, from this exit too.
+#                     "probe": probe_job(self.store),
 #                     # Where 443 and 80 moved to, on every exit.
 #                     "exit_ports": exit_ports_spec(self.store),
 #                     # The resolvers to time from here, as the relays do.
@@ -18130,6 +18589,8 @@ exit 0
 #                return json.loads(self.store.setting(key) or "null")
 #            except ValueError:
 #                return None
+#        here = exit_self()
+#        exits = [ip for ip in [here] + list(self.nodes) if ip]
 #        out, labels = [], server_labels(self.store, self.relays)
 #        hidden = server_order(self.store, self.relays)[1]
 #        for relay in self.relays:
@@ -18137,6 +18598,32 @@ exit 0
 #            local = up.get("local") if isinstance(up.get("local"), dict) else None
 #            applied = up.get("applied") or []
 #            tunnel = kept("relay_tunnel_state:" + relay)
+#            # One for each exit it has a tunnel to.
+#            tunnels = []
+#            for ip in exits:
+#                main = ip == here
+#                spec = kept("relay_tunnel:" + relay + ("" if main else ":" + ip))
+#                state = tunnel if main else kept("relay_tunnel_state:%s:%s" % (relay, ip))
+#                health = kept("relay_tunnel_health:" + relay + ("" if main else ":" + ip))
+#                on = isinstance(state, dict) and state.get("on") or (
+#                    not main and isinstance(spec, dict) and bool(spec.get("transport")))
+#                if main and not on and isinstance(health, dict):
+#                    # The installer's own, which has no setting here.
+#                    seen_at = parse_ts(health.get("at") or "")
+#                    on = bool(seen_at) and (datetime.now(timezone.utc) - seen_at) \
+#                        < timedelta(seconds=600)
+#                if not on:
+#                    continue
+#                spec = spec if isinstance(spec, dict) else {}
+#                state = state if isinstance(state, dict) else {}
+#                health = health if isinstance(health, dict) else {}
+#                tunnels.append({
+#                    "exit": ip, "engine": spec.get("engine") or ("backpack" if spec else None),
+#                    "transport": spec.get("transport"),
+#                    "running": state.get("running"), "error": state.get("error") or "",
+#                    "carries": not health["down"] if "down" in health else None,
+#                    "ms": health.get("ms"), "checked_at": health.get("checked_at")})
+#            route = kept("relay_exit_now:" + relay)
 #            seen = self.store.one("SELECT * FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1",
 #                                  (relay,))
 #            gauge = (lambda k: seen[k]) if seen else (lambda k: None)
@@ -18154,17 +18641,43 @@ exit 0
 #                "rx_bps": gauge("rx_bps"), "tx_bps": gauge("tx_bps"),
 #                "uptime_sec": gauge("uptime"),
 #                "tunnel": tunnel if isinstance(tunnel, dict) else None,
+#                "tunnels": tunnels,
+#                "exit": picked_exit(self.store, relay, exits, here),
 #                "resolver": {
 #                    # "own": unbound on the exit, through the tunnel.
 #                    "using": "own" if applied == ["127.0.0.1#5335"] else "public",
 #                    "servers": [] if applied == ["127.0.0.1#5335"] else applied,
 #                    "ms": local.get("ms") if local else None,
+#                    # Whose unbound answers it now, and each exit's time.
+#                    "exit": (local.get("exit") or None) if local else None,
+#                    "exits": local.get("exits") or {} if local else {},
 #                    "error": str(up.get("error") or "")},
 #                "doh": self.store.setting("doh_host:" + relay) or "",
 #                "doq": self.store.setting("doq:" + relay) == "1"})
 #        pick = (self.store.setting("dns_upstream") or DEFAULT_UPSTREAM).split()
+#        round_ = google_exits(self.store, exits)
+#        servers = []
+#        for ip in exits:
+#            seen = self.store.one("SELECT * FROM metrics WHERE host = ? ORDER BY at DESC LIMIT 1",
+#                                  ("exit" if ip == here else ip,))
+#            own, google = kept("unbound_state:" + ip) or {}, google_state(self.store, ip)
+#            way = str(google.get("way") or "4")
+#            servers.append({
+#                "ip": ip, "main": ip == here,
+#                "version": (self.store.setting("version:" + ip) or "") if ip != here
+#                else installed_version(),
+#                "last_seen": seen["at"] if seen else None,
+#                "cpu_pct": seen["cpu"] if seen else None,
+#                "rx_bps": seen["rx_bps"] if seen else None,
+#                "tx_bps": seen["tx_bps"] if seen else None,
+#                "unbound": {"on": own.get("on"), "ms": own.get("ms")},
+#                "google": {"country": (google.get("v" + way) or {}).get("country"),
+#                           "way": "IPv" + way, "ok": google.get("ok"),
+#                           "through": round_.get(ip)} if google else None})
 #        return 200, {"ok": True, "resolver_pick": "own" if pick[:1] == ["local"] else "public",
-#                     "upstream": [x for x in pick if x != "local"], "relays": out}
+#                     "resolver_exit": own_resolver_exit(self.store, exits) or "auto",
+#                     "upstream": [x for x in pick if x != "local"], "relays": out,
+#                     "exits": servers}
 #
 #    def api_admin_tickets(self, body):
 #        which = (self.query.get("status") or ["open"])[0]
@@ -18244,6 +18757,7 @@ exit 0
 #    protocol_version = "HTTP/1.0"
 #    store = None
 #    relays = ()
+#    nodes = ()
 #    _seller = None
 #
 #    ROUTES = [
@@ -19031,6 +19545,7 @@ exit 0
 #        return
 #    BotAPI.store = store
 #    BotAPI.relays = tuple(x.strip() for x in cfg["RELAY_IP"].split(",") if x.strip())
+#    BotAPI.nodes = tuple(x.strip() for x in (cfg.get("NODE_IP") or "").split(",") if x.strip())
 #    cert, key = bot_api_cert()
 #    try:
 #        server = BotServer(("0.0.0.0", port), cert, key)
@@ -19055,6 +19570,7 @@ exit 0
 #            store.record_metrics("exit", health.sample())
 #            store.prune_metrics()
 #            check_servers(store, API.relays, API.nodes)
+#            check_google(store, [ip for ip in [exit_self()] + list(API.nodes) if ip])
 #            check_health(store, API.relays, API.nodes)
 #            check_caps(store, API.relays, API.nodes)
 #            check_sellers(store)
@@ -21006,7 +21522,7 @@ exit 0
 #PROBE_DONE = {"id": None, "result": None}
 #
 #
-#def start_probe(job):
+#def start_probe(job, address="127.0.0.1"):
 #    if not isinstance(job, dict) or not job.get("id") or job["id"] == PROBE_DONE["id"]:
 #        return False
 #    hosts = [h for h in job.get("hosts") or []
@@ -21015,7 +21531,7 @@ exit 0
 #
 #    def run():
 #        try:
-#            results = probe_all(hosts, address="127.0.0.1")
+#            results = probe_all(hosts, address=address)
 #        except Exception as e:
 #            log(WARN, "services not checked: %s" % e)
 #            results = {}
@@ -21822,6 +22338,97 @@ exit 0
 #        sh("systemctl", "disable", "unbound")
 #
 #
+## Whose unbound this relay asks, when there is more than one exit: the one the
+## admin panel picked, or else the exit this relay goes through, and the others
+## after it. nginx alone would not do: it moves on only when an exit refuses
+## the connection, and one whose nginx is up and whose unbound is not takes it
+## and says nothing. So each is asked here, and one that has missed twice goes last.
+#RESOLVER_CONF = "/etc/nginx/smartdns-resolver-exit.conf"
+#RESOLVER_NAME = "resolver.doctor-dns.invalid"
+#RESOLVER_PLAN = {"pick": "", "order": []}
+#OWN_HEALTH = {}
+#
+#
+#def exit_ways(ip):
+#    """Where this exit's 443 is reached from here: its tunnel's end first."""
+#    ways = []
+#    if ip == current_exit_ip() and tunnel_engine_on() and not TUNNEL_DOWN["down"]:
+#        ways.append(("127.0.0.1", 18443))
+#    elif ip in node_tunnel_ways():
+#        ways.append(("127.0.0.1", NODE_TUNNELS[ip]))
+#    return ways + [(ip, 443)]
+#
+#
+#def ask_own(addr, port, timeout=3.0):
+#    """Milliseconds until the unbound behind this 443 finds a name nobody has
+#    cached, or None - asked just as nginx's door asks it."""
+#    name = "%s.example.com" % os.urandom(5).hex()
+#    q = os.urandom(2) + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"".join(
+#        bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00\x00\x01\x00\x01"
+#    ctx = ssl.create_default_context()
+#    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE      # its own certificate
+#    t0 = time.monotonic()
+#    try:
+#        with socket.create_connection((addr, port), timeout=timeout) as raw, \
+#                ctx.wrap_socket(raw, server_hostname=RESOLVER_NAME) as s:
+#            s.sendall(len(q).to_bytes(2, "big") + q)
+#            data = b""
+#            while len(data) < 6:
+#                part = s.recv(4096)
+#                if not part:
+#                    return None
+#                data += part
+#    except (OSError, ValueError):
+#        return None
+#    if data[2:4] != q[:2] or data[5] & 0x0F not in (0, 3):
+#        return None
+#    return max(1, int((time.monotonic() - t0) * 1000))
+#
+#
+#def resolver_conf_text(order):
+#    servers = ["%s:%d" % way for ip in order for way in exit_ways(ip)]
+#    return ("# Whose unbound this relay's asks, first to last - written by doctor dns: the\n"
+#            "# installer, and smartdns-sync.\nupstream to_resolver {\n    server %s;\n%s}\n"
+#            % (servers[0], "".join("    server %s backup;\n" % s for s in servers[1:])))
+#
+#
+#def apply_resolver_way():
+#    """Ask every exit's unbound, and put nginx's door on the best of them."""
+#    exits = list(EXIT_PLAN["order"] or [])
+#    if not exits:
+#        main = current_exit_ip()
+#        exits = [main] if is_ipv4(main or "") else []
+#    if not exits:
+#        return
+#    if RESOLVER_PLAN["pick"] in exits:
+#        exits = [RESOLVER_PLAN["pick"]] + [ip for ip in exits if ip != RESOLVER_PLAN["pick"]]
+#    for ip in [x for x in OWN_HEALTH if x not in exits]:
+#        del OWN_HEALTH[ip]
+#    if len(exits) > 1:
+#        seen = {}
+#
+#        def one(ip):
+#            seen[ip] = next((ms for ms in (ask_own(*way) for way in exit_ways(ip))
+#                             if ms is not None), None)
+#        jobs = [threading.Thread(target=one, args=(ip,), daemon=True) for ip in exits]
+#        for j in jobs:
+#            j.start()
+#        for j in jobs:
+#            j.join(8)
+#        for ip in exits:
+#            h = OWN_HEALTH.setdefault(ip, {"fails": 0, "ms": None})
+#            h["ms"] = seen.get(ip)
+#            h["fails"] = 0 if h["ms"] is not None else h["fails"] + 1
+#        last = [ip for ip in exits if OWN_HEALTH[ip]["fails"] >= 2]
+#        exits = [ip for ip in exits if ip not in last] + last
+#    if nginx_swap(RESOLVER_CONF, resolver_conf_text(exits)):
+#        if RESOLVER_PLAN["order"] and RESOLVER_PLAN["order"][0] != exits[0]:
+#            log(INFO, "the servers' own resolver: %s's unbound first now" % exits[0])
+#        RESOLVER_PLAN["order"] = exits
+#    else:
+#        log(WARN, "nginx refused the way to the exits' unbound - kept the one it had")
+#
+#
 #def local_probe():
 #    """How long the whole way takes to answer a name nobody has cached."""
 #    return dns_probe(LOCAL_DNS, name="%s.example.com" % os.urandom(5).hex(),
@@ -21837,6 +22444,8 @@ exit 0
 #        apply_resolver_tuning(tuning)
 #    else:
 #        why = unbound_up(tuning)
+#        if not why:
+#            apply_resolver_way()
 #    ms = local_probe() if not why else None
 #    if ms is not None:
 #        LOCAL.update(ok=True, fails=0, ms=ms, error="")
@@ -21911,7 +22520,11 @@ exit 0
 #            "tested": UPSTREAM["tested"], "error": UPSTREAM["error"],
 #            # The servers' own resolver: whether dnsmasq asks it now, and how
 #            # long the last check took through the whole way.
-#            "local": {"using": LOCAL["using"], "ms": LOCAL["ms"], "error": LOCAL["error"]}
+#            "local": {"using": LOCAL["using"], "ms": LOCAL["ms"], "error": LOCAL["error"],
+#                      # Whose unbound answers now, and what each took when
+#                      # there is more than one to ask.
+#                      "exit": (RESOLVER_PLAN["order"] or [""])[0],
+#                      "exits": {ip: h["ms"] for ip, h in OWN_HEALTH.items()}}
 #            if LOCAL["ok"] is not None else None}
 #
 #
@@ -22483,13 +23096,35 @@ exit 0
 #            apply_tunnel(CT_LAST["raw"])
 #
 #
+## The C-Tunnel tunnels between relays and nodes that run here, by their other
+## end: {peer: spec}; and how to apply them again with a new tier.
+#CT_INSTANCES = {}
+#CT_AGAIN = {"run": None}
+#
+#
+#def ct_auto_instances():
+#    for peer, spec in list(CT_INSTANCES.items()):
+#        if ct_profile(spec) != "auto" or not ct_engine_runs(spec):
+#            continue
+#        name = ct_instance_name(peer)
+#        new = ct_auto_step(name, "smartdns-tunnel@%s.service" % peer,
+#                           "" if spec["transport"] in CTUNNEL_L4 else "ct-" + name)
+#        if new and CT_AGAIN["run"]:
+#            log(INFO, "C-Tunnel AUTO to %s: %s (%.1f Mbps) - the engine restarts on it"
+#                % (peer, new.upper(), CT_AUTO_STATE[name].get("mbps", 0)))
+#            with CT_AUTO_LOCK:
+#                CT_AGAIN["run"]()
+#
+#
 #def ct_auto_loop():
+#    ticks = (ct_auto_instances,) if CONFIG == NODE_CONFIG else (ct_auto_tick, ct_auto_instances)
 #    while True:
 #        time.sleep(5)
-#        try:
-#            ct_auto_tick()
-#        except Exception as e:
-#            log(WARN, "C-Tunnel AUTO: %r" % e)
+#        for tick in ticks:
+#            try:
+#                tick()
+#            except Exception as e:
+#                log(WARN, "C-Tunnel AUTO: %r" % e)
 #
 #def tunnel_engine_on():
 #    """Whether this relay has a tunnel to its exit, on either engine."""
@@ -22844,6 +23479,9 @@ exit 0
 #               "port": port if needs else 0}
 #        if spec.get("profile") in CT_PROFILES and spec.get("profile") != "eco":
 #            out["profile"] = spec["profile"]
+#        # The panel's pick for a relay's second tunnel: free at both ends.
+#        if isinstance(spec.get("index"), int) and 2 <= spec["index"] <= 241:
+#            out["index"] = spec["index"]
 #        return out
 #    direction = spec.get("direction")
 #    transport = spec.get("transport")
@@ -23645,7 +24283,10 @@ exit 0
 #    if not ips:
 #        return
 #    for relay, spec in (tunnels.items() if isinstance(tunnels, dict) else ()):
-#        if relay in ips and isinstance(spec, dict) and spec.get("direction") == "l3":
+#        # A C-Tunnel network method's carries the connections from its own
+#        # address too, as BackPack's direct one does.
+#        if relay in ips and isinstance(spec, dict) and (spec.get("direction") == "l3" or (
+#                spec.get("engine") == "ctunnel" and spec.get("transport") not in CTUNNEL_L4)):
 #            ips.append(l3_block(relay, (CFG or {}).get("SELF_IP") or "")[0])
 #    before = read_text(RELAYS_CONF)
 #    if nginx_swap(RELAYS_CONF, relays_conf_text(ips)):
@@ -23692,11 +24333,24 @@ exit 0
 #        payload["resolvers"] = NODE_STATE["resolvers"]
 #    if NODE_STATE["tunnels"] is not None:
 #        payload["tunnel_state"] = NODE_STATE["tunnels"]
+#    payload["engines"] = TUNNEL_ENGINES
+#    have = backpack_version(BACKPACK_BIN)
+#    if have:
+#        payload["backpack"] = "%d.%d.%d" % have
+#    checked = PROBE_DONE["result"]
+#    if checked:
+#        payload["probe_result"] = checked
+#    payload["out"] = out_report()
 #    if BENCH_STATE["ms"]:
 #        payload["resolver_bench"] = {"at": int(BENCH_STATE["at"]), "ms": BENCH_STATE["ms"]}
 #    payload["version"] = installed_version()
 #    if IPWAY_STATE["report"] is not None:
 #        payload["ipway_state"] = IPWAY_STATE["report"]
+#    # Its own unbound, as the main exit's is shown: running, and how long it
+#    # takes to find a name nobody has cached.
+#    active = unbound_active()
+#    payload["unbound"] = {"on": active, "ms": local_probe() if active else None}
+#    payload["google"] = google_report()
 #    finished_upgrade = upgrade_result()
 #    if finished_upgrade:
 #        payload["upgrade_result"] = finished_upgrade
@@ -23708,6 +24362,10 @@ exit 0
 #        payload["tunnel_logs"] = recent_logs(("smartdns-tunnel@*",), 80)
 #        payload["nginx_logs"] = nginx_errors()
 #    answer = post("/node", payload)
+#    if checked and PROBE_DONE["result"] is checked:
+#        PROBE_DONE["result"] = None
+#    # Straight from here: whether this exit reaches the services itself.
+#    start_probe(answer.get("probe"), None)
 #    if finished_upgrade and answer.get("upgrade_ack"):
 #        upgrade_heard()
 #    try:
@@ -23746,6 +24404,11 @@ exit 0
 #        apply_resolver_tuning(answer.get("resolver"))
 #    except Exception as e:
 #        log_exception("unbound's settings not applied: %s" % e)
+#    google_due(answer.get("google"))
+#    try:
+#        apply_out(answer.get("out"))
+#    except Exception as e:
+#        log_exception("the way out through SOCKS5 not applied: %s" % e)
 #    # How fast each resolver answers this node, for the admin panel's card.
 #    maybe_bench(answer.get("bench"))
 #    try:
@@ -23755,7 +24418,8 @@ exit 0
 #        IPWAY_STATE["report"] = {"on": False, "error": str(e)[:300]}
 #        log_exception("the templates' addresses not applied: %s" % e)
 #    try:
-#        apply_relay_tunnels(answer.get("tunnels"))
+#        with CT_AUTO_LOCK:
+#            apply_relay_tunnels(answer.get("tunnels"))
 #    except Exception as e:
 #        log_exception("relays' tunnels not applied: %s" % e)
 #
@@ -23802,6 +24466,74 @@ exit 0
 #                   if is_ipv4(ip) and to in order[1:])
 #    if not nginx_swap(CUSTOMER_EXITS, customer_exits_text(pairs)):
 #        log(WARN, "nginx refused the customers' exits - kept the ones it had")
+#
+#
+#GOOGLE_EXIT_MAP = "/etc/nginx/smartdns-google-exit.map"
+#
+#
+#def google_exit_text(raw, order):
+#    """The lines that send Google's names from an exit Google places badly to
+#    one it places well: {bad: good}, only between exits nginx has groups for."""
+#    out = ["# Google's names through another exit, where the panel found this one's\n"
+#           "# country refused: written by the installer (empty) and smartdns-sync.\n"]
+#    if len(order) > 1 and isinstance(raw, dict):
+#        for bad, good in sorted(raw.items()):
+#            if bad in order and good in order and bad != good:
+#                for group in (["to_exit"] if bad == order[0] else []) + [exit_group(bad)]:
+#                    out.append('"11 %s" %s_https;\n' % (group, exit_group(good)))
+#    return "".join(out)
+#
+#
+#def apply_google_exits(raw):
+#    if is_single() or not EXIT_PLAN["order"]:
+#        return
+#    if not nginx_swap(GOOGLE_EXIT_MAP, google_exit_text(raw, EXIT_PLAN["order"])):
+#        log(WARN, "nginx refused Google's exits - kept the ones it had")
+#
+#
+## Which way Google's names leave this exit: smartdns-google finds out and
+## decides - once a day, when the admin panel asks, and an hour after an answer
+## that was not clear.
+#GOOGLE_BIN = "/usr/local/bin/smartdns-google"
+#GOOGLE_STATE = "/var/lib/smart-dns/google.json"
+#GOOGLE_RUN = {"busy": False, "tried": 0.0, "asked": None}
+#
+#
+#def google_report():
+#    try:
+#        got = json.loads(read_text(GOOGLE_STATE) or "{}")
+#    except ValueError:
+#        return None
+#    return got if isinstance(got, dict) and got.get("at") else None
+#
+#
+#def google_due(raw):
+#    """Look again when it is time: `raw` is the panel's {"mode", "asked"}."""
+#    if not isinstance(raw, dict) or GOOGLE_RUN["busy"] or not os.path.exists(GOOGLE_BIN):
+#        return False
+#    mode = raw.get("mode") if raw.get("mode") in ("4", "6") else "auto"
+#    asked = str(raw.get("asked") or "")
+#    have = google_report() or {}
+#    every = 86400 if have.get("ok") is not None else 3600
+#    first = GOOGLE_RUN["asked"] is None
+#    if have.get("mode") == mode and (first or asked == GOOGLE_RUN["asked"]) \
+#            and time.time() - max(have.get("at") or 0, GOOGLE_RUN["tried"]) < every:
+#        GOOGLE_RUN["asked"] = asked
+#        return False
+#    GOOGLE_RUN.update(busy=True, tried=time.time(), asked=asked)
+#
+#    def run():
+#        try:
+#            subprocess.run([GOOGLE_BIN, "check", mode], capture_output=True, timeout=300)
+#            now_ = google_report() or {}
+#            if now_.get("way") != have.get("way"):
+#                log(INFO, "Google's names leave over IPv%s now" % now_.get("way"))
+#        except (OSError, subprocess.SubprocessError) as e:
+#            log(WARN, "Google's country not looked up: %s" % e)
+#        finally:
+#            GOOGLE_RUN["busy"] = False
+#    threading.Thread(target=run, daemon=True).start()
+#    return True
 #
 #
 ## Whether each exit still carries traffic: a TLS handshake with a real site
@@ -23862,8 +24594,8 @@ exit 0
 #    def check(ip):
 #        ms = exit_answers("127.0.0.1", 18443) if ip == main and tunnel else None
 #        if ip in NODE_TUNNELS:
-#            ms = exit_answers("127.0.0.1", NODE_TUNNELS[ip])
-#            note_node_tunnel(ip, ms is not None)
+#            ms = exit_answers(*NODE_TUNNEL_TRY.get(ip, ("127.0.0.1", NODE_TUNNELS[ip])))
+#            note_node_tunnel(ip, ms is not None, ms)
 #        seen[ip] = ms if ms is not None else exit_answers(ip, 443)
 #
 #    workers = [threading.Thread(target=check, args=(ip,)) for ip in order]
@@ -23898,6 +24630,9 @@ exit 0
 #RELAY_TUNNEL_DIR = "/etc/smart-dns/relay-tunnels"
 #TUNNEL_INSTANCE_FILE = "/etc/systemd/system/smartdns-tunnel@.service"
 #NODE_TUNNEL_BASE = 20000
+## What this version runs between a relay and a node, for the admin panel to
+## offer only what both ends have.
+#TUNNEL_ENGINES = "backpack ctunnel custom"
 ## On a relay: the node's tunnel's first port here, for each node it has one to.
 #NODE_TUNNELS = {}
 #NODE_TUNNEL_REPORT = {"state": None}
@@ -23907,10 +24642,18 @@ exit 0
 ## connection whether the tunnel carries or not, so nginx would never turn to
 ## the node by itself.
 #NODE_TUNNEL_HEALTH = {}
+## Where a tunnel is tried when not on its first port here: the far end's own
+## address in the tunnel, for a C-Tunnel network method - nginx listens on the
+## port here, and it has the direct way to turn to, so it always answers.
+#NODE_TUNNEL_TRY = {}
 #
 #
-#def note_node_tunnel(node, ok):
+#def note_node_tunnel(node, ok, ms=None):
 #    h = NODE_TUNNEL_HEALTH.setdefault(node, {"fails": 0, "oks": 0, "down": False})
+#    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+#    h["checked_at"] = stamp
+#    h["ms"] = ms if ok else None
+#    h["down_since"] = None if ok else h.get("down_since") or stamp
 #    if ok:
 #        h["fails"], h["oks"] = 0, h["oks"] + 1
 #        if h["oks"] >= 2 and h["down"]:
@@ -23938,22 +24681,26 @@ exit 0
 #UNGUARDED = set()
 #
 #
-#def run_instance(peer, text, listen):
-#    """smartdns-tunnel@<peer> from this config, with this machine's port
-#    answering the peer only when it is the one listening. Whether it runs."""
-#    where = os.path.join(RELAY_TUNNEL_DIR, peer)
-#    os.makedirs(where, mode=0o700, exist_ok=True)
-#    changed = write_if_changed(os.path.join(where, "tunnel.toml"), text, 0o600)
+#def instance_guard(peer, listen, local=(), changed=False):
+#    """The firewall's part of a tunnel to `peer`: the port listened on here
+#    answers the peer only, and the `local` ones - the tunnel's ends, where
+#    what carries them may listen on every address - this machine only."""
 #    path, table = instance_nft(peer)
-#    if listen:
+#    if listen or local:
 #        rules = ("# written by doctor dns: the tunnel's port answers %s only\n"
 #                 "table inet %s\ndelete table inet %s\ntable inet %s {\n    chain input {\n"
 #                 "        type filter hook input priority -5 ; policy accept ;\n"
-#                 "        tcp dport %d ip saddr != %s drop\n"
-#                 "        udp dport %d ip saddr != %s drop\n"
-#                 "        meta nfproto ipv6 tcp dport %d drop\n"
-#                 "        meta nfproto ipv6 udp dport %d drop\n    }\n}\n"
-#                 % (peer, table, table, table, listen, peer, listen, peer, listen, listen))
+#                 % (peer, table, table, table))
+#        if listen:
+#            rules += ("        tcp dport %d ip saddr != %s drop\n"
+#                      "        udp dport %d ip saddr != %s drop\n"
+#                      "        meta nfproto ipv6 tcp dport %d drop\n"
+#                      "        meta nfproto ipv6 udp dport %d drop\n"
+#                      % (listen, peer, listen, peer, listen, listen))
+#        if local:
+#            rules += "".join("        iif != \"lo\" %s dport { %s } drop\n"
+#                             % (p, ", ".join(map(str, local))) for p in ("tcp", "udp"))
+#        rules += "    }\n}\n"
 #        os.makedirs(os.path.dirname(path), exist_ok=True)
 #        # Loaded again whenever it is not there, not only when it changed: a
 #        # load that failed once would otherwise leave the port open for good.
@@ -23961,7 +24708,7 @@ exit 0
 #                or nft("list", "table", "inet", table).returncode != 0:
 #            if nft("-f", path).returncode != 0:
 #                log(WARN, "the rule for the tunnel to %s did not load - port %d answers everybody"
-#                    % (peer, listen))
+#                    % (peer, listen or local[0]))
 #                UNGUARDED.add(peer)
 #            else:
 #                UNGUARDED.discard(peer)
@@ -23969,6 +24716,19 @@ exit 0
 #        os.unlink(path)
 #        nft("delete", "table", "inet", table)
 #        UNGUARDED.discard(peer)
+#
+#
+#def run_instance(peer, text, listen):
+#    """smartdns-tunnel@<peer> from this config, with this machine's port
+#    answering the peer only when it is the one listening. Whether it runs."""
+#    where = os.path.join(RELAY_TUNNEL_DIR, peer)
+#    os.makedirs(where, mode=0o700, exist_ok=True)
+#    changed = write_if_changed(os.path.join(where, "tunnel.toml"), text, 0o600)
+#    instance_guard(peer, listen, changed=changed)
+#    return start_instance(peer, changed)
+#
+#
+#def start_instance(peer, changed):
 #    unit = "smartdns-tunnel@%s" % peer
 #    if changed:
 #        sh("systemctl", "enable", unit)
@@ -23980,6 +24740,142 @@ exit 0
 #    return running
 #
 #
+## A tunnel between a relay and a node on C-Tunnel: the same service, its
+## engine picked by a drop-in, as the main exit's admin panel does. All of its
+## own: name, network, keys and ports come from the pair, never from the
+## relay alone, so a relay's tunnels to two exits share nothing.
+#def ct_instance_name(peer):
+#    """Short enough for C-Tunnel's names (10) and the interface's (15)."""
+#    return "n" + hashlib.sha256(peer.encode()).hexdigest()[:6]
+#
+#
+#def ct_instance_dropin(peer):
+#    return "/etc/systemd/system/smartdns-tunnel@%s.service.d/engine.conf" % peer
+#
+#
+#def ct_instance_env(peer):
+#    return os.path.join(CTUNNEL_DIR, "tunnels", ct_instance_name(peer) + ".env")
+#
+#
+#def ct_pair(role, peer):
+#    """(relay, node) of the tunnel to `peer`, from this end's role."""
+#    me = (CFG or {}).get("SELF_IP") or ""
+#    return (me, peer) if role == "relay" else (peer, me)
+#
+#
+#def ct_instance_helper(role, peer, spec, base, cmd, *args):
+#    relay, node = ct_pair(role, peer)
+#    pair = "%s:%s" % (relay, node)
+#    env = dict(os.environ, ROLE=role, RELAY_IP=relay, EXIT_IP=node,
+#               TUNNEL_TRANSPORT=spec["transport"], TUNNEL_DIRECTION=spec["direction"],
+#               TUNNEL_PORT=str(spec["port"]), CTUNNEL_NAME=ct_instance_name(peer),
+#               CTUNNEL_INDEX=str(spec.get("index") or ctunnel_index(pair)),
+#               CTUNNEL_PROFILE=ct_profile(spec), CTUNNEL_LIVE=ct_live(ct_instance_name(peer)),
+#               CTUNNEL_PAIR=pair, CTUNNEL_BASE=str(base))
+#    return subprocess.run([CTUNNEL_HELPER, cmd] + list(args), capture_output=True, text=True,
+#                          timeout=60, env=env)
+#
+#
+#def ct_instance_secret(role, peer):
+#    return "%s:%s:%s" % ((CFG["SYNC_SECRET"],) + ct_pair(role, peer))
+#
+#
+#def ct_ready(spec):
+#    """Why C-Tunnel cannot run this here, or ""."""
+#    if not os.access(CTUNNEL_BIN, os.X_OK) or not os.access(CTUNNEL_HELPER, os.X_OK) \
+#            or (spec["transport"] not in CTUNNEL_L4 and not os.access(CTUNNEL_KERNEL, os.X_OK)):
+#        return "C-Tunnel روی این سرور نصب نیست؛ نصب‌کنندهٔ تازه را یک بار روی آن اجرا کنید"
+#    return ""
+#
+#
+#def ct_run_instance(role, peer, spec, base):
+#    """This end of a C-Tunnel tunnel between a relay and a node: (whether it
+#    runs, why not)."""
+#    l4 = spec["transport"] in CTUNNEL_L4
+#    secret = ct_instance_secret(role, peer)
+#    made = ct_instance_helper(role, peer, spec, base, "l4" if l4 else "iface", secret)
+#    if made.returncode != 0 or not made.stdout:
+#        return False, "تنظیمات C-Tunnel ساخته نشد: %s" % made.stderr.strip()[:150]
+#    where = os.path.join(RELAY_TUNNEL_DIR, peer)
+#    os.makedirs(where, mode=0o700, exist_ok=True)
+#    head = ("# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Service]\n")
+#    if l4:
+#        path = os.path.join(where, "tunnel.env")
+#        changed = write_if_changed(path, made.stdout, 0o600)
+#        ident = os.path.join(where, "transport-identity.pem")
+#        if role == "relay" and spec["transport"] in CTUNNEL_PINNED \
+#                and (changed or not os.path.exists(ident)):
+#            ct_instance_helper(role, peer, spec, base, "identity", secret, ident)
+#        dropin = head + "ExecStart=\nExecStart=%s -config %s\nLimitNOFILE=1048576\n%s" % (
+#            CTUNNEL_BIN, path, "IPAccounting=yes\n" if ct_profile(spec) == "auto" else "")
+#    else:
+#        path, name = ct_instance_env(peer), ct_instance_name(peer)
+#        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+#        changed = write_if_changed(path, made.stdout, 0o600)
+#        run = "%s -config %s" % (CTUNNEL_BIN, path) if ct_engine_runs(spec) \
+#            else "/bin/sleep infinity"
+#        dropin = head + ("Environment=CT_DIR=%s\nExecStartPre=%s up %s\nExecStart=\nExecStart=%s\n"
+#                         "ExecStopPost=%s down %s\nLimitNOFILE=1048576\n"
+#                         % (CTUNNEL_DIR, CTUNNEL_KERNEL, name, run, CTUNNEL_KERNEL, name))
+#    os.makedirs(os.path.dirname(ct_instance_dropin(peer)), exist_ok=True)
+#    if write_if_changed(ct_instance_dropin(peer), dropin):
+#        sh("systemctl", "daemon-reload")
+#        changed = True
+#    listens = "relay" if spec["direction"] == "reverse" else "exit"
+#    # The engine opens its local ports on every address; they are the relay's
+#    # own, and nobody's from outside.
+#    instance_guard(peer, spec["port"] if spec["port"] and role == listens else None,
+#                   range(base, base + 4) if l4 and role == "relay" else (), changed)
+#    return start_instance(peer, changed), ""
+#
+#
+#def instance_kind(peer):
+#    """What runs, or ran last, to this peer: "bp", "l4", "iface", "custom" or
+#    "" - from the files it left."""
+#    where = os.path.join(RELAY_TUNNEL_DIR, peer)
+#    for kind, path in (("iface", ct_instance_env(peer)), ("l4", os.path.join(where, "tunnel.env")),
+#                       ("bp", os.path.join(where, "tunnel.toml")),
+#                       ("custom", os.path.join(where, "custom"))):
+#        if os.path.exists(path):
+#            return kind
+#    return ""
+#
+#
+#def wanted_kind(spec):
+#    if spec.get("engine") == "custom":
+#        return "custom"
+#    if spec.get("engine") == "ctunnel":
+#        return "l4" if spec["transport"] in CTUNNEL_L4 else "iface"
+#    return "bp"
+#
+#
+#def clear_instance(peer):
+#    """Stop the tunnel to `peer` and take its settings away, whatever it ran
+#    on - the firewall's rule stays for the next to rewrite."""
+#    sh("systemctl", "disable", "--now", "smartdns-tunnel@%s" % peer)
+#    if os.path.exists(ct_instance_env(peer)):
+#        sh("env", "CT_DIR=" + CTUNNEL_DIR, CTUNNEL_KERNEL, "down", ct_instance_name(peer))
+#        os.unlink(ct_instance_env(peer))
+#    if os.path.exists(ct_instance_dropin(peer)):
+#        os.unlink(ct_instance_dropin(peer))
+#        try:
+#            os.rmdir(os.path.dirname(ct_instance_dropin(peer)))
+#        except OSError:
+#            pass
+#        sh("systemctl", "daemon-reload")
+#    ct_auto_forget(ct_instance_name(peer))
+#    subprocess.run(["rm", "-rf", os.path.join(RELAY_TUNNEL_DIR, peer)], capture_output=True)
+#
+#
+#def custom_instance(peer, local):
+#    """The operator's own tunnel to `peer`: nothing of ours runs, and its
+#    ports here are kept to this machine whatever address its tool takes."""
+#    where = os.path.join(RELAY_TUNNEL_DIR, peer)
+#    os.makedirs(where, mode=0o700, exist_ok=True)
+#    write_if_changed(os.path.join(where, "custom"), "the operator's own tunnel\n", 0o600)
+#    instance_guard(peer, None, local)
+#
+#
 #def drop_instances(keep):
 #    """Take down every tunnel instance here whose other end is not in `keep`."""
 #    try:
@@ -23989,8 +24885,7 @@ exit 0
 #    for peer in have:
 #        if peer in keep:
 #            continue
-#        sh("systemctl", "disable", "--now", "smartdns-tunnel@%s" % peer)
-#        subprocess.run(["rm", "-rf", os.path.join(RELAY_TUNNEL_DIR, peer)], capture_output=True)
+#        clear_instance(peer)
 #        path, table = instance_nft(peer)
 #        if os.path.exists(path):
 #            os.unlink(path)
@@ -24012,23 +24907,172 @@ exit 0
 #        if is_ipv4(node) and clean and 1 <= slot <= 99:
 #            want[node] = (clean, NODE_TUNNEL_BASE + slot * 10)
 #    states = {}
-#    if want and not (os.access(BACKPACK_BIN, os.X_OK) and os.path.exists(TUNNEL_INSTANCE_FILE)):
-#        states = {n: {"running": False, "error": "BackPack یا سرویس تونل روی این رله نیست؛ "
-#                                                 "نصب‌کننده را یک بار دیگر اجرا کنید"}
-#                  for n in want}
-#        want = {}
+#    for node, (spec, _) in list(want.items()):
+#        why = instance_problem(spec)
+#        if why:
+#            states[node] = {"running": False, "error": why}
+#            del want[node]
 #    drop_instances(want)
+#    # What ran on another engine stops first: it holds the ports the next
+#    # one, or nginx, is about to listen on.
+#    for node, (spec, _) in want.items():
+#        if instance_kind(node) not in ("", wanted_kind(spec)):
+#            clear_instance(node)
+#    bridges = {}
 #    for node, (spec, base) in want.items():
-#        carried = [(name, base + i, port) for i, (name, _, port) in enumerate(TUNNEL_PORTS)]
-#        text = tunnel_toml_text(spec, node, CFG["SYNC_SECRET"], carried)
-#        up = run_instance(node, text, spec["port"] if spec["direction"] == "reverse" else None)
-#        states[node] = {"running": up, "error": (
-#            "قاعدهٔ فایروال تونل بار نشد؛ درگاه %d به روی همه باز است" % spec["port"]
+#        if wanted_kind(spec) == "iface":
+#            made = ct_instance_helper("relay", node, spec, base, "bridge")
+#            bridges[node] = made.stdout if made.returncode == 0 else ""
+#    bridged = nginx_swap(CTUNNEL_NODES, "# written by doctor dns: C-Tunnel network methods to the "
+#                         "other exits\n" + "".join(bridges[n] for n in sorted(bridges))) \
+#        if bridges or os.path.exists(CTUNNEL_NODES) else True
+#    for node, (spec, base) in want.items():
+#        kind, error = wanted_kind(spec), ""
+#        if kind == "bp":
+#            carried = [(name, base + i, port) for i, (name, _, port) in enumerate(TUNNEL_PORTS)]
+#            text = tunnel_toml_text(spec, node, CFG["SYNC_SECRET"], carried)
+#            up = run_instance(node, text, spec["port"] if spec["direction"] == "reverse" else None)
+#        elif kind == "custom":
+#            custom_instance(node, range(base, base + 4))
+#            # Nothing of ours to start: it runs when it carries, and nginx
+#            # goes through it only then.
+#            NODE_TUNNEL_HEALTH.setdefault(node, {"fails": 2, "oks": 0, "down": True})
+#            up = not NODE_TUNNEL_HEALTH[node]["down"]
+#        else:
+#            up, error = ct_run_instance("relay", node, spec, base)
+#            if kind == "iface" and not bridged:
+#                error = error or "nginx پل C-Tunnel را نپذیرفت"
+#        states[node] = {"running": up, "error": error or (
+#            "قاعدهٔ فایروال تونل بار نشد؛ درگاه %d به روی همه باز است" % (spec.get("port") or base)
 #            if node in UNGUARDED else "تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به این سرور می‌رود"
 #            if up and NODE_TUNNEL_HEALTH.get(node, {}).get("down") else "")}
 #    NODE_TUNNELS.clear()
 #    NODE_TUNNELS.update({n: base for n, (_, base) in want.items()})
+#    NODE_TUNNEL_TRY.clear()
+#    NODE_TUNNEL_TRY.update({n: (l3_block(CFG.get("SELF_IP") or "", n)[1], 443) for n in bridges})
+#    ct_remember({n: spec for n, (spec, _) in want.items()}, lambda: apply_node_tunnels(raw))
 #    NODE_TUNNEL_REPORT["state"] = states
+#    # For d-dns doctor here: where each is tried.
+#    text = json.dumps({n: list(NODE_TUNNEL_TRY.get(n, ("127.0.0.1", b)))
+#                       for n, b in NODE_TUNNELS.items()}, sort_keys=True)
+#    if (read_text(NODE_TUNNELS_FILE) or "{}") != text:
+#        write_if_changed(NODE_TUNNELS_FILE, text)
+#
+#
+#NODE_TUNNELS_FILE = "/var/lib/smart-dns/node-tunnels.json"
+#CTUNNEL_NODES = "/etc/nginx/smartdns-ctunnel-nodes.conf"
+#
+#
+## A node's way out through a SOCKS5 proxy, as the main exit has its own from
+## the admin panel: smartdns-out carries what nginx opens. The settings come
+## over the sync, are tried here first, and stay in a file of root's.
+#OUT_BIN = "/usr/local/bin/smartdns-out"
+#OUT_FILE = "/etc/smart-dns/out-proxy.json"
+#OUT_STATE_FILE = "/run/smartdns-out/state.json"
+#OUT_ID = "/var/lib/smart-dns/out-id"
+#OUT_NOTE = "# The way out through SOCKS5 - kept by the admin panel.\n"
+#OUT_MAPS = {
+#    "/etc/nginx/smartdns-out-tls.map": "~. 127.0.0.1:18121;\n",
+#    "/etc/nginx/smartdns-out-http.map": "~. 127.0.0.1:18122;\n",
+#    "/etc/nginx/smartdns-out-patch.map": "~. 127.0.0.1:18123;\n",
+#    "/etc/nginx/smartdns-out-blizzard.map":
+#        "~^[a-z0-9.-]+\\.(battle\\.net|blizzard\\.com)$ 127.0.0.1:18123;\n",
+#    "/etc/nginx/smartdns-out-spotify.map": "4070 127.0.0.1:18124;\n"}
+#OUT_REPORT = {"id": None, "error": ""}
+#
+#
+#def out_maps(on):
+#    """nginx sent through it, or back to opening things itself: "" or why not."""
+#    want = {p: OUT_NOTE + (line if on else "") for p, line in OUT_MAPS.items()}
+#    old = {p: read_text(p) for p in OUT_MAPS}
+#    if old == want:
+#        return ""
+#    for p, text in want.items():
+#        write_if_changed(p, text)
+#    if sh("nginx", "-t").returncode != 0:
+#        for p, text in old.items():
+#            write_if_changed(p, OUT_NOTE if text is None else text)
+#        return "nginx نپذیرفت"
+#    sh("systemctl", "reload", "nginx")
+#    return ""
+#
+#
+#def out_take(conf):
+#    """These settings from now, {} for none: "" or why not, and then nothing
+#    has changed. The helper is up before nginx is sent to it."""
+#    if not conf:
+#        why = out_maps(False)
+#        if not why:
+#            sh("systemctl", "disable", "--now", "smartdns-out")
+#            if os.path.exists(OUT_FILE):
+#                os.unlink(OUT_FILE)
+#        return why
+#    if not os.path.exists(OUT_BIN):
+#        return "نصب‌کنندهٔ تازه را یک بار روی این سرور اجرا کنید"
+#    try:
+#        r = subprocess.run(["python3", OUT_BIN, "--test"], input=json.dumps(conf),
+#                           capture_output=True, text=True, timeout=45)
+#        got = json.loads(r.stdout)
+#    except (OSError, ValueError, subprocess.SubprocessError):
+#        got = {}
+#    if not got.get("ok"):
+#        return got.get("why") or "timeout"
+#    write_if_changed(OUT_FILE, json.dumps(conf), 0o600)
+#    sh("systemctl", "enable", "smartdns-out")
+#    if sh("systemctl", "restart", "smartdns-out").returncode != 0:
+#        return "سرویس smartdns-out روشن نشد"
+#    return out_maps(True)
+#
+#
+#def apply_out(raw):
+#    """The panel's word on it, tried once for each time it was saved."""
+#    if not isinstance(raw, dict) or not raw.get("id") or not isinstance(raw.get("conf"), dict):
+#        return
+#    if OUT_REPORT["id"] is None:
+#        done = (read_text(OUT_ID) or "").split("\n") + ["", ""]
+#        OUT_REPORT.update(id=done[0], error=done[1])
+#    if raw["id"] == OUT_REPORT["id"] and (
+#            OUT_REPORT["error"] or bool(raw["conf"]) == os.path.exists(OUT_FILE)):
+#        return
+#    why = out_take(raw["conf"])
+#    OUT_REPORT.update(id=raw["id"], error=why)
+#    write_if_changed(OUT_ID, "%s\n%s\n" % (raw["id"], why.replace("\n", " ")), 0o600)
+#    log(WARN if why else INFO, "the way out through SOCKS5: %s" % (
+#        why or ("on" if raw["conf"] else "off")))
+#
+#
+#def out_report():
+#    out = {"id": OUT_REPORT["id"] or "", "error": OUT_REPORT["error"], "ok": None}
+#    try:
+#        got = json.loads(read_text(OUT_STATE_FILE) or "{}")
+#        if os.path.exists(OUT_FILE) and time.time() - got.get("at", 0) < 300:
+#            out.update(ok=bool(got.get("ok")), ms=got.get("ms"), why=got.get("why") or "")
+#    except (ValueError, TypeError, AttributeError):
+#        pass
+#    return out
+#
+#
+#def ct_remember(want, again):
+#    """The C-Tunnel tunnels here, for AUTO."""
+#    CT_INSTANCES.clear()
+#    CT_INSTANCES.update({p: s for p, s in want.items() if s.get("engine") == "ctunnel"})
+#    CT_AGAIN["run"] = again
+#
+#
+#def instance_problem(spec):
+#    """Why this machine cannot run its end of this tunnel, or ""."""
+#    if spec.get("engine") == "custom":
+#        return ""
+#    if not os.path.exists(TUNNEL_INSTANCE_FILE):
+#        return "سرویس تونل روی این سرور نیست؛ نصب‌کننده را یک بار دیگر اجرا کنید"
+#    if spec.get("engine") == "ctunnel":
+#        return ct_ready(spec)
+#    if not os.access(BACKPACK_BIN, os.X_OK):
+#        return "BackPack روی این سرور نیست؛ نصب‌کننده را یک بار دیگر اجرا کنید"
+#    if bp21_used(spec) and (backpack_version(BACKPACK_BIN) or (0,)) < BP21_VERSION:
+#        return ("BackPack این سرور قدیمی‌تر از 2.1.0 است و رمزگذاری و ترنسپورت‌های تازه را ندارد؛ "
+#                "نصب‌کنندهٔ تازه را یک بار روی آن اجرا کنید")
+#    return ""
 #
 #
 #def exit_side_toml(relay, spec, secret):
@@ -24044,8 +25088,9 @@ exit 0
 #        out.append(tunnel_tuning(spec, "l3"))
 #        return "".join(out)
 #    out.append('[client]\nremote_addr = "%s:%d"\n' % (relay, spec["port"]))
-#    out.append('transport = "%s"\ntoken = "%s"\n' % (spec["transport"], token))
-#    out.append(tunnel_tuning(spec, "client"))
+#    out.append('transport = "%s"\ntoken = "%s"\n' % (bp_transport(spec), token))
+#    out.append(bp21_lines(spec))
+#    out.append(tunnel_tuning(dict(spec, transport=bp_transport(spec)), "client"))
 #    out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
 #    return "".join(out)
 #
@@ -24057,16 +25102,34 @@ exit 0
 #    want = {}
 #    for relay, spec in list(raw.items())[:64]:
 #        clean = clean_tunnel(dict(spec, on=True)) if isinstance(spec, dict) else None
-#        if is_ipv4(relay) and clean:
+#        if not is_ipv4(relay) or not clean:
+#            continue
+#        why = instance_problem(clean)
+#        if why:
+#            log(WARN, "the tunnel to relay %s is not run here: %s" % (relay, why))
+#        else:
 #            want[relay] = clean
-#    if want and not (os.access(BACKPACK_BIN, os.X_OK) and os.path.exists(TUNNEL_INSTANCE_FILE)):
-#        log(WARN, "BackPack or its tunnel service is not on this node - run the installer again")
-#        want = {}
 #    drop_instances(want)
 #    states = {}
 #    for relay, spec in want.items():
-#        states[relay] = run_instance(relay, exit_side_toml(relay, spec, CFG["SYNC_SECRET"]),
-#                                     spec["port"] if spec["direction"] != "reverse" else None)
+#        kind = wanted_kind(spec)
+#        if instance_kind(relay) not in ("", kind):
+#            clear_instance(relay)
+#        if kind == "custom":
+#            custom_instance(relay, ())
+#            states[relay] = True
+#        elif kind == "bp":
+#            states[relay] = run_instance(relay, exit_side_toml(relay, spec, CFG["SYNC_SECRET"]),
+#                                         spec["port"] if spec["direction"] != "reverse" else None)
+#        else:
+#            try:
+#                slot = int(raw[relay].get("slot") or 0)
+#            except (TypeError, ValueError):
+#                slot = 0
+#            states[relay], why = ct_run_instance("exit", relay, spec, NODE_TUNNEL_BASE + slot * 10)
+#            if why:
+#                log(WARN, "the tunnel to relay %s: %s" % (relay, why))
+#    ct_remember(want, lambda: apply_relay_tunnels(raw))
 #    NODE_STATE["tunnels"] = states
 #
 #
@@ -25459,6 +26522,8 @@ exit 0
 #               "split": {r["ip"]: [r.get("up", 0), r.get("down", 0)] for r in rows},
 #               # Which resolvers this relay asks, and how the last pick went.
 #               "upstream": upstream_report()}
+#    if is_single():
+#        payload["google"] = google_report()
 #    if BENCH_STATE["ms"]:
 #        payload["resolver_bench"] = {"at": int(BENCH_STATE["at"]), "ms": BENCH_STATE["ms"]}
 #    if FWD_CHECK["ms"]:
@@ -25541,6 +26606,7 @@ exit 0
 #        payload["l2tp_state"] = L2TP_REPORT["state"]
 #    if NODE_TUNNEL_REPORT["state"] is not None:
 #        payload["node_tunnel_state"] = NODE_TUNNEL_REPORT["state"]
+#    payload["engines"] = TUNNEL_ENGINES
 #    try:
 #        probe_exits()
 #    except Exception as e:
@@ -25548,6 +26614,11 @@ exit 0
 #    if EXIT_HEALTH:
 #        payload["exit_health"] = {ip: {"ok": not h["down"], "ms": h["ms"]}
 #                                  for ip, h in EXIT_HEALTH.items()}
+#    # Each of its tunnels to the other exits, as the last handshake through it
+#    # found it - checked just above.
+#    payload["node_tunnel_health"] = {
+#        n: {k: h.get(k) for k in ("down", "ms", "checked_at", "down_since")}
+#        for n, h in NODE_TUNNEL_HEALTH.items() if n in NODE_TUNNELS and h.get("checked_at")}
 #    going = exit_now()
 #    if going:
 #        payload["exit_now"] = going
@@ -25669,7 +26740,8 @@ exit 0
 #    except Exception as e:
 #        log(WARN, "upgrade not started: %s" % e)
 #    try:
-#        apply_node_tunnels(answer.get("node_tunnels"))
+#        with CT_AUTO_LOCK:
+#            apply_node_tunnels(answer.get("node_tunnels"))
 #    except Exception as e:
 #        log_exception("tunnels to the nodes not applied: %s" % e)
 #    try:
@@ -25680,6 +26752,10 @@ exit 0
 #        apply_customer_exits(answer.get("customer_exits"))
 #    except Exception as e:
 #        log_exception("customers' exits not applied: %s" % e)
+#    try:
+#        apply_google_exits(answer.get("google_exits"))
+#    except Exception as e:
+#        log_exception("Google's exits not applied: %s" % e)
 #    try:
 #        apply_answer_ip(answer.get("answer_ip"))
 #    except Exception as e:
@@ -25728,11 +26804,13 @@ exit 0
 #    except Exception as e:
 #        log(WARN, "resolvers not timed: %s" % e)
 #    try:
+#        RESOLVER_PLAN["pick"] = str(answer.get("resolver_exit") or "")
 #        new_upstream = apply_upstream(answer.get("upstream"), answer.get("resolver"))
 #        # A single machine joined to another panel is its own exit as well:
 #        # its nginx asks the same resolvers, as a node's does.
 #        if is_single() and not os.path.exists(PANEL_ENV_HERE):
 #            apply_node_resolvers(answer.get("upstream"))
+#            google_due(answer.get("google"))
 #    except Exception as e:
 #        new_upstream = False
 #        log_exception("resolvers not applied: %s" % e)
@@ -30350,6 +31428,7 @@ exit 0
 #    if "--node" in sys.argv[1:]:
 #        CONFIG = NODE_CONFIG
 #        CFG = load_config()
+#        threading.Thread(target=ct_auto_loop, daemon=True).start()
 #        print("node up: every %ds to the panel at %s" % (INTERVAL, CFG["PANEL_HOST"]), flush=True)
 #        node_loop()
 #        return
@@ -32226,6 +33305,10 @@ exit 0
 #        """As the panel's own store has it: its functions are used here too."""
 #        row = self.one("SELECT value FROM settings WHERE key = ?", (key,))
 #        return row["value"] if row else default
+#
+#    def set_setting(self, key, value):
+#        self.run("INSERT INTO settings (key, value) VALUES (?, ?)"
+#                 " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(value)))
 #
 #    def one(self, sql, args=()):
 #        rows = self.q(sql, args)
@@ -35187,15 +36270,22 @@ exit 0
 #TUNNEL_HEALTH_STALE = 600
 #
 #
-#def tunnel_health_line(ip):
-#    """Whether the tunnel from this relay carries anything - from the
-#    relay's own calls through it - or "" when it has not said lately."""
-#    row = STORE.one("SELECT value FROM settings WHERE key = ?", ("relay_tunnel_health:" + ip,))
+#def tunnel_health(ip, to=None):
+#    """What relay `ip` last found of its tunnel to exit `to` - this one by
+#    default - or {}."""
+#    key = "relay_tunnel_health:" + ip + ("" if not to or to == exit_address() else ":" + to)
 #    try:
-#        h = json.loads(row["value"]) if row and row["value"] else None
+#        h = json.loads(setting(key) or "{}")
 #    except ValueError:
-#        h = None
-#    if not h:
+#        h = {}
+#    return h if isinstance(h, dict) else {}
+#
+#
+#def tunnel_health_line(ip, to=None):
+#    """Whether the tunnel from this relay to that exit carries anything -
+#    from the relay's own calls through it - or "" when it never said."""
+#    h = tunnel_health(ip, to)
+#    if not h or (to and to != exit_address() and not relay_tunnel(ip, to)):
 #        return ""
 #    at = parse_ts(h.get("at") or "")
 #    if not at or (datetime.now(timezone.utc) - at).total_seconds() > TUNNEL_HEALTH_STALE:
@@ -35214,13 +36304,18 @@ exit 0
 #    """The relays card's tunnel column for one relay: one line for each exit
 #    it can have a tunnel to - this one, and every node."""
 #    here = exit_address()
-#    return tunnel_health_line(ip) + "".join(tunnel_block(p, ip, to) for to in [here] + node_list())
+#    exits = [here] + node_list()
+#    lines = [(to, tunnel_health_line(ip, to)) for to in exits]
+#    # With more than one exit, each line says which it is about.
+#    return "".join(line.replace("'>", "'><code dir='ltr'>%s</code> " % html.escape(to), 1)
+#                   if line and len(exits) > 1 else line for to, line in lines) \
+#        + "".join(tunnel_block(p, ip, to) for to in exits)
 #
 #
 #CUSTOM_TUNNEL_STALE = 180
 #
 #
-#def custom_tunnel_state(ip):
+#def custom_tunnel_state(ip, to=None):
 #    """How the operator's own tunnel to relay `ip` is going, as the relay last
 #    tested it: carrying the sites, or not - the relay goes straight to the exit
 #    until it does. Nothing of ours runs it, so the relay's word is all there is."""
@@ -35228,7 +36323,9 @@ exit 0
 #        seen = json.loads(setting("relay_custom_tunnel:" + ip) or "{}")
 #    except ValueError:
 #        seen = {}
-#    carries = custom_tunnel_carries(ip)
+#    carries = custom_tunnel_carries(ip, to)
+#    if to and to != exit_address():
+#        seen = {}
 #    if carries is None:
 #        at = seen.get("at") if isinstance(seen, dict) else None
 #        if isinstance(at, (int, float)):
@@ -35240,10 +36337,16 @@ exit 0
 #            "می‌رود</span>")
 #
 #
-#def custom_tunnel_carries(ip):
+#def custom_tunnel_carries(ip, to=None):
 #    """Whether the operator's own tunnel to relay `ip` carried the sites when
 #    the relay last tried it - real traffic through its local HTTPS port, not
 #    only an open port. None while the relay has said nothing lately."""
+#    if to and to != exit_address():
+#        h = tunnel_health(ip, to)
+#        at = parse_ts(h.get("at") or "")
+#        if not at or (datetime.now(timezone.utc) - at).total_seconds() > TUNNEL_HEALTH_STALE:
+#            return None
+#        return not h.get("down")
 #    try:
 #        seen = json.loads(setting("relay_custom_tunnel:" + ip) or "{}")
 #    except ValueError:
@@ -35264,18 +36367,29 @@ exit 0
 #    (11119, 1119, "Battle.net"))
 #
 #
-#def custom_ports_help():
+#def custom_ports_of(to=None):
+#    """The ports an own tunnel to this exit carries: (on the relay, there,
+#    what for) - a node's its own four, with no panel behind them."""
+#    if not to or to == exit_address():
+#        return CUSTOM_TUNNEL_PORTS
+#    base = NODE_TUNNEL_BASE + node_slot(to) * 10
+#    words = {far: what for _, far, what in CUSTOM_TUNNEL_PORTS}
+#    return tuple((base + i, far, words[far]) for i, far in enumerate((443, 80, 4070, 1119)))
+#
+#
+#def custom_ports_help(to=None):
+#    ports = custom_ports_of(to)
 #    rows = "".join(
 #        "<tr><td dir='ltr'>127.0.0.1:%d</td><td dir='ltr'>127.0.0.1:%d</td><td>TCP</td>"
-#        "<td>%s</td></tr>" % (lo, far, what) for lo, far, what in CUSTOM_TUNNEL_PORTS)
+#        "<td>%s</td></tr>" % (lo, far, what) for lo, far, what in ports)
 #    return ("<div class='tcustom'><p class='muted'>این پورت‌ها را با ابزار خودتان از رله به "
 #            "سرور خارج برسانید:</p><table><tr><th>روی رله (گوش بدهد)</th>"
 #            "<th>روی سرور خارج (تحویل بدهد)</th><th>پروتکل</th><th></th></tr>%s</table>"
 #            "<p class='muted'>فقط TCP. روی رله این پورت‌ها فقط به خود رله جواب می‌دهند، روی هر "
-#            "آدرسی که گوش بدهند. رله هر دقیقه از راه پورت 18443 یک سایت واقعی را باز می‌کند؛ "
+#            "آدرسی که گوش بدهند. رله هر دقیقه از راه پورت %d یک سایت واقعی را باز می‌کند؛ "
 #            "همین که داده رد شد، وضعیت «تونل متصل است» می‌شود و مشتری‌ها از تونل شما می‌روند. "
 #            "تا آن موقع رله مستقیم به سرور خارج وصل است، پس چیزی قطع نمی‌شود. درگاه خود "
-#            "تونل بین دو سرور با شماست؛ در فایروال هر دو بازش کنید.</p></div>" % rows)
+#            "تونل بین دو سرور با شماست؛ در فایروال هر دو بازش کنید.</p></div>" % (rows, ports[0][0]))
 #
 #
 #def tunnel_block(p, ip, to):
@@ -35297,7 +36411,7 @@ exit 0
 #        seen = {}
 #    custom = bool(spec) and spec.get("engine") == "custom"
 #    if custom:
-#        summary = "تونل اختصاصی — خودتان برقرارش می‌کنید — %s" % custom_tunnel_state(ip)
+#        summary = "تونل اختصاصی — خودتان برقرارش می‌کنید — %s" % custom_tunnel_state(ip, to)
 #    elif taken:
 #        there = subprocess.run(["systemctl", "is-active", "--quiet", "smartdns-tunnel.service"],
 #                               timeout=30).returncode == 0
@@ -35320,7 +36434,9 @@ exit 0
 #            summary = "C-Tunnel، %s، %s%s، %s" % (
 #                spec["transport"], "معکوس" if spec["direction"] == "reverse" else "مستقیم",
 #                "، درگاه %d" % spec["port"] if spec["port"] else "",
-#                "AUTO → %s" % ct_live(ctunnel_name(ip)).upper() if prof == "auto"
+#                # A node keeps its own tier; only this exit's is known here.
+#                ("AUTO → %s" % ct_live(ctunnel_name(ip)).upper() if main else "AUTO")
+#                if prof == "auto"
 #                else prof.upper())
 #        else:
 #            summary = ""
@@ -35362,13 +36478,13 @@ exit 0
 #        % (t, " ".join(d for d in TUNNEL_TRANSPORTS if t in TUNNEL_TRANSPORTS[d]),
 #           " selected" if t == spec.get("transport", "stealth") else "", t,
 #           TRANSPORT_WORDS.get(t, ""))
-#        for t in TUNNEL_TRANSPORTS["reverse"] + ("sni",) if main or t not in BP21_TRANSPORTS)
+#        for t in TUNNEL_TRANSPORTS["reverse"] + ("sni",))
 #    presets = "".join(
 #        "<option value='%s' data-d='%s'%s>%s</option>"
 #        % (k, " ".join(d for d in TUNNEL_TRANSPORTS if preset_ok(d, "kcp", k)),
 #           " selected" if k == spec.get("preset", "") else "", PRESET_WORDS[k])
 #        for k in ("",) + TUNNEL_PRESETS)
-#    ct = main and spec.get("engine") == "ctunnel"
+#    ct = spec.get("engine") == "ctunnel"
 #    bp = bool(spec) and spec.get("engine") not in ("ctunnel", "custom")
 #    choices = (
 #        "<div class='tpick'>"
@@ -35377,10 +36493,9 @@ exit 0
 #        "<label style='display:block'><input type='radio' name='on' value='1'%s> تونل BackPack</label>"
 #        "%s</div>" % (
 #            "" if spec else " checked", " checked" if bp else "",
-#            ("<label style='display:block'><input type='radio' name='on' value='ct'%s> "
-#             "تونل C-Tunnel</label>%s" % (" checked" if ct else "", custom_choice(custom)))
-#            if main else ""))
-#    if handover_pending(ip):
+#            "<label style='display:block'><input type='radio' name='on' value='ct'%s> "
+#            "تونل C-Tunnel</label>%s" % (" checked" if ct else "", custom_choice(custom))))
+#    if main and handover_pending(ip):
 #        summary += (" — <span class='warn'>منتظر رله: تنظیم تازه هنوز به رله نرسیده؛ سرور خارج "
 #                    "بعد از آن سر خودش را عوض می‌کند</span>")
 #    return (
@@ -35411,21 +36526,24 @@ exit 0
 #        "<button>ذخیرهٔ تونل</button></form>%s</details>"
 #        % (" open" if custom else "", label, summary, "",
 #           p, ip, html.escape(to), choices,
-#           ctunnel_fields(dict(spec, relay=ip)) if main else "",
+#           ctunnel_fields(dict(spec, relay=ip if main else "")),
 #           " selected" if direction == "reverse" else "",
 #           "<option value='l3'%s>مستقیم — رله به سرور خارج وصل می‌شود، با شبکهٔ مشترک دو "
 #           "سرور</option>" % (" selected" if direction == "l3" else ""), options,
-#           spec.get("port") or 8444, presets, bp21_fields(ip, spec) if main else "",
+#           spec.get("port") or 8444, presets, bp21_fields(ip, spec, to),
 #           custom_fields(spec),
-#           custom_ports_help() if main else "", TUNNEL_PICK))
+#           custom_ports_help(to), TUNNEL_PICK))
 #
-#def bp21_ready(ip):
+#def bp21_ready(ip, to=None):
 #    """Whether both ends of relay `ip`'s tunnel have BackPack v2.1.0 - this
-#    exit by its own file, the relay as its sync last said - and the words
-#    for when they do not."""
-#    mine = backpack_version(BACKPACK_BIN)
-#    raw = setting("relay_backpack:" + ip) or ""
-#    theirs = tuple(int(x) for x in raw.split(".")) if re.fullmatch(r"\d+\.\d+\.\d+", raw) else None
+#    exit by its own file, the relay and a node as their syncs last said - and
+#    the words for when they do not."""
+#    def said(who):
+#        raw = setting("relay_backpack:" + who) or ""
+#        return tuple(int(x) for x in raw.split(".")) \
+#            if re.fullmatch(r"\d+\.\d+\.\d+", raw) else None
+#    mine = backpack_version(BACKPACK_BIN) if not to or to == exit_address() else said(to)
+#    theirs = said(ip)
 #    if mine and theirs and mine >= BP21_VERSION and theirs >= BP21_VERSION:
 #        return True, ""
 #    say = lambda v: "%d.%d.%d" % v if v else "نامعلوم"
@@ -35434,11 +36552,11 @@ exit 0
 #                   % (say(mine), say(theirs)))
 #
 #
-#def bp21_fields(ip, spec):
+#def bp21_fields(ip, spec, to=None):
 #    """The BackPack form's v2.1.0 part: encryption, splash, Stripe. Both ends
 #    must have the same, and both BackPack v2.1.0 - said under them, and
 #    checked again on save."""
-#    ready, why = bp21_ready(ip)
+#    ready, why = bp21_ready(ip, to)
 #    enc = spec.get("encryption") or ""
 #    encs = "".join(
 #        "<option value='%s' data-t='%s'%s>%s</option>"
@@ -35528,48 +36646,133 @@ exit 0
 #    return "%s: این نوع تونل این پروفایل را ندارد" % preset
 #
 #
+#def pair_index(ip, to):
+#    """The index of a C-Tunnel network method between relay `ip` and node
+#    `to`: one no other tunnel at either end has - it picks the addresses the
+#    method's carrier runs on."""
+#    used = {1, ctunnel_index(ip)}
+#    for relay, exit_, spec in all_tunnels():
+#        if (relay, exit_) != (ip, to) and (relay == ip or exit_ == to) \
+#                and isinstance(spec.get("index"), int):
+#            used.add(spec["index"])
+#    first = ctunnel_index("%s:%s" % (ip, to))
+#    return next((n for n in (2 + (first - 2 + i) % 240 for i in range(240)) if n not in used),
+#                first)
+#
+#
+#def tunnel_form(one, ip, to, before):
+#    """What the relays card's form asks for from relay `ip` to exit `to`:
+#    (its settings, {} for none, "") or (None, why not). `before` is what
+#    runs now."""
+#    here = to == exit_address()
+#    kind = one("on")
+#    if kind not in ("1", "ct", "custom"):
+#        return {}, ""
+#    if not here and kind != "1":
+#        # The relay and the node have to know the engine: from before this
+#        # they had BackPack only.
+#        need = "ctunnel" if kind == "ct" else "custom"
+#        for h in (ip, to):
+#            if need not in (setting("tunnel_engines:" + h) or "").split():
+#                return None, ("سرور %s هنوز این نوع تونل را برای سرور خارج دوم ندارد؛ اول آن را "
+#                              "آپدیت کنید (یا اگر تازه آپدیت شده، یک دقیقه صبر کنید)" % h)
+#    if kind == "custom":
+#        return {"engine": "custom", "transport": "custom", "direction": "", "port": 0,
+#                "exit": to}, ""
+#
+#    def port_of():
+#        try:
+#            return int(one("port").strip()), ""
+#        except ValueError:
+#            return 0, "درگاه را عددی بنویسید"
+#    if kind == "ct":
+#        method, direction = one("ct_method"), one("ct_direction")
+#        kept = before.get("transport") if before.get("engine") == "ctunnel" else None
+#        if method not in CTUNNEL_L4 + CTUNNEL_IFACE + CTUNNEL_LEGACY \
+#                or method in CTUNNEL_LEGACY and method != kept:
+#            return None, "روش C-Tunnel را از فهرست انتخاب کنید"
+#        if direction not in ("reverse", "direct"):
+#            return None, "جهت تونل را انتخاب کنید"
+#        if method in CTUNNEL_L4 and direction != "reverse":
+#            return None, "روش‌های «پورت‌ها»ی C-Tunnel فقط معکوس‌اند"
+#        port = 0
+#        if ctunnel_needs_port(method, direction):
+#            port, why = port_of()
+#            why = why or tunnel_port_problem(port, ip, "reverse" if direction == "reverse"
+#                                             else "direct", to)
+#            if why:
+#                return None, why
+#        prof = one("ct_profile") or "eco"
+#        if prof not in CT_PROFILES:
+#            return None, "پروفایل C-Tunnel را از فهرست انتخاب کنید"
+#        spec = {"engine": "ctunnel", "transport": method, "direction": direction,
+#                "port": port, "exit": to}
+#        if prof != "eco":
+#            spec["profile"] = prof
+#        if not here:
+#            spec["index"] = pair_index(ip, to)
+#        return spec, ""
+#    direction, transport = one("direction"), one("transport")
+#    if direction not in TUNNEL_TRANSPORTS:
+#        return None, "جهت تونل را انتخاب کنید"
+#    if transport not in TUNNEL_TRANSPORTS[direction]:
+#        return None, TRANSPORT_LIMIT[direction]
+#    port, why = port_of()
+#    why = why or tunnel_port_problem(port, ip, direction, to) \
+#        or preset_problem(direction, transport, one("preset"))
+#    if why:
+#        return None, why
+#    # One from before builds it as another kind.
+#    if direction == "l3" and not here:
+#        for h in (ip, to):
+#            if version_key(setting("version:" + h) or "") < version_key(NODE_L3_SINCE):
+#                return None, ("مستقیم تا نود از نسخهٔ %s است؛ اول %s را آپدیت کنید"
+#                              % (NODE_L3_SINCE, h))
+#    custom, why = custom_spec(one, ip, to, direction, port)
+#    if why:
+#        return None, why
+#    spec = {"transport": transport, "direction": direction, "port": port, "exit": to}
+#    spec.update(custom)
+#    # BackPack v2.1.0's wraps: as BackPack takes them, and only with
+#    # v2.1.0 at both ends.
+#    try:
+#        stripe = int(one("stripe") or 0)
+#    except ValueError:
+#        stripe = -1
+#    spec.update({k: v for k, v in (("encryption", one("encryption") or ""),
+#                                   ("splash", one("splash") == "1"),
+#                                   ("stripe", stripe)) if v})
+#    why = bp21_problem(spec)
+#    if not why and bp21_used(spec):
+#        why = bp21_ready(ip, to)[1]
+#    if why:
+#        return None, why
+#    if one("preset"):
+#        spec["preset"] = one("preset")
+#    return spec, ""
+#
+#
 #def save_node_tunnel(ip, to, one):
 #    """The tunnel from relay `ip` to node `to`: kept here, and built by
 #    the two of them from what their syncs are told. Where to go next."""
 #    if to not in node_list():
 #        return "nodes?m=!این سرور خارج در فهرست نیست"
 #    key = "relay_tunnel:%s:%s" % (ip, to)
-#    STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel_state:%s:%s" % (ip, to),))
-#    if one("on") != "1":
+#    spec, why = tunnel_form(one, ip, to, relay_tunnel(ip, to))
+#    if why:
+#        return "nodes?m=!%s" % why
+#    # What was said of the one before is not about this one.
+#    STORE.run("DELETE FROM settings WHERE key IN (?, ?)",
+#              ("relay_tunnel_state:%s:%s" % (ip, to), "relay_tunnel_health:%s:%s" % (ip, to)))
+#    if not spec:
 #        STORE.run("DELETE FROM settings WHERE key = ?", (key,))
 #        return ("nodes?m=تونل رلهٔ %s به %s خاموش شد؛ تا یک دقیقه دیگر "
 #                             "مستقیم وصل می‌شود" % (ip, to))
-#    direction, transport = one("direction"), one("transport")
-#    if direction not in TUNNEL_TRANSPORTS:
-#        return "nodes?m=!جهت تونل را انتخاب کنید"
-#    if transport not in TUNNEL_TRANSPORTS[direction]:
-#        return "nodes?m=!" + TRANSPORT_LIMIT[direction]
-#    try:
-#        port = int(one("port").strip())
-#    except ValueError:
-#        return "nodes?m=!درگاه را عددی بنویسید"
-#    why = tunnel_port_problem(port, ip, direction, to) \
-#        or preset_problem(direction, transport, one("preset"))
-#    if why:
-#        return ("nodes?m=!%s" % why)
-#    # One from before builds it as another kind.
-#    if direction == "l3":
-#        for h in (ip, to):
-#            row = STORE.one("SELECT value FROM settings WHERE key = ?", ("version:" + h,))
-#            if version_key(row["value"] if row else "") < version_key(NODE_L3_SINCE):
-#                return ("nodes?m=!مستقیم تا نود از نسخهٔ %s است؛ اول %s را آپدیت کنید"
-#                        % (NODE_L3_SINCE, h))
-#    custom, why = custom_spec(one, ip, to, direction, port)
-#    if why:
-#        return "nodes?m=!%s" % why
-#    spec = {"transport": transport, "direction": direction, "port": port, "exit": to,
-#            "slot": node_slot(to)}
-#    spec.update(custom)
-#    if one("preset"):
-#        spec["preset"] = one("preset")
-#    STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
-#              " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-#              (key, json.dumps(spec, sort_keys=True)))
+#    spec["slot"] = node_slot(to)
+#    put_setting(key, json.dumps(spec, sort_keys=True))
+#    if spec.get("engine") == "custom":
+#        return ("nodes?m=تونل اختصاصی رلهٔ %s به %s ذخیره شد؛ پورت‌هایش زیر همین تونل‌اند — تونل "
+#                "خودتان را برقرار کنید؛ همین که داده رد شد، «تونل متصل است» می‌شود" % (ip, to))
 #    return ("nodes?m=تونل رلهٔ %s به %s ذخیره شد؛ رله و نود تا یک دقیقه دیگر "
 #                         "تونل را از سمت خودشان راه می‌اندازند؛ وضعیتش را همین‌جا ببینید"
 #                         % (ip, to))
@@ -36914,9 +38117,16 @@ exit 0
 #                  (json.dumps(own, sort_keys=True) if own else None, u["id"]))
 #    STORE.run("DELETE FROM settings WHERE key IN (?, ?)",
 #              ("node_resolvers:" + ip, "resolver_bench:" + ip))
+#    STORE.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?)",
+#              ("unbound_state:" + ip, "google_state:" + ip, "google_way:" + ip,
+#               "alert_state:google:" + ip))
+#    STORE.run("DELETE FROM settings WHERE key = 'own_dns_exit' AND value = ?", (ip,))
 #    STORE.run("DELETE FROM settings WHERE key LIKE ? OR key LIKE ? OR key LIKE ?"
 #              " OR key = ?", ("relay_tunnel:%%:" + ip, "relay_tunnel_state:%%:" + ip,
 #                              "node_tunnel_state:%s:%%" % ip, "node_slot:" + ip))
+#    STORE.run("DELETE FROM settings WHERE key LIKE ? OR key IN (?, ?)",
+#              ("relay_tunnel_health:%:" + ip, "tunnel_engines:" + ip, "relay_backpack:" + ip))
+#    out_node_forget(ip)
 #    set_nodes([n for n in node_list() if n != ip])
 #    forget_server(ip)
 #
@@ -36937,6 +38147,9 @@ exit 0
 #               "relay_exit:" + ip))
 #    STORE.run("DELETE FROM settings WHERE key LIKE ? OR key LIKE ?",
 #              ("relay_tunnel:%s:%%" % ip, "relay_tunnel_state:%s:%%" % ip))
+#    STORE.run("DELETE FROM settings WHERE key LIKE ? OR key IN (?, ?, ?)",
+#              ("relay_tunnel_health:%s:%%" % ip, "relay_tunnel_health:" + ip,
+#               "tunnel_engines:" + ip, "relay_backpack:" + ip))
 #    apply_exit_tunnel(ip)
 #    forget_server(ip)
 #    return ""
@@ -37109,7 +38322,7 @@ exit 0
 #    if not spec:
 #        tun = ("off", "بدون تونل", "رله مستقیم به سرور خارج وصل می‌شود")
 #    elif custom:
-#        carries = custom_tunnel_carries(relay)
+#        carries = custom_tunnel_carries(relay, to)
 #        tun = (("done", "تونل اختصاصی متصل است", "سایت‌ها از تونل شما می‌روند") if carries
 #               else ("off", "تونل اختصاصی هنوز چیزی نمی‌برد",
 #                     "رله فعلاً مستقیم به سرور خارج می‌رود") if carries is False
@@ -38180,6 +39393,130 @@ exit 0
 #    return ""
 #
 #
+#def own_resolvers():
+#    """[(exit, running, ms or None)] - this machine's unbound, and each
+#    node's as it last said of its own. Not running, for one that has said
+#    nothing lately."""
+#    out = [(exit_address() or "exit",) + unbound_here()]
+#    for ip in node_list():
+#        try:
+#            got = json.loads(setting("unbound_state:" + ip) or "{}")
+#        except ValueError:
+#            got = {}
+#        seen = parse_ts(got.get("at") or "")
+#        fresh = seen and (datetime.now(timezone.utc) - seen).total_seconds() < 180
+#        ms = got.get("ms")
+#        out.append((ip, bool(fresh and got.get("on")),
+#                    ms if fresh and isinstance(ms, int) else None))
+#    return out
+#
+#
+#def own_resolver_pick():
+#    picked = setting("own_dns_exit")
+#    return picked if picked in [exit_address()] + node_list() else ""
+#
+#
+## ------------------------------------------------------------- Google's way
+## Which way Google's names leave each exit: smartdns-google on each finds out
+## where Google places its two addresses. The nodes' syncs run it there; here
+## it is this loop. The panel's functions keep and read what was found.
+#GOOGLE_BIN = "/usr/local/bin/smartdns-google"
+#GOOGLE_WAKE = threading.Event()
+#GOOGLE_COUNTRIES = {"RU": "روسیه", "BY": "بلاروس", "IR": "ایران", "CN": "چین", "HK": "هنگ‌کنگ",
+#                    "MO": "ماکائو", "KP": "کرهٔ شمالی", "SY": "سوریه", "CU": "کوبا",
+#                    "DE": "آلمان", "NL": "هلند", "FR": "فرانسه", "GB": "انگلیس", "FI": "فنلاند",
+#                    "TR": "ترکیه", "PL": "لهستان", "LU": "لوکزامبورگ", "SE": "سوئد",
+#                    "US": "آمریکا", "CA": "کانادا", "AE": "امارات", "AT": "اتریش",
+#                    "CH": "سوئیس", "IT": "ایتالیا", "ES": "اسپانیا", "RO": "رومانی",
+#                    "BG": "بلغارستان", "AM": "ارمنستان", "SG": "سنگاپور", "JP": "ژاپن"}
+#
+#
+#def google_look():
+#    """Look again now when it is time; whether it did."""
+#    here = exit_address()
+#    if not here or not os.path.exists(GOOGLE_BIN):
+#        return False
+#    mod = panel_mod()
+#    want, have = mod.google_order(STORE, here), mod.google_state(STORE, here)
+#    done = setting("google_done")
+#    age = time.time() - (have.get("at") or 0)
+#    if have.get("mode") == want["mode"] and done == want["asked"] \
+#            and age < (86400 if have.get("ok") is not None else 3600):
+#        return False
+#    got = subprocess.run([GOOGLE_BIN, "check", want["mode"], "--json"], capture_output=True,
+#                         text=True, timeout=300)
+#    put_setting("google_done", want["asked"])
+#    try:
+#        mod.note_google(STORE, here, json.loads(got.stdout))
+#    except ValueError:
+#        log(WARN, "Google's country not found out: %s" % got.stderr.strip()[-200:])
+#    return True
+#
+#
+#def google_loop():
+#    while True:
+#        try:
+#            google_look()
+#        except Exception as e:
+#            log(WARN, "Google's country not looked up: %r" % e)
+#        GOOGLE_WAKE.wait(300)
+#        GOOGLE_WAKE.clear()
+#
+#
+#def google_card(p):
+#    """Where Google places each exit, and the way its names take."""
+#    try:
+#        mod = panel_mod()
+#    except OSError:
+#        return ""                       # no panel beside this: nothing known
+#    exits = [ip for ip in [exit_address()] + node_list() if ip]
+#    exits += [ip for ip in relay_list() if is_single_server(ip) and ip not in exits]
+#    other = mod.google_exits(STORE, [ip for ip in exits if not is_single_server(ip)])
+#    rows = []
+#    for ip in exits:
+#        got = mod.google_state(STORE, ip)
+#        mode = mod.google_order(STORE, ip)["mode"]
+#
+#        def side(k):
+#            v = got.get(k) or {}
+#            if not got:
+#                return "<span class='muted'>هنوز معلوم نیست</span>"
+#            if not v.get("reach"):
+#                return "<span class='muted'>ندارد</span>"
+#            where = v.get("country") or ""
+#            name = GOOGLE_COUNTRIES.get(where, where) or "نامعلوم"
+#            return "<span class='%s'>%s%s</span>" % (
+#                {True: "ok", False: "warn"}.get(v.get("ok"), "muted"), html.escape(name),
+#                " — Gemini ندارد" if v.get("ok") is False else "")
+#        if not got:
+#            now_ = "-"
+#        elif ip in other:
+#            now_ = "از سرور <code dir='ltr'>%s</code>" % html.escape(other[ip])
+#        else:
+#            now_ = "IPv%s" % got["way"]
+#            if got.get("ok") is False:
+#                now_ += " <span class='warn'>— راه بهتری نیست</span>"
+#        if got.get("error"):
+#            now_ += " <span class='warn'>%s</span>" % html.escape(got["error"])
+#        pick = "".join("<option value='%s'%s>%s</option>" % (k, " selected" if k == mode else "", w)
+#                       for k, w in (("auto", "خودکار"), ("4", "IPv4"), ("6", "IPv6"))
+#                       if k != "6" or got.get("can6") or mode == "6")
+#        rows.append("<tr><td dir='ltr'><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td>"
+#                    "<td><form method='post' action='/%s/google-way' class='row'>"
+#                    "<input type='hidden' name='ip' value='%s'><select name='way'>%s</select>"
+#                    "<button class='ghost'>ذخیره</button></form></td></tr>"
+#                    % (ip, side("v4"), side("v6"), now_, p, ip, pick))
+#    return (
+#        "<div class='card' id='google'><h2>گوگل و Gemini</h2>"
+#        "<p class='muted'>گوگل از روی آی‌پی سرور کشور را حدس می‌زند و گاهی اشتباه می‌کند؛ اگر سرور "
+#        "خارج را در کشوری مثل روسیه ببیند، Gemini و AI Studio باز نمی‌شوند. هر سرور روزی یک بار "
+#        "از خود گوگل می‌پرسد و در حالت «خودکار» سایت‌های گوگل از راهی می‌روند که کشورش درست است: "
+#        "IPv6، IPv4، یا یک سرور خارج دیگر.</p>"
+#        "<table><tr><th>سرور خارج</th><th>IPv4</th><th>IPv6</th><th>گوگل الان از</th><th>راه</th>"
+#        "</tr>%s</table><form method='post' action='/%s/google-check'><button class='ghost'>"
+#        "بررسی دوباره</button></form></div>" % ("".join(rows), p))
+#
+#
 #def set_exit_resolvers(picks):
 #    """Point this machine's nginx at the picked resolvers; "" or why not.
 #    Checked with nginx -t before the reload, and put back if it fails."""
@@ -38295,14 +39632,17 @@ exit 0
 #    known = {ip for _, a, b, _ in RESOLVERS for ip in (a, b)} | {LOCAL_PICK}
 #    timings, label_ms = bench_table([ip for ip in picks if ip != LOCAL_PICK])
 #    own = picks[0] == LOCAL_PICK
-#    active, own_ms = unbound_here()
+#    unbounds = own_resolvers()
+#    many = len(unbounds) > 1
+#    times = [ms for _, _, ms in unbounds if ms is not None]
 #
 #    def select(name, current):
 #        opts = ["<option value=''%s>— هیچ —</option>" % ("" if current else " selected")
 #                ] if name == "backup" else [
 #            "<option value='%s'%s>DNS خود سرورها (unbound)%s</option>"
 #            % (LOCAL_PICK, " selected" if current == LOCAL_PICK else "",
-#               " — " + ms_text(own_ms) if own_ms is not None else "")]
+#               (" — %d از %d سرور جواب می‌دهد" % (len(times), len(unbounds)) if many
+#                else " — " + ms_text(times[0]) if times else ""))]
 #        for prov, a, b, _ in RESOLVERS:
 #            opts.append("<optgroup label='%s'>%s</optgroup>" % (html.escape(prov), "".join(
 #                "<option value='%s'%s>%s%s</option>"
@@ -38330,15 +39670,25 @@ exit 0
 #           "پس آن‌هایی که در DNS ایرانی‌ها را رد می‌کنند این‌جا رد نمی‌کنند. اگر جواب "
 #           "ندهد هر رله خودکار سراغ پشتیبان می‌رود و وقتی برگشت، برمی‌گردد. با آن "
 #           "پشتیبان لازم است.</p>",
-#           "<p class='muted'>unbound خود سرور خارج: %s</p>" % (
+#           "".join("<p class='muted'>unbound %s: %s</p>" % (
+#               "سرور خارج <code dir='ltr'>%s</code>" % html.escape(ip) if many
+#               else "خود سرور خارج",
 #               "<span class='ok'>روشن</span>%s" % (
-#                   " — اسم تازه در %s" % ms_text(own_ms) if own_ms is not None
+#                   " — اسم تازه در %s" % ms_text(ms) if ms is not None
 #                   else " <span class='warn'>ولی جواب نداد</span>")
 #               if active else "<span class='warn'>خاموش یا نصب‌نشده — نصب‌کننده را دوباره "
-#               "اجرا کنید</span>"),
+#               "اجرا کنید</span>") for ip, active, ms in unbounds),
 #           "<form method='post' action='/%s/dns-upstream'>" % p,
 #           "<div class='f'><label>اصلی</label>%s</div>" % select("primary", picks[0]),
 #           "<div class='f'><label>پشتیبان</label>%s</div>" % select("backup", picks[1]),
+#           "<div class='f'><label>unbound کدام سرور</label><select name='own_exit' dir='rtl'>"
+#           "<option value=''>خودکار — همان سرور خارجی که رله از آن می‌رود</option>%s</select>"
+#           "<p class='muted'>اگر unbound انتخاب‌شده جواب ندهد، رله اول سراغ سرورهای خارج دیگر "
+#           "می‌رود و پشتیبان بالا آخرین راه است.</p></div>" % "".join(
+#               "<option value='%s'%s>%s%s</option>" % (
+#                   html.escape(ip), " selected" if ip == own_resolver_pick() else "",
+#                   html.escape(ip), " — " + ms_text(ms) if active else " — خاموش")
+#               for ip, active, ms in unbounds) if many else "",
 #           "<button>آزمایش و ذخیره</button></form>",
 #           tuning_form(p, own)]
 #    notes = ["<li><b>%s</b> (%s، %s): %s</li>" % (html.escape(n), a, b, html.escape(w))
@@ -38382,6 +39732,14 @@ exit 0
 #                used = "DNS خود سرورها%s" % (
 #                    " <span class='muted'>%sms</span>" % local["ms"]
 #                    if isinstance(local.get("ms"), int) else "")
+#                exits = local.get("exits") if isinstance(local.get("exits"), dict) else {}
+#                if len(exits) > 1:
+#                    used += " — " + "، ".join(
+#                        "%s%s %s" % ("● " if x == local.get("exit") else "", html.escape(str(x)),
+#                                     "%dms" % ms if isinstance(ms, int)
+#                                     else "<span class='warn'>جواب نداد</span>")
+#                        for x, ms in sorted(exits.items(),
+#                                            key=lambda kv: kv[0] != local.get("exit")))
 #            wanted = [x for x in picks if x]
 #            if own and applied == ["127.0.0.1#5335"] and not st.get("error"):
 #                state = "<span class='ok'>اعمال شد</span>"
@@ -38520,8 +39878,81 @@ exit 0
 #        return ""
 #
 #
+## A node's is kept here, in a file of root's and in no backup as well, and
+## handed to that node over its sync: the node tries it, and only if it
+## answers does it go that way. {node: {"id", "conf"}}; an empty conf is off.
+#def out_nodes_file():
+#    return os.path.join(os.path.dirname(CONFIG), "out-nodes.json")
+#
+#
+#def out_nodes():
+#    try:
+#        with open(out_nodes_file(), encoding="utf-8") as fh:
+#            got = json.load(fh)
+#        return got if isinstance(got, dict) else {}
+#    except (OSError, ValueError):
+#        return {}
+#
+#
+#def out_nodes_write(all_):
+#    tmp = out_nodes_file() + ".tmp"
+#    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w",
+#                   encoding="utf-8") as fh:
+#        json.dump(all_, fh)
+#    os.replace(tmp, out_nodes_file())
+#
+#
+#def out_node_set(ip, conf):
+#    all_ = out_nodes()
+#    all_[ip] = {"id": secrets.token_hex(6), "conf": conf}
+#    out_nodes_write(all_)
+#
+#
+#def out_node_forget(ip):
+#    all_ = out_nodes()
+#    if all_.pop(ip, None) is not None:
+#        out_nodes_write(all_)
+#    STORE.run("DELETE FROM settings WHERE key = ?", ("out_state:" + ip,))
+#
+#
+#def out_node_state(ip):
+#    """(its settings, how it is there in words) of a node."""
+#    want = out_nodes().get(ip) or {}
+#    try:
+#        seen = json.loads(setting("out_state:" + ip) or "{}")
+#    except ValueError:
+#        seen = {}
+#    conf = want.get("conf") or {}
+#    if want and seen.get("id") != want.get("id"):
+#        return conf, "<span class='warn'>منتظر این سرور؛ تا یک دقیقه دیگر خودش امتحان می‌کند</span>"
+#    if seen.get("error"):
+#        return conf, "<span class='bad'>این تنظیم اعمال نشد</span> <small>%s</small>" % html.escape(
+#            OUT_WHY.get(seen["error"], seen["error"]))
+#    if not conf:
+#        return {}, "<span class='muted'>خاموش</span>"
+#    at = parse_ts(seen.get("at") or "")
+#    if not at or (datetime.now(timezone.utc) - at).total_seconds() > 300 or seen.get("ok") is None:
+#        return conf, "<span class='warn'>روشن؛ هنوز خبری از آن نرسیده</span>"
+#    if seen["ok"]:
+#        return conf, "<span class='ok'>وصل است</span> <small class='muted'>%d ms</small>" % (
+#            seen.get("ms") or 0)
+#    return conf, "<span class='bad'>قطع است</span> <small>%s</small>" % html.escape(
+#        OUT_WHY.get(seen.get("why"), OUT_WHY["timeout"]))
+#
+#
 #def out_card(p):
-#    """The owner's: this server's way out through a proxy of theirs."""
+#    """The owner's: each exit's way out through a proxy of theirs."""
+#    nodes = node_list()
+#    out = [out_one(p)]
+#    if nodes:
+#        out = ["<div class='card' id='out'><h2>خروج از SOCKS5</h2>"
+#               "<p class='muted'>هر سرور خارج SOCKS5 خودش را دارد. آدرس از دید همان سرور است: "
+#               "127.0.0.1 یعنی خود آن سرور.</p>", out[0]]
+#        out += [out_one(p, ip) for ip in nodes] + ["</div>"]
+#    return "".join(out)
+#
+#
+#def out_one(p, node=None):
 #    conf, state = out_proxy(), out_state()
 #    if not conf:
 #        now_ = "<span class='muted'>خاموش</span>"
@@ -38532,14 +39963,16 @@ exit 0
 #    else:
 #        now_ = ("<span class='bad'>قطع است</span> <small>%s</small>"
 #                % html.escape(OUT_WHY.get(state.get("why"), OUT_WHY["timeout"])))
+#    if node:
+#        conf, now_ = out_node_state(node)
 #    q = lambda key: html.escape(str(conf.get(key) or ""), quote=True)
 #    return (
-#        "<div class='card' id='out'><h2>خروج از SOCKS5</h2><p>وضعیت: %s</p>"
+#        "%s<p>وضعیت: %s</p>"
 #        "<p class='muted'>برای وقتی که این سرور خودش به بیرون راه ندارد، مثلاً پنل فقط روی سرور "
 #        "ایران نصب است و خودتان با تونل دیگری یک SOCKS5 از سرور خارج آورده‌اید. "
 #        "سایت‌ها و بازی‌های مشتری‌ها که از این سرور رد می‌شوند از آن بیرون می‌روند؛ ربات "
 #        "تلگرام و بکاپش نه.</p>"
-#        "<form method='post' action='/%s/out-save' autocomplete='off'><div class='row'>"
+#        "<form method='post' action='/%s/out-save' autocomplete='off'>%s<div class='row'>"
 #        "<div class='f'><label>آدرس</label><input name='host' dir='ltr' required value='%s' "
 #        "placeholder='127.0.0.1'></div>"
 #        "<div class='f'><label>پورت</label><input name='port' dir='ltr' type='number' min='1' "
@@ -38552,17 +39985,23 @@ exit 0
 #        "<p class='muted'>اول امتحان می‌شود و فقط اگر جواب بدهد ذخیره می‌شود. اگر بعداً قطع شد، "
 #        "ترافیک مستقیم نمی‌رود؛ می‌ایستد تا SOCKS5 برگردد و این‌جا «قطع است» می‌نویسد.</p>"
 #        "<p class='muted'>فقط TCP رد می‌شود، نه UDP. «آی‌پی‌های شما» برای مشتری‌های وایرگارد و "
-#        "OpenVPN هم از این راه نمی‌روند.</p></div>"
-#        % (now_, p, q("host"), q("port"), q("user"),
+#        "OpenVPN هم از این راه نمی‌روند.</p>%s"
+#        % ("<h3 class='chart-h' dir='ltr'>%s</h3>" % html.escape(node or exit_address())
+#           if node_list() else "<div class='card' id='out'><h2>خروج از SOCKS5</h2>", now_, p,
+#           "<input type='hidden' name='exit' value='%s'>" % html.escape(node) if node else "",
+#           q("host"), q("port"), q("user"),
 #           " (خالی = همین بماند)" if conf.get("password") else "",
 #           "<button class='ghost' formaction='/%s/out-off' formnovalidate onclick=\"return "
 #           "confirm('خروج از SOCKS5 خاموش شود؟ ترافیک از خود این سرور می‌رود.')\">خاموش کن"
-#           "</button>" % p if conf else ""))
+#           "</button>" % p if conf else "", "" if node_list() else "</div>"))
 #
 #
 #def out_save(one):
 #    """(whether it was saved, what to say) for the card's form."""
-#    old = out_proxy()
+#    node = one("exit").strip()
+#    if node and node not in node_list():
+#        return False, "این سرور خارج در فهرست نیست"
+#    old = (out_nodes().get(node) or {}).get("conf") or {} if node else out_proxy()
 #    port = one("port").strip().translate(MONEY_DIGITS)
 #    host = one("host").strip().strip("[]")
 #    if not re.fullmatch(r"[A-Za-z0-9.:_-]{1,253}", host) or not port.isdigit() \
@@ -38574,6 +40013,11 @@ exit 0
 #    if not conf["password"] and conf["user"] \
 #            and all(conf[k] == old.get(k) for k in ("host", "port", "user")):
 #        conf["password"] = old.get("password") or ""
+#    if node:
+#        # Its own to try: the address is one that server sees.
+#        out_node_set(node, conf)
+#        return True, ("ذخیره شد؛ سرور %s تا یک دقیقه دیگر امتحانش می‌کند و فقط اگر جواب بدهد از آن "
+#                      "می‌رود" % node)
 #    got = out_test(conf)
 #    if not got.get("ok"):
 #        return False, "ذخیره نشد: " + OUT_WHY.get(got.get("why"), OUT_WHY["timeout"])
@@ -43577,22 +45021,29 @@ exit 0
 #        return "".join(out)
 #    rows = {r["source"]: json.loads(r["data"]) for r in STORE.q(
 #        "SELECT source, data FROM probe_results WHERE job_id = ?", (job.get("id"),))}
-#    sources = (["exit"] if "exit" in rows else []) + sorted(s for s in rows if s != "exit")
+#    here, nodes = exit_address(), node_list()
+#    exits = [s for s in ["exit"] + nodes if s in rows]
+#    sources = exits + sorted(s for s in rows if s not in exits)
 #    asked = parse_ts(job.get("asked_at"))
 #    age = (datetime.now(timezone.utc) - asked).total_seconds() if asked else 1e9
-#    waiting = DIAG["running"] or (age < 600 and len(sources) < 2)
+#    waiting = DIAG["running"] or (age < 600 and len(sources) < 1 + max(1, len(nodes) + len(relay_list())))
 #    out.append("<p class='muted'>آخرین تست: %s%s</p>" % (
 #        html.escape(ago(job.get("asked_at"))),
 #        " · <span class='warn'>منتظر نتیجه%s؛ این صفحه خودش تازه می‌شود</span>"
-#        % ("ٔ سرور خارج" if DIAG["running"] else "ٔ رله‌ها") if waiting else ""))
+#        % ("ٔ سرور خارج" if DIAG["running"] else "ٔ سرورهای دیگر" if nodes else "ٔ رله‌ها")
+#        if waiting else ""))
 #    if waiting:
 #        out.append("<script>setTimeout(function(){location.reload()},10000)</script>")
 #    out.append("</div>")
 #    if not sources:
 #        return "".join(out)
-#    label = {"exit": "از سرور خارج"}
+#    label = {"exit": "از سرور خارج %s" % here if nodes and here else "از سرور خارج"}
+#    label.update({s: "از سرور خارج %s" % s for s in nodes})
 #    label.update({s: "از مسیر مشتری — %s %s" % (server_word(s), s)
-#                  for s in sources if s != "exit"})
+#                  for s in sources if s not in exits})
+#    # Which exit's own answer a relay's is held against: the one it goes to.
+#    of = {s: relay_exit(s) for s in sources if s not in exits}
+#    of = {s: x if x in rows else "exit" for s, x in of.items()}
 #    services = {}
 #    for key, name, domain, host in job.get("items") or []:
 #        services.setdefault((key, name), []).append((domain, host))
@@ -43645,7 +45096,7 @@ exit 0
 #                continue
 #            shown = h if h == d else "%s ← %s" % (d, h)
 #            detail.append("<tr><td><code>%s</code></td>%s</tr>" % (
-#                html.escape(shown), "".join(cell(rows[s].get(h), rows.get("exit", {}).get(h))
+#                html.escape(shown), "".join(cell(rows[s].get(h), rows.get(of.get(s, "exit"), {}).get(h))
 #                                            for s in sources)))
 #        detail.append("</table></details>")
 #        summary.append((-bad, name, "<tr><td><b>%s</b>%s</td>%s</tr>"
@@ -44210,6 +45661,7 @@ exit 0
 #    "single-add": "nodes", "join-new": "nodes", "quick-start": "nodes", "quick-del": "nodes", "server-name": "nodes", "relay-exit": "nodes", "relay-tunnel": "nodes", "relay-spare": "nodes", "cap-save": "nodes",
 #    "upgrade-start": "nodes", "upgrade-stop": "nodes", "update-check": "settings",
 #    "public-dns": "settings", "server-list-save": "nodes", "seller-server-notes": ANYONE,
+#    "google-check": "settings", "google-way": "settings",
 #    "dns-bench": "settings", "dns-upstream": "settings", "dns-tuning": "settings",
 #    "exit-ports": "settings", "port-shares": "settings", "proxy-save": "settings", "alert-silent": "nodes",
 #    "doh-name": "settings",
@@ -48348,6 +49800,7 @@ exit 0
 #                      "تا وقتی نباشد این قانون اعمال نمی‌شود تا کسی گیر نیفتد.</p>"))
 #
 #        out.append(upstream_card())
+#        out.append(google_card(p))
 #        if is_owner():
 #            out.append(out_card(p))
 #        out.append(doh_name_card(p))
@@ -50032,6 +51485,13 @@ exit 0
 #            return self.redirect("settings?m=%s%s" % ("" if ok else "!", said))
 #
 #        if rest == "out-off":
+#            node = one("exit").strip()
+#            if node:
+#                if node not in node_list():
+#                    return self.redirect("settings?m=!این سرور خارج در فهرست نیست")
+#                out_node_set(node, {})
+#                return self.redirect("settings?m=سرور %s تا یک دقیقه دیگر دوباره از خودش می‌رود"
+#                                     % node)
 #            why = out_apply({})
 #            return self.redirect("settings?m=%s" % (
 #                "!" + why if why else "خروج از SOCKS5 خاموش شد"))
@@ -50542,112 +52002,30 @@ exit 0
 #            # only once the form is good, so a mistyped port leaves it running.
 #            taking = bool(mine and ip == mine["relay"])
 #            before = installer_spec(mine) if taking else relay_tunnel(ip)
-#            if one("on") == "ct":
-#                method, direction = one("ct_method"), one("ct_direction")
-#                kept = before.get("transport") if before.get("engine") == "ctunnel" else None
-#                if method not in CTUNNEL_L4 + CTUNNEL_IFACE + CTUNNEL_LEGACY \
-#                        or method in CTUNNEL_LEGACY and method != kept:
-#                    return self.redirect("nodes?m=!روش C-Tunnel را از فهرست انتخاب کنید")
-#                if direction not in ("reverse", "direct"):
-#                    return self.redirect("nodes?m=!جهت تونل را انتخاب کنید")
-#                if method in CTUNNEL_L4 and direction != "reverse":
-#                    return self.redirect("nodes?m=!روش‌های «پورت‌ها»ی C-Tunnel فقط معکوس‌اند")
-#                port = 0
-#                if ctunnel_needs_port(method, direction):
-#                    try:
-#                        port = int(one("port").strip())
-#                    except ValueError:
-#                        return self.redirect("nodes?m=!درگاه را عددی بنویسید")
-#                    why = tunnel_port_problem(port, ip, "reverse" if direction == "reverse"
-#                                              else "direct")
-#                    if why:
-#                        return self.redirect("nodes?m=!%s" % why)
-#                spec = {"engine": "ctunnel", "transport": method, "direction": direction,
-#                        "port": port, "exit": exit_address()}
-#                prof = one("ct_profile") or "eco"
-#                if prof not in CT_PROFILES:
-#                    return self.redirect("nodes?m=!پروفایل C-Tunnel را از فهرست انتخاب کنید")
-#                if prof != "eco":
-#                    spec["profile"] = prof
-#                if taking:
-#                    release_installer_tunnel()
-#                STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
-#                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-#                          ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
-#                STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel_state:" + ip,))
-#                why = exit_tunnel_problem(ip) or queue_exit_tunnel(ip)
-#                if why:
-#                    return self.redirect("nodes?m=!%s" % why)
-#                return self.redirect("nodes?m=تونل C-Tunnel رلهٔ %s ذخیره شد؛ رله تا یک دقیقه "
-#                                     "دیگر سر خودش را برپا می‌کند" % ip)
-#            if one("on") == "custom":
-#                spec = {"engine": "custom", "transport": "custom", "direction": "", "port": 0,
-#                        "exit": exit_address()}
-#                if taking:
-#                    release_installer_tunnel()
-#                STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
-#                          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-#                          ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
-#                for key in ("relay_tunnel_state:", "relay_custom_tunnel:"):
-#                    STORE.run("DELETE FROM settings WHERE key = ?", (key + ip,))
-#                why = exit_tunnel_problem(ip) or queue_exit_tunnel(ip)
-#                if why:
-#                    return self.redirect("nodes?m=!%s" % why)
-#                return self.redirect("nodes?m=تونل اختصاصی رلهٔ %s ذخیره شد؛ تونل‌های ما روی هر دو "
-#                                     "سر پاک شدند. پورت‌ها زیر همین رله‌اند — تونل خودتان را "
-#                                     "برقرار کنید؛ همین که داده رد شد، «تونل متصل است» می‌شود" % ip)
-#            if one("on") != "1":
-#                if taking:
-#                    release_installer_tunnel()
+#            spec, why = tunnel_form(one, ip, exit_address(), before)
+#            if why:
+#                return self.redirect("nodes?m=!%s" % why)
+#            if taking:
+#                release_installer_tunnel()
+#            if not spec:
 #                STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel:" + ip,))
 #                queue_exit_tunnel(ip)
 #                return self.redirect("nodes?m=تونل رلهٔ %s خاموش شد؛ رله تا یک دقیقه دیگر "
 #                                     "مستقیم وصل می‌شود" % ip)
-#            direction, transport = one("direction"), one("transport")
-#            if direction not in TUNNEL_TRANSPORTS:
-#                return self.redirect("nodes?m=!جهت تونل را انتخاب کنید")
-#            if transport not in TUNNEL_TRANSPORTS[direction]:
-#                return self.redirect("nodes?m=!" + TRANSPORT_LIMIT[direction])
-#            try:
-#                port = int(one("port").strip())
-#            except ValueError:
-#                return self.redirect("nodes?m=!درگاه را عددی بنویسید")
-#            why = tunnel_port_problem(port, ip, direction) \
-#                or preset_problem(direction, transport, one("preset"))
-#            if why:
-#                return self.redirect("nodes?m=!%s" % why)
-#            custom, why = custom_spec(one, ip, exit_address(), direction, port)
-#            if why:
-#                return self.redirect("nodes?m=!%s" % why)
-#            spec = {"transport": transport, "direction": direction, "port": port,
-#                    "exit": exit_address()}
-#            spec.update(custom)
-#            # BackPack v2.1.0's wraps: as BackPack takes them, and only with
-#            # v2.1.0 at both ends.
-#            try:
-#                stripe = int(one("stripe") or 0)
-#            except ValueError:
-#                stripe = -1
-#            wraps = {k: v for k, v in (("encryption", one("encryption") or ""),
-#                                        ("splash", one("splash") == "1"),
-#                                        ("stripe", stripe)) if v}
-#            spec.update(wraps)
-#            why = bp21_problem(spec)
-#            if not why and bp21_used(spec):
-#                ready, why = bp21_ready(ip)
-#            if why:
-#                return self.redirect("nodes?m=!%s" % why)
-#            if one("preset"):
-#                spec["preset"] = one("preset")
-#            if taking:
-#                release_installer_tunnel()
-#            STORE.run("INSERT INTO settings (key, value) VALUES (?, ?)"
-#                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-#                      ("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True)))
+#            put_setting("relay_tunnel:" + ip, json.dumps(spec, sort_keys=True))
 #            STORE.run("DELETE FROM settings WHERE key = ?", ("relay_tunnel_state:" + ip,))
+#            if spec.get("engine") == "custom":
+#                STORE.run("DELETE FROM settings WHERE key = ?", ("relay_custom_tunnel:" + ip,))
 #            why = exit_tunnel_problem(ip) or queue_exit_tunnel(ip)
 #            if why:
 #                return self.redirect("nodes?m=!%s" % why)
+#            if spec.get("engine") == "ctunnel":
+#                return self.redirect("nodes?m=تونل C-Tunnel رلهٔ %s ذخیره شد؛ رله تا یک دقیقه "
+#                                     "دیگر سر خودش را برپا می‌کند" % ip)
+#            if spec.get("engine") == "custom":
+#                return self.redirect("nodes?m=تونل اختصاصی رلهٔ %s ذخیره شد؛ تونل‌های ما روی هر دو "
+#                                     "سر پاک شدند. پورت‌ها زیر همین رله‌اند — تونل خودتان را "
+#                                     "برقرار کنید؛ همین که داده رد شد، «تونل متصل است» می‌شود" % ip)
 #            return self.redirect("nodes?m=تونل رلهٔ %s ذخیره شد؛ رله تا یک دقیقه دیگر سر خودش "
 #                                 "را برپا می‌کند — وضعیتش همین‌جاست" % ip)
 #
@@ -50838,9 +52216,15 @@ exit 0
 #            if picks == [LOCAL_PICK]:
 #                # Where the relays turn while their own does not answer.
 #                picks.append(LOCAL_FALLBACK)
+#            # Not in the form when there is one exit, nor from the terminal
+#            # unless it says so: what was picked stays.
+#            own_exit = one("own_exit").strip() if "own_exit" in params else own_resolver_pick()
+#            if own_exit and own_exit not in [exit_address()] + node_list():
+#                return self.redirect("settings?m=!این سرور خارج در فهرست نیست")
 #            if picks[0] == LOCAL_PICK:
-#                active, ms = unbound_here()
-#                if not active or ms is None:
+#                rows = [r for r in own_resolvers() if not own_exit or r[0] == own_exit]
+#                active = any(r[1] for r in rows)
+#                if not active or all(r[2] is None for r in rows):
 #                    return self.redirect("settings?m=!unbound این سرور %s؛ چیزی عوض نشد" % (
 #                        "جواب نداد" if active else "روشن نیست — نصب‌کننده را دوباره اجرا کنید"))
 #            dead = [ip for ip in picks if ip != LOCAL_PICK and dns_probe(ip) is None]
@@ -50850,6 +52234,7 @@ exit 0
 #            err = set_exit_resolvers(picks)
 #            if err:
 #                return self.redirect("settings?m=!" + err)
+#            put_setting("own_dns_exit", own_exit)
 #            STORE.run("INSERT INTO settings (key, value) VALUES ('dns_upstream', ?)"
 #                      " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 #                      (" ".join(picks),))
@@ -50857,6 +52242,24 @@ exit 0
 #                "DNS بالادستی: %s. رله‌ها ظرف یک دقیقه خودشان امتحان و اعمال می‌کنند"
 #                % " و ".join("DNS خود سرورها" if ip == LOCAL_PICK
 #                             else "%s (%s)" % (ip, resolver_name(ip)) for ip in picks)))
+#
+#        if rest == "google-check":
+#            put_setting("google_asked", now())
+#            GOOGLE_WAKE.set()
+#            return self.redirect("settings?m=هر سرور خارج دوباره از گوگل می‌پرسد؛ تا یک دقیقه دیگر "
+#                                 "صفحه را تازه کنید")
+#
+#        if rest == "google-way":
+#            ip, way = one("ip").strip(), one("way").lstrip("v")
+#            if ip not in [exit_address()] + node_list() and not (
+#                    ip in relay_list() and is_single_server(ip)):
+#                return self.redirect("settings?m=!این سرور خارج در فهرست نیست")
+#            if way not in ("auto", "4", "6"):
+#                return self.redirect("settings?m=!راه را از فهرست انتخاب کنید")
+#            put_setting("google_way:" + ip, way)
+#            GOOGLE_WAKE.set()
+#            return self.redirect("settings?m=ذخیره شد؛ سرور %s تا یک دقیقه دیگر گوگل را %s می‌فرستد"
+#                                 % (ip, "از بهترین راه" if way == "auto" else "از IPv" + way))
 #
 #        if rest == "alert-silent":
 #            raw = one("minutes").strip()
@@ -52568,6 +53971,7 @@ exit 0
 #        log(WARN, "owner's username not moved to admin.env: %r" % e)
 #    SEALED_CHECK.append(lambda: count_sealed(STORE.db))
 #    threading.Thread(target=bench_loop, daemon=True).start()
+#    threading.Thread(target=google_loop, daemon=True).start()
 #    threading.Thread(target=handover_loop, daemon=True).start()
 #    threading.Thread(target=backup_loop, daemon=True).start()
 #    threading.Thread(target=update_check_loop, daemon=True).start()
@@ -54288,7 +55692,10 @@ exit 0
 ##
 ## Read from the environment: ROLE (relay or exit), RELAY_IP, EXIT_IP,
 ## TUNNEL_TRANSPORT, TUNNEL_DIRECTION, TUNNEL_PORT, CTUNNEL_NAME, CTUNNEL_INDEX,
-## CTUNNEL_PROFILE and CTUNNEL_LIVE (the profile, and AUTO's tier now).
+## CTUNNEL_PROFILE and CTUNNEL_LIVE (the profile, and AUTO's tier now). For a
+## relay's tunnel to another exit than the panel's, CTUNNEL_PAIR (what the two
+## machines' small network is picked by) and CTUNNEL_BASE (the first of its
+## four ports on the relay), so that it shares nothing with the main one.
 #set -euo pipefail
 #CTUNNEL_NAME="${CTUNNEL_NAME:-ddns}"
 #TUNNEL=ctunnel
@@ -54305,6 +55712,13 @@ exit 0
 #CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE $CTUNNEL_LEGACY"
 #CTUNNEL_USERSPACE="icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
 #CTUNNEL_KERNEL_PORT="wireguard fou-gre gue-ipip bareudp vxlan geneve"
+#if [ -n "${CTUNNEL_BASE:-}" ]; then
+#    TUNNEL_LOCAL_HTTPS=$CTUNNEL_BASE
+#    TUNNEL_LOCAL_HTTP=$((CTUNNEL_BASE + 1))
+#    TUNNEL_LOCAL_SPOTIFY=$((CTUNNEL_BASE + 2))
+#    TUNNEL_LOCAL_BLIZZARD=$((CTUNNEL_BASE + 3))
+#    TUNNEL_LOCAL_API=""
+#fi
 #
 #l3_block() {
 #    local h n o3 o4
@@ -54359,14 +55773,15 @@ exit 0
 #        printf 'STREAM_TLS=1\nSTREAM_PIN=%s\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
 #        if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then printf 'QUIC_CONGESTION=bbr\n'; fi
 #    fi
-#    printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
-#           "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
+#    printf 'FORWARDS="%s=443 %s=80 %s%s=4070 %s=1119"\n' \
+#           "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "${TUNNEL_LOCAL_API:+$TUNNEL_LOCAL_API=8443 }" \
+#           "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
 #    ctunnel_profile_lines l4
 #}
 #
 #ctunnel_iface_env() {
 #    local secret="$1" role me peer tl tr peerrole wg kin kout
-#    l3_block "$RELAY_IP"
+#    l3_block "${CTUNNEL_PAIR:-$RELAY_IP}"
 #    if [ "$ROLE" = relay ]; then role=iran; peerrole=kharej; me="${LISTEN_IP:-$RELAY_IP}"; peer="$EXIT_IP"; tl="$L3_RELAY"; tr="$L3_EXIT"
 #    else role=kharej; peerrole=iran; me="${LISTEN_IP:-$EXIT_IP}"; peer="$RELAY_IP"; tl="$L3_EXIT"; tr="$L3_RELAY"; fi
 #    secret="$(printf 'doctor-dns-ctunnel:%s' "$secret" | sha256sum | cut -c1-64)"
@@ -54464,18 +55879,19 @@ exit 0
 #    local line
 #    printf '# written by doctor dns: C-Tunnel network methods carry the local ports here\n'
 #    if [ "${TUNNEL:-}" = ctunnel ] && ! ctunnel_l4 "${TUNNEL_TRANSPORT:-}"; then
-#        l3_block "$RELAY_IP"
+#        l3_block "${CTUNNEL_PAIR:-$RELAY_IP}"
 #        for line in "$TUNNEL_LOCAL_HTTPS 443" "$TUNNEL_LOCAL_HTTP 80" "$TUNNEL_LOCAL_API 8443" \
 #                    "$TUNNEL_LOCAL_SPOTIFY 4070" "$TUNNEL_LOCAL_BLIZZARD 1119"; do
 #            set -- $line
+#            [ $# = 2 ] || continue      # a node has no sync API to carry
 #            # Across the tunnel first, the exit's own address when that does
 #            # not connect: nginx listens on the local port itself, so the
 #            # backup in smartdns-exit.conf never sees the tunnel down - this
 #            # one does. A failed try keeps the tunnel's side off for 15s.
-#            printf 'upstream ct_bridge_%s {\n    server %s:%s max_fails=1 fail_timeout=15s;\n    server %s:%s backup;\n}\n' \
-#                   "$2" "$L3_EXIT" "$2" "$EXIT_IP" "$2"
-#            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 4s;\n    proxy_timeout 10m;\n    proxy_pass ct_bridge_%s;\n}\n' \
-#                   "$1" "$2"
+#            printf 'upstream ct_bridge%s_%s {\n    server %s:%s max_fails=1 fail_timeout=15s;\n    server %s:%s backup;\n}\n' \
+#                   "${CTUNNEL_BASE:+_$CTUNNEL_BASE}" "$2" "$L3_EXIT" "$2" "$EXIT_IP" "$2"
+#            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 4s;\n    proxy_timeout 10m;\n    proxy_pass ct_bridge%s_%s;\n}\n' \
+#                   "$1" "${CTUNNEL_BASE:+_$CTUNNEL_BASE}" "$2"
 #        done
 #    fi
 #}
@@ -54496,7 +55912,7 @@ exit 0
 #        cat "$tmp/c.pem" "$tmp/k.pem" > "$tmp/id.pem"
 #        install -m 600 "$tmp/id.pem" "$3"; rm -rf "$tmp" ;;
 #    bridge) ctunnel_bridge_text ;;
-#    *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+#    *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 #esac
 #__END_SMARTDNS_CTUNNEL__
 
@@ -55691,6 +57107,10 @@ exit 0
 #    "tunnel.ok": ("carrying traffic", "ترافیک را رد می‌کند"),
 #    "tunnel.bad": ("on, but carrying nothing - traffic goes straight to the exit",
 #                   "روشن است ولی چیزی رد نمی‌کند؛ ترافیک مستقیم به سرور خارج می‌رود"),
+#    "tunnel.ok2": ("to %(exit)s: carrying traffic, %(ms)d ms",
+#                   "به %(exit)s: ترافیک را رد می‌کند، %(ms)d میلی‌ثانیه"),
+#    "tunnel.bad2": ("to %(exit)s: on, but carrying nothing - traffic goes straight to it",
+#                    "به %(exit)s: روشن است ولی چیزی رد نمی‌کند؛ ترافیک مستقیم به آن می‌رود"),
 #    "tunnel.off": ("set up, but switched off", "ساخته شده ولی خاموش است"),
 #    "ipway": ("IP addresses", "آی‌پی‌ها"),
 #    "ipway.ok": ("the way between the servers is up", "راه بین سرورها وصل است"),
@@ -55721,6 +57141,8 @@ exit 0
 #    "server.never": ("has never reported", "هنوز هیچ گزارشی نداده"),
 #    "server.tunnel": ("its tunnel is on, but carries nothing",
 #                      "تونلش روشن است ولی چیزی رد نمی‌کند"),
+#    "server.tunnel2": ("its tunnel to %(exit)s is on, but carries nothing",
+#                       "تونلش به %(exit)s روشن است ولی چیزی رد نمی‌کند"),
 #    "server.disk": ("its disk is %(pct)d%% used", "دیسکش %(pct)d٪ پر است"),
 #    "server.cert": ("its certificate runs out in %(days)d days",
 #                    "گواهی HTTPSش تا %(days)d روز دیگر تمام می‌شود"),
@@ -55940,7 +57362,31 @@ exit 0
 #    return [finding("ok", "path", "path.ok", ms=ms)]
 #
 #
+#NODE_TUNNELS_FILE = os.environ.get("SMARTDNS_NODE_TUNNELS", "/var/lib/smart-dns/node-tunnels.json")
+#
+#
 #def check_tunnel(kind):
+#    """A relay's tunnels: to the panel's exit, and to each other one."""
+#    out = main_tunnel(kind)
+#    if kind != "relay":
+#        return out
+#    try:
+#        with open(NODE_TUNNELS_FILE, encoding="utf-8") as fh:
+#            others = json.load(fh)
+#        others = {str(x): (str(a), int(p)) for x, (a, p) in others.items()}
+#    except (OSError, ValueError, TypeError, AttributeError):
+#        others = {}
+#    for exit_, (addr, port) in sorted(others.items()):
+#        ms = first_open(addr, port)
+#        unit = "smartdns-tunnel@" + exit_
+#        out.append(finding("ok", "tunnel", "tunnel.ok2", exit=exit_, ms=ms) if ms is not None
+#                   else finding("bad", "tunnel", "tunnel.bad2", exit=exit_,
+#                                fix=("restart", unit)
+#                                if unit_states([unit]).get(unit, (False,))[0] else None))
+#    return out
+#
+#
+#def main_tunnel(kind):
 #    if kind not in ("relay", "exit"):
 #        return []
 #    env = env_file("sync.env" if kind == "relay" else "panel.env")
@@ -56099,6 +57545,18 @@ exit 0
 #                here = unit_states([unit]).get(unit, (False,))[0]
 #                wrong.append(finding("bad", "server", "server.tunnel", name_values=name,
 #                                     fix=("restart", unit) if here else None, tip="tip.relay"))
+#            # Its tunnels to the other exits: nothing of them runs here.
+#            for key, value in sorted(settings.items()):
+#                if not key.startswith("relay_tunnel_health:%s:" % ip):
+#                    continue
+#                try:
+#                    other = json.loads(value or "{}")
+#                    old = stamp(other.get("at") or "")
+#                except (ValueError, AttributeError):
+#                    continue
+#                if other.get("down") and old and (now - old).total_seconds() < TUNNEL_STALE:
+#                    wrong.append(finding("bad", "server", "server.tunnel2", name_values=name,
+#                                         exit=key.rsplit(":", 1)[1], tip="tip.relay"))
 #            for key, what in (("wg", "WireGuard"), ("ovpn", "OpenVPN"), ("l2tp", "L2TP")):
 #                why = settings.get("%s_error:%s" % (key, ip))
 #                if why and settings.get(key + "_on") == "1":
@@ -56570,6 +58028,10 @@ exit 0
 #            if host in relays:
 #                try:
 #                    s["tunnel"] = json.loads(self.setting("relay_tunnel_health:" + host) or "null")
+#                    s["tunnels_to_other_exits"] = {
+#                        r["key"].rsplit(":", 1)[1]: json.loads(r["value"] or "null")
+#                        for r in self.q("SELECT key, value FROM settings WHERE key LIKE ?",
+#                                        "relay_tunnel_health:%s:%%" % host)}
 #                except ValueError:
 #                    pass
 #            servers.append(s)
@@ -59337,7 +60799,24 @@ exit 0
 #
 ## ------------------------------------------------- the way out through SOCKS5
 #
+#def proxy_exit(ip):
+#    """Another exit than this server, from a command's last word."""
+#    if ip and ip != A.exit_address() and ip not in A.node_list():
+#        raise Stop("no such exit; there are: " + ", ".join([A.exit_address()] + A.node_list()))
+#    return "" if ip == A.exit_address() else ip
+#
+#
 #def proxy_show():
+#    proxy_show_here()
+#    for ip in A.node_list():
+#        conf, state = A.out_node_state(ip)
+#        print("\n " + ip)
+#        facts([("proxy", "%s:%s%s" % (conf["host"], conf["port"],
+#                                      ", as %s" % conf["user"] if conf.get("user") else "")
+#                if conf else "off"), ("now", english(plain(re.sub("<[^>]*>", "", state))))])
+#
+#
+#def proxy_show_here():
 #    conf, state = A.out_proxy(), A.out_state()
 #    if not conf:
 #        print(" off - this server goes out by itself")
@@ -59349,19 +60828,22 @@ exit 0
 #            if state["ok"] else "DOWN - what goes through it has stopped")])
 #
 #
-#def proxy_set(where, user=""):
+#def proxy_set(where, user="", exit_=""):
+#    exit_ = proxy_exit(exit_)
 #    host, _, port = where.rpartition(":")
 #    if not host or not port.isdigit():
 #        raise Stop("the address and the port, like 127.0.0.1:2097")
 #    password = secret("the proxy's password", twice=False, empty=True) if user else ""
-#    act("out-save", host=host, port=port, user=user, **{"pass": password})
+#    act("out-save", host=host, port=port, user=user, exit=exit_, **{"pass": password})
 #
 #
-#def proxy_off():
-#    if not A.out_proxy():
+#def proxy_off(exit_=""):
+#    exit_ = proxy_exit(exit_)
+#    if not (A.out_node_state(exit_)[0] if exit_ else A.out_proxy()):
 #        return print(" it is off already")
-#    if sure("turn it off? Everything goes out by this server itself from then on."):
-#        act("out-off")
+#    if sure("turn it off? Everything goes out by %s itself from then on."
+#            % (exit_ or "this server")):
+#        act("out-off", exit=exit_)
 #
 #
 #SWITCH = {"telegram-required": ("telegram-required", "on", "require_telegram", "0",
@@ -59374,6 +60856,14 @@ exit 0
 #def settings_show():
 #    dns = A.setting("dns_upstream")
 #    rows = [("dns", " ".join("own" if x == A.LOCAL_PICK else x for x in dns.split()) or "default")]
+#    rows.append(("dns-exit", A.own_resolver_pick() or "auto - the exit each relay goes through"))
+#    mod = A.panel_mod()
+#    for ip in [A.exit_address()] + A.node_list():
+#        got, mode = mod.google_state(A.STORE, ip), mod.google_order(A.STORE, ip)["mode"]
+#        rows.append(("google", "%s  %s%s" % (ip, mode if mode == "auto" else "IPv" + mode, (
+#            " - over IPv%s now, IPv4 in %s, IPv6 in %s" % (
+#                got["way"], got["v4"]["country"] or "-", got["v6"]["country"] or "-"))
+#            if got else "")))
 #    rows += [(k, "%-4s %s" % ("on" if (A.setting(s[2]) or s[3]) == "1" else "off", s[4]))
 #             for k, s in SWITCH.items()]
 #    rows += [("calendar", A.setting("calendar") or "gregorian"),
@@ -59398,6 +60888,17 @@ exit 0
 #        if not 1 <= len(picks) <= 2:
 #            raise Stop("one or two addresses, or own")
 #        act("dns-upstream", primary=picks[0], backup=(picks + [""])[1])
+#    elif name == "dns-exit":
+#        picks = ((A.setting("dns_upstream") or A.DEFAULT_UPSTREAM).split() + [""])[:2]
+#        act("dns-upstream", primary=picks[0], backup=picks[1],
+#            own_exit="" if value == "auto" else value)
+#    elif name == "google":
+#        parts = value.replace(",", " ").split()
+#        way = parts[0].lower().replace("ipv", "").lstrip("v") if parts else ""
+#        if way not in ("auto", "4", "6"):
+#            raise Stop("auto, 4 or 6 - and an exit's address after it, or every exit")
+#        for ip in parts[1:] or [A.exit_address()] + A.node_list():
+#            act("google-way", ip=ip, way=way)
 #    elif name == "calendar":
 #        if value not in ("jalali", "gregorian"):
 #            raise Stop("jalali or gregorian")
@@ -59411,7 +60912,7 @@ exit 0
 #            password = "" if A.backup_password() else secret("a password for the backups")
 #            act("backup-auto", on="1", days=number(value), password=password)
 #    else:
-#        raise Stop("one of: dns, %s, calendar, alert-after, backup-auto" % ", ".join(SWITCH))
+#        raise Stop("one of: dns, dns-exit, google, %s, calendar, alert-after, backup-auto" % ", ".join(SWITCH))
 #
 #
 ## ------------------------------------------------------------------- asking
@@ -59772,11 +61273,13 @@ exit 0
 #        "log": (admins_log, [("who", "", "")], "what the admins did"),
 #    },
 #    "proxy": {
-#        "show": (proxy_show, [], "this server's way out through a SOCKS5 proxy"),
+#        "show": (proxy_show, [], "each exit's way out through a SOCKS5 proxy"),
 #        "set": (proxy_set, [("address:port", "the proxy, like 127.0.0.1:2097", None),
-#                            ("user", "its username, if it has one", "")],
+#                            ("user", "its username, if it has one", ""),
+#                            ("exit", "another exit than this one, by its address", "")],
 #                "try it, and use it if it answers"),
-#        "off": (proxy_off, [], "go out by the server itself again"),
+#        "off": (proxy_off, [("exit", "another exit than this one", "")],
+#                "go out by the server itself again"),
 #    },
 #    "2fa": {
 #        "show": (twofa_show, [("admin", "", "owner")], "who signs in with a second step"),
@@ -59787,7 +61290,7 @@ exit 0
 #    },
 #    "settings": {
 #        "show": (settings_show, [], "the main settings"),
-#        "set": (settings_set, [("name", "which: dns, telegram-required, portal, public-dns, "
+#        "set": (settings_set, [("name", "which: dns, dns-exit, google, telegram-required, portal, public-dns, "
 #                                "calendar, alert-after, backup-auto", None),
 #                               ("value...", "the new value", None)], "change one"),
 #        "backup-now": (lambda: act("backup-now"), [], "send a backup to the bot's admins"),
@@ -68763,11 +70266,13 @@ exit 0
 #"Account — نام کاربری": "Account — username",
 #"BBR روشن (پیشنهادی)": "BBR on (recommended)",
 #"BackPack این رله قدیمی‌تر از 2.1.0 است و رمزگذاری و ترنسپورت‌های تازه را ندارد؛ نصب‌کنندهٔ تازه را یک بار روی رله اجرا کنید": "This relay's BackPack is older than 2.1.0 and lacks the new encryption and transports; run the new installer on the relay once",
+#"BackPack این سرور قدیمی‌تر از 2.1.0 است و رمزگذاری و ترنسپورت‌های تازه را ندارد؛ نصب‌کنندهٔ تازه را یک بار روی آن اجرا کنید": "This server's BackPack is older than 2.1.0 and lacks the encryption and the new transports; run the new installer on it once",
 #"BackPack دیگر این نوع تونل را ندارد؛ نوع دیگری انتخاب و ذخیره کنید": "BackPack no longer has this kind of tunnel; pick another and save",
 #"BackPack روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "BackPack is not installed on this relay; run the installer on the relay once more",
-#"BackPack یا سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر اجرا کنید": "BackPack or the tunnel service is not on this relay; run the installer once more",
+#"BackPack روی این سرور نیست؛ نصب‌کننده را یک بار دیگر اجرا کنید": "BackPack is not on this server; run the installer again",
 #"BackPack یا سرویس تونل روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار دیگر روی همین سرور اجرا کنید": "BackPack or the tunnel service is not installed on this server; run the new version’s installer on this server once more",
 #"C-Tunnel روی این رله نصب نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "C-Tunnel is not installed on this relay; run the installer on it once more",
+#"C-Tunnel روی این سرور نصب نیست؛ نصب‌کنندهٔ تازه را یک بار روی آن اجرا کنید": "C-Tunnel is not on this server; run the new installer on it once",
 #"C-Tunnel روی این سرور نصب نیست؛ نصب‌کنندهٔ نسخهٔ تازه را یک بار دیگر روی همین سرور اجرا کنید": "C-Tunnel is not installed on this server; run the new installer on it once more",
 #"CSS مشترک": "Shared CSS",
 #"Cloudflare — بدون بدافزار": "Cloudflare — no malware",
@@ -68925,12 +70430,12 @@ exit 0
 #"throughput — دانلود سنگین؛ فقط kcp در حالت معکوس": "throughput - heavy downloads; kcp in reverse only",
 #"turbo — پیشنهاد BackPack برای بیشتر مسیرها": "turbo - BackPack's choice for most routes",
 #"unbound این سرور": "This server's unbound",
-#"unbound خود سرور خارج:": "The exit's own unbound:",
 #"unbound روی این رله نصب نیست؛ نصب‌کننده را دوباره اجرا کنید": "unbound is not installed on this relay; run the installer again",
 #"unbound روی این سرور نصب نیست": "unbound is not installed on this server",
 #"unbound روی این سرور نصب نیست؛ نصب‌کننده را دوباره اجرا کنید": "unbound is not installed on this server; run the installer again",
 #"unbound روی همین سرور خارج هر جواب را خودش از ریشه پیدا می‌کند — بی‌واسطهٔ گوگل و Cloudflare — و رله‌ها از داخل تونل از آن می‌پرسند. سرویس‌ها آدرس سرور خارج را می‌بینند، نه ایران را، پس آن‌هایی که در DNS ایرانی‌ها را رد می‌کنند این‌جا رد نمی‌کنند. اگر جواب ندهد هر رله خودکار سراغ پشتیبان می‌رود و وقتی برگشت، برمی‌گردد. با آن پشتیبان لازم است.": "unbound on this exit finds every answer itself, from the root down - no Google or Cloudflare in between - and the relays ask it through the tunnel. Services see the exit's address, not Iran's, so those that turn Iranians away in their DNS do not here. If it does not answer, each relay turns to the backup on its own, and back when it returns. A backup is required with it.",
 #"unbound نپذیرفت:": "unbound refused:",
+#"unbound کدام سرور": "Whose unbound",
 #"user_ids باید فهرست شمارهٔ حساب‌ها باشد": "user_ids must be a list of account numbers",
 #"user_ids یا filter.status لازم است؛ برای همه": "user_ids or filter.status is needed; for everybody send",
 #"wg0 ساخته نشد:": "wg0 was not made:",
@@ -69068,6 +70573,7 @@ exit 0
 #"آستتو کورسا": "Assetto Corsa",
 #"آفلاین — آخرین بار": "Offline — last seen",
 #"آلبیون آنلاین": "Albion Online",
+#"آلمان": "Germany",
 #"آماده": "ready",
 #"آماده است": "is ready",
 #"آماده است؛ ۳۰ دقیقه اعتبار دارد": "is ready; good for 30 minutes",
@@ -69076,6 +70582,7 @@ exit 0
 #"آمار سرور": "Server stats",
 #"آمار و کارها": "Stats and actions",
 #"آمار و گزارش": "Stats and reports",
+#"آمریکا": "the USA",
 #"آنجا باز کنید، وگرنه از بیرون در دسترس نخواهد بود. اگر بیرون ماندید، از روی خود سرور:": "there, or it will not be reachable from outside. If you get locked out, from the server itself:",
 #"آنلاین": "Online",
 #"آنلاین الان": "online now",
@@ -69151,6 +70658,7 @@ exit 0
 #"آی‌پی‌های ثبت‌شده": "Registered IPs",
 #"آی‌پی‌های شما (": "Your IP addresses (",
 #"آی‌پی‌های متصل": "Connected IPs",
+#"اتریش": "Austria",
 #"اتصال": "Connections",
 #"اتصال امن برقرار نشد": "A secure connection could not be made",
 #"اتصال برقرار نیست": "Not connected",
@@ -69174,10 +70682,12 @@ exit 0
 #"ارزان‌ترین قیمت (تومان)": "The cheapest price (toman)",
 #"ارسال آزمایشی": "Send test",
 #"ارسال پیام آزمایشی": "Send a test message",
+#"ارمنستان": "Armenia",
 #"ارک": "ARK: Survival",
 #"از": "from",
 #"از DNS تعیین‌شدهٔ ادمین پرسیده می‌شود": "asked of the DNS server the admin set",
 #"از DNS مخصوص این دامنه پرسیده می‌شود": "asked of the DNS set for this domain",
+#"از IPv": "over IPv",
 #"از امروز چند روز دیگر": "How many days from today",
 #"از این استفاده کن": "Use this one",
 #"از این به بعد": "From now on",
@@ -69189,10 +70699,12 @@ exit 0
 #"از این سرور جواب نداد؛ چیزی عوض نشد": "did not answer from this server; nothing changed",
 #"از این فهرست برداشته شد؛": "Taken off this list;",
 #"از اینجا بگیرید:": "Get one at:",
+#"از بهترین راه": "the best way",
 #"از دکمه‌های پایین استفاده کنید.": "Use the buttons below.",
 #"از رله": "through the relay",
 #"از رلهٔ": "from relay",
 #"از روی لینک دعوت نمی‌شود کانال را پیدا کرد؛ برای کانال خصوصی آیدی عددی آن را بنویسید (با -100 شروع می‌شود) و لینک را در خانهٔ لینک": "A channel cannot be found from its invitation link; for a private channel write its number (it starts with -100) and put the link in the link box",
+#"از سرور": "through server",
 #"از سرور خارج": "from the exit server",
 #"از سرور خارج جواب نیامد": "no answer came from the exit",
 #"از سرور خارج همین الان، و از هر رله در همگام‌سازی بعدی (حدود نیم دقیقه) امتحان می‌شود؛ جواب‌ها پایین همین صفحه می‌آیند.": "Tried from the exit server now, and from each relay at its next sync (about half a minute); the results appear below on this page.",
@@ -69244,6 +70756,7 @@ exit 0
 #"اسم گروه را بنویسید": "Write the group’s name",
 #"اسمی که مشتری بالای صفحه‌ها می‌بیند، و لوگو": "The name customers see atop the pages, and a logo",
 #"اسپاتیفای": "Spotify",
+#"اسپانیا": "Spain",
 #"اسکریپت شبکهٔ C-Tunnel روی این رله نیست؛ نصب‌کننده را دوباره اجرا کنید": "C-Tunnel's network script is not on this relay; run the installer again",
 #"اسکواد": "Squad",
 #"اسکواد باسترز": "Squad Busters",
@@ -69280,6 +70793,7 @@ exit 0
 #"الدر اسکرولز آنلاین": "Elder Scrolls Online",
 #"الدن رینگ": "Elden Ring",
 #"الکترونیک و بردهای توسعه": "Electronics and dev boards",
+#"امارات": "the UAE",
 #"امتحان و ذخیره": "Try and save",
 #"امروز": "Today",
 #"امروز از آی‌پی‌های زیادی وصل شده؛ تا فردا قطع است": "connected from too many addresses today; off until tomorrow",
@@ -69304,6 +70818,7 @@ exit 0
 #"اندروید:": "Android:",
 #"انصراف": "Cancel",
 #"انلیستد": "Enlisted",
+#"انگلیس": "the UK",
 #"انیمه و هنتای": "Anime and hentai",
 #"اوج امروز": "Today's peak",
 #"اوج دیروز": "Yesterday's peak",
@@ -69326,6 +70841,7 @@ exit 0
 #"اپیک گیمز": "Epic Games Store",
 #"اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود.": "If Send All Traffic stays on, the rest of your internet stops.",
 #"اگر Send All Traffic روشن بماند، بقیهٔ اینترنت شما قطع می‌شود. DNS گوشی را مثل همیشه روی آدرس‌های DNS سرویس بگذارید.": "If Send All Traffic stays on, the rest of your internet stops. Set the phone's DNS to the service's DNS addresses as always.",
+#"اگر unbound انتخاب‌شده جواب ندهد، رله اول سراغ سرورهای خارج دیگر می‌رود و پشتیبان بالا آخرین راه است.": "If the chosen unbound does not answer, the relay tries the other exits first, and the fallback above last.",
 #"اگر آدرس به دست کس دیگری افتاده. آدرس قبلی تا یک دقیقه بعد دیگر کار نمی‌کند.": "if the address got into someone else’s hands. The old address stops working within a minute.",
 #"اگر آی‌پی سرور ربات ثابت است، آن را بنویسید: کلیدی که لو برود از جای دیگر کار نمی‌کند. برای کلید ادمین این کار را حتماً بکنید.": "If the bot server has a fixed IP, write it: a leaked key will not work from anywhere else. Always do this for an admin key.",
 #"اگر این آی‌پی اینترنت خانه یا موبایل شما": "If this IP is your home or mobile internet",
@@ -69340,6 +70856,7 @@ exit 0
 #"اگر نمی‌دانید خالی بگذارید؛ بعد از ذخیرهٔ کلید، فهرست مدل‌ها همین‌جا می‌آید. مدل باید بتواند از ابزار استفاده کند.": "Not sure? Leave it empty; once the key is saved, the models are listed here. It has to be a model that can use tools.",
 #"اگر کانال بنویسید، هر مشتری اول باید عضو آن شود تا ربات برایش کار کند. ربات را در کانال": "With a channel here, every customer has to join it before the bot works for them. Make the bot an",
 #"اگر گوشی گم شد، به جای کد اپ یکی از این‌ها را بزنید. هر کدام فقط یک بار کار می‌کند.": "If the phone is lost, type one of these in place of the app's code. Each works only once.",
+#"ایتالیا": "Italy",
 #"ایج آو امپایرز": "Age of Empires",
 #"ایران": "Iran",
 #"ایموجی پرمیوم": "Premium emoji",
@@ -69369,6 +70886,7 @@ exit 0
 #"این تلگرام به حساب دیگری وصل است": "This Telegram is linked to another account",
 #"این تلگرام به حساب دیگری وصل است؛ از همان ربات استفاده کنید": "This Telegram is linked to another account; use that bot",
 #"این تلگرام به حساب دیگری وصل است؛ با پشتیبانی تماس بگیرید": "This Telegram is linked to another account; contact support",
+#"این تنظیم اعمال نشد": "This setting was not applied",
 #"این تک‌سرور از پنل جدا می‌شود و مشتری‌هایی که DNS را رویش گذاشته‌اند قطع می‌شوند. ادامه؟": "This single server is detached from the panel and customers who set their DNS to it are cut off. Continue?",
 #"این تیکت مال مشتری‌های شما نیست": "This ticket is not from your customers",
 #"این تیکت پیدا نشد": "Ticket not found",
@@ -69678,6 +71196,8 @@ exit 0
 #"بفرستید": ".",
 #"بقیه": "Other",
 #"بلاد استرایک": "Blood Strike",
+#"بلاروس": "Belarus",
+#"بلغارستان": "Bulgaria",
 #"بله، جایگزین کن": "Yes, replace it",
 #"بلک دزرت": "Black Desert",
 #"بنویسید یا فقط تکه‌ای از بدنه را؛ CSS در هر دو حالت در head گذاشته می‌شود. هر قالبی که خالی بماند، صفحهٔ خود پنل نشان داده می‌شود. ورود، ثبت‌نام و حساب مشتری همان صفحه‌های پنل‌اند.": "or just a piece of the body; either way the CSS goes in the head. A template left empty shows the panel's own page. Sign-in, sign-up and the customer's account stay the panel's pages.",
@@ -69745,6 +71265,9 @@ exit 0
 #"تا وقتی وصل هستید همهٔ مصرف اینترنت از حجم شما کم می‌شود، نه فقط سرویس‌ها. این اتصال فیلترشکن نیست. اگر قبلاً Send All Traffic را خاموش کرده بودید، الان روشنش کنید.": "While you are connected all of your internet use comes off your data, not only the services. This connection does not get around filtering. If you had turned Send All Traffic off before, turn it on now.",
 #"تا چند دقیقهٔ دیگر بکاپ و نصب‌کننده را می‌گیرد.": "It picks up the backup and installer within a few minutes.",
 #"تا یک دقیقه دیگر از": "Within a minute from",
+#"تا یک دقیقه دیگر امتحانش می‌کند و فقط اگر جواب بدهد از آن می‌رود": "tries it within a minute and uses it only if it answers",
+#"تا یک دقیقه دیگر دوباره از خودش می‌رود": "goes out by itself again within a minute",
+#"تا یک دقیقه دیگر گوگل را": "within a minute sends Google",
 #"تا ۳ روز دیگر تمام می‌شود.": "run out within 3 days.",
 #"تا ۳۰ ثانیهٔ دیگر روی رله‌ها بسته می‌شود": "It closes on the relays within 30 seconds",
 #"تاریخ": "Date",
@@ -69772,6 +71295,7 @@ exit 0
 #"ترراریا": "Terraria",
 #"ترنسپورت": "Transport",
 #"ترنسپورت:": "Transport:",
+#"ترکیه": "Türkiye",
 #"تست": "Test",
 #"تست دامنه": "a domain test",
 #"تست رایگان": "Free trial",
@@ -70121,10 +71645,12 @@ exit 0
 #"خوب": "Good",
 #"خود آن است": "",
 #"خود تونل": "the tunnel itself",
+#"خود سرور خارج": "the exit itself",
 #"خود مشتری": "the customer",
 #"خودتان": "you",
 #"خودش قالب بسازد، تا": "Makes their own templates, up to",
 #"خودکار": "Automatic",
+#"خودکار — همان سرور خارجی که رله از آن می‌رود": "Automatic — the exit the relay goes through",
 #"خوش آمدید": "Welcome",
 #"خیلی کلی است - دامنهٔ کامل بدهید": "too broad - give a full domain",
 #"د فاینالز": "THE FINALS",
@@ -70317,6 +71843,7 @@ exit 0
 #"دوباره جا دارد:": "has room again:",
 #"دوباره جواب پنل را می‌گیرد.": "is getting the panel's answers again.",
 #"دوباره در دسترس است.": "is reachable again.",
+#"دوباره درست می‌روند.": "go the right way again.",
 #"دوباره زیر": "below again",
 #"دوباره عادی است:": "is back to normal:",
 #"دوباره فروخته شود": "Sell it again",
@@ -70362,6 +71889,8 @@ exit 0
 #"ذخیره شد؛ رله تا یکی دو دقیقه دیگر گواهی": "Saved; within a minute or two the relay gets the certificate",
 #"ذخیره شد؛ رله و نود تا یک دقیقه دیگر تونل را از سمت خودشان راه می‌اندازند؛ وضعیتش را همین‌جا ببینید": "Saved; the relay and the node start their ends of the tunnel within a minute; watch its state here",
 #"ذخیره شد؛ رله‌ها تا یک دقیقه دیگر نشانش می‌دهند": "Saved; the relays show it within a minute",
+#"ذخیره شد؛ سرور": "Saved; server",
+#"ذخیره شد؛ پورت‌هایش زیر همین تونل‌اند — تونل خودتان را برقرار کنید؛ همین که داده رد شد، «تونل متصل است» می‌شود": "saved; its ports are listed under it — bring your own tunnel up; it says “connected” as soon as data goes through",
 #"ذخیره شد؛ چند دقیقه‌ای طول می‌کشد تا روی رله‌ها اعمال شود": "Saved; it takes a few minutes to be applied on the relays",
 #"ذخیره شده؛ خالی بگذارید تا همان بماند": "Saved; leave it empty to keep it",
 #"ذخیره نشد:": "Not saved:",
@@ -70383,6 +71912,7 @@ exit 0
 #"را خود سرویس دارد": "is the service's own",
 #"را خود سرویس روی رله دارد": "is the service's own on the relay",
 #"را در «اشتراک پورت» به سرویس خودتان داده‌اید": "to your own service in Port sharing",
+#"را در کشوری می‌بیند که Gemini ندارد، و راه دیگری هم نیست؛ Gemini برای مشتری‌هایش باز نمی‌شود. یک سرور خارج دیگر اضافه کنید یا آی‌پی این سرور را عوض کنید.": "in a country without Gemini, and there is no other way; Gemini does not open for its customers. Add another exit or change this server's IP.",
 #"را دوباره بنویسید — آدرس دیگری آنجا باعث می‌شود سرویس گاهی کار کند و گاهی نه.": "again — another address there makes the service work sometimes and sometimes not.",
 #"را می‌گیرد — وضعیتش همین‌جاست": "— its status is right here",
 #"را نصب کنید": "- install it",
@@ -70390,6 +71920,7 @@ exit 0
 #"راست": "Rust",
 #"راه": "Path",
 #"راه دیگر، بدون کلید API: هر برنامهٔ هوش مصنوعی که MCP را می‌شناسد (Claude، Codex، Gemini CLI، Cursor، VS Code و مانند آن) از راه SSH به همین ابزارها وصل می‌شود. پورت تازه‌ای باز نمی‌شود؛ فقط باید از همان کامپیوتر با کلید SSH (بدون رمز) به این سرور وصل شوید. اگر با کاربر دیگری وصل می‌شوید، به‌جای root اسم او را بگذارید.": "The other way, with no API key: any AI program that speaks MCP (Claude, Codex, Gemini CLI, Cursor, VS Code and the like) connects to the same tools over SSH. No new port is opened; that computer only has to reach this server with an SSH key, not a password. If you sign in as another user, write that name instead of root.",
+#"راه را از فهرست انتخاب کنید": "Pick the way from the list",
 #"راه نیفتاد:": "did not come up:",
 #"راه گوگل روی IPv6": "Google’s path over IPv6",
 #"راهنما": "Guide",
@@ -70570,6 +72101,7 @@ exit 0
 #"روزهای باقی‌مانده": "Days left",
 #"روزهای حذف خودکار": "The days before deleting",
 #"روزی که این سرور از دست رفت": "The day this server is lost",
+#"روسیه": "Russia",
 #"روش C-Tunnel را از فهرست انتخاب کنید": "pick a C-Tunnel method from the list",
 #"روش C-Tunnel:": "C-Tunnel method:",
 #"روشن": "On",
@@ -70603,8 +72135,10 @@ exit 0
 #"روشن — ایموجی‌های متحرک در پیام‌ها و روی دکمه‌ها": "On - animated emoji in messages and on buttons",
 #"روشن: کسی که پلنش تمام شده، آی‌پی‌اش ثبت نیست یا عوض شده، هر سایتی باز کند پنل مشتری برایش باز می‌شود. خاموش: اینترنتش از راه رله فقط کار نمی‌کند و صفحه‌ای خودش باز نمی‌شود؛ اگر خودش آدرس پنل مشتری را باز کند، هنوز وارد می‌شود. برای همهٔ سرورها، تا یک دقیقه دیگر.": "On: someone whose plan ended, whose IP is not registered or has changed, gets the customer panel whatever site they open. Off: their internet simply does not work through the relay and no page opens by itself; if they open the customer panel's address themselves, they still get in. For every server, within a minute.",
 #"روشن؛ هنوز امتحان نشده": "On; not tried yet",
+#"روشن؛ هنوز خبری از آن نرسیده": "on; nothing heard of it yet",
 #"روش‌های «پورت‌ها» فقط معکوس‌اند. icmp و تونل‌های کرنلی که مستقیم می‌روند درگاه نمی‌خواهند؛ درگاه پایین برای بقیه است.": "The “ports” methods are reverse only. icmp and kernel tunnels run direct take no port; the port below is for the rest.",
 #"روش‌های «پورت‌ها»ی C-Tunnel فقط معکوس‌اند": "C-Tunnel's “ports” methods are reverse only",
+#"رومانی": "Romania",
 #"روی": "on",
 #"روی PS4": "On PS4",
 #"روی PS5": "On PS5",
@@ -70720,6 +72254,7 @@ exit 0
 #"سرور ایران (رله)": "Iran server (relay)",
 #"سرور ایران و سرور خارج باید Ubuntu یا Debian تازه باشند و سرور ایران به درگاه این پنل دسترسی داشته باشد. دستورها ۳۰ دقیقه اعتبار دارند و یک‌بار مصرف‌اند؛ اگر گذشت، از همین‌جا دستور تازه بسازید.": "Both servers should be fresh Ubuntu or Debian, and the Iran server must reach this panel's port. Commands are good for 30 minutes and once; after that, make a new one here.",
 #"سرور ایران و سرور خارج باید دو سرور جدا باشند": "The Iran server and the server abroad must be two different servers",
+#"سرور جواب می‌دهد": "servers answer",
 #"سرور خارج": "Exit server",
 #"سرور خارج (نود)": "Exit server (node)",
 #"سرور خارج آماده است": "The server abroad is ready",
@@ -70746,11 +72281,13 @@ exit 0
 #"سرورهای دیگر": "The other servers",
 #"سروری": "server",
 #"سرویس": "Service",
+#"سرویس smartdns-out روشن نشد": "the smartdns-out service did not start",
 #"سرویس smartdns-out روشن نشد؛ صفحهٔ لاگ را ببینید": "The smartdns-out service did not start; see the logs page",
 #"سرویس این مشتری فعال نیست": "This customer's service is not active",
 #"سرویس تا تمدید کار نمی‌کند.": "The service does not work until renewed.",
 #"سرویس تا شارژ مجدد قطع است.": "The service is cut off until topped up again.",
 #"سرویس تونل روی این رله نیست؛ نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "The tunnel service is not on this relay; run the installer on the relay once more",
+#"سرویس تونل روی این سرور نیست؛ نصب‌کننده را یک بار دیگر اجرا کنید": "the tunnel service is not on this server; run the installer again",
 #"سرویس تونل روی این سرور نیست؛ نصب‌کنندهٔ نسخهٔ تازه را دوباره اجرا کنید": "the tunnel service is not on this server; run the new installer again",
 #"سرویس دیگر": "Another service",
 #"سرویس دیگری گوش می‌دهد": "another service is listening",
@@ -70786,6 +72323,7 @@ exit 0
 #"سقف و روز را عددی بنویسید": "Write the cap and the day as numbers",
 #"سلام! حساب شما آماده است ولی هنوز یک بار هم وصل نشده‌اید. برای وصل شدن:": "Hi! Your account is ready, but you have not connected even once yet. To connect:",
 #"سلام! 👋 به ربات خوش آمدید.": "Hello! 👋 Welcome to the bot.",
+#"سنگاپور": "Singapore",
 #"سهم": "Share",
 #"سهم هر کدام": "Each one’s share",
 #"سهم ۳۰ روز": "30-day share",
@@ -70794,6 +72332,9 @@ exit 0
 #"سهمیه تمام شده": "Quota used up",
 #"سهمیهٔ شما تمام شد.": "Your quota is used up.",
 #"سه‌ماهه ۲۰۰ گیگ": "3 months 200 GB",
+#"سوئد": "Sweden",
+#"سوئیس": "Switzerland",
+#"سوریه": "Syria",
 #"سوکت برای هر اتصال": "sockets per connection",
 #"سی آو ثیوز": "Sea of Thieves",
 #"سیستم": "System",
@@ -70909,6 +72450,7 @@ exit 0
 #"فایلی برای بازگردانی منتظر نیست. از": "No file is waiting to be restored. From",
 #"فایلی فرستاده نشد": "No file was sent",
 #"فاینال فانتزی XIV": "Final Fantasy XIV",
+#"فرانسه": "France",
 #"فرستادن": "Send",
 #"فرستادن تیکت": "Send ticket",
 #"فرستادن جواب": "Send reply",
@@ -70946,7 +72488,7 @@ exit 0
 #"فقط DNS گوشی یا مودم را عوض کنید. از {{min_price}} تومان.": "Just change your phone's or router's DNS. From {{min_price}} toman.",
 #"فقط SVG یا PNG": "SVG or PNG only",
 #"فقط TCP رد می‌شود، نه UDP. «آی‌پی‌های شما» برای مشتری‌های وایرگارد و OpenVPN هم از این راه نمی‌روند.": "Only TCP goes through it, not UDP. \"Your IP addresses\" for WireGuard and OpenVPN customers do not go this way either.",
-#"فقط TCP. روی رله این پورت‌ها فقط به خود رله جواب می‌دهند، روی هر آدرسی که گوش بدهند. رله هر دقیقه از راه پورت 18443 یک سایت واقعی را باز می‌کند؛ همین که داده رد شد، وضعیت «تونل متصل است» می‌شود و مشتری‌ها از تونل شما می‌روند. تا آن موقع رله مستقیم به سرور خارج وصل است، پس چیزی قطع نمی‌شود. درگاه خود تونل بین دو سرور با شماست؛ در فایروال هر دو بازش کنید.": "TCP only. On the relay these ports answer the relay itself only, whatever address they listen on. Every minute the relay opens a real site through port 18443; as soon as data goes through, the state becomes “Tunnel connected” and customers go through your tunnel. Until then the relay goes straight to the exit, so nothing is cut. The tunnel's own port between the two servers is yours to pick; open it in both firewalls.",
+#"فقط TCP. روی رله این پورت‌ها فقط به خود رله جواب می‌دهند، روی هر آدرسی که گوش بدهند. رله هر دقیقه از راه پورت": "TCP only. On the relay these ports answer the relay alone, whatever address they listen on. Every minute the relay opens, through port",
 #"فقط از آدرس": "Only from address",
 #"فقط از این آدرس‌ها (اختیاری، با ویرگول جدا)": "Only from these addresses (optional, separated by commas)",
 #"فقط از این فهرست برداشته می‌شود؛ سرورها نصب شده‌اند و روی پنل می‌مانند. ادامه؟": "It only leaves this list; the servers are installed and stay on the panel. Continue?",
@@ -70976,6 +72518,7 @@ exit 0
 #"فقط پورت‌های وب (۸۰ و ۴۴۳) باز است و شبکهٔ داخلی و سرورهای خودتان از پروکسی دیده نمی‌شوند. بهتر است مشتری DNS سرویس را هم روی کنسول نگه دارد.": "Only the web's ports (80 and 443) are open, and the internal network and your own servers cannot be reached through the proxy. It is best for the customer to keep the service's DNS on the console too.",
 #"فقط کلید صاحب سرویس": "The service owner's key only",
 #"فقط یکی از code، discount_toman یا price_override": "Only one of code, discount_toman or price_override",
+#"فنلاند": "Finland",
 #"فهرست خروج از رله خالی شد": "the list of names leaving from the relay is empty now",
 #"فهرست کامل": "Full list",
 #"فور آنر": "For Honor",
@@ -71034,6 +72577,8 @@ exit 0
 #"لاگ‌ها": "the logs",
 #"لغو رزرو": "Cancel reservation",
 #"لغو شد.": "Cancelled.",
+#"لهستان": "Poland",
+#"لوکزامبورگ": "Luxembourg",
 #"لوگو (SVG تا ۱۶ کیلوبایت یا PNG تا ۶۴ کیلوبایت و ۵۱۲×۵۱۲)": "Logo (SVG up to 16 KB, or PNG up to 64 KB and 512x512)",
 #"لوگو:": "Logo:",
 #"لوگو، به‌صورت": "The logo, as",
@@ -71056,6 +72601,7 @@ exit 0
 #"ماه": "Month",
 #"ماهانه ۳۰ گیگ": "Monthly 30 GB",
 #"ماهانه ۶۰ گیگ": "Monthly 60 GB",
+#"ماکائو": "Macao",
 #"ماینکرفت": "Minecraft",
 #"مبلغ": "Amount",
 #"مبلغ (تومان)": "Amount (Toman)",
@@ -71183,6 +72729,7 @@ exit 0
 #"مقصد": "destination",
 #"ممکن است همین حالا در حال آپدیت باشد)": "it may be upgrading right now)",
 #"منتظر اولین آزمایش رله — حدود یک دقیقه": "waiting for the relay's first test - about a minute",
+#"منتظر این سرور؛ تا یک دقیقه دیگر خودش امتحان می‌کند": "waiting for this server; it tries it itself within a minute",
 #"منتظر جواب شما": "Waiting for your reply",
 #"منتظر جواب پشتیبانی": "Waiting for support’s reply",
 #"منتظر رله — بعد از نصب، تا یک دقیقه خودش برپا می‌شود": "Waiting for the relay - after install it sets itself up within a minute",
@@ -71233,6 +72780,7 @@ exit 0
 #"می‌رود، چون سقف ترافیک سرور انتخاب‌شده پر شده": "because the picked server has reached its traffic cap",
 #"می‌رود؛ تا یک دقیقه دیگر عوض می‌شود": "; changes within a minute",
 #"می‌شود و بعد از تمام شدن پلن فعلی (روز یا حجمش) خودکار فعال می‌شود؛ چیزی از پلن فعلی کم نمی‌شود.": "and starts by itself when the current plan ends (its days or its allowance); nothing is taken from the current plan.",
+#"می‌فرستد": " ",
 #"می‌فرستد.": "sends.",
 #"نام": "Name",
 #"نام (برای خودتان، مثلاً «ربات فروش»)": "Name (for yourself, e.g. “Sales bot”)",
@@ -71304,6 +72852,7 @@ exit 0
 #"نصب‌کننده این‌ها را دیگر روی سرور نمی‌پرسد؛ با دستور یک‌خطی همه‌اش با خودش می‌رود.": "The installer no longer asks these on the server; the one-line command carries them all.",
 #"نصب‌کننده را یک بار دیگر روی رله اجرا کنید": "run the installer on the relay once more",
 #"نصب‌کننده گرفته نشد:": "The installer was not taken:",
+#"نصب‌کنندهٔ تازه را یک بار روی این سرور اجرا کنید": "run the new installer on this server once",
 #"نصب‌کننده‌ای روی این سرور نگه داشته نشده": "No installer has been kept on this server",
 #"نفر": "people",
 #"نفر از راه ربات فرستاده شود؟": "people through the bot?",
@@ -71358,6 +72907,8 @@ exit 0
 #"هر رله از سرور خارجی که برایش انتخاب شده می‌رود؛ اگر آن سرور در دسترس نباشد، خودکار از بقیه می‌رود. مشتری‌ها و حجمشان بین همه مشترک است. سرور خارج تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، از ستون «سرور خارج» جدول رله‌ها رله‌هایی را که باید از آن بروند انتخاب کنید.": "Each relay goes out through the server abroad picked for it; if that one is down, through the others. Customers and their quota are shared by all. Add a new server abroad from the Add server card at the top; once it is connected, pick in the relays table's Exit column which relays go through it.",
 #"هر رله هر نیم دقیقه از راه هر سرور خارج یک سایت را امتحان می‌کند؛ اگر دو بار پشت هم جواب نگیرد، آن سرور را برای مشتری‌هایش آخر صف می‌گذارد تا وقتی دوباره جواب بدهد. این‌ها هم این‌جا می‌آیند: سروری که": "Every half minute each relay tries a site through each exit; if it gets no answer twice in a row, it puts that exit last for its customers until it answers again. These show here too: a server that has not reported for",
 #"هر رله یک در ورود مشتری‌هاست؛ همهٔ رله‌ها مشتری‌ها و حجم مشترک دارند. مشتری می‌تواند یکی را DNS اول و دیگری را DNS دوم بگذارد. رلهٔ تازه را از کارت «افزودن سرور» بالای صفحه اضافه کنید؛ وقتی وصل شد، اگر تونل می‌خواهد، از ستون «تونل» روشنش کنید.": "Each relay is a way in for customers; all relays share customers and quota. A customer can set one as the first DNS and another as the second. Add a new relay from the Add server card at the top; once it is connected, turn its tunnel on from the Tunnel column if it needs one.",
+#"هر سرور خارج SOCKS5 خودش را دارد. آدرس از دید همان سرور است: 127.0.0.1 یعنی خود آن سرور.": "Each exit has a SOCKS5 of its own. The address is as that server sees it: 127.0.0.1 is that server itself.",
+#"هر سرور خارج دوباره از گوگل می‌پرسد؛ تا یک دقیقه دیگر صفحه را تازه کنید": "Every exit asks Google again; refresh the page in a minute",
 #"هر سرور نصب‌کننده را از همین پنل می‌گیرد، هشش را چک می‌کند و اجرایش می‌کند. سرور بعدی فقط وقتی شروع می‌شود که قبلی موفق شده باشد. اگر یکی خطا بدهد یا ۲۰ دقیقه جواب ندهد، کار متوقف می‌شود و هشدار می‌آید. نسخهٔ قدیمی‌تر هیچ‌وقت روی نسخهٔ جدیدتر نصب نمی‌شود.": "Each server takes the installer from this panel, checks its hash and runs it. The next server starts only after the previous one succeeded. If one fails or does not answer for 20 minutes, the job stops and you are alerted. An older version is never installed over a newer one.",
 #"هر سرویسی که با API نوع OpenAI (": "Any service with an OpenAI-style API (",
 #"هر ماه شروع می‌شود": "starts every month",
@@ -71385,6 +72936,7 @@ exit 0
 #"هفت روز اخیر (دقیقهٔ آنلاین)": "Last seven days (minutes online)",
 #"هفتهٔ": "Week",
 #"هل لت لوز": "Hell Let Loose",
+#"هلند": "the Netherlands",
 #"هل‌دایورز ۲": "Helldivers 2",
 #"هم بسته می‌شود که مشتری‌ها برای رسیدن به سرویس لازمش دارند": "is closed too, which customers need to reach the service",
 #"هم بود و دیگر از رله نمی‌رود": "too and no longer goes through the relay",
@@ -71442,6 +72994,7 @@ exit 0
 #"هنوز ادمینی نساخته‌اید.": "You have not made any admins yet.",
 #"هنوز از": "Still going out of",
 #"هنوز استفاده‌ای دیده نشده": "No usage seen yet",
+#"هنوز این نوع تونل را برای سرور خارج دوم ندارد؛ اول آن را آپدیت کنید (یا اگر تازه آپدیت شده، یک دقیقه صبر کنید)": "does not have this kind of tunnel for a second exit yet; update it first (or wait a minute if it was just updated)",
 #"هنوز تمام نشده؛ این پلن رزرو می‌شود و بعد از تمام شدن آن خودکار فعال می‌شود.": "has not ended; this plan is reserved and starts by itself when it ends.",
 #"هنوز تیکتی ندارید.": "You have no tickets yet.",
 #"هنوز تیکتی نفرستاده‌اید.": "You have not sent any tickets yet.",
@@ -71455,6 +73008,7 @@ exit 0
 #"هنوز مصرفی از این سرور ثبت نشده.": "No usage recorded from this server yet.",
 #"هنوز مصرفی ثبت نشده.": "No usage recorded yet.",
 #"هنوز مصرفی ثبت نشده. نمودارها از اولین همگام‌سازی رله بعد از این نسخه پر می‌شوند.": "No usage recorded yet. The charts fill from the relays’ first sync after this version.",
+#"هنوز معلوم نیست": "not known yet",
 #"هنوز نموداری نیست — چند دقیقه بعد از اولین گزارش": "No chart yet - a few minutes after the first report",
 #"هنوز نه": "not yet",
 #"هنوز وصل نشده": "not connected yet",
@@ -71472,6 +73026,7 @@ exit 0
 #"هنوز کسی ثبت‌نام نکرده.": "Nobody has signed up yet.",
 #"هنوز کلیدی نساخته‌اید.": "You have not made any keys yet.",
 #"هنوز گزارشی نداده": "Has not reported yet",
+#"هنگ‌کنگ": "Hong Kong",
 #"هوش مصنوعی": "AI",
 #"هونکای استار ریل": "Honkai: Star Rail",
 #"هی دی": "Hay Day",
@@ -71567,6 +73122,7 @@ exit 0
 #"وی‌آرچت": "VRChat",
 #"ٔ رله‌ها": "the relays",
 #"ٔ سرور خارج": "the exit server",
+#"ٔ سرورهای دیگر": " from the other servers",
 #"٪ از": "% of",
 #"٪ از خرید": "% of the purchase",
 #"٪ حجم سرویس شما مصرف شده؛": "% of your service quota is used;",
@@ -71766,6 +73322,8 @@ exit 0
 #"چیزی رد نشده": "Nothing refused",
 #"چیزی نیست": "Nothing",
 #"چیزی پیدا نشد.": "Nothing found.",
+#"چین": "China",
+#"ژاپن": "Japan",
 #"کار": "Action",
 #"کار آپدیت متوقف شد": "The upgrade job stopped",
 #"کار آپدیت متوقف شد:": "The upgrade job stopped:",
@@ -71792,6 +73350,7 @@ exit 0
 #"کال آو دیوتی": "Call of Duty",
 #"کامل": "Full",
 #"کامند اند کانکر": "Command and Conquer",
+#"کانادا": "Canada",
 #"کانتر ۲ — سرورهای اروپا (آی‌پی، با وایرگارد یا OpenVPN)": "Counter-Strike 2 — Europe's servers (IP, by WireGuard or OpenVPN)",
 #"کانفیگ": "configs",
 #"کانفیگ تازه را بگیرید و جای قبلی بگذارید تا همهٔ بازی‌ها و سرویس‌ها درست کار کنند.": "Get the new config and put it in place of the old, so that every game and service works.",
@@ -71845,6 +73404,7 @@ exit 0
 #"کدهای پشتیبان تازه": "New backup codes",
 #"کدهای پشتیبان مانده:": "Backup codes left:",
 #"کدی با این نام هست": "A code with this name exists",
+#"کرهٔ شمالی": "North Korea",
 #"کسی با «": "Nobody found for “",
 #"کسی که در کیف پولش پول دارد یا رسیدش منتظر تأیید است پاک نمی‌شود": "Nobody with money in their wallet or a receipt waiting for approval is deleted",
 #"کلاینت رایوت": "Riot Client",
@@ -71892,6 +73452,7 @@ exit 0
 #"کوئری DoH": "DoH query",
 #"کوئری DoQ": "DoQ queries",
 #"کوئری DoT": "DoT query",
+#"کوبا": "Cuba",
 #"کونان اگزایلز و Dune": "Conan Exiles / Dune",
 #"کپی": "Copy",
 #"کپی شد": "Copied",
@@ -71940,6 +73501,9 @@ exit 0
 #"گوشی و کدهای پشتیبان هر دو گم شوند، مالک سرور این را می‌زند:": "If the phone and the backup codes are both lost, the server's owner runs this:",
 #"گوشی و کدهای پشتیبان هر دو گم شوند، مالک پنل می‌تواند خاموشش کند.": "If the phone and the backup codes are both lost, the panel's owner can turn it off.",
 #"گوشی و گجت": "Phones and gadgets",
+#"گوگل از روی آی‌پی سرور کشور را حدس می‌زند و گاهی اشتباه می‌کند؛ اگر سرور خارج را در کشوری مثل روسیه ببیند، Gemini و AI Studio باز نمی‌شوند. هر سرور روزی یک بار از خود گوگل می‌پرسد و در حالت «خودکار» سایت‌های گوگل از راهی می‌روند که کشورش درست است: IPv6، IPv4، یا یک سرور خارج دیگر.": "Google guesses the country from the server's IP and is sometimes wrong; if it sees the exit in a country like Russia, Gemini and AI Studio do not open. Each server asks Google itself once a day, and on “Automatic” Google's sites take the way whose country is right: IPv6, IPv4, or another exit.",
+#"گوگل الان از": "Google now goes",
+#"گوگل و Gemini": "Google and Gemini",
 #"گیت‌هاب جواب درستی نداد:": "GitHub did not answer properly:",
 #"گیرنده‌ها را انتخاب کنید": "Choose the recipients",
 #"گیلتی گیر": "Guilty Gear",
@@ -71981,6 +73545,7 @@ exit 0
 #"یک راه دیگر کنار DNS و وایرگارد: برنامهٔ OpenVPN Connect را نصب می‌کنید و فایل را به آن می‌دهید؛ برای هر سرور یک فایل UDP و یک فایل TCP.": "Another way besides DNS and WireGuard: install OpenVPN Connect and give it the file; for each server a UDP file and a TCP file.",
 #"یک ربات تلگرام برای مشتری‌ها و خودتان: خرید پلن و فرستادن رسید، ثبت آی‌پی، تیکت، و برای شما رسید تازه با دکمهٔ تأیید. همه‌چیز روی همین سرور است.": "A Telegram bot for your customers and yourself: buying a plan and sending a receipt, registering an IP, tickets, and for you new receipts with an approve button. Everything is on this server.",
 #"یک رله و سرور خارجش با یک فرم، قدم‌به‌قدم": "A relay and its exit from one form, step by step",
+#"یک سایت واقعی را باز می‌کند؛ همین که داده رد شد، وضعیت «تونل متصل است» می‌شود و مشتری‌ها از تونل شما می‌روند. تا آن موقع رله مستقیم به سرور خارج وصل است، پس چیزی قطع نمی‌شود. درگاه خود تونل بین دو سرور با شماست؛ در فایروال هر دو بازش کنید.": "a real site; as soon as data goes through, it says “tunnel connected” and customers go through your tunnel. Until then the relay goes straight to the exit, so nothing is cut. The tunnel's own port between the two servers is yours; open it in both firewalls.",
 #"یک سرور خارج که هم ورودی است هم خروجی": "One server abroad, entry and exit both",
 #"یک فایل sqlite با همهٔ کاربران، آی‌پی‌ها، قالب‌ها، تراکنش‌ها و تنظیمات. آمار سلامت سرورها داخلش نیست — حجم زیادی است و ارزشی در بازگردانی ندارد.": "An sqlite file with all users, IPs, templates, transactions and settings. The servers’ health stats are not in it — they are large and not worth restoring.",
 #"یک فایل، رمزگذاری‌شده با همین رمز: دیتابیس، کلید عکس‌ها، و آنچه برای بالا آوردن همین پنل روی سرور دیگری لازم است. رمز را جایی جدا نگه دارید؛ بدون آن فایل باز نمی‌شود و این‌جا هم نشان داده نمی‌شود. برای بازگردانی، فایل را با همین رمز در کارت «نسخهٔ پشتیبان» بفرستید؛ یا روی هر سیستمی با openssl:": "One file, encrypted with this password: the database, the picture key, and what is needed to bring this panel up on another server. Keep the password somewhere separate; without it the file does not open, and it is not shown here either. To restore, upload the file with this password in the “Backup” card; or on any system with openssl:",
@@ -72044,6 +73609,7 @@ exit 0
 #"۷ روز اخیر": "Last 7 days",
 #"۷ روز اخیر — دانلود / آپلود": "Last 7 days — download / upload",
 #"۸۰ — با Host (WebSocket بدون TLS)": "80 - by Host (WebSocket without TLS)",
+#"— Gemini ندارد": "— no Gemini",
 #"— {{days_left}} روز باقی مانده (تا {{expires}})": "- {{days_left}} days left (until {{expires}})",
 #"— آخرین اتصال:": "— last connected:",
 #"— آخرین گزارش همین الان": "- last report just now",
@@ -72062,10 +73628,12 @@ exit 0
 #"— بعد از تمام شدن پلن فعلی خودکار فعال می‌شود": "— starts by itself when the current plan ends",
 #"— تا چند دقیقهٔ دیگر آماده می‌شود": "— ready within a few minutes",
 #"— خالی بگذارید تا همین بماند)": "— leave empty to keep it)",
+#"— خاموش": "— off",
 #"— خود سرور به آن سرویس می‌رسد یا نه — و": "— whether the server itself reaches that service — and",
 #"— دانلود": "— download",
 #"— دانلود تا": "— download up to",
 #"— دوباره بفرستید (یا «انصراف»).": "- send it again (or \"Cancel\").",
+#"— راه بهتری نیست": "— no better way",
 #"— روز و ساعت به وقت تهران. تفکیک سرویس را فقط خود کاربر می‌بیند.": "— day and hour in Tehran time. Only the user sees the per-service breakdown.",
 #"— سرور خارج": "— exit server",
 #"— سرویس را از شما می‌خرد و به مشتری‌های خودش می‌فروشد. فقط مشتری‌هایی را می‌بیند که خودش آورده؛ پلن و قیمت و شماره کارت هم مال خودش. بدون این تیک، مثل کارمند شماست و همهٔ مشتری‌ها را می‌بیند.": "— buys the service from you and sells it to their own customers. Sees only the customers they brought; the plans, prices and card number are theirs too. Without this tick, they are like your staff and see every customer.",
@@ -72119,6 +73687,7 @@ exit 0
 #"⚠️ کانفیگ شما به‌روزرسانی شده است. کانفیگ تازه را بگیرید و جای قبلی بگذارید تا همهٔ بازی‌ها و سرویس‌ها درست کار کنند.": "⚠️ Your config has been updated. Get the new one and put it in place of the old, so that every game and service works.",
 #"⚠️ کانفیگ فرستاده نشد؛ کمی بعد دوباره بزنید، یا از پنل وب بگیریدش.": "⚠️ The config was not sent; try again shortly, or get it from the web panel.",
 #"⚠️ گواهی HTTPS": "⚠️ HTTPS certificate",
+#"⚠️ گوگل سرور خارج": "⚠️ Google sees exit",
 #"⚡ DNS over QUIC (DoQ) — برنامه‌ها و مودم‌هایی که دارند:": "⚡ DNS over QUIC (DoQ) — apps and routers that have it:",
 #"⚪ سلامت تونل: رله مدتی است گزارشی نفرستاده": "⚪ Tunnel health: the relay has not reported for a while",
 #"⛔ تا فردا قطع (آی‌پی زیاد)": "⛔ off until tomorrow (too many addresses)",
@@ -72147,6 +73716,7 @@ exit 0
 #"✅ پردازندهٔ": "✅ Processor of",
 #"✅ پلن رزرو شما فعال شد:": "✅ Your reserved plan has started:",
 #"✅ گواهی HTTPS": "✅ HTTPS certificate",
+#"✅ گوگل و Gemini از سرور خارج": "✅ Google and Gemini through exit",
 #"✅ یک دستگاه اضافه شد؛ حالا": "✅ A device was added; now you have",
 #"✍️ جواب": "✍️ Reply",
 #"✍️ پیام تازه": "✍️ New message",

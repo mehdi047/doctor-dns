@@ -16,7 +16,10 @@
 #
 # Read from the environment: ROLE (relay or exit), RELAY_IP, EXIT_IP,
 # TUNNEL_TRANSPORT, TUNNEL_DIRECTION, TUNNEL_PORT, CTUNNEL_NAME, CTUNNEL_INDEX,
-# CTUNNEL_PROFILE and CTUNNEL_LIVE (the profile, and AUTO's tier now).
+# CTUNNEL_PROFILE and CTUNNEL_LIVE (the profile, and AUTO's tier now). For a
+# relay's tunnel to another exit than the panel's, CTUNNEL_PAIR (what the two
+# machines' small network is picked by) and CTUNNEL_BASE (the first of its
+# four ports on the relay), so that it shares nothing with the main one.
 set -euo pipefail
 CTUNNEL_NAME="${CTUNNEL_NAME:-ddns}"
 TUNNEL=ctunnel
@@ -33,6 +36,13 @@ CTUNNEL_LEGACY="pck udpmux game-kcp icmp wg-stealth rudp-fec game-dtls 6to4 xgre
 CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE $CTUNNEL_LEGACY"
 CTUNNEL_USERSPACE="icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
 CTUNNEL_KERNEL_PORT="wireguard fou-gre gue-ipip bareudp vxlan geneve"
+if [ -n "${CTUNNEL_BASE:-}" ]; then
+    TUNNEL_LOCAL_HTTPS=$CTUNNEL_BASE
+    TUNNEL_LOCAL_HTTP=$((CTUNNEL_BASE + 1))
+    TUNNEL_LOCAL_SPOTIFY=$((CTUNNEL_BASE + 2))
+    TUNNEL_LOCAL_BLIZZARD=$((CTUNNEL_BASE + 3))
+    TUNNEL_LOCAL_API=""
+fi
 
 l3_block() {
     local h n o3 o4
@@ -87,14 +97,15 @@ ctunnel_env() {
         printf 'STREAM_TLS=1\nSTREAM_PIN=%s\n' "$(ctunnel_quic_key "$(tunnel_token "$1")" pin)"
         if [ "$TUNNEL_TRANSPORT" = quic-datagram ]; then printf 'QUIC_CONGESTION=bbr\n'; fi
     fi
-    printf 'FORWARDS="%s=443 %s=80 %s=8443 %s=4070 %s=1119"\n' \
-           "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "$TUNNEL_LOCAL_API" "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
+    printf 'FORWARDS="%s=443 %s=80 %s%s=4070 %s=1119"\n' \
+           "$TUNNEL_LOCAL_HTTPS" "$TUNNEL_LOCAL_HTTP" "${TUNNEL_LOCAL_API:+$TUNNEL_LOCAL_API=8443 }" \
+           "$TUNNEL_LOCAL_SPOTIFY" "$TUNNEL_LOCAL_BLIZZARD"
     ctunnel_profile_lines l4
 }
 
 ctunnel_iface_env() {
     local secret="$1" role me peer tl tr peerrole wg kin kout
-    l3_block "$RELAY_IP"
+    l3_block "${CTUNNEL_PAIR:-$RELAY_IP}"
     if [ "$ROLE" = relay ]; then role=iran; peerrole=kharej; me="${LISTEN_IP:-$RELAY_IP}"; peer="$EXIT_IP"; tl="$L3_RELAY"; tr="$L3_EXIT"
     else role=kharej; peerrole=iran; me="${LISTEN_IP:-$EXIT_IP}"; peer="$RELAY_IP"; tl="$L3_EXIT"; tr="$L3_RELAY"; fi
     secret="$(printf 'doctor-dns-ctunnel:%s' "$secret" | sha256sum | cut -c1-64)"
@@ -192,18 +203,19 @@ ctunnel_bridge_text() {
     local line
     printf '# written by doctor dns: C-Tunnel network methods carry the local ports here\n'
     if [ "${TUNNEL:-}" = ctunnel ] && ! ctunnel_l4 "${TUNNEL_TRANSPORT:-}"; then
-        l3_block "$RELAY_IP"
+        l3_block "${CTUNNEL_PAIR:-$RELAY_IP}"
         for line in "$TUNNEL_LOCAL_HTTPS 443" "$TUNNEL_LOCAL_HTTP 80" "$TUNNEL_LOCAL_API 8443" \
                     "$TUNNEL_LOCAL_SPOTIFY 4070" "$TUNNEL_LOCAL_BLIZZARD 1119"; do
             set -- $line
+            [ $# = 2 ] || continue      # a node has no sync API to carry
             # Across the tunnel first, the exit's own address when that does
             # not connect: nginx listens on the local port itself, so the
             # backup in smartdns-exit.conf never sees the tunnel down - this
             # one does. A failed try keeps the tunnel's side off for 15s.
-            printf 'upstream ct_bridge_%s {\n    server %s:%s max_fails=1 fail_timeout=15s;\n    server %s:%s backup;\n}\n' \
-                   "$2" "$L3_EXIT" "$2" "$EXIT_IP" "$2"
-            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 4s;\n    proxy_timeout 10m;\n    proxy_pass ct_bridge_%s;\n}\n' \
-                   "$1" "$2"
+            printf 'upstream ct_bridge%s_%s {\n    server %s:%s max_fails=1 fail_timeout=15s;\n    server %s:%s backup;\n}\n' \
+                   "${CTUNNEL_BASE:+_$CTUNNEL_BASE}" "$2" "$L3_EXIT" "$2" "$EXIT_IP" "$2"
+            printf 'server {\n    listen 127.0.0.1:%s;\n    proxy_connect_timeout 4s;\n    proxy_timeout 10m;\n    proxy_pass ct_bridge%s_%s;\n}\n' \
+                   "$1" "${CTUNNEL_BASE:+_$CTUNNEL_BASE}" "$2"
         done
     fi
 }
@@ -224,5 +236,5 @@ case "${1:-}" in
         cat "$tmp/c.pem" "$tmp/k.pem" > "$tmp/id.pem"
         install -m 600 "$tmp/id.pem" "$3"; rm -rf "$tmp" ;;
     bridge) ctunnel_bridge_text ;;
-    *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

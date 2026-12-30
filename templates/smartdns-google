@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""d-dns-google - which way Google's names leave this exit, IPv4 or IPv6.
+
+usage: d-dns-google status            what was found last, and the way in use
+       d-dns-google check [auto|4|6]  look again, and take the better way
+
+Google decides by the address it sees where a visitor is, and it is wrong
+about many datacentres: one exit's IPv6 was "Russia" while its IPv4 was
+"Luxembourg", another's only address was "Russia" with the machine in Turkey.
+Gemini, AI Studio and the like are not offered in such a country, so the way
+Google leaves by has to be the one Google places well.
+
+Both are asked: which country YouTube's own page says it is serving (its terms
+page when that says nothing), and whether Gemini opens. The way is one file
+that nginx includes; an upgrade leaves it alone. An answer that is not clear
+changes nothing.
+"""
+import json
+import os
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import time
+
+MAP = os.environ.get("SMARTDNS_GOOGLE_MAP", "/etc/nginx/smartdns-google.map")
+STATE = os.environ.get("SMARTDNS_GOOGLE_STATE", "/var/lib/smart-dns/google.json")
+NGINX_CONF = os.environ.get("SMARTDNS_NGINX_CONF", "/etc/nginx/nginx.conf")
+HEAD = "# Google's names over IPv6, or nothing here for IPv4 - kept by smartdns-google.\n"
+V6_LINE = (r"~(^|\.)(google\.com|googleapis\.com|gstatic\.com|googleusercontent\.com|google|"
+           r"withgoogle\.com|googlevideo\.com|ggpht\.com|gvt1\.com)$  127.0.0.1:8446;" "\n")
+# Where Google does not offer Gemini.
+REFUSED = {"RU": "Russia", "BY": "Belarus", "IR": "Iran", "CN": "China", "HK": "Hong Kong",
+           "MO": "Macao", "KP": "North Korea", "SY": "Syria", "CU": "Cuba"}
+AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+         "Chrome/143.0.0.0 Safari/537.36")
+FAMILY = {"4": socket.AF_INET, "6": socket.AF_INET6}
+
+
+def fetch(host, path, family, until=None, most=1500000, timeout=8, total=20):
+    """(status, body) over this family only; (0, "") when there is no way.
+    Reading stops at the first match of `until`."""
+    end = time.monotonic() + total
+    try:
+        found = socket.getaddrinfo(host, 443, FAMILY[family], socket.SOCK_STREAM)
+        raw = socket.create_connection(found[0][4][:2], timeout=timeout)
+    except (OSError, IndexError):
+        return 0, ""
+    try:
+        with ssl.create_default_context().wrap_socket(raw, server_hostname=host) as s:
+            s.sendall(("GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\nAccept-Language: en\r\n"
+                       "Cookie: SOCS=CAI\r\nConnection: close\r\n\r\n"
+                       % (path, host, AGENT)).encode())
+            data = b""
+            while len(data) < most and time.monotonic() < end:
+                part = s.recv(65536)
+                if not part:
+                    break
+                data += part
+                if until and until.search(data[-len(part) - 200:].decode("utf-8", "replace")):
+                    break
+    except (OSError, ValueError):
+        return 0, ""
+    text = data.decode("utf-8", "replace")
+    m = re.match(r"HTTP/\d\.\d (\d{3})", text)
+    return (int(m.group(1)) if m else 0), text
+
+
+GL = re.compile(r'"(?:INNERTUBE_CONTEXT_GL|GL|countryCode)":"([A-Z]{2})"')
+TERMS = re.compile(r"Country version:?(?:</[a-z]+>)?[^<]{0,5}(?:<[^>]+>)?\s*([^<]{2,40})", re.I)
+
+
+def country(family):
+    """The country Google places this machine's address in: two letters, a
+    name when only that is known, or ""."""
+    m = GL.search(fetch("www.youtube.com", "/", family, GL)[1])
+    if m:
+        return m.group(1)
+    m = TERMS.search(fetch("policies.google.com", "/terms?hl=en", family, TERMS)[1])
+    if not m:
+        return ""
+    name = m.group(1).strip()
+    return next((c for c, n in REFUSED.items() if n.lower() == name.lower()), name)
+
+
+def look(family):
+    """{"reach", "country", "ok"}: ok is None while it is not clear."""
+    status, _ = fetch("gemini.google.com", "/app", family, most=4000)
+    if not status:
+        # Once more: one lost packet is not "no IPv6 here".
+        status, _ = fetch("gemini.google.com", "/app", family, most=4000)
+    if not status:
+        return {"reach": False, "country": "", "ok": None}
+    where = country(family)
+    if where in REFUSED or status in (403, 451):
+        ok = False
+    else:
+        ok = True if where and status < 400 else None
+    return {"reach": True, "country": where, "ok": ok}
+
+
+def can_v6():
+    """Whether nginx here has the way over IPv6 at all."""
+    try:
+        with open(NGINX_CONF, encoding="utf-8") as fh:
+            return "smartdns-google.map" in fh.read()
+    except OSError:
+        return False
+
+
+def way_now():
+    try:
+        with open(MAP, encoding="utf-8") as fh:
+            return "6" if "127.0.0.1:8446" in fh.read() and can_v6() else "4"
+    except OSError:
+        return "4"
+
+
+def choose(mode, v4, v6, possible, now):
+    """Which way to take. By itself: IPv6 while it is good, IPv4 when IPv6 is
+    not and IPv4 is; anything less clear leaves it as it is."""
+    if not possible:
+        return "4"
+    if mode in FAMILY:
+        return mode
+    if v6["ok"]:
+        return "6"
+    if v4["ok"] and (v6["ok"] is False or not v6["reach"]):
+        return "4"
+    if not v6["reach"] and v4["reach"]:
+        return "4"
+    return now
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+    os.chmod(path + ".tmp", 0o644)
+    os.replace(path + ".tmp", path)
+
+
+def take(way):
+    """nginx on this way, checked first and put back if refused: "" or why."""
+    text = HEAD + (V6_LINE if way == "6" else "")
+    try:
+        with open(MAP, encoding="utf-8") as fh:
+            old = fh.read()
+    except OSError:
+        old = None
+    if old == text or (old is None and way == "4"):
+        return ""
+    write(MAP, text)
+    run = lambda *a: subprocess.run(a, capture_output=True, text=True, timeout=60)
+    test = run("nginx", "-t")
+    if test.returncode != 0:
+        if old is None:
+            os.unlink(MAP)
+        else:
+            write(MAP, old)
+        return "nginx: " + test.stderr.strip()[-200:]
+    run("systemctl", "reload", "nginx")
+    return ""
+
+
+def saved():
+    try:
+        with open(STATE, encoding="utf-8") as fh:
+            got = json.load(fh)
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def check(mode):
+    v4, v6 = look("4"), look("6")
+    possible = can_v6()
+    way = choose(mode, v4, v6, possible, way_now())
+    error = take(way)
+    if error:
+        way = way_now()
+    used = v6 if way == "6" else v4
+    state = {"at": int(time.time()), "mode": mode, "v4": v4, "v6": v6, "can6": possible,
+             "way": way, "ok": used["ok"], "error": error}
+    write(STATE, json.dumps(state, sort_keys=True) + "\n")
+    return state
+
+
+def main():
+    args = sys.argv[1:] or ["status"]
+    if args[0] == "status":
+        state = saved()
+    elif args[0] == "check":
+        mode = args[1].lstrip("v") if len(args) > 1 else saved().get("mode") or "auto"
+        if mode not in ("auto", "4", "6"):
+            sys.exit("auto, 4 or 6")
+        state = check(mode)
+    else:
+        sys.exit(__doc__)
+    if "--json" in args or not sys.stdout.isatty():
+        print(json.dumps(state, sort_keys=True))
+        return
+    if not state:
+        print("not looked yet: d-dns-google check")
+        return
+    for k in ("v4", "v6"):
+        got = state[k]
+        print("  IP%s   %-20s %s" % (k, (REFUSED.get(got["country"], got["country"]) or "-")
+                                     if got["reach"] else "no way out",
+                                     {True: "good", False: "Gemini is not offered there",
+                                      None: ""}[got["ok"]]))
+    print("  Google leaves over IPv%s%s" % (state["way"], "" if state["mode"] == "auto"
+                                           else " (set by hand)"))
+
+
+if __name__ == "__main__":
+    main()

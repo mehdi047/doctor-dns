@@ -128,7 +128,8 @@ check("each relay with its version, tunnel and DoQ", code == 200 and relay.get("
       and relay.get("version") == "0.11.3" and relay.get("doq") is True
       and relay.get("tunnel", {}).get("running") is True and relay.get("doh") == "user.example.com", body)
 check("  asking the servers' own DNS, and how fast",
-      relay.get("resolver") == {"using": "own", "servers": [], "ms": 78, "error": ""}, relay)
+      relay.get("resolver") == {"using": "own", "servers": [], "ms": 78, "exit": None,
+                                "exits": {}, "error": ""}, relay)
 check("  the admin's pick above", body.get("resolver_pick") == "own" and body.get("upstream") == ["1.1.1.1"], body)
 store.set_setting("upstream_state:" + R, json.dumps(
     {"applied": ["1.1.1.1"], "error": "DNS خود سرورها جواب نداد", "local": {"using": False, "ms": None}}))

@@ -212,7 +212,7 @@ check("  its own block and interface on the relay, beside the one to the main ex
       sync.l3_block(RELAY, NODE)[0] != sync.l3_block(RELAY)[0] and niface != iface
       and sync.l3_block(RELAY, NODE) != sync.l3_block(RELAY, "192.0.2.81"))
 check("  the node's port answers the relay alone",
-      'spec["port"] if spec["direction"] != "reverse" else None)\n    NODE_STATE' in sync_src)
+      'spec["port"] if spec["direction"] != "reverse" else None)\n        else:\n' in sync_src)
 written = []
 sync.nginx_swap = lambda path, text: written.append(text) or True
 sync.CFG = {"SELF_IP": NODE}

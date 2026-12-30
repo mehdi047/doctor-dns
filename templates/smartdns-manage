@@ -1038,7 +1038,24 @@ def twofa_codes(name="owner"):
 
 # ------------------------------------------------- the way out through SOCKS5
 
+def proxy_exit(ip):
+    """Another exit than this server, from a command's last word."""
+    if ip and ip != A.exit_address() and ip not in A.node_list():
+        raise Stop("no such exit; there are: " + ", ".join([A.exit_address()] + A.node_list()))
+    return "" if ip == A.exit_address() else ip
+
+
 def proxy_show():
+    proxy_show_here()
+    for ip in A.node_list():
+        conf, state = A.out_node_state(ip)
+        print("\n " + ip)
+        facts([("proxy", "%s:%s%s" % (conf["host"], conf["port"],
+                                      ", as %s" % conf["user"] if conf.get("user") else "")
+                if conf else "off"), ("now", english(plain(re.sub("<[^>]*>", "", state))))])
+
+
+def proxy_show_here():
     conf, state = A.out_proxy(), A.out_state()
     if not conf:
         print(" off - this server goes out by itself")
@@ -1050,19 +1067,22 @@ def proxy_show():
             if state["ok"] else "DOWN - what goes through it has stopped")])
 
 
-def proxy_set(where, user=""):
+def proxy_set(where, user="", exit_=""):
+    exit_ = proxy_exit(exit_)
     host, _, port = where.rpartition(":")
     if not host or not port.isdigit():
         raise Stop("the address and the port, like 127.0.0.1:2097")
     password = secret("the proxy's password", twice=False, empty=True) if user else ""
-    act("out-save", host=host, port=port, user=user, **{"pass": password})
+    act("out-save", host=host, port=port, user=user, exit=exit_, **{"pass": password})
 
 
-def proxy_off():
-    if not A.out_proxy():
+def proxy_off(exit_=""):
+    exit_ = proxy_exit(exit_)
+    if not (A.out_node_state(exit_)[0] if exit_ else A.out_proxy()):
         return print(" it is off already")
-    if sure("turn it off? Everything goes out by this server itself from then on."):
-        act("out-off")
+    if sure("turn it off? Everything goes out by %s itself from then on."
+            % (exit_ or "this server")):
+        act("out-off", exit=exit_)
 
 
 SWITCH = {"telegram-required": ("telegram-required", "on", "require_telegram", "0",
@@ -1075,6 +1095,14 @@ SWITCH = {"telegram-required": ("telegram-required", "on", "require_telegram", "
 def settings_show():
     dns = A.setting("dns_upstream")
     rows = [("dns", " ".join("own" if x == A.LOCAL_PICK else x for x in dns.split()) or "default")]
+    rows.append(("dns-exit", A.own_resolver_pick() or "auto - the exit each relay goes through"))
+    mod = A.panel_mod()
+    for ip in [A.exit_address()] + A.node_list():
+        got, mode = mod.google_state(A.STORE, ip), mod.google_order(A.STORE, ip)["mode"]
+        rows.append(("google", "%s  %s%s" % (ip, mode if mode == "auto" else "IPv" + mode, (
+            " - over IPv%s now, IPv4 in %s, IPv6 in %s" % (
+                got["way"], got["v4"]["country"] or "-", got["v6"]["country"] or "-"))
+            if got else "")))
     rows += [(k, "%-4s %s" % ("on" if (A.setting(s[2]) or s[3]) == "1" else "off", s[4]))
              for k, s in SWITCH.items()]
     rows += [("calendar", A.setting("calendar") or "gregorian"),
@@ -1099,6 +1127,17 @@ def settings_set(name, value):
         if not 1 <= len(picks) <= 2:
             raise Stop("one or two addresses, or own")
         act("dns-upstream", primary=picks[0], backup=(picks + [""])[1])
+    elif name == "dns-exit":
+        picks = ((A.setting("dns_upstream") or A.DEFAULT_UPSTREAM).split() + [""])[:2]
+        act("dns-upstream", primary=picks[0], backup=picks[1],
+            own_exit="" if value == "auto" else value)
+    elif name == "google":
+        parts = value.replace(",", " ").split()
+        way = parts[0].lower().replace("ipv", "").lstrip("v") if parts else ""
+        if way not in ("auto", "4", "6"):
+            raise Stop("auto, 4 or 6 - and an exit's address after it, or every exit")
+        for ip in parts[1:] or [A.exit_address()] + A.node_list():
+            act("google-way", ip=ip, way=way)
     elif name == "calendar":
         if value not in ("jalali", "gregorian"):
             raise Stop("jalali or gregorian")
@@ -1112,7 +1151,7 @@ def settings_set(name, value):
             password = "" if A.backup_password() else secret("a password for the backups")
             act("backup-auto", on="1", days=number(value), password=password)
     else:
-        raise Stop("one of: dns, %s, calendar, alert-after, backup-auto" % ", ".join(SWITCH))
+        raise Stop("one of: dns, dns-exit, google, %s, calendar, alert-after, backup-auto" % ", ".join(SWITCH))
 
 
 # ------------------------------------------------------------------- asking
@@ -1473,11 +1512,13 @@ COMMANDS = {
         "log": (admins_log, [("who", "", "")], "what the admins did"),
     },
     "proxy": {
-        "show": (proxy_show, [], "this server's way out through a SOCKS5 proxy"),
+        "show": (proxy_show, [], "each exit's way out through a SOCKS5 proxy"),
         "set": (proxy_set, [("address:port", "the proxy, like 127.0.0.1:2097", None),
-                            ("user", "its username, if it has one", "")],
+                            ("user", "its username, if it has one", ""),
+                            ("exit", "another exit than this one, by its address", "")],
                 "try it, and use it if it answers"),
-        "off": (proxy_off, [], "go out by the server itself again"),
+        "off": (proxy_off, [("exit", "another exit than this one", "")],
+                "go out by the server itself again"),
     },
     "2fa": {
         "show": (twofa_show, [("admin", "", "owner")], "who signs in with a second step"),
@@ -1488,7 +1529,7 @@ COMMANDS = {
     },
     "settings": {
         "show": (settings_show, [], "the main settings"),
-        "set": (settings_set, [("name", "which: dns, telegram-required, portal, public-dns, "
+        "set": (settings_set, [("name", "which: dns, dns-exit, google, telegram-required, portal, public-dns, "
                                 "calendar, alert-after, backup-auto", None),
                                ("value...", "the new value", None)], "change one"),
         "backup-now": (lambda: act("backup-now"), [], "send a backup to the bot's admins"),

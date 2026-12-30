@@ -1612,7 +1612,7 @@ def probe_all(hosts, address=None, workers=24):
 PROBE_DONE = {"id": None, "result": None}
 
 
-def start_probe(job):
+def start_probe(job, address="127.0.0.1"):
     if not isinstance(job, dict) or not job.get("id") or job["id"] == PROBE_DONE["id"]:
         return False
     hosts = [h for h in job.get("hosts") or []
@@ -1621,7 +1621,7 @@ def start_probe(job):
 
     def run():
         try:
-            results = probe_all(hosts, address="127.0.0.1")
+            results = probe_all(hosts, address=address)
         except Exception as e:
             log(WARN, "services not checked: %s" % e)
             results = {}
@@ -2428,6 +2428,97 @@ def unbound_down():
         sh("systemctl", "disable", "unbound")
 
 
+# Whose unbound this relay asks, when there is more than one exit: the one the
+# admin panel picked, or else the exit this relay goes through, and the others
+# after it. nginx alone would not do: it moves on only when an exit refuses
+# the connection, and one whose nginx is up and whose unbound is not takes it
+# and says nothing. So each is asked here, and one that has missed twice goes last.
+RESOLVER_CONF = "/etc/nginx/smartdns-resolver-exit.conf"
+RESOLVER_NAME = "resolver.doctor-dns.invalid"
+RESOLVER_PLAN = {"pick": "", "order": []}
+OWN_HEALTH = {}
+
+
+def exit_ways(ip):
+    """Where this exit's 443 is reached from here: its tunnel's end first."""
+    ways = []
+    if ip == current_exit_ip() and tunnel_engine_on() and not TUNNEL_DOWN["down"]:
+        ways.append(("127.0.0.1", 18443))
+    elif ip in node_tunnel_ways():
+        ways.append(("127.0.0.1", NODE_TUNNELS[ip]))
+    return ways + [(ip, 443)]
+
+
+def ask_own(addr, port, timeout=3.0):
+    """Milliseconds until the unbound behind this 443 finds a name nobody has
+    cached, or None - asked just as nginx's door asks it."""
+    name = "%s.example.com" % os.urandom(5).hex()
+    q = os.urandom(2) + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"".join(
+        bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00\x00\x01\x00\x01"
+    ctx = ssl.create_default_context()
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE      # its own certificate
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((addr, port), timeout=timeout) as raw, \
+                ctx.wrap_socket(raw, server_hostname=RESOLVER_NAME) as s:
+            s.sendall(len(q).to_bytes(2, "big") + q)
+            data = b""
+            while len(data) < 6:
+                part = s.recv(4096)
+                if not part:
+                    return None
+                data += part
+    except (OSError, ValueError):
+        return None
+    if data[2:4] != q[:2] or data[5] & 0x0F not in (0, 3):
+        return None
+    return max(1, int((time.monotonic() - t0) * 1000))
+
+
+def resolver_conf_text(order):
+    servers = ["%s:%d" % way for ip in order for way in exit_ways(ip)]
+    return ("# Whose unbound this relay's asks, first to last - written by doctor dns: the\n"
+            "# installer, and smartdns-sync.\nupstream to_resolver {\n    server %s;\n%s}\n"
+            % (servers[0], "".join("    server %s backup;\n" % s for s in servers[1:])))
+
+
+def apply_resolver_way():
+    """Ask every exit's unbound, and put nginx's door on the best of them."""
+    exits = list(EXIT_PLAN["order"] or [])
+    if not exits:
+        main = current_exit_ip()
+        exits = [main] if is_ipv4(main or "") else []
+    if not exits:
+        return
+    if RESOLVER_PLAN["pick"] in exits:
+        exits = [RESOLVER_PLAN["pick"]] + [ip for ip in exits if ip != RESOLVER_PLAN["pick"]]
+    for ip in [x for x in OWN_HEALTH if x not in exits]:
+        del OWN_HEALTH[ip]
+    if len(exits) > 1:
+        seen = {}
+
+        def one(ip):
+            seen[ip] = next((ms for ms in (ask_own(*way) for way in exit_ways(ip))
+                             if ms is not None), None)
+        jobs = [threading.Thread(target=one, args=(ip,), daemon=True) for ip in exits]
+        for j in jobs:
+            j.start()
+        for j in jobs:
+            j.join(8)
+        for ip in exits:
+            h = OWN_HEALTH.setdefault(ip, {"fails": 0, "ms": None})
+            h["ms"] = seen.get(ip)
+            h["fails"] = 0 if h["ms"] is not None else h["fails"] + 1
+        last = [ip for ip in exits if OWN_HEALTH[ip]["fails"] >= 2]
+        exits = [ip for ip in exits if ip not in last] + last
+    if nginx_swap(RESOLVER_CONF, resolver_conf_text(exits)):
+        if RESOLVER_PLAN["order"] and RESOLVER_PLAN["order"][0] != exits[0]:
+            log(INFO, "the servers' own resolver: %s's unbound first now" % exits[0])
+        RESOLVER_PLAN["order"] = exits
+    else:
+        log(WARN, "nginx refused the way to the exits' unbound - kept the one it had")
+
+
 def local_probe():
     """How long the whole way takes to answer a name nobody has cached."""
     return dns_probe(LOCAL_DNS, name="%s.example.com" % os.urandom(5).hex(),
@@ -2443,6 +2534,8 @@ def apply_local_upstream(public, tuning):
         apply_resolver_tuning(tuning)
     else:
         why = unbound_up(tuning)
+        if not why:
+            apply_resolver_way()
     ms = local_probe() if not why else None
     if ms is not None:
         LOCAL.update(ok=True, fails=0, ms=ms, error="")
@@ -2517,7 +2610,11 @@ def upstream_report():
             "tested": UPSTREAM["tested"], "error": UPSTREAM["error"],
             # The servers' own resolver: whether dnsmasq asks it now, and how
             # long the last check took through the whole way.
-            "local": {"using": LOCAL["using"], "ms": LOCAL["ms"], "error": LOCAL["error"]}
+            "local": {"using": LOCAL["using"], "ms": LOCAL["ms"], "error": LOCAL["error"],
+                      # Whose unbound answers now, and what each took when
+                      # there is more than one to ask.
+                      "exit": (RESOLVER_PLAN["order"] or [""])[0],
+                      "exits": {ip: h["ms"] for ip, h in OWN_HEALTH.items()}}
             if LOCAL["ok"] is not None else None}
 
 
@@ -3089,13 +3186,35 @@ def ct_auto_tick():
             apply_tunnel(CT_LAST["raw"])
 
 
+# The C-Tunnel tunnels between relays and nodes that run here, by their other
+# end: {peer: spec}; and how to apply them again with a new tier.
+CT_INSTANCES = {}
+CT_AGAIN = {"run": None}
+
+
+def ct_auto_instances():
+    for peer, spec in list(CT_INSTANCES.items()):
+        if ct_profile(spec) != "auto" or not ct_engine_runs(spec):
+            continue
+        name = ct_instance_name(peer)
+        new = ct_auto_step(name, "smartdns-tunnel@%s.service" % peer,
+                           "" if spec["transport"] in CTUNNEL_L4 else "ct-" + name)
+        if new and CT_AGAIN["run"]:
+            log(INFO, "C-Tunnel AUTO to %s: %s (%.1f Mbps) - the engine restarts on it"
+                % (peer, new.upper(), CT_AUTO_STATE[name].get("mbps", 0)))
+            with CT_AUTO_LOCK:
+                CT_AGAIN["run"]()
+
+
 def ct_auto_loop():
+    ticks = (ct_auto_instances,) if CONFIG == NODE_CONFIG else (ct_auto_tick, ct_auto_instances)
     while True:
         time.sleep(5)
-        try:
-            ct_auto_tick()
-        except Exception as e:
-            log(WARN, "C-Tunnel AUTO: %r" % e)
+        for tick in ticks:
+            try:
+                tick()
+            except Exception as e:
+                log(WARN, "C-Tunnel AUTO: %r" % e)
 
 def tunnel_engine_on():
     """Whether this relay has a tunnel to its exit, on either engine."""
@@ -3450,6 +3569,9 @@ def clean_tunnel(spec):
                "port": port if needs else 0}
         if spec.get("profile") in CT_PROFILES and spec.get("profile") != "eco":
             out["profile"] = spec["profile"]
+        # The panel's pick for a relay's second tunnel: free at both ends.
+        if isinstance(spec.get("index"), int) and 2 <= spec["index"] <= 241:
+            out["index"] = spec["index"]
         return out
     direction = spec.get("direction")
     transport = spec.get("transport")
@@ -4251,7 +4373,10 @@ def apply_node_relays(raw, tunnels=None):
     if not ips:
         return
     for relay, spec in (tunnels.items() if isinstance(tunnels, dict) else ()):
-        if relay in ips and isinstance(spec, dict) and spec.get("direction") == "l3":
+        # A C-Tunnel network method's carries the connections from its own
+        # address too, as BackPack's direct one does.
+        if relay in ips and isinstance(spec, dict) and (spec.get("direction") == "l3" or (
+                spec.get("engine") == "ctunnel" and spec.get("transport") not in CTUNNEL_L4)):
             ips.append(l3_block(relay, (CFG or {}).get("SELF_IP") or "")[0])
     before = read_text(RELAYS_CONF)
     if nginx_swap(RELAYS_CONF, relays_conf_text(ips)):
@@ -4298,11 +4423,24 @@ def node_once():
         payload["resolvers"] = NODE_STATE["resolvers"]
     if NODE_STATE["tunnels"] is not None:
         payload["tunnel_state"] = NODE_STATE["tunnels"]
+    payload["engines"] = TUNNEL_ENGINES
+    have = backpack_version(BACKPACK_BIN)
+    if have:
+        payload["backpack"] = "%d.%d.%d" % have
+    checked = PROBE_DONE["result"]
+    if checked:
+        payload["probe_result"] = checked
+    payload["out"] = out_report()
     if BENCH_STATE["ms"]:
         payload["resolver_bench"] = {"at": int(BENCH_STATE["at"]), "ms": BENCH_STATE["ms"]}
     payload["version"] = installed_version()
     if IPWAY_STATE["report"] is not None:
         payload["ipway_state"] = IPWAY_STATE["report"]
+    # Its own unbound, as the main exit's is shown: running, and how long it
+    # takes to find a name nobody has cached.
+    active = unbound_active()
+    payload["unbound"] = {"on": active, "ms": local_probe() if active else None}
+    payload["google"] = google_report()
     finished_upgrade = upgrade_result()
     if finished_upgrade:
         payload["upgrade_result"] = finished_upgrade
@@ -4314,6 +4452,10 @@ def node_once():
         payload["tunnel_logs"] = recent_logs(("smartdns-tunnel@*",), 80)
         payload["nginx_logs"] = nginx_errors()
     answer = post("/node", payload)
+    if checked and PROBE_DONE["result"] is checked:
+        PROBE_DONE["result"] = None
+    # Straight from here: whether this exit reaches the services itself.
+    start_probe(answer.get("probe"), None)
     if finished_upgrade and answer.get("upgrade_ack"):
         upgrade_heard()
     try:
@@ -4352,6 +4494,11 @@ def node_once():
         apply_resolver_tuning(answer.get("resolver"))
     except Exception as e:
         log_exception("unbound's settings not applied: %s" % e)
+    google_due(answer.get("google"))
+    try:
+        apply_out(answer.get("out"))
+    except Exception as e:
+        log_exception("the way out through SOCKS5 not applied: %s" % e)
     # How fast each resolver answers this node, for the admin panel's card.
     maybe_bench(answer.get("bench"))
     try:
@@ -4361,7 +4508,8 @@ def node_once():
         IPWAY_STATE["report"] = {"on": False, "error": str(e)[:300]}
         log_exception("the templates' addresses not applied: %s" % e)
     try:
-        apply_relay_tunnels(answer.get("tunnels"))
+        with CT_AUTO_LOCK:
+            apply_relay_tunnels(answer.get("tunnels"))
     except Exception as e:
         log_exception("relays' tunnels not applied: %s" % e)
 
@@ -4408,6 +4556,74 @@ def apply_customer_exits(raw):
                    if is_ipv4(ip) and to in order[1:])
     if not nginx_swap(CUSTOMER_EXITS, customer_exits_text(pairs)):
         log(WARN, "nginx refused the customers' exits - kept the ones it had")
+
+
+GOOGLE_EXIT_MAP = "/etc/nginx/smartdns-google-exit.map"
+
+
+def google_exit_text(raw, order):
+    """The lines that send Google's names from an exit Google places badly to
+    one it places well: {bad: good}, only between exits nginx has groups for."""
+    out = ["# Google's names through another exit, where the panel found this one's\n"
+           "# country refused: written by the installer (empty) and smartdns-sync.\n"]
+    if len(order) > 1 and isinstance(raw, dict):
+        for bad, good in sorted(raw.items()):
+            if bad in order and good in order and bad != good:
+                for group in (["to_exit"] if bad == order[0] else []) + [exit_group(bad)]:
+                    out.append('"11 %s" %s_https;\n' % (group, exit_group(good)))
+    return "".join(out)
+
+
+def apply_google_exits(raw):
+    if is_single() or not EXIT_PLAN["order"]:
+        return
+    if not nginx_swap(GOOGLE_EXIT_MAP, google_exit_text(raw, EXIT_PLAN["order"])):
+        log(WARN, "nginx refused Google's exits - kept the ones it had")
+
+
+# Which way Google's names leave this exit: smartdns-google finds out and
+# decides - once a day, when the admin panel asks, and an hour after an answer
+# that was not clear.
+GOOGLE_BIN = "/usr/local/bin/smartdns-google"
+GOOGLE_STATE = "/var/lib/smart-dns/google.json"
+GOOGLE_RUN = {"busy": False, "tried": 0.0, "asked": None}
+
+
+def google_report():
+    try:
+        got = json.loads(read_text(GOOGLE_STATE) or "{}")
+    except ValueError:
+        return None
+    return got if isinstance(got, dict) and got.get("at") else None
+
+
+def google_due(raw):
+    """Look again when it is time: `raw` is the panel's {"mode", "asked"}."""
+    if not isinstance(raw, dict) or GOOGLE_RUN["busy"] or not os.path.exists(GOOGLE_BIN):
+        return False
+    mode = raw.get("mode") if raw.get("mode") in ("4", "6") else "auto"
+    asked = str(raw.get("asked") or "")
+    have = google_report() or {}
+    every = 86400 if have.get("ok") is not None else 3600
+    first = GOOGLE_RUN["asked"] is None
+    if have.get("mode") == mode and (first or asked == GOOGLE_RUN["asked"]) \
+            and time.time() - max(have.get("at") or 0, GOOGLE_RUN["tried"]) < every:
+        GOOGLE_RUN["asked"] = asked
+        return False
+    GOOGLE_RUN.update(busy=True, tried=time.time(), asked=asked)
+
+    def run():
+        try:
+            subprocess.run([GOOGLE_BIN, "check", mode], capture_output=True, timeout=300)
+            now_ = google_report() or {}
+            if now_.get("way") != have.get("way"):
+                log(INFO, "Google's names leave over IPv%s now" % now_.get("way"))
+        except (OSError, subprocess.SubprocessError) as e:
+            log(WARN, "Google's country not looked up: %s" % e)
+        finally:
+            GOOGLE_RUN["busy"] = False
+    threading.Thread(target=run, daemon=True).start()
+    return True
 
 
 # Whether each exit still carries traffic: a TLS handshake with a real site
@@ -4468,8 +4684,8 @@ def probe_exits():
     def check(ip):
         ms = exit_answers("127.0.0.1", 18443) if ip == main and tunnel else None
         if ip in NODE_TUNNELS:
-            ms = exit_answers("127.0.0.1", NODE_TUNNELS[ip])
-            note_node_tunnel(ip, ms is not None)
+            ms = exit_answers(*NODE_TUNNEL_TRY.get(ip, ("127.0.0.1", NODE_TUNNELS[ip])))
+            note_node_tunnel(ip, ms is not None, ms)
         seen[ip] = ms if ms is not None else exit_answers(ip, 443)
 
     workers = [threading.Thread(target=check, args=(ip,)) for ip in order]
@@ -4504,6 +4720,9 @@ def probe_exits():
 RELAY_TUNNEL_DIR = "/etc/smart-dns/relay-tunnels"
 TUNNEL_INSTANCE_FILE = "/etc/systemd/system/smartdns-tunnel@.service"
 NODE_TUNNEL_BASE = 20000
+# What this version runs between a relay and a node, for the admin panel to
+# offer only what both ends have.
+TUNNEL_ENGINES = "backpack ctunnel custom"
 # On a relay: the node's tunnel's first port here, for each node it has one to.
 NODE_TUNNELS = {}
 NODE_TUNNEL_REPORT = {"state": None}
@@ -4513,10 +4732,18 @@ NODE_TUNNEL_REPORT = {"state": None}
 # connection whether the tunnel carries or not, so nginx would never turn to
 # the node by itself.
 NODE_TUNNEL_HEALTH = {}
+# Where a tunnel is tried when not on its first port here: the far end's own
+# address in the tunnel, for a C-Tunnel network method - nginx listens on the
+# port here, and it has the direct way to turn to, so it always answers.
+NODE_TUNNEL_TRY = {}
 
 
-def note_node_tunnel(node, ok):
+def note_node_tunnel(node, ok, ms=None):
     h = NODE_TUNNEL_HEALTH.setdefault(node, {"fails": 0, "oks": 0, "down": False})
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    h["checked_at"] = stamp
+    h["ms"] = ms if ok else None
+    h["down_since"] = None if ok else h.get("down_since") or stamp
     if ok:
         h["fails"], h["oks"] = 0, h["oks"] + 1
         if h["oks"] >= 2 and h["down"]:
@@ -4544,22 +4771,26 @@ def instance_nft(ip):
 UNGUARDED = set()
 
 
-def run_instance(peer, text, listen):
-    """smartdns-tunnel@<peer> from this config, with this machine's port
-    answering the peer only when it is the one listening. Whether it runs."""
-    where = os.path.join(RELAY_TUNNEL_DIR, peer)
-    os.makedirs(where, mode=0o700, exist_ok=True)
-    changed = write_if_changed(os.path.join(where, "tunnel.toml"), text, 0o600)
+def instance_guard(peer, listen, local=(), changed=False):
+    """The firewall's part of a tunnel to `peer`: the port listened on here
+    answers the peer only, and the `local` ones - the tunnel's ends, where
+    what carries them may listen on every address - this machine only."""
     path, table = instance_nft(peer)
-    if listen:
+    if listen or local:
         rules = ("# written by doctor dns: the tunnel's port answers %s only\n"
                  "table inet %s\ndelete table inet %s\ntable inet %s {\n    chain input {\n"
                  "        type filter hook input priority -5 ; policy accept ;\n"
-                 "        tcp dport %d ip saddr != %s drop\n"
-                 "        udp dport %d ip saddr != %s drop\n"
-                 "        meta nfproto ipv6 tcp dport %d drop\n"
-                 "        meta nfproto ipv6 udp dport %d drop\n    }\n}\n"
-                 % (peer, table, table, table, listen, peer, listen, peer, listen, listen))
+                 % (peer, table, table, table))
+        if listen:
+            rules += ("        tcp dport %d ip saddr != %s drop\n"
+                      "        udp dport %d ip saddr != %s drop\n"
+                      "        meta nfproto ipv6 tcp dport %d drop\n"
+                      "        meta nfproto ipv6 udp dport %d drop\n"
+                      % (listen, peer, listen, peer, listen, listen))
+        if local:
+            rules += "".join("        iif != \"lo\" %s dport { %s } drop\n"
+                             % (p, ", ".join(map(str, local))) for p in ("tcp", "udp"))
+        rules += "    }\n}\n"
         os.makedirs(os.path.dirname(path), exist_ok=True)
         # Loaded again whenever it is not there, not only when it changed: a
         # load that failed once would otherwise leave the port open for good.
@@ -4567,7 +4798,7 @@ def run_instance(peer, text, listen):
                 or nft("list", "table", "inet", table).returncode != 0:
             if nft("-f", path).returncode != 0:
                 log(WARN, "the rule for the tunnel to %s did not load - port %d answers everybody"
-                    % (peer, listen))
+                    % (peer, listen or local[0]))
                 UNGUARDED.add(peer)
             else:
                 UNGUARDED.discard(peer)
@@ -4575,6 +4806,19 @@ def run_instance(peer, text, listen):
         os.unlink(path)
         nft("delete", "table", "inet", table)
         UNGUARDED.discard(peer)
+
+
+def run_instance(peer, text, listen):
+    """smartdns-tunnel@<peer> from this config, with this machine's port
+    answering the peer only when it is the one listening. Whether it runs."""
+    where = os.path.join(RELAY_TUNNEL_DIR, peer)
+    os.makedirs(where, mode=0o700, exist_ok=True)
+    changed = write_if_changed(os.path.join(where, "tunnel.toml"), text, 0o600)
+    instance_guard(peer, listen, changed=changed)
+    return start_instance(peer, changed)
+
+
+def start_instance(peer, changed):
     unit = "smartdns-tunnel@%s" % peer
     if changed:
         sh("systemctl", "enable", unit)
@@ -4586,6 +4830,142 @@ def run_instance(peer, text, listen):
     return running
 
 
+# A tunnel between a relay and a node on C-Tunnel: the same service, its
+# engine picked by a drop-in, as the main exit's admin panel does. All of its
+# own: name, network, keys and ports come from the pair, never from the
+# relay alone, so a relay's tunnels to two exits share nothing.
+def ct_instance_name(peer):
+    """Short enough for C-Tunnel's names (10) and the interface's (15)."""
+    return "n" + hashlib.sha256(peer.encode()).hexdigest()[:6]
+
+
+def ct_instance_dropin(peer):
+    return "/etc/systemd/system/smartdns-tunnel@%s.service.d/engine.conf" % peer
+
+
+def ct_instance_env(peer):
+    return os.path.join(CTUNNEL_DIR, "tunnels", ct_instance_name(peer) + ".env")
+
+
+def ct_pair(role, peer):
+    """(relay, node) of the tunnel to `peer`, from this end's role."""
+    me = (CFG or {}).get("SELF_IP") or ""
+    return (me, peer) if role == "relay" else (peer, me)
+
+
+def ct_instance_helper(role, peer, spec, base, cmd, *args):
+    relay, node = ct_pair(role, peer)
+    pair = "%s:%s" % (relay, node)
+    env = dict(os.environ, ROLE=role, RELAY_IP=relay, EXIT_IP=node,
+               TUNNEL_TRANSPORT=spec["transport"], TUNNEL_DIRECTION=spec["direction"],
+               TUNNEL_PORT=str(spec["port"]), CTUNNEL_NAME=ct_instance_name(peer),
+               CTUNNEL_INDEX=str(spec.get("index") or ctunnel_index(pair)),
+               CTUNNEL_PROFILE=ct_profile(spec), CTUNNEL_LIVE=ct_live(ct_instance_name(peer)),
+               CTUNNEL_PAIR=pair, CTUNNEL_BASE=str(base))
+    return subprocess.run([CTUNNEL_HELPER, cmd] + list(args), capture_output=True, text=True,
+                          timeout=60, env=env)
+
+
+def ct_instance_secret(role, peer):
+    return "%s:%s:%s" % ((CFG["SYNC_SECRET"],) + ct_pair(role, peer))
+
+
+def ct_ready(spec):
+    """Why C-Tunnel cannot run this here, or ""."""
+    if not os.access(CTUNNEL_BIN, os.X_OK) or not os.access(CTUNNEL_HELPER, os.X_OK) \
+            or (spec["transport"] not in CTUNNEL_L4 and not os.access(CTUNNEL_KERNEL, os.X_OK)):
+        return "C-Tunnel روی این سرور نصب نیست؛ نصب‌کنندهٔ تازه را یک بار روی آن اجرا کنید"
+    return ""
+
+
+def ct_run_instance(role, peer, spec, base):
+    """This end of a C-Tunnel tunnel between a relay and a node: (whether it
+    runs, why not)."""
+    l4 = spec["transport"] in CTUNNEL_L4
+    secret = ct_instance_secret(role, peer)
+    made = ct_instance_helper(role, peer, spec, base, "l4" if l4 else "iface", secret)
+    if made.returncode != 0 or not made.stdout:
+        return False, "تنظیمات C-Tunnel ساخته نشد: %s" % made.stderr.strip()[:150]
+    where = os.path.join(RELAY_TUNNEL_DIR, peer)
+    os.makedirs(where, mode=0o700, exist_ok=True)
+    head = ("# written by doctor dns: this tunnel runs on C-Tunnel, not BackPack\n[Service]\n")
+    if l4:
+        path = os.path.join(where, "tunnel.env")
+        changed = write_if_changed(path, made.stdout, 0o600)
+        ident = os.path.join(where, "transport-identity.pem")
+        if role == "relay" and spec["transport"] in CTUNNEL_PINNED \
+                and (changed or not os.path.exists(ident)):
+            ct_instance_helper(role, peer, spec, base, "identity", secret, ident)
+        dropin = head + "ExecStart=\nExecStart=%s -config %s\nLimitNOFILE=1048576\n%s" % (
+            CTUNNEL_BIN, path, "IPAccounting=yes\n" if ct_profile(spec) == "auto" else "")
+    else:
+        path, name = ct_instance_env(peer), ct_instance_name(peer)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        changed = write_if_changed(path, made.stdout, 0o600)
+        run = "%s -config %s" % (CTUNNEL_BIN, path) if ct_engine_runs(spec) \
+            else "/bin/sleep infinity"
+        dropin = head + ("Environment=CT_DIR=%s\nExecStartPre=%s up %s\nExecStart=\nExecStart=%s\n"
+                         "ExecStopPost=%s down %s\nLimitNOFILE=1048576\n"
+                         % (CTUNNEL_DIR, CTUNNEL_KERNEL, name, run, CTUNNEL_KERNEL, name))
+    os.makedirs(os.path.dirname(ct_instance_dropin(peer)), exist_ok=True)
+    if write_if_changed(ct_instance_dropin(peer), dropin):
+        sh("systemctl", "daemon-reload")
+        changed = True
+    listens = "relay" if spec["direction"] == "reverse" else "exit"
+    # The engine opens its local ports on every address; they are the relay's
+    # own, and nobody's from outside.
+    instance_guard(peer, spec["port"] if spec["port"] and role == listens else None,
+                   range(base, base + 4) if l4 and role == "relay" else (), changed)
+    return start_instance(peer, changed), ""
+
+
+def instance_kind(peer):
+    """What runs, or ran last, to this peer: "bp", "l4", "iface", "custom" or
+    "" - from the files it left."""
+    where = os.path.join(RELAY_TUNNEL_DIR, peer)
+    for kind, path in (("iface", ct_instance_env(peer)), ("l4", os.path.join(where, "tunnel.env")),
+                       ("bp", os.path.join(where, "tunnel.toml")),
+                       ("custom", os.path.join(where, "custom"))):
+        if os.path.exists(path):
+            return kind
+    return ""
+
+
+def wanted_kind(spec):
+    if spec.get("engine") == "custom":
+        return "custom"
+    if spec.get("engine") == "ctunnel":
+        return "l4" if spec["transport"] in CTUNNEL_L4 else "iface"
+    return "bp"
+
+
+def clear_instance(peer):
+    """Stop the tunnel to `peer` and take its settings away, whatever it ran
+    on - the firewall's rule stays for the next to rewrite."""
+    sh("systemctl", "disable", "--now", "smartdns-tunnel@%s" % peer)
+    if os.path.exists(ct_instance_env(peer)):
+        sh("env", "CT_DIR=" + CTUNNEL_DIR, CTUNNEL_KERNEL, "down", ct_instance_name(peer))
+        os.unlink(ct_instance_env(peer))
+    if os.path.exists(ct_instance_dropin(peer)):
+        os.unlink(ct_instance_dropin(peer))
+        try:
+            os.rmdir(os.path.dirname(ct_instance_dropin(peer)))
+        except OSError:
+            pass
+        sh("systemctl", "daemon-reload")
+    ct_auto_forget(ct_instance_name(peer))
+    subprocess.run(["rm", "-rf", os.path.join(RELAY_TUNNEL_DIR, peer)], capture_output=True)
+
+
+def custom_instance(peer, local):
+    """The operator's own tunnel to `peer`: nothing of ours runs, and its
+    ports here are kept to this machine whatever address its tool takes."""
+    where = os.path.join(RELAY_TUNNEL_DIR, peer)
+    os.makedirs(where, mode=0o700, exist_ok=True)
+    write_if_changed(os.path.join(where, "custom"), "the operator's own tunnel\n", 0o600)
+    instance_guard(peer, None, local)
+
+
 def drop_instances(keep):
     """Take down every tunnel instance here whose other end is not in `keep`."""
     try:
@@ -4595,8 +4975,7 @@ def drop_instances(keep):
     for peer in have:
         if peer in keep:
             continue
-        sh("systemctl", "disable", "--now", "smartdns-tunnel@%s" % peer)
-        subprocess.run(["rm", "-rf", os.path.join(RELAY_TUNNEL_DIR, peer)], capture_output=True)
+        clear_instance(peer)
         path, table = instance_nft(peer)
         if os.path.exists(path):
             os.unlink(path)
@@ -4618,23 +4997,172 @@ def apply_node_tunnels(raw):
         if is_ipv4(node) and clean and 1 <= slot <= 99:
             want[node] = (clean, NODE_TUNNEL_BASE + slot * 10)
     states = {}
-    if want and not (os.access(BACKPACK_BIN, os.X_OK) and os.path.exists(TUNNEL_INSTANCE_FILE)):
-        states = {n: {"running": False, "error": "BackPack یا سرویس تونل روی این رله نیست؛ "
-                                                 "نصب‌کننده را یک بار دیگر اجرا کنید"}
-                  for n in want}
-        want = {}
+    for node, (spec, _) in list(want.items()):
+        why = instance_problem(spec)
+        if why:
+            states[node] = {"running": False, "error": why}
+            del want[node]
     drop_instances(want)
+    # What ran on another engine stops first: it holds the ports the next
+    # one, or nginx, is about to listen on.
+    for node, (spec, _) in want.items():
+        if instance_kind(node) not in ("", wanted_kind(spec)):
+            clear_instance(node)
+    bridges = {}
     for node, (spec, base) in want.items():
-        carried = [(name, base + i, port) for i, (name, _, port) in enumerate(TUNNEL_PORTS)]
-        text = tunnel_toml_text(spec, node, CFG["SYNC_SECRET"], carried)
-        up = run_instance(node, text, spec["port"] if spec["direction"] == "reverse" else None)
-        states[node] = {"running": up, "error": (
-            "قاعدهٔ فایروال تونل بار نشد؛ درگاه %d به روی همه باز است" % spec["port"]
+        if wanted_kind(spec) == "iface":
+            made = ct_instance_helper("relay", node, spec, base, "bridge")
+            bridges[node] = made.stdout if made.returncode == 0 else ""
+    bridged = nginx_swap(CTUNNEL_NODES, "# written by doctor dns: C-Tunnel network methods to the "
+                         "other exits\n" + "".join(bridges[n] for n in sorted(bridges))) \
+        if bridges or os.path.exists(CTUNNEL_NODES) else True
+    for node, (spec, base) in want.items():
+        kind, error = wanted_kind(spec), ""
+        if kind == "bp":
+            carried = [(name, base + i, port) for i, (name, _, port) in enumerate(TUNNEL_PORTS)]
+            text = tunnel_toml_text(spec, node, CFG["SYNC_SECRET"], carried)
+            up = run_instance(node, text, spec["port"] if spec["direction"] == "reverse" else None)
+        elif kind == "custom":
+            custom_instance(node, range(base, base + 4))
+            # Nothing of ours to start: it runs when it carries, and nginx
+            # goes through it only then.
+            NODE_TUNNEL_HEALTH.setdefault(node, {"fails": 2, "oks": 0, "down": True})
+            up = not NODE_TUNNEL_HEALTH[node]["down"]
+        else:
+            up, error = ct_run_instance("relay", node, spec, base)
+            if kind == "iface" and not bridged:
+                error = error or "nginx پل C-Tunnel را نپذیرفت"
+        states[node] = {"running": up, "error": error or (
+            "قاعدهٔ فایروال تونل بار نشد؛ درگاه %d به روی همه باز است" % (spec.get("port") or base)
             if node in UNGUARDED else "تونل وصل است ولی چیزی رد نمی‌کند؛ رله فعلاً مستقیم به این سرور می‌رود"
             if up and NODE_TUNNEL_HEALTH.get(node, {}).get("down") else "")}
     NODE_TUNNELS.clear()
     NODE_TUNNELS.update({n: base for n, (_, base) in want.items()})
+    NODE_TUNNEL_TRY.clear()
+    NODE_TUNNEL_TRY.update({n: (l3_block(CFG.get("SELF_IP") or "", n)[1], 443) for n in bridges})
+    ct_remember({n: spec for n, (spec, _) in want.items()}, lambda: apply_node_tunnels(raw))
     NODE_TUNNEL_REPORT["state"] = states
+    # For d-dns doctor here: where each is tried.
+    text = json.dumps({n: list(NODE_TUNNEL_TRY.get(n, ("127.0.0.1", b)))
+                       for n, b in NODE_TUNNELS.items()}, sort_keys=True)
+    if (read_text(NODE_TUNNELS_FILE) or "{}") != text:
+        write_if_changed(NODE_TUNNELS_FILE, text)
+
+
+NODE_TUNNELS_FILE = "/var/lib/smart-dns/node-tunnels.json"
+CTUNNEL_NODES = "/etc/nginx/smartdns-ctunnel-nodes.conf"
+
+
+# A node's way out through a SOCKS5 proxy, as the main exit has its own from
+# the admin panel: smartdns-out carries what nginx opens. The settings come
+# over the sync, are tried here first, and stay in a file of root's.
+OUT_BIN = "/usr/local/bin/smartdns-out"
+OUT_FILE = "/etc/smart-dns/out-proxy.json"
+OUT_STATE_FILE = "/run/smartdns-out/state.json"
+OUT_ID = "/var/lib/smart-dns/out-id"
+OUT_NOTE = "# The way out through SOCKS5 - kept by the admin panel.\n"
+OUT_MAPS = {
+    "/etc/nginx/smartdns-out-tls.map": "~. 127.0.0.1:18121;\n",
+    "/etc/nginx/smartdns-out-http.map": "~. 127.0.0.1:18122;\n",
+    "/etc/nginx/smartdns-out-patch.map": "~. 127.0.0.1:18123;\n",
+    "/etc/nginx/smartdns-out-blizzard.map":
+        "~^[a-z0-9.-]+\\.(battle\\.net|blizzard\\.com)$ 127.0.0.1:18123;\n",
+    "/etc/nginx/smartdns-out-spotify.map": "4070 127.0.0.1:18124;\n"}
+OUT_REPORT = {"id": None, "error": ""}
+
+
+def out_maps(on):
+    """nginx sent through it, or back to opening things itself: "" or why not."""
+    want = {p: OUT_NOTE + (line if on else "") for p, line in OUT_MAPS.items()}
+    old = {p: read_text(p) for p in OUT_MAPS}
+    if old == want:
+        return ""
+    for p, text in want.items():
+        write_if_changed(p, text)
+    if sh("nginx", "-t").returncode != 0:
+        for p, text in old.items():
+            write_if_changed(p, OUT_NOTE if text is None else text)
+        return "nginx نپذیرفت"
+    sh("systemctl", "reload", "nginx")
+    return ""
+
+
+def out_take(conf):
+    """These settings from now, {} for none: "" or why not, and then nothing
+    has changed. The helper is up before nginx is sent to it."""
+    if not conf:
+        why = out_maps(False)
+        if not why:
+            sh("systemctl", "disable", "--now", "smartdns-out")
+            if os.path.exists(OUT_FILE):
+                os.unlink(OUT_FILE)
+        return why
+    if not os.path.exists(OUT_BIN):
+        return "نصب‌کنندهٔ تازه را یک بار روی این سرور اجرا کنید"
+    try:
+        r = subprocess.run(["python3", OUT_BIN, "--test"], input=json.dumps(conf),
+                           capture_output=True, text=True, timeout=45)
+        got = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        got = {}
+    if not got.get("ok"):
+        return got.get("why") or "timeout"
+    write_if_changed(OUT_FILE, json.dumps(conf), 0o600)
+    sh("systemctl", "enable", "smartdns-out")
+    if sh("systemctl", "restart", "smartdns-out").returncode != 0:
+        return "سرویس smartdns-out روشن نشد"
+    return out_maps(True)
+
+
+def apply_out(raw):
+    """The panel's word on it, tried once for each time it was saved."""
+    if not isinstance(raw, dict) or not raw.get("id") or not isinstance(raw.get("conf"), dict):
+        return
+    if OUT_REPORT["id"] is None:
+        done = (read_text(OUT_ID) or "").split("\n") + ["", ""]
+        OUT_REPORT.update(id=done[0], error=done[1])
+    if raw["id"] == OUT_REPORT["id"] and (
+            OUT_REPORT["error"] or bool(raw["conf"]) == os.path.exists(OUT_FILE)):
+        return
+    why = out_take(raw["conf"])
+    OUT_REPORT.update(id=raw["id"], error=why)
+    write_if_changed(OUT_ID, "%s\n%s\n" % (raw["id"], why.replace("\n", " ")), 0o600)
+    log(WARN if why else INFO, "the way out through SOCKS5: %s" % (
+        why or ("on" if raw["conf"] else "off")))
+
+
+def out_report():
+    out = {"id": OUT_REPORT["id"] or "", "error": OUT_REPORT["error"], "ok": None}
+    try:
+        got = json.loads(read_text(OUT_STATE_FILE) or "{}")
+        if os.path.exists(OUT_FILE) and time.time() - got.get("at", 0) < 300:
+            out.update(ok=bool(got.get("ok")), ms=got.get("ms"), why=got.get("why") or "")
+    except (ValueError, TypeError, AttributeError):
+        pass
+    return out
+
+
+def ct_remember(want, again):
+    """The C-Tunnel tunnels here, for AUTO."""
+    CT_INSTANCES.clear()
+    CT_INSTANCES.update({p: s for p, s in want.items() if s.get("engine") == "ctunnel"})
+    CT_AGAIN["run"] = again
+
+
+def instance_problem(spec):
+    """Why this machine cannot run its end of this tunnel, or ""."""
+    if spec.get("engine") == "custom":
+        return ""
+    if not os.path.exists(TUNNEL_INSTANCE_FILE):
+        return "سرویس تونل روی این سرور نیست؛ نصب‌کننده را یک بار دیگر اجرا کنید"
+    if spec.get("engine") == "ctunnel":
+        return ct_ready(spec)
+    if not os.access(BACKPACK_BIN, os.X_OK):
+        return "BackPack روی این سرور نیست؛ نصب‌کننده را یک بار دیگر اجرا کنید"
+    if bp21_used(spec) and (backpack_version(BACKPACK_BIN) or (0,)) < BP21_VERSION:
+        return ("BackPack این سرور قدیمی‌تر از 2.1.0 است و رمزگذاری و ترنسپورت‌های تازه را ندارد؛ "
+                "نصب‌کنندهٔ تازه را یک بار روی آن اجرا کنید")
+    return ""
 
 
 def exit_side_toml(relay, spec, secret):
@@ -4650,8 +5178,9 @@ def exit_side_toml(relay, spec, secret):
         out.append(tunnel_tuning(spec, "l3"))
         return "".join(out)
     out.append('[client]\nremote_addr = "%s:%d"\n' % (relay, spec["port"]))
-    out.append('transport = "%s"\ntoken = "%s"\n' % (spec["transport"], token))
-    out.append(tunnel_tuning(spec, "client"))
+    out.append('transport = "%s"\ntoken = "%s"\n' % (bp_transport(spec), token))
+    out.append(bp21_lines(spec))
+    out.append(tunnel_tuning(dict(spec, transport=bp_transport(spec)), "client"))
     out.append('web_port = 0\nskip_optz = true\nlog_level = "info"\n')
     return "".join(out)
 
@@ -4663,16 +5192,34 @@ def apply_relay_tunnels(raw):
     want = {}
     for relay, spec in list(raw.items())[:64]:
         clean = clean_tunnel(dict(spec, on=True)) if isinstance(spec, dict) else None
-        if is_ipv4(relay) and clean:
+        if not is_ipv4(relay) or not clean:
+            continue
+        why = instance_problem(clean)
+        if why:
+            log(WARN, "the tunnel to relay %s is not run here: %s" % (relay, why))
+        else:
             want[relay] = clean
-    if want and not (os.access(BACKPACK_BIN, os.X_OK) and os.path.exists(TUNNEL_INSTANCE_FILE)):
-        log(WARN, "BackPack or its tunnel service is not on this node - run the installer again")
-        want = {}
     drop_instances(want)
     states = {}
     for relay, spec in want.items():
-        states[relay] = run_instance(relay, exit_side_toml(relay, spec, CFG["SYNC_SECRET"]),
-                                     spec["port"] if spec["direction"] != "reverse" else None)
+        kind = wanted_kind(spec)
+        if instance_kind(relay) not in ("", kind):
+            clear_instance(relay)
+        if kind == "custom":
+            custom_instance(relay, ())
+            states[relay] = True
+        elif kind == "bp":
+            states[relay] = run_instance(relay, exit_side_toml(relay, spec, CFG["SYNC_SECRET"]),
+                                         spec["port"] if spec["direction"] != "reverse" else None)
+        else:
+            try:
+                slot = int(raw[relay].get("slot") or 0)
+            except (TypeError, ValueError):
+                slot = 0
+            states[relay], why = ct_run_instance("exit", relay, spec, NODE_TUNNEL_BASE + slot * 10)
+            if why:
+                log(WARN, "the tunnel to relay %s: %s" % (relay, why))
+    ct_remember(want, lambda: apply_relay_tunnels(raw))
     NODE_STATE["tunnels"] = states
 
 
@@ -6065,6 +6612,8 @@ def sync_once():
                "split": {r["ip"]: [r.get("up", 0), r.get("down", 0)] for r in rows},
                # Which resolvers this relay asks, and how the last pick went.
                "upstream": upstream_report()}
+    if is_single():
+        payload["google"] = google_report()
     if BENCH_STATE["ms"]:
         payload["resolver_bench"] = {"at": int(BENCH_STATE["at"]), "ms": BENCH_STATE["ms"]}
     if FWD_CHECK["ms"]:
@@ -6147,6 +6696,7 @@ def sync_once():
         payload["l2tp_state"] = L2TP_REPORT["state"]
     if NODE_TUNNEL_REPORT["state"] is not None:
         payload["node_tunnel_state"] = NODE_TUNNEL_REPORT["state"]
+    payload["engines"] = TUNNEL_ENGINES
     try:
         probe_exits()
     except Exception as e:
@@ -6154,6 +6704,11 @@ def sync_once():
     if EXIT_HEALTH:
         payload["exit_health"] = {ip: {"ok": not h["down"], "ms": h["ms"]}
                                   for ip, h in EXIT_HEALTH.items()}
+    # Each of its tunnels to the other exits, as the last handshake through it
+    # found it - checked just above.
+    payload["node_tunnel_health"] = {
+        n: {k: h.get(k) for k in ("down", "ms", "checked_at", "down_since")}
+        for n, h in NODE_TUNNEL_HEALTH.items() if n in NODE_TUNNELS and h.get("checked_at")}
     going = exit_now()
     if going:
         payload["exit_now"] = going
@@ -6275,7 +6830,8 @@ def sync_once():
     except Exception as e:
         log(WARN, "upgrade not started: %s" % e)
     try:
-        apply_node_tunnels(answer.get("node_tunnels"))
+        with CT_AUTO_LOCK:
+            apply_node_tunnels(answer.get("node_tunnels"))
     except Exception as e:
         log_exception("tunnels to the nodes not applied: %s" % e)
     try:
@@ -6286,6 +6842,10 @@ def sync_once():
         apply_customer_exits(answer.get("customer_exits"))
     except Exception as e:
         log_exception("customers' exits not applied: %s" % e)
+    try:
+        apply_google_exits(answer.get("google_exits"))
+    except Exception as e:
+        log_exception("Google's exits not applied: %s" % e)
     try:
         apply_answer_ip(answer.get("answer_ip"))
     except Exception as e:
@@ -6334,11 +6894,13 @@ def sync_once():
     except Exception as e:
         log(WARN, "resolvers not timed: %s" % e)
     try:
+        RESOLVER_PLAN["pick"] = str(answer.get("resolver_exit") or "")
         new_upstream = apply_upstream(answer.get("upstream"), answer.get("resolver"))
         # A single machine joined to another panel is its own exit as well:
         # its nginx asks the same resolvers, as a node's does.
         if is_single() and not os.path.exists(PANEL_ENV_HERE):
             apply_node_resolvers(answer.get("upstream"))
+            google_due(answer.get("google"))
     except Exception as e:
         new_upstream = False
         log_exception("resolvers not applied: %s" % e)
@@ -10956,6 +11518,7 @@ def main():
     if "--node" in sys.argv[1:]:
         CONFIG = NODE_CONFIG
         CFG = load_config()
+        threading.Thread(target=ct_auto_loop, daemon=True).start()
         print("node up: every %ds to the panel at %s" % (INTERVAL, CFG["PANEL_HOST"]), flush=True)
         node_loop()
         return

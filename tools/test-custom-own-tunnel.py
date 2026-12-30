@@ -198,7 +198,7 @@ check("the report rides along with the sync", 'payload["custom_tunnel"] = CUSTOM
 psrc = read("templates", "smartdns-panel")
 check("the panel keeps it per relay", '"relay_custom_tunnel:" + who' in psrc)
 check("the admin panel shows it beside your own tunnel, not a bare label",
-      "custom_tunnel_state(ip)" in admin and "تونل شما هنوز چیزی نمی‌برد" in admin
+      "custom_tunnel_state(ip, to)" in admin and "تونل شما هنوز چیزی نمی‌برد" in admin
       and "سایت‌ها از تونل شما می‌روند" in admin)
 check("and names the installer's C-Tunnel as C-Tunnel, not BackPack",
       '"C-Tunnel" if spec.get("engine") == "ctunnel" else "BackPack"' in admin)
@@ -247,12 +247,12 @@ check("the panel sends it to a relay that is not the installer's",
       (panel.relay_tunnel(store, "198.51.100.2", ["198.51.100.1", "198.51.100.2"], "custom")
        or {}).get("engine") == "custom")
 check("the admin panel offers it beside BackPack and C-Tunnel, with the ports",
-      "name='on' value='custom'" in admin and "custom_choice(custom)))" in admin and "custom_ports_help() if main else" in admin
+      "name='on' value='custom'" in admin and "custom_choice(custom)))" in admin and "custom_ports_help(to)" in admin
       and all("(%d, %d," % pr in admin for pr in ((18443, 443), (18843, 8443), (18080, 80),
                                                     (14070, 4070), (11119, 1119))))
 check("  saving it keeps nothing of ours on the exit",
       'if not spec or spec.get("engine") == "custom":' in admin
-      and 'if one("on") == "custom":' in admin)
+      and 'if kind == "custom":' in admin)
 check("  and the card says connected once the relay saw data go through",
       "تونل متصل است — سایت‌ها از تونل شما می‌روند" in admin
       and "رله هنوز گزارشی از آن نداده" not in admin)
@@ -332,7 +332,7 @@ check("  and the panel restarts, so the relay's next sync takes it from the pane
       and panel.relay_tunnel(store, "198.51.100.1", ["198.51.100.1"], "off") == {"on": False})
 check("the form is offered for the installer's relay too, handed over only once it is good",
       "taking = bool(mine and ip == mine[\"relay\"])" in admin
-      and admin.count("if taking:\n") == 4
+      and admin.count("if taking:\n") == 1
       and "تونل این رله مال نصب‌کننده است" not in admin)
 
 print()

@@ -191,7 +191,8 @@ check("refused with the reason",
       and admin.preset_problem("reverse", "tcp", "fast") != "")
 asrc = open(os.path.join(ROOT, "templates", "smartdns-admin"), encoding="utf-8").read()
 check("a choice on the tunnel's form, kept with the tunnel, shown on its card",
-      "<select name='preset'>" in asrc and asrc.count('spec["preset"] = one("preset")') == 2
+      "<select name='preset'>" in asrc and asrc.count('spec["preset"] = one("preset")') == 1
+      and asrc.count("= tunnel_form(one, ip, ") == 2
       and '"، " + spec["preset"] if spec.get("preset") else ""' in asrc)
 
 

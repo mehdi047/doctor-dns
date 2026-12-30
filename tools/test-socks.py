@@ -243,7 +243,7 @@ check("  each to the door of its own", all(
     for p, line in admin.OUT_MAPS.items()))
 at = conf.index("smartdns-out-tls.map")
 check("  before Google's own way, after the servers' resolver",
-      conf.index("resolver.doctor-dns.invalid") < at < conf.index("google\\.com|googleapis"))
+      conf.index("resolver.doctor-dns.invalid") < at < conf.index("smartdns-google.map"))
 check("nothing in it opens a name by itself outside those maps",
       not re.search(r"proxy_pass\s+(http://)?(\$host|ap\.spotify)", conf))
 
