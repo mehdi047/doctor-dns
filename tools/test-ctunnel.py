@@ -60,10 +60,10 @@ def sync_direct_faketcp():
 
 
 print("the pins")
-check("C-Tunnel's engine is pinned to v2.2.1 with the hashes its release published",
-      'CTUNNEL_VERSION="v2.2.1"' in LOGIC
-      and "57867acc4d9599c66759e89c07e83204f43780ba033e0869485a27baed66c740" in LOGIC
-      and "c669a899f7f74a2b9e533aa54f3837e79d8f36b3553377ed2b31ce9277179206" in LOGIC)
+check("C-Tunnel's engine is pinned to v2.2.2 with the hashes its release published",
+      'CTUNNEL_VERSION="v2.2.2"' in LOGIC
+      and "ef1fb548ac77fadbe1adc48e221ba3e2b65ea9f08d9825ddfdad6fef991d2c13" in LOGIC
+      and "4346e7d7e476dd13ff2f4c97fb8cbcb447c61632236ed641e34c81e08114f9ae" in LOGIC)
 install = function("install_ctunnel")
 check("only the engine binary is fetched, from its own release, and refused on a wrong hash",
       "releases/download/$CTUNNEL_VERSION/ctunnel-engine-linux-$arch" in install
@@ -153,19 +153,19 @@ l4_all = sh('echo $CTUNNEL_L4').split()
 iface = sh('echo $CTUNNEL_IFACE').split()
 legacy = sh('echo $CTUNNEL_LEGACY').split()
 l4 = [m for m in l4_all if m not in legacy]
-check("C-Tunnel 2.2.1's 22 IPv4 methods: 11 forward ports, 11 make a network", len(l4) == 11 and len(iface) == 11
+check("C-Tunnel 2.2.2's 23 IPv4 methods: 12 forward ports, 11 make a network", len(l4) == 12 and len(iface) == 11
       and not set(l4) & set(iface), (len(l4), len(iface)))
 check("  what is offered is just those", set(sh('echo $CTUNNEL_OFFERED').split()) == set(l4 + iface))
-# pkg/catalog in v2.2.1: these carry Legacy: true (sit, ipip6, ip6ip6 and
+# pkg/catalog in v2.2.2: these carry Legacy: true (sit, ipip6, ip6ip6 and
 # ip6gretap too, IPv6 and never here).
-LEGACY_221 = {"6to4", "xgre-ip", "wg-stealth", "rudp-fec", "icmp", "pck", "udpmux", "game-kcp",
+LEGACY_222 = {"6to4", "xgre-ip", "wg-stealth", "rudp-fec", "icmp", "pck", "udpmux",
               "game-dtls", "6to4-gre", "xfrm-ipsec", "fou-gre", "gue-ipip", "ecmp-lanes",
               "bareudp", "gretap", "geneve", "l2tpv3", "etherip", "quic-v1", "srtp-direct",
               "dnscrypt-udp", "ntp-direct", "openvpn-dco", "stun-turn", "gtp-u", "esp-udp"}
-check("  none of the ones C-Tunnel marks legacy is offered", not LEGACY_221 & set(l4 + iface),
-      sorted(LEGACY_221 & set(l4 + iface)))
-check("  they are kept apart, for a tunnel that already runs one", set(legacy) == LEGACY_221,
-      sorted(set(legacy) ^ LEGACY_221))
+check("  none of the ones C-Tunnel marks legacy is offered", not LEGACY_222 & set(l4 + iface),
+      sorted(LEGACY_222 & set(l4 + iface)))
+check("  they are kept apart, for a tunnel that already runs one", set(legacy) == LEGACY_222,
+      sorted(set(legacy) ^ LEGACY_222))
 check("  and none of the IPv6 ones",
       not {"sit", "ip6ip6", "ip6gre", "ipip6", "ip6gretap"} & set(l4 + iface) and "quic-datagram" in l4)
 menu = sh("ask_ctunnel", "\n\n")
@@ -255,7 +255,7 @@ check("the service brings the interface up first and down after, with no engine 
       "ExecStartPre=%s up %s" in apply and "ExecStopPost=%s down %s" in apply
       and 'run="/bin/sleep infinity"' in apply and "Environment=CT_DIR=%s" in apply)
 check("C-Tunnel's interface script is fetched from the same release and checked",
-      "CTUNNEL_KERNEL_SHA=\"7777ec45008c76ec5161bd59fec66b8d82df228114e2079cc64e805fab7f9339\"" in LOGIC
+      "CTUNNEL_KERNEL_SHA=\"8fd20c2996544aebd32345264afdd8fa702b43cbd686e368c68733df2ac12820\"" in LOGIC
       and "ctunnel-kernel.sh" in function("install_ctunnel_kernel"))
 
 print("quic-datagram")
@@ -299,11 +299,11 @@ check("the three method lists agree: installer, admin panel, relay",
       and list(sync.CTUNNEL_PINNED) == sh("echo $CTUNNEL_PINNED").split()
       and list(admin.CTUNNEL_USERSPACE) == sh("echo $CTUNNEL_USERSPACE").split() == list(sync.CTUNNEL_USERSPACE))
 fresh = admin.ctunnel_fields({})
-kept = admin.ctunnel_fields({"engine": "ctunnel", "transport": "game-kcp", "direction": "reverse"})
+kept = admin.ctunnel_fields({"engine": "ctunnel", "transport": "udpmux", "direction": "reverse"})
 check("the admin panel offers no legacy method to a new tunnel",
       not [m for m in legacy if "value='%s'" % m in fresh])
 check("  but shows the one a tunnel already runs, selected",
-      kept.count("value='game-kcp' selected") == 1 and "value='quic-v1'" not in kept)
+      kept.count("value='udpmux' selected") == 1 and "value='quic-v1'" not in kept)
 spec = {"on": True, "engine": "ctunnel", "transport": "icmp", "direction": "direct"}
 check("the relay keeps a legacy tunnel the panel still names", sync.clean_tunnel(spec) not in (None, {}),
       str(sync.clean_tunnel(spec)))
@@ -381,10 +381,14 @@ src = read("templates", "smartdns-admin")
 check("the admin panel's tunnel card offers C-Tunnel, every method, for every exit",
       "value='ct'" in src and "ctunnel_fields(dict(spec, relay=ip if main else \"\"))" in src and "name='ct_method'" in src)
 form = admin.ctunnel_fields({})
-check("  all 22 methods in the form", all(("<option value='%s'" % m) in form for m in l4 + iface))
+check("  all 23 methods in the form", all(("<option value='%s'" % m) in form for m in l4 + iface))
 check("the exit's end through the same helper, the engine picked for that relay by a drop-in",
       'ctunnel_helper("l4" if l4 else "iface", ip, spec, secret)' in src
       and "smartdns-tunnel@%s.service.d/engine.conf" in src)
+check("an upgrade brings the interface script first, then restarts each tunnel on C-Tunnel, its own or the kernel's",
+      install.count('install_ctunnel_kernel || ctunnel_l4 "${TUNNEL_TRANSPORT:-}" || return 1') == 2
+      and install.rindex("install_ctunnel_kernel") < install.index("systemctl restart")
+      and 'grep -q -e "$CTUNNEL_BIN" -e "$CTUNNEL_KERNEL" "$d"' in install)
 check("the installer puts C-Tunnel and the helper on every relay and exit",
       "payload SMARTDNS_CTUNNEL > /usr/local/lib/smart-dns/smartdns-ctunnel" in LOGIC
       and '{ install_ctunnel && install_ctunnel_kernel; } >/dev/null 2>&1' in LOGIC)

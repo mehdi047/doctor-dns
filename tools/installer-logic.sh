@@ -67,7 +67,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 # What this file is. Written to the machine once an install finishes, so the
 # next run can tell whether it is an upgrade, a re-run, or somebody about to
 # put an older version over a newer one by accident.
-VERSION="1.1.2"
+VERSION="1.1.3"
 
 # What this install did, so uninstall can undo exactly that and nothing more.
 # Without it, removal would be guesswork: whether dnsmasq was ours or already
@@ -583,9 +583,9 @@ BACKPACK_SHA_arm64="fb133132e818f73be0c9fbb93f8b51ad445232b843ff5cf47868e35410ac
 # engine binary alone, none of its menu or panel, checked against the hashes
 # its release published. Layer-4 reverse only: the exit dials the relay, which
 # listens on the tunnel's port and on the same five local ports as BackPack.
-CTUNNEL_VERSION="v2.2.1"
-CTUNNEL_SHA_amd64="57867acc4d9599c66759e89c07e83204f43780ba033e0869485a27baed66c740"
-CTUNNEL_SHA_arm64="c669a899f7f74a2b9e533aa54f3837e79d8f36b3553377ed2b31ce9277179206"
+CTUNNEL_VERSION="v2.2.2"
+CTUNNEL_SHA_amd64="ef1fb548ac77fadbe1adc48e221ba3e2b65ea9f08d9825ddfdad6fef991d2c13"
+CTUNNEL_SHA_arm64="4346e7d7e476dd13ff2f4c97fb8cbcb447c61632236ed641e34c81e08114f9ae"
 CTUNNEL_BIN=/usr/local/lib/smart-dns/ctunnel-engine
 # Its methods, two kinds. Layer 4: the relay listens on the tunnel's port and
 # on the five local ports, each reaching the exit's own port - no interface.
@@ -597,16 +597,17 @@ CTUNNEL_BIN=/usr/local/lib/smart-dns/ctunnel-engine
 # the machines. quic-datagram, atlas and helios pin the listener's TLS key,
 # which both ends derive from the shared secret. faketcp made a network until
 # C-Tunnel 2.2.1, which wrote it anew as one that forwards ports.
-CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws udp quic-datagram atlas helios faketcp pck udpmux game-kcp"
+CTUNNEL_L4="wssmux wss tcpmux tcp wsmux ws udp quic-datagram atlas helios faketcp game-kcp pck udpmux"
 CTUNNEL_PINNED="quic-datagram atlas helios"
 CTUNNEL_IFACE="stealth-tcp stealth-ws game-udp game-fec game-dup gre ipip xgre eoip vxlan wireguard"
-# Marked legacy in C-Tunnel's own catalog (Legacy: true, as of 2.2.1): weak or deprecated, and C-Tunnel itself no longer makes new tunnels
+# Marked legacy in C-Tunnel's own catalog (Legacy: true, as of 2.2.2): weak or deprecated, and C-Tunnel itself no longer makes new tunnels
 # on them. Not offered here either. A tunnel that already runs one keeps
 # running - the engine still does - until it is asked again with --tunnel.
-# Three of them forward ports, so they are in CTUNNEL_L4 as well.
-CTUNNEL_LEGACY="pck udpmux game-kcp icmp wg-stealth rudp-fec game-dtls 6to4 xgre-ip quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco 6to4-gre ecmp-lanes xfrm-ipsec fou-gre gue-ipip bareudp gretap geneve l2tpv3 etherip"
+# Two of them forward ports, so they are in CTUNNEL_L4 as well. game-kcp was
+# one in 2.2.1 only.
+CTUNNEL_LEGACY="pck udpmux icmp wg-stealth rudp-fec game-dtls 6to4 xgre-ip quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco 6to4-gre ecmp-lanes xfrm-ipsec fou-gre gue-ipip bareudp gretap geneve l2tpv3 etherip"
 CTUNNEL_TRANSPORTS="$CTUNNEL_L4 $CTUNNEL_IFACE $CTUNNEL_LEGACY"
-CTUNNEL_OFFERED="wssmux wss tcpmux tcp wsmux ws udp quic-datagram atlas helios faketcp $CTUNNEL_IFACE"
+CTUNNEL_OFFERED="wssmux wss tcpmux tcp wsmux ws udp quic-datagram atlas helios faketcp game-kcp $CTUNNEL_IFACE"
 # Run by C-Tunnel's engine whichever way they go; the rest are the kernel's
 # own tunnels, which need the engine only in reverse.
 CTUNNEL_USERSPACE="icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-turn gtp-u esp-udp srtp-direct dnscrypt-udp ntp-direct openvpn-dco game-udp game-fec game-dup game-dtls eoip etherip"
@@ -614,7 +615,7 @@ CTUNNEL_USERSPACE="icmp stealth-tcp stealth-ws wg-stealth rudp-fec quic-v1 stun-
 CTUNNEL_KERNEL_PORT="wireguard fou-gre gue-ipip bareudp vxlan geneve"
 # C-Tunnel's script that builds and removes the interfaces, checked the same way.
 CTUNNEL_KERNEL=/usr/local/lib/smart-dns/ctunnel-kernel
-CTUNNEL_KERNEL_SHA="7777ec45008c76ec5161bd59fec66b8d82df228114e2079cc64e805fab7f9339"
+CTUNNEL_KERNEL_SHA="8fd20c2996544aebd32345264afdd8fa702b43cbd686e368c68733df2ac12820"
 CTUNNEL_DIR=/etc/smart-dns/ctunnel
 CTUNNEL_NAME=ddns
 CTUNNEL_BRIDGE=/etc/nginx/smartdns-ctunnel-bridge.conf
@@ -879,6 +880,7 @@ quic-datagram|ports over QUIC with pinned TLS 1.3 - UDP
 atlas|ports over TLS 1.3, moving between TCP and UDP by itself - one port
 helios|ports over a single TLS 1.3 connection - TCP only
 faketcp|ports over UDP packets framed like TCP, encrypted
+game-kcp|ports over KCP tuned for games - lossy routes
 stealth-tcp|a network over encrypted TCP streams that look like TLS
 stealth-ws|a network over encrypted websockets
 game-udp|a network over light UDP - lowest ping
@@ -1189,7 +1191,7 @@ install_ctunnel() {
     eval "sha=\$CTUNNEL_SHA_$arch"
     if [ -x "$CTUNNEL_BIN" ] && [ "$(cat "$CTUNNEL_BIN.version" 2>/dev/null)" = "$CTUNNEL_VERSION $sha" ]; then
         info "C-Tunnel $CTUNNEL_VERSION already here"
-        ctunnel_l4 "${TUNNEL_TRANSPORT:-}" || install_ctunnel_kernel || return 1
+        install_ctunnel_kernel || ctunnel_l4 "${TUNNEL_TRANSPORT:-}" || return 1
         return 0
     fi
     tmp="$(mktemp -d)"
@@ -1213,14 +1215,16 @@ install_ctunnel() {
     printf '%s %s\n' "$CTUNNEL_VERSION" "$sha" > "$CTUNNEL_BIN.version"
     rm -rf "$tmp"
     info "C-Tunnel $CTUNNEL_VERSION installed, its hash checked"
-    ctunnel_l4 "${TUNNEL_TRANSPORT:-}" || install_ctunnel_kernel || return 1
+    # Before anything restarts: the admin panel can set a network method beside
+    # a tunnel of ports, and one that runs comes back up by the new script.
+    install_ctunnel_kernel || ctunnel_l4 "${TUNNEL_TRANSPORT:-}" || return 1
     if systemctl is-active --quiet smartdns-tunnel.service 2>/dev/null && [ -f "$TUNNEL_DROPIN" ]; then
         systemctl restart smartdns-tunnel.service && info "the tunnel restarted on the new C-Tunnel"
     fi
     # And the ones the admin panel set, a service each: both ends on one version.
     local d unit
     for d in /etc/systemd/system/smartdns-tunnel@*.service.d/engine.conf; do
-        [ -f "$d" ] && grep -q "$CTUNNEL_BIN" "$d" || continue
+        [ -f "$d" ] && grep -q -e "$CTUNNEL_BIN" -e "$CTUNNEL_KERNEL" "$d" || continue
         unit="$(basename "$(dirname "$d")" .d)"
         if systemctl is-active --quiet "$unit"; then systemctl restart "$unit" || true; fi
     done

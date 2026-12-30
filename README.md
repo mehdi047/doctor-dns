@@ -466,7 +466,7 @@ picked is the tunnel as it has always been.
 
 **C-Tunnel.** The second engine, with more ways to carry the same traffic:
 ports over websockets in TLS (**wssmux**, its recommended one), TCP, UDP,
-QUIC, or its newer **atlas**, **helios** and **faketcp**; a small network of the
+QUIC, its newer **atlas**, **helios** and **faketcp**, or **game-kcp**, made for games on a lossy route; a small network of the
 two machines' own, over encrypted streams or UDP with error correction; or the
 kernel's own tunnels, such as WireGuard, and GRE and VXLAN, which are fast but
 not encrypted. Both ends must run the same C-Tunnel version, so update both. The port

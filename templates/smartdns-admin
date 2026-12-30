@@ -2304,15 +2304,15 @@ CTUNNEL_DIR = "/etc/smart-dns/ctunnel"
 # Its methods, as the installer has them (test-ctunnel holds them together).
 CTUNNEL_L4 = (
     "wssmux", "wss", "tcpmux", "tcp", "wsmux", "ws", "udp", "quic-datagram", "atlas",
-    "helios", "faketcp", "pck", "udpmux", "game-kcp")
+    "helios", "faketcp", "game-kcp", "pck", "udpmux")
 CTUNNEL_IFACE = (
     "stealth-tcp", "stealth-ws", "game-udp", "game-fec", "game-dup", "gre", "ipip",
     "xgre", "eoip", "vxlan", "wireguard")
-# Marked legacy by C-Tunnel (as of 2.2.1): offered no more. A tunnel that already
-# runs one keeps it until it is changed. Three forward ports, so CTUNNEL_L4
+# Marked legacy by C-Tunnel (as of 2.2.2): offered no more. A tunnel that already
+# runs one keeps it until it is changed. Two forward ports, so CTUNNEL_L4
 # has them too.
 CTUNNEL_LEGACY = (
-    "pck", "udpmux", "game-kcp", "icmp", "wg-stealth", "rudp-fec", "game-dtls", "6to4",
+    "pck", "udpmux", "icmp", "wg-stealth", "rudp-fec", "game-dtls", "6to4",
     "xgre-ip", "quic-v1", "stun-turn", "gtp-u", "esp-udp", "srtp-direct", "dnscrypt-udp",
     "ntp-direct", "openvpn-dco", "6to4-gre", "ecmp-lanes", "xfrm-ipsec", "fou-gre",
     "gue-ipip", "bareudp", "gretap", "geneve", "l2tpv3", "etherip")
