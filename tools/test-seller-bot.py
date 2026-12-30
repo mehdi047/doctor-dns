@@ -66,7 +66,7 @@ calls = []
 admin.systemctl = lambda *a: calls.append(a) or True
 OWNER_TOKEN = "111111111:AAH" + "o" * 32
 SELLER_TOKEN = "222222222:AAH" + "s" * 32
-admin.bot_getme = lambda token: ({OWNER_TOKEN: "owner_bot", SELLER_TOKEN: "sara_bot"}
+admin.bot_getme = lambda token, proxy="": ({OWNER_TOKEN: "owner_bot", SELLER_TOKEN: "sara_bot"}
                                  .get(token), None)
 
 

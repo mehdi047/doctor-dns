@@ -533,7 +533,8 @@ you can no longer reach.
   Start in the new bot, give the token and your numeric Telegram id, and press
   set up. The bot runs on this exit. Its customers get a web sign-in too and
   register their address with a one-time link; you approve receipts with a
-  button. More in [examples/telegram-bot](examples/telegram-bot).
+  button. On a server that cannot reach Telegram, one in Iran say, fill in the
+  proxy on the same page: SOCKS5 or HTTP. More in [examples/telegram-bot](examples/telegram-bot).
 - **Telegram required** (Settings): when on, a web customer links Telegram
   before buying; one Telegram account links to one panel account.
 - **The API** for a sales bot of your own, on port 8445:

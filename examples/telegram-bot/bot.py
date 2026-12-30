@@ -68,6 +68,8 @@ def settings(env=os.environ):
         "pay": env.get("PAY_TEXT", "").strip().replace("\\n", "\n"),
         "support": env.get("SUPPORT_TEXT", "").strip().replace("\\n", "\n"),
         "telegram": env.get("TELEGRAM_API", "https://api.telegram.org").rstrip("/"),
+        # A way to Telegram for a server that cannot reach it by itself.
+        "proxy": env.get("TELEGRAM_PROXY", "").strip(),
         # The language the bot speaks, set in the admin panel's bot page.
         "lang": "en" if env.get("BOT_LANG", "").strip() == "en" else "fa",
         "channel": env.get("JOIN_CHANNEL", "").strip(),
@@ -81,6 +83,10 @@ def settings(env=os.environ):
         # Nobody could get in: better no gate than one without a door.
         log("JOIN_CHANNEL %s has no JOIN_LINK; not asking anybody to join" % cfg["channel"])
         cfg["channel"] = ""
+    try:
+        proxy_of(cfg["proxy"])
+    except ValueError:
+        sys.exit("TELEGRAM_PROXY is not like socks5://127.0.0.1:2097 or http://127.0.0.1:2097")
     missing = [k for k in ("token", "api", "key") if not cfg[k]]
     if missing:
         sys.exit("missing settings: %s (see bot.env.example)"
@@ -383,14 +389,97 @@ def open_socket(host, port, timeout):
     raise err or OSError("no address for %s" % host)
 
 
+# How long a proxy may take to open its own end.
+PROXY_WAIT = 20
+
+
+def proxy_of(text):
+    """(kind, host, port, user, password) from socks5://user:password@host:port
+    or http://...; without a kind it is SOCKS5. None for nothing; ValueError
+    for what is no proxy."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    u = urllib.parse.urlsplit(text if "://" in text else "socks5://" + text)
+    kind = {"socks5": "socks5", "socks5h": "socks5", "http": "http"}.get(u.scheme)
+    user, password = (urllib.parse.unquote(x or "") for x in (u.username, u.password))
+    if not kind or not re.fullmatch(r"[A-Za-z0-9.:_-]{1,253}", u.hostname or "") or not u.port \
+            or u.path not in ("", "/") or u.query or u.fragment \
+            or max(len(user.encode()), len(password.encode())) > 255:
+        raise ValueError("not a proxy")
+    return kind, u.hostname, u.port, user, password
+
+
+def proxied_socket(proxy, host, port, timeout):
+    """A connection to host:port through the proxy. The name is looked up at
+    its far end: where Telegram is closed, its name is often answered wrong."""
+    kind, at, by, user, password = proxy
+    sock = socket.create_connection((at, by), min(CONNECT_WAIT, timeout or CONNECT_WAIT))
+
+    def take(n):
+        got = b""
+        while len(got) < n:
+            more = sock.recv(n - len(got))
+            if not more:
+                raise OSError("the proxy hung up")
+            got += more
+        return got
+
+    try:
+        sock.settimeout(min(PROXY_WAIT, timeout or PROXY_WAIT))
+        name = host.encode("idna")
+        if kind == "socks5":
+            sock.sendall(b"\5\2\0\2" if user else b"\5\1\0")
+            version, how = take(2)
+            if version != 5:
+                raise OSError("this is not a SOCKS5 proxy")
+            if how == 2 and user:
+                u, p = user.encode(), password.encode()
+                sock.sendall(b"\1" + bytes([len(u)]) + u + bytes([len(p)]) + p)
+                if take(2)[1]:
+                    raise OSError("the proxy refused the name and password")
+            elif how:
+                raise OSError("the proxy wants a name and password")
+            sock.sendall(b"\5\1\0\3" + bytes([len(name)]) + name + port.to_bytes(2, "big"))
+            _, why, _, form = take(4)
+            if why:
+                raise OSError("the proxy could not reach %s (%d)" % (host, why))
+            take(({1: 4, 4: 16}.get(form) or take(1)[0]) + 2)
+        else:
+            to = "%s:%d" % (name.decode(), port)
+            sign = "Proxy-Authorization: Basic %s\r\n" % base64.b64encode(
+                ("%s:%s" % (user, password)).encode()).decode() if user else ""
+            sock.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (to, to, sign)).encode())
+            head = b""
+            while not head.endswith(b"\r\n\r\n"):
+                head += take(1)
+                if len(head) > 16384 or not b"HTTP/".startswith(head[:5]):
+                    raise OSError("this is not an HTTP proxy")
+            code = (head.split(None, 2) + [b"", b""])[1]
+            if code != b"200":
+                raise OSError("the proxy refused the name and password" if code == b"407" else
+                              "the proxy could not reach %s (%s)" % (host, code.decode("latin-1")))
+        sock.settimeout(timeout)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
 class QuickHTTP(http.client.HTTPConnection):
+    proxy = None
+
     def connect(self):
-        self.sock = open_socket(self.host, self.port, self.timeout)
+        self.sock = proxied_socket(self.proxy, self.host, self.port, self.timeout) \
+            if self.proxy else open_socket(self.host, self.port, self.timeout)
 
 
 class QuickHTTPS(http.client.HTTPSConnection):
+    proxy = None
+
     def connect(self):
-        sock = open_socket(self.host, self.port, self.timeout)
+        sock = proxied_socket(self.proxy, self.host, self.port, self.timeout) \
+            if self.proxy else open_socket(self.host, self.port, self.timeout)
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
@@ -406,13 +495,14 @@ class Wire:
     knows how to use one.
     """
 
-    def __init__(self, base):
+    def __init__(self, base, proxy=None):
         u = urllib.parse.urlsplit(base)
+        self.proxy = proxy
         self.base = base
         self.https = u.scheme == "https"
         self.host, self.port, self.prefix = u.hostname, u.port, u.path
         self.local = threading.local()
-        self.proxied = bool(urllib.request.getproxies().get(u.scheme)) and not \
+        self.proxied = not proxy and bool(urllib.request.getproxies().get(u.scheme)) and not \
             urllib.request.proxy_bypass(u.hostname or "")
 
     @staticmethod
@@ -445,6 +535,7 @@ class Wire:
             if conn is None:
                 kind = QuickHTTPS if self.https else QuickHTTP
                 conn = kind(self.host, self.port, timeout=timeout)
+                conn.proxy = self.proxy
             try:
                 conn.timeout = timeout
                 if conn.sock is not None:
@@ -497,8 +588,9 @@ class Telegram:
     def __init__(self, cfg):
         self.base = "%s/bot%s/" % (cfg["telegram"], cfg["token"])
         self.files = "%s/file/bot%s/" % (cfg["telegram"], cfg["token"])
-        self.wire = Wire(self.base)
-        self.file_wire = Wire(self.files)
+        proxy = proxy_of(cfg.get("proxy"))
+        self.wire = Wire(self.base, proxy)
+        self.file_wire = Wire(self.files, proxy)
         self.premium = cfg.get("premium", True)
 
     def call(self, method, http_timeout=30, **params):

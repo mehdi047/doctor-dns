@@ -60,7 +60,7 @@ admin.BOT_ENV = os.path.join(tmp, "doctor-dns-bot.env")
 calls = []
 admin.systemctl = lambda *a: calls.append(a) or True
 TOKEN = "123456789:AAH" + "x" * 32
-admin.bot_getme = lambda token: ("my_shop_bot", None) if token == TOKEN \
+admin.bot_getme = lambda token, proxy="": ("my_shop_bot", None) if token == TOKEN \
     else (None, "تلگرام این توکن را نمی‌شناسد")
 
 
@@ -152,7 +152,7 @@ print("a channel to join first")
 asked = []
 
 
-def channel_check(token, chat):
+def channel_check(token, chat, proxy=""):
     asked.append(chat)
     if chat == "@not_admin_here":
         return None, "ربات در این کانال ادمین نیست؛ اول ربات را ادمین کانال کنید"

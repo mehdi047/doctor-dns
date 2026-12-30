@@ -958,7 +958,7 @@ def telegram_send_document(blob, filename, caption):
             "https://api.telegram.org/bot%s/sendDocument" % token, b"".join(parts),
             {"Content-Type": "multipart/form-data; boundary=%s" % boundary})
         try:
-            with urllib.request.urlopen(req, timeout=180) as res:
+            with telegram_open(req, 180, env.get("TELEGRAM_PROXY", "")) as res:
                 if not json.loads(res.read() or b"{}").get("ok"):
                     failed.append(chat)
         except Exception as e:
@@ -7211,8 +7211,8 @@ def out_one(p, node=None):
         "%s<p>وضعیت: %s</p>"
         "<p class='muted'>برای وقتی که این سرور خودش به بیرون راه ندارد، مثلاً پنل فقط روی سرور "
         "ایران نصب است و خودتان با تونل دیگری یک SOCKS5 از سرور خارج آورده‌اید. "
-        "سایت‌ها و بازی‌های مشتری‌ها که از این سرور رد می‌شوند از آن بیرون می‌روند؛ ربات "
-        "تلگرام و بکاپش نه.</p>"
+        "سایت‌ها و بازی‌های مشتری‌ها که از این سرور رد می‌شوند از آن بیرون می‌روند. پروکسی "
+        "ربات تلگرام و بکاپش جداست، در صفحهٔ «ربات».</p>"
         "<form method='post' action='/%s/out-save' autocomplete='off'>%s<div class='row'>"
         "<div class='f'><label>آدرس</label><input name='host' dir='ltr' required value='%s' "
         "placeholder='127.0.0.1'></div>"
@@ -11844,17 +11844,95 @@ def write_env(path, values):
     os.replace(tmp, path)
 
 
-def bot_getme(token):
+BOT_MOD = [None]
+
+
+def bot_mod():
+    """The bot's own code, loaded once - it knows the way through a proxy."""
+    if BOT_MOD[0] is None:
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("doctor_dns_bot_code", BOT_BIN)
+        mod = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader("doctor_dns_bot_code", loader))
+        loader.exec_module(mod)
+        BOT_MOD[0] = mod
+    return BOT_MOD[0]
+
+
+def telegram_open(req, timeout, proxy=""):
+    """urlopen for Telegram, through the bot's proxy when it has one."""
+    if not proxy:
+        return urllib.request.urlopen(req, timeout=timeout)
+    bot = bot_mod()
+    way = bot.proxy_of(proxy)
+
+    class Through(urllib.request.HTTPSHandler):
+        def https_open(self, r):
+            def conn(host, **kw):
+                c = bot.QuickHTTPS(host, **kw)
+                c.proxy = way
+                return c
+            return self.do_open(conn, r)
+
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), Through()).open(
+        req, timeout=timeout)
+
+
+def telegram_far(e, proxy):
+    """Why Telegram was not reached, for the bot's page."""
+    if proxy:
+        return "از راه پروکسی به تلگرام نرسیدیم: %s" % str(e)[:80]
+    return ("به تلگرام نرسیدیم: %s — اگر این سرور به تلگرام راه ندارد، خانهٔ «پروکسی» را پر کنید"
+            % str(e)[:80])
+
+
+def bot_proxy_shown(url):
+    """The proxy as its box shows it: without its password."""
+    return re.sub(r"^(\w+://[^:@/]*):[^@/]*@", r"\1:***@", url or "")
+
+
+def bot_proxy_form(text, old):
+    """What was typed in the box, as the bot's file keeps it. ValueError says
+    what is wrong. The password shown as *** is the one it has already, and
+    only for the same proxy and name."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    if old and text == bot_proxy_shown(old):
+        return old
+    if ":***@" in text:
+        raise ValueError("رمز پروکسی را دوباره بنویسید")
+    try:
+        kind, host, port, user, password = bot_mod().proxy_of(text)
+    except ValueError:
+        raise ValueError("پروکسی را مثل socks5://127.0.0.1:2097 یا http://127.0.0.1:2097 بنویسید")
+    q = lambda s: urllib.parse.quote(s, safe="")
+    return "%s://%s%s:%d" % (kind, "%s:%s@" % (q(user), q(password)) if user else "",
+                             "[%s]" % host if ":" in host else host, port)
+
+
+def bot_proxy_sellers(proxy):
+    """The resellers' bots go the owner's way; one that has to change is
+    started again."""
+    for r in STORE.q("SELECT id FROM admins"):
+        path, unit, _ = bot_place(r)
+        env = read_env(path)
+        if env.get("BOT_TOKEN") and env.get("TELEGRAM_PROXY", "") != proxy:
+            write_env(path, dict(env, TELEGRAM_PROXY=proxy))
+            systemctl("try-restart", unit)
+
+
+def bot_getme(token, proxy=""):
     """Ask Telegram who this token is: (username, None) or (None, why)."""
     try:
-        with urllib.request.urlopen("%s/bot%s/getMe" % (TELEGRAM_API, token),
-                                    timeout=15) as r:
+        with telegram_open("%s/bot%s/getMe" % (TELEGRAM_API, token), 15, proxy) as r:
             res = json.loads(r.read())
     except urllib.error.HTTPError as e:
         return None, ("تلگرام این توکن را نمی‌شناسد" if e.code in (401, 404)
                       else "تلگرام جواب نداد (HTTP %d)" % e.code)
     except Exception as e:
-        return None, "به تلگرام نرسیدیم: %s" % str(e)[:80]
+        return None, telegram_far(e, proxy)
     if not res.get("ok"):
         return None, "تلگرام این توکن را نمی‌شناسد"
     return res["result"].get("username") or "", None
@@ -11887,13 +11965,13 @@ def parse_channel(raw, link):
     return "@" + name, "https://t.me/" + name
 
 
-def bot_channel_check(token, chat):
+def bot_channel_check(token, chat, proxy=""):
     """Whether this bot can see who is in the channel - Telegram only tells
     a bot that is an admin there. (the channel's title, None) or (None, why)."""
     def ask(method, **params):
         url = "%s/bot%s/%s?%s" % (TELEGRAM_API, token, method, urllib.parse.urlencode(params))
         try:
-            with urllib.request.urlopen(url, timeout=15) as r:
+            with telegram_open(url, 15, proxy) as r:
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
             try:
@@ -11907,7 +11985,7 @@ def bot_channel_check(token, chat):
             return None, "تلگرام این کانال را پیدا نکرد؛ آیدی را درست بنویسید"
         me = ask("getChatMember", chat_id=chat, user_id=token.split(":", 1)[0])
     except Exception as e:
-        return None, "به تلگرام نرسیدیم: %s" % str(e)[:80]
+        return None, telegram_far(e, proxy)
     if not me.get("ok") or me["result"].get("status") not in ("administrator", "creator"):
         return None, "ربات در این کانال ادمین نیست؛ اول ربات را ادمین کانال کنید"
     return found["result"].get("title") or chat, None
@@ -14624,7 +14702,7 @@ def audit_who():
 
 
 SECRET_FIELDS = re.compile(
-    r"pass|token|secret|psk|session|salt|hash|again|confirm|code|pin|^current$|^new$",
+    r"pass|token|secret|psk|session|salt|hash|again|confirm|code|pin|^proxy$|^current$|^new$",
     re.I)
 
 
@@ -16431,7 +16509,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
             "<p class='muted'>اگر کانال بنویسید، هر مشتری اول باید عضو آن شود تا ربات برایش "
             "کار کند. ربات را در کانال <b>ادمین</b> کنید؛ تلگرام فقط به ادمین می‌گوید چه کسی "
             "عضو است. کانال عمومی را با @ بنویسید؛ کانال خصوصی را با آیدی عددی‌اش (با -100 "
-            "شروع می‌شود) و لینک دعوتش. خالی بگذارید تا خاموش شود.</p>"
+            "شروع می‌شود) و لینک دعوتش. خالی بگذارید تا خاموش شود.</p>%s"
             "<button>%s</button></form>"
             "<p class='muted'>شماره کارت را در صفحهٔ «پرداخت» بنویسید؛ ربات از "
             "همان‌جا می‌خواند. پنل برای ربات یک کلید با دسترسی ادمین می‌سازد%s، "
@@ -16449,6 +16527,15 @@ class Admin(http.server.BaseHTTPRequestHandler):
                html.escape(env.get("JOIN_CHANNEL", ""), quote=True),
                html.escape(env.get("JOIN_LINK", "") if env.get("JOIN_CHANNEL", "")
                            .startswith("-") else "", quote=True),
+               "" if s else
+               "<div class='f'><label>پروکسی (اختیاری، برای سروری که به تلگرام راه ندارد)</label>"
+               "<input name='proxy' dir='ltr' value='%s' autocomplete='off' spellcheck='false'"
+               " placeholder='socks5://127.0.0.1:2097' style='width:100%%'></div>"
+               "<p class='muted'>مثلاً وقتی پنل روی سرور ایران است. SOCKS5 یا HTTP؛ اگر رمز دارد: "
+               "<code dir='ltr'>socks5://user:password@127.0.0.1:2097</code>. ربات، ربات "
+               "فروشنده‌ها و بکاپ تلگرام از آن می‌روند. اول امتحان می‌شود و فقط اگر به تلگرام برسد "
+               "ذخیره می‌شود.</p>" % html.escape(bot_proxy_shown(env.get("TELEGRAM_PROXY", "")),
+                                               quote=True),
                "ذخیره و ری‌استارت ربات" if configured else "راه‌اندازی ربات",
                " که فقط مشتری‌ها، پلن‌ها و کارت شما را می‌بیند" if s else " (صفحهٔ API)"))
         if configured:
@@ -17727,7 +17814,14 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 if other != env_path and read_env(other).get("BOT_TOKEN") == token:
                     return self.redirect("bot?m=!این ربات برای حساب دیگری روی همین پنل کار "
                                          "می‌کند؛ یک ربات تازه از @BotFather بگیرید")
-            username, why = bot_getme(token)
+            # The way to Telegram is the owner's to say; a reseller's bot takes it.
+            proxy = read_env(BOT_ENV).get("TELEGRAM_PROXY", "")
+            if s is None:
+                try:
+                    proxy = bot_proxy_form(one("proxy"), proxy)
+                except ValueError as e:
+                    return self.redirect("bot?m=!%s" % e)
+            username, why = bot_getme(token, proxy)
             if why:
                 return self.redirect("bot?m=!%s" % why)
             try:
@@ -17736,7 +17830,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 return self.redirect("bot?m=!%s" % e)
             channel_title = ""
             if channel:
-                channel_title, why = bot_channel_check(token, channel)
+                channel_title, why = bot_channel_check(token, channel, proxy)
                 if why:
                     return self.redirect("bot?m=!%s" % why)
             # The key the bot speaks with. The one it already has, if it is
@@ -17770,7 +17864,10 @@ class Admin(http.server.BaseHTTPRequestHandler):
                 "BOT_LANG": "en" if one("lang") == "en" else "fa",
                 "PREMIUM_EMOJI": "0" if one("premium") == "0" else "1",
                 "JOIN_CHANNEL": channel, "JOIN_LINK": channel_link,
-                "JOIN_TITLE": " ".join(channel_title.split())[:80]})
+                "JOIN_TITLE": " ".join(channel_title.split())[:80],
+                "TELEGRAM_PROXY": proxy})
+            if s is None:
+                bot_proxy_sellers(proxy)
             systemctl("enable", unit)
             started = systemctl("restart", unit)
             log(INFO, "telegram bot @%s set up for admin(s) %s" % (username, admins))

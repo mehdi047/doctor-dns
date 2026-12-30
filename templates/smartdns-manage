@@ -807,7 +807,9 @@ BOT_FIELDS = {"admins": ("admins", "Telegram number ids of its admins, with comm
               "language": ("lang", "fa or en"),
               "emoji": ("premium", "premium emoji: on or off"),
               "channel": ("channel", "a channel to join first: @name, or -100... and its invitation "
-                          "link; or none")}
+                          "link; or none"),
+              "proxy": ("proxy", "for a server Telegram is closed to: socks5://host:port or "
+                        "http://host:port; or none")}
 
 
 def bot_env():
@@ -822,7 +824,8 @@ def bot_form():
             "support": env.get("SUPPORT_TEXT", "").replace("\\n", " "),
             "lang": env.get("BOT_LANG") or "fa", "premium": env.get("PREMIUM_EMOJI") or "1",
             "channel": channel,
-            "channel_link": env.get("JOIN_LINK", "") if channel.startswith("-") else ""}
+            "channel_link": env.get("JOIN_LINK", "") if channel.startswith("-") else "",
+            "proxy": A.bot_proxy_shown(env.get("TELEGRAM_PROXY", ""))}
 
 
 def bot_new(field, value):
@@ -836,6 +839,8 @@ def bot_new(field, value):
     elif field == "channel":
         words = [] if value in ("none", "off", "") else value.split()
         return {"channel": (words + [""])[0], "channel_link": (words + ["", ""])[1]}
+    elif field == "proxy":
+        value = "" if value in ("none", "off") else value
     elif field == "admins" and not re.findall(r"\d{4,15}", value):
         raise Stop("the number ids, from @userinfobot")
     return {BOT_FIELDS[field][0]: value}
@@ -870,6 +875,8 @@ def bot_value(field, form):
         return "off" if v == "0" else "on"
     if field == "channel":
         return " ".join(x for x in (v, form["channel_link"]) if x) or "none"
+    if field == "proxy":
+        return v or "none"
     return v
 
 

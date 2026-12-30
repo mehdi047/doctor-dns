@@ -416,15 +416,15 @@ refused("a bot that is not set up does not start", "bot on")
 refused("nor has settings", "bot set language en", "setup")
 refused("nor is set up in a script", "bot setup", "terminal")
 TOKEN = "123456789:" + "A" * 35
-open(path("bot.py"), "w").close()
+shutil.copyfile(os.path.join(HERE, "..", "examples", "telegram-bot", "bot.py"), path("bot.py"))
 asked_for = []
-admin.bot_getme = lambda t: asked_for.append(t) or ("ddtest_bot", None)
-admin.bot_channel_check = lambda t, c: ("My channel", None)
+admin.bot_getme = lambda t, proxy="": asked_for.append(t) or ("ddtest_bot", None)
+admin.bot_channel_check = lambda t, c, proxy="": ("My channel", None)
 typed[:] = ["not a token"]
-rc, out = do("bot setup", answers=["9876543", "", "", "", ""])
+rc, out = do("bot setup", answers=["9876543", "", "", "", "", ""])
 check("a wrong token is refused", rc != 0 and not os.path.exists(path("bot.env")), out)
 typed[:] = [TOKEN]
-out = good("it is set up, step by step", "bot setup", lambda o: "@ddtest_bot" in o, answers=["9876543", "Call us", "en", "off", "@mychan"])
+out = good("it is set up, step by step", "bot setup", lambda o: "@ddtest_bot" in o, answers=["9876543", "Call us", "en", "off", "@mychan", ""])
 env_ = admin.read_env(path("bot.env"))
 check("  with all of it", (env_["BOT_TOKEN"], env_["ADMIN_IDS"], env_["SUPPORT_TEXT"], env_["BOT_LANG"], env_["PREMIUM_EMOJI"],
                            env_["JOIN_CHANNEL"]) == (TOKEN, "9876543", "Call us", "en", "0", "@mychan"), sorted(env_))
@@ -434,12 +434,20 @@ check("  its token neither shown nor logged", TOKEN not in out and TOKEN not in 
 good("one setting changed", "bot set language fa")
 now_ = admin.read_env(path("bot.env"))
 check("  and nothing else", {k for k in env_ if env_[k] != now_[k]} == {"BOT_LANG"}, {k for k in env_ if env_[k] != now_[k]})
+out = good("a proxy to Telegram", "bot set proxy socks5://me:hush-hush@127.0.0.1:2097")
+check("  is kept, its password not shown", admin.read_env(path("bot.env"))["TELEGRAM_PROXY"] == "socks5://me:hush-hush@127.0.0.1:2097"
+      and "hush" not in out and "hush" not in good("  nor by the bot's page", "bot", lambda o: "me:***@127.0.0.1:2097" in o)
+      and "hush" not in "".join(str(tuple(r)) for r in S.q("SELECT * FROM admin_audit")))
+good("another setting leaves it", "bot set language fa")
+check("  as it was", "hush-hush" in admin.read_env(path("bot.env"))["TELEGRAM_PROXY"])
+good("the proxy off", "bot set proxy none")
+check("  is off", admin.read_env(path("bot.env"))["TELEGRAM_PROXY"] == "")
 good("the channel off", "bot set channel none")
 check("  is off", admin.read_env(path("bot.env"))["JOIN_CHANNEL"] == "")
 good("a private channel, with its link", "bot set channel -1001234567 https://t.me/+AbCdEfGh12")
 good("its settings are shown", "bot", lambda o: "-1001234567 https://t.me/+AbCdEfGh12" in o and TOKEN not in o)
 typed[:] = [""]
-good("set up again with nothing typed", "bot setup", answers=[""] * 5)
+good("set up again with nothing typed", "bot setup", answers=[""] * 6)
 last = admin.read_env(path("bot.env"))
 check("  changes nothing", last["BOT_TOKEN"] == TOKEN and last["JOIN_CHANNEL"] == "-1001234567" and last["BOT_LANG"] == "fa")
 refused("nor sends a message to nobody known", "bot send everyone hi", "all")
