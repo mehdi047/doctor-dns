@@ -7227,10 +7227,16 @@ exit 0
 #        "    set open {\n        type ipv4_addr\n        flags timeout\n    }\n"
 #        % ((TRACE_TABLE,) * 3),
 #        a_set("private", PRIVATE, True), count,
+#        # Only from the address L2TP gave them. In prerouting: Ubuntu 22.04's
+#        # kernel, 5.15, refuses this look-up in forward, and all of it with it.
+#        "    chain given {\n"
+#        "        type filter hook prerouting priority -140 ; policy accept ;\n"
+#        "        iifname \"ppp*\" ip saddr @open fib saddr . iif oif missing drop\n"
+#        "    }\n"
 #        "    chain forward {\n"
 #        "        type filter hook forward priority -30 ; policy accept ;\n"
 #        "        iifname { \"wg0\", \"ovpn-udp\", \"ovpn-tcp\" } ip saddr @open jump leave\n"
-#        "        iifname \"ppp*\" ip saddr @open fib saddr . iif oif exists jump leave\n"
+#        "        iifname \"ppp*\" ip saddr @open jump leave\n"
 #        "        ip daddr @open ct state established,related jump back\n",
 #        "        iifname \"%s\" oifname \"%s\" drop\n" % (out, out) if ours else "",
 #        "    }\n"
@@ -11578,9 +11584,14 @@ exit 0
 #    return [str(x) for x in value] if isinstance(value, list) else None
 #
 #
+#def vpn_runs_on(store, relay):
+#    """Not on a single server: it is relay and exit both, and runs no VPN."""
+#    return store.setting("single:" + relay) != "1"
+#
+#
 #def wg_relay_enabled(store, relay):
 #    only = wg_list(store, "wg_relays")
-#    return only is None or relay in only
+#    return (only is None or relay in only) and vpn_runs_on(store, relay)
 #
 #
 #def wg_plan_allows(store, user):
@@ -12070,7 +12081,8 @@ exit 0
 #        only = json.loads(ovpn_setting(store, "ovpn_relays") or "null")
 #    except ValueError:
 #        only = None
-#    return not isinstance(only, list) or relay in [str(x) for x in only]
+#    return ((not isinstance(only, list) or relay in [str(x) for x in only])
+#            and vpn_runs_on(store, relay))
 #
 #
 #def ovpn_endpoint_host(store, relay):
@@ -12265,8 +12277,9 @@ exit 0
 #
 #def ovpn_view(store, user, relays):
 #    """A customer's OpenVPN, for their page and the bot: whether it is
-#    offered, and their profiles - without the keys."""
-#    devices = ovpn_devices_of(store, user["id"])
+#    offered, and their profiles - without the keys. One made for a single
+#    server, by a panel that still offered it there, never works: not shown."""
+#    devices = [d for d in ovpn_devices_of(store, user["id"]) if vpn_runs_on(store, d["relay"])]
 #    recent = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
 #    cal = calendar_of(store)
 #    shown = shown_relays(store, user, relays)
@@ -12456,7 +12469,7 @@ exit 0
 #
 #def l2tp_relay_enabled(store, relay):
 #    only = wg_list(store, "l2tp_relays")
-#    return only is None or relay in only
+#    return (only is None or relay in only) and vpn_runs_on(store, relay)
 #
 #
 #def l2tp_plan_allows(store, user):
@@ -15949,7 +15962,10 @@ exit 0
 #def trace_who(store, uid, relay):
 #    """Whose way a relay opens for a watch that shows addresses: what this
 #    customer has there of WireGuard, OpenVPN and L2TP; None when nothing, or
-#    their service is not active."""
+#    their service is not active - nor on a single server, which has none of
+#    the three: what a customer opens by address never comes to it."""
+#    if store.setting("single:" + relay) == "1":
+#        return None
 #    user = store.one("SELECT * FROM users WHERE id = ?", (uid,))
 #    if not user or user["status"] != "active":
 #        return None
@@ -33836,6 +33852,8 @@ exit 0
 #    """Names that leave from the relay itself, not from the exit (#20)."""
 #    row = STORE.one("SELECT value FROM settings WHERE key = 'local_names'")
 #    names = (row["value"] if row else "") or ""
+#    if one_server() and not names.strip():
+#        return ""                       # every name leaves from this one server
 #    return ("<div class='card'><h2>خروج از خود رله (ایران)</h2>"
 #            "<form method='post' action='/%s/local-names'>"
 #            "<textarea name='names' dir='ltr' rows='5' style='width:100%%' "
@@ -40082,7 +40100,8 @@ exit 0
 #    key, s = VPN_KEYS[name], setting
 #    plans, relays = wg_list(key + "_plans"), wg_list(key + "_relays")
 #    form = {"on": "1" if s(key + "_on") == "1" else "0",
-#            "relay": [r for r in relay_list() if relays is None or r in relays],
+#            "relay": [r for r in (relay_list() if key == "proxy" else vpn_relays())
+#                      if relays is None or r in relays],
 #            "plan": [str(p["id"]) for p in vpn_plans()] if plans is None else plans,
 #            "plans_mode": "all" if plans is None else "some"}
 #    if key == "proxy":
@@ -40220,8 +40239,7 @@ exit 0
 #        "<p class='muted'>کنسول‌ها برای پروکسی رمز نمی‌پرسند، پس فقط آی‌پی‌های ثبت‌شدهٔ مشتری‌های فعال "
 #        "اجازه دارند، حتی اگر قفل رله باز باشد. سایت‌های قالب مشتری مثل همیشه از سرور خارج "
 #        "می‌روند. همه‌اش در حجم مشتری حساب می‌شود و با تمام شدن سرویس قطع می‌شود.</p>"
-#        "<p class='muted'>سایتی که در قالب نیست و در ایران فیلتر است، از پروکسی هم باز نمی‌شود، چون "
-#        "رله خودش در ایران است؛ اسمش را به قالب اضافه کنید.</p>"
+#        "%s"
 #        "<p class='muted'>فقط پورت‌های وب (۸۰ و ۴۴۳) باز است و شبکهٔ داخلی و سرورهای خودتان از "
 #        "پروکسی دیده نمی‌شوند. بهتر است مشتری DNS سرویس را هم روی کنسول نگه دارد.</p>"
 #        "</details></div>"
@@ -40232,7 +40250,11 @@ exit 0
 #           "" if block else " checked", " checked" if block else "",
 #           "".join(relay_rows) or "<span class='muted'>هنوز رله‌ای نیست</span>",
 #           " checked" if picked_plans is None else "",
-#           " checked" if picked_plans is not None else "", plan_rows))
+#           " checked" if picked_plans is not None else "", plan_rows,
+#           "<p class='muted'>سایتی که در قالب نیست با اینترنت خود همین سرور باز می‌شود.</p>"
+#           if one_server() else
+#           "<p class='muted'>سایتی که در قالب نیست و در ایران فیلتر است، از پروکسی هم باز نمی‌شود، چون "
+#           "رله خودش در ایران است؛ اسمش را به قالب اضافه کنید.</p>"))
 #    if live:
 #        rows = []
 #        for ip, on in sorted(live.items(), key=lambda x: -sum(n for _, n in x[1]))[:200]:
@@ -43140,6 +43162,14 @@ exit 0
 #                         " WHERE i.ip = ?" + extra, (target,) + args))
 #
 #
+#def only_singles():
+#    """Whether no relay reports here, only single servers - this one may be
+#    it. None of them has a VPN, so none can see where a customer goes by
+#    address."""
+#    relays = relay_list()
+#    return one_server() or bool(relays) and all(is_single_server(ip) for ip in relays)
+#
+#
 #def trace_part(job, running):
 #    """The addresses the customer's devices opened, and - while the way is
 #    open - what the customer does for it."""
@@ -43196,14 +43226,26 @@ exit 0
 #                % (html.escape(x[0]), html.escape(x[2].upper()), x[1], human(x[3]),
 #                   html.escape(x[5]) or "—", "سرور خارج" if x[4] else "مستقیم") for x in rows)))
 #    if not got and not running:
-#        out.append("<p class='muted'>رله‌ای آی‌پی‌ها را نفرستاد.</p>")
+#        out.append("<p class='muted'>رله‌ای آی‌پی‌ها را نفرستاد. رلهٔ این مشتری باید روشن و روی "
+#                   "نسخهٔ تازه باشد؛ تک‌سرورها آی‌پی‌ها را نمی‌بینند.</p>")
 #    return "".join(out)
+#
+#
+#def vpn_relays():
+#    """The relays a VPN can run on: not the single servers joined here."""
+#    return [r for r in relay_list() if not is_single_server(r)]
+#
+#
+#def no_vpn_card(name):
+#    """A VPN's tab on a single server, reached by its address: it is off the menu."""
+#    return ("<div class='card'><h2>%s</h2><p class='muted'>وایرگارد، OpenVPN و L2TP روی تک‌سرور کار "
+#            "نمی‌کنند؛ نصب دو سروری لازم دارند.</p></div>" % name)
 #
 #
 #def wg_ready_relays():
 #    """The relays WireGuard is ready on and the admin left it on."""
 #    only = wg_list("wg_relays")
-#    return [r for r in relay_list() if wg_setting("wg_pub:" + r)
+#    return [r for r in vpn_relays() if wg_setting("wg_pub:" + r)
 #            and (only is None or r in only)]
 #
 #
@@ -43269,8 +43311,10 @@ exit 0
 #def wg_admin_page(p):
 #    """The WireGuard tab: what is happening, every choice the admin has, and
 #    the configs, newest connection first."""
+#    if one_server():
+#        return no_vpn_card("وایرگارد")
 #    on = wg_on()
-#    relays = relay_list()
+#    relays = vpn_relays()
 #    picked_relays = wg_list("wg_relays")
 #    picked_plans = wg_list("wg_plans")
 #    stamp = datetime.now(timezone.utc)
@@ -43509,7 +43553,8 @@ exit 0
 #        only = json.loads(ovpn_setting(store, "ovpn_relays") or "null")
 #    except ValueError:
 #        only = None
-#    return not isinstance(only, list) or relay in [str(x) for x in only]
+#    return ((not isinstance(only, list) or relay in [str(x) for x in only])
+#            and not is_single_server(relay))
 #
 #
 #def ovpn_endpoint_host(store, relay):
@@ -43710,6 +43755,8 @@ exit 0
 #def ovpn_admin_page(p):
 #    """The OpenVPN tab: what is happening, the admin's choices, and the
 #    profiles, newest connection first."""
+#    if one_server():
+#        return no_vpn_card("OpenVPN")
 #    on = ovpn_on(STORE)
 #    try:
 #        picked = json.loads(ovpn_setting(STORE, "ovpn_relays") or "null")
@@ -43732,7 +43779,7 @@ exit 0
 #        except (KeyError, TypeError):
 #            digest = ""
 #    rows = []
-#    for r in relay_list():
+#    for r in vpn_relays():
 #        error = ovpn_setting(STORE, "ovpn_error:" + r)
 #        state = ("<span class='bad'>%s</span>" % html.escape(error) if error
 #                 else "خاموش" if not on
@@ -43835,6 +43882,8 @@ exit 0
 #def l2tp_admin_page(p):
 #    """The L2TP tab: what is happening, the admin's choices, the key, and
 #    the accounts, newest connection first."""
+#    if one_server():
+#        return no_vpn_card("L2TP")
 #    on = setting("l2tp_on") == "1"
 #    picked_relays = wg_list("l2tp_relays")
 #    picked_plans = wg_list("l2tp_plans")
@@ -43855,7 +43904,7 @@ exit 0
 #                                             " checked" if checked else "", label))
 #
 #    relay_rows = []
-#    for r in relay_list():
+#    for r in vpn_relays():
 #        error = setting("l2tp_error:" + r)
 #        try:
 #            seen = int(setting("l2tp_seen:" + r) or 0)
@@ -45123,6 +45172,7 @@ exit 0
 #    p = CFG["ADMIN_PATH"]
 #    job, age = watch_now()
 #    running = watch_running(job, age)
+#    single = only_singles()
 #    out = ["<div id='watch'></div><div class='card'><h2>دامنه‌هایی که مشتری باز می‌کند "
 #           "<span class='muted'>(d-dns-watch)</span></h2>"
 #           "<p class='muted'>برای پیدا کردن اینکه یک سرویس چه دامنه‌ای لازم دارد: مشتری را "
@@ -45137,13 +45187,17 @@ exit 0
 #           "<select name='seconds'><option value='60'>۱ دقیقه</option>"
 #           "<option value='120' selected>۲ دقیقه</option>"
 #           "<option value='300'>۵ دقیقه</option>"
+#           "%s</form>%s" % (p, "</select><button>شروع</button>" if single else
 #           "<option value='600'>۱۰ دقیقه (فقط با آی‌پی‌ها)</option></select>"
 #           "<label><input type='checkbox' name='ips' value='1'> آی‌پی‌ها را هم نشان بده</label>"
-#           "<button>شروع</button></form>"
+#           "<button>شروع</button>",
+#           "<p class='muted'>آی‌پی‌ها روی تک‌سرور دیده نمی‌شوند: آن‌ها از داخل وایرگارد، OpenVPN یا L2TP "
+#           "مشتری شمرده می‌شوند و این سه در نصب تک‌سروری خاموش‌اند. بازی‌ای که بدون دامنه وصل شود "
+#           "اصلاً از تک‌سرور رد نمی‌شود. برای دیدنشان نصب دو سروری لازم است: یک ماشین در ایران و یکی بیرون از آن.</p>" if single else
 #           "<p class='muted'>«آی‌پی‌ها» برای بازی‌ای است که بدون دامنه وصل می‌شود. مشتری باید وایرگارد، "
 #           "OpenVPN یا L2TP داشته باشد. در این مدت همهٔ اینترنت همان یک مشتری از رله و با آی‌پی رله "
 #           "می‌رود و از حجمش کم می‌شود (در L2TP فقط اگر «همهٔ اینترنت از رله» روشن باشد)، پس به او خبر بدهید. سر وقت خودش بسته می‌شود؛ فقط آی‌پی، پورت و "
-#           "حجم دیده می‌شود، نه محتوا، و نتیجه یک روز می‌ماند.</p>" % p]
+#           "حجم دیده می‌شود، نه محتوا، و نتیجه یک روز می‌ماند.</p>")]
 #    if job:
 #        results = STORE.q("SELECT * FROM watch_results WHERE job_id = ? ORDER BY relay",
 #                          (job.get("id"),))
@@ -50402,6 +50456,9 @@ exit 0
 #            seconds = int(seconds) if seconds in ("60", "120", "300", "600") else 120
 #            job = {"id": secrets.token_hex(6), "target": target, "asked_at": now()}
 #            if one("ips") == "1":
+#                if only_singles():
+#                    return self.redirect("logs?m=!روی تک‌سرور آی‌پی‌ها دیده نمی‌شوند؛ بدون آن تیک "
+#                                         "شروع کنید تا دامنه‌ها را ببینید")
 #                user = watch_who(target) if target else None
 #                if not user:
 #                    return self.redirect("logs?m=!برای دیدن آی‌پی‌ها نام کاربری یک مشتری را "
@@ -51621,6 +51678,12 @@ exit 0
 #            return self.redirect("api?m=%s" % ("آدرس ربات ذخیره شد" if link
 #                                               else "آدرس ربات برداشته شد"))
 #
+#        # Off always goes through; on would be a switch with nothing behind it.
+#        if rest in ("wg-save", "ovpn-save", "l2tp-save") and one("on") == "1" and one_server():
+#            return self.redirect({"wg-save": "wireguard", "ovpn-save": "openvpn"}.get(rest, "l2tp")
+#                                 + "?m=!وایرگارد، OpenVPN و L2TP روی تک‌سرور کار نمی‌کنند؛ نصب دو "
+#                                 "سروری لازم دارند")
+#
 #        if rest == "wg-save":
 #            vals = {k: one(k).strip() for k in ("port", "ips", "mtu", "keepalive", "unused",
 #                                                 "name")}
@@ -51640,7 +51703,7 @@ exit 0
 #                return back("!Keepalive عددی از ۰ تا ۱۲۰ ثانیه است")
 #            if not WG_NAME_RE.fullmatch(vals["name"]):
 #                return back("!اسم تونل حداکثر ۱۵ حرف انگلیسی، عدد یا - _ . است")
-#            known = relay_list()
+#            known = vpn_relays()
 #            ticked = [r for r in params.get("relay", []) if r in known]
 #            plan_ids = {str(r["id"]) for r in STORE.q("SELECT id FROM plans")}
 #            plans = [x for x in params.get("plan", []) if x in plan_ids]
@@ -51679,7 +51742,7 @@ exit 0
 #            net, bad = vpn_net_form("ovpn", one("mtu").strip(), one("dns"))
 #            if bad:
 #                return back(bad)
-#            known = relay_list()
+#            known = vpn_relays()
 #            ticked = [r for r in params.get("relay", []) if r in known]
 #            settings = {**net, "ovpn_on": "1" if one("on") == "1" else "0",
 #                        "ovpn_udp": ports["udp"], "ovpn_tcp": ports["tcp"],
@@ -51696,7 +51759,7 @@ exit 0
 #
 #        if rest == "l2tp-save":
 #            back = lambda m: self.redirect("l2tp?m=" + m)
-#            known = relay_list()
+#            known = vpn_relays()
 #            ticked = [r for r in params.get("relay", []) if r in known]
 #            plan_ids = {str(r["id"]) for r in STORE.q("SELECT id FROM plans")}
 #            plans = [x for x in params.get("plan", []) if x in plan_ids]
@@ -52593,8 +52656,8 @@ exit 0
 #def ipway_line():
 #    """How the way the addresses take is doing, a line for each relay."""
 #    if one_server():
-#        return ("<p class='bad'>این سرور هم رله است و هم خارج؛ وایرگارد و OpenVPN اینجا نیستند، "
-#                "پس این لیست کاری نمی‌کند.</p>")
+#        return ("<p class='bad'>وایرگارد و OpenVPN روی تک‌سرور نیستند، پس این لیست اینجا کاری "
+#                "نمی‌کند.</p>")
 #    if not (wg_on() or setting("ovpn_on") == "1"
 #            or (setting("l2tp_on") == "1" and setting("l2tp_through") == "1")):
 #        return ("<p class='bad'>وایرگارد و OpenVPN خاموش‌اند؛ تا یکی را از تنظیمات روشن نکنید، "
@@ -52657,7 +52720,9 @@ exit 0
 #                       % (html.escape(shown_net(r["cidr"])), group_cell(groups.get(r["group_id"])),
 #                          html.escape(r["note"] or ""), show_date(r["added_at"] or ""), p,
 #                          html.escape(r["cidr"])))
-#        out.append("</table>" + ipway_line())
+#        out.append("</table>")
+#    if rows or one_server():
+#        out.append(ipway_line())
 #    out.append("<p class='muted'>برای بازی یا برنامه‌ای که مستقیم به آی‌پی وصل می‌شود و DNS رویش "
 #               "اثر ندارد؛ فقط برای مشتری‌های وایرگارد و OpenVPN. یک آی‌پی، یک رنج مثل "
 #               "<bdi dir='ltr'>34.107.0.0/17</bdi> یا چندتا با فاصله بنویسید. گروه و تیک قالب‌ها مثل "
@@ -60561,7 +60626,7 @@ exit 0
 #
 #def vpn_relay(name, which, on):
 #    vpn_named(name)
-#    known, f = A.relay_list(), vpn_form(name)
+#    known, f = A.relay_list() if name == "console-proxy" else A.vpn_relays(), vpn_form(name)
 #    picked = known if which == "all" else [server(which, known)]
 #    vpn_save(name, relay=[r for r in known if (r in picked and on) or
 #                          (r in f["relay"] and r not in picked)])
@@ -61322,7 +61387,7 @@ exit 0
 #    if kind == "vpn_relays":
 #        f = vpn_form(of) if vpn_named(of) else {}
 #        return [(r, mark(r in f["relay"], r), A.setting("server_name:" + r) or "")
-#                for r in A.relay_list()]
+#                for r in (A.relay_list() if of == "console-proxy" else A.vpn_relays())]
 #    if kind == "vpn_fields":
 #        f = vpn_form(of) if vpn_named(of) else {}
 #        return [(k, "%s: %s" % (k, vpn_value(of, k, f)), about)
@@ -70658,6 +70723,7 @@ exit 0
 #"آی‌پی:": "IP:",
 #"آی‌پی‌ها": "IPs",
 #"آی‌پی‌ها را هم نشان بده": "Show IP addresses too",
+#"آی‌پی‌ها روی تک‌سرور دیده نمی‌شوند: آن‌ها از داخل وایرگارد، OpenVPN یا L2TP مشتری شمرده می‌شوند و این سه در نصب تک‌سروری خاموش‌اند. بازی‌ای که بدون دامنه وصل شود اصلاً از تک‌سرور رد نمی‌شود. برای دیدنشان نصب دو سروری لازم است: یک ماشین در ایران و یکی بیرون از آن.": "IP addresses are not shown on a single server: they are counted inside the customer's WireGuard, OpenVPN or L2TP, and those three are off in the single-server install. A game that connects without a domain never passes through a single server. To see them you need the two-server install: one machine in Iran and one outside it.",
 #"آی‌پی‌ها — رله": "IP addresses — relay",
 #"آی‌پی‌های ثبت‌شده": "Registered IPs",
 #"آی‌پی‌های شما (": "Your IP addresses (",
@@ -70933,7 +70999,6 @@ exit 0
 #"این سرور خارج در فهرست نیست": "This exit server is not in the list",
 #"این سرور در فهرست نیست": "This server is not in the list",
 #"این سرور دوباره به مشتری‌ها داده می‌شود": "This server is given to customers again",
-#"این سرور هم رله است و هم خارج؛ وایرگارد و OpenVPN اینجا نیستند، پس این لیست کاری نمی‌کند.": "This server is relay and exit both; WireGuard and OpenVPN are not on it, so this list does nothing.",
 #"این سرور و بعد همهٔ رله‌ها، نودها و تک‌سرورها به نسخهٔ": "Upgrade this server, then every relay, node and single server, to",
 #"این سرور پیدا نشد.": "Server not found.",
 #"این سرور — پنل": "This server — panel",
@@ -72015,7 +72080,7 @@ exit 0
 #"رله:": "Relay:",
 #"رلهٔ": "relay",
 #"رله‌ای": "relay",
-#"رله‌ای آی‌پی‌ها را نفرستاد.": "No relay sent the addresses.",
+#"رله‌ای آی‌پی‌ها را نفرستاد. رلهٔ این مشتری باید روشن و روی نسخهٔ تازه باشد؛ تک‌سرورها آی‌پی‌ها را نمی‌بینند.": "No relay sent the addresses. This customer's relay must be up and on the new version; single servers do not see addresses.",
 #"رله‌ها": "Relays",
 #"رله‌ها (": "Relays (",
 #"رله‌ها از سرورهای خارج دیگر بروند": "The relays go through the other exit servers",
@@ -72153,6 +72218,7 @@ exit 0
 #"روی این سرور وایرگارد نیست؛ سرور دیگری را انتخاب کنید": "That server has no WireGuard; choose another",
 #"روی این پورت SOCKS5 نیست": "There is no SOCKS5 on this port",
 #"روی اینترنتی کار می‌کند که آی‌پی‌اش ثبت شده باشد. اگر کار نکرد،": "It works on a connection whose IP address is registered. If it does not work,",
+#"روی تک‌سرور آی‌پی‌ها دیده نمی‌شوند؛ بدون آن تیک شروع کنید تا دامنه‌ها را ببینید": "A single server does not see addresses; start without that tick to see the domains",
 #"روی تک‌سرور ۴۴۳ و ۸۰ مال مشتری‌هاست": "On a single server 443 and 80 belong to the customers",
 #"روی خود سرور اجرا کنید": "Run it on the server itself",
 #"روی رله (گوش بدهد)": "On the relay (listen)",
@@ -72230,6 +72296,7 @@ exit 0
 #"سایت و ساب": "Site and sub",
 #"سایت و مخزن": "Sites and repositories",
 #"سایتی ندارد": "has no site",
+#"سایتی که در قالب نیست با اینترنت خود همین سرور باز می‌شود.": "A site that is not in the template opens over this server's own internet.",
 #"سایتی که در قالب نیست و در ایران فیلتر است، از پروکسی هم باز نمی‌شود، چون رله خودش در ایران است؛ اسمش را به قالب اضافه کنید.": "A site that is not in the template and is filtered in Iran does not open through the proxy either, because the relay itself is in Iran; add its name to the template.",
 #"سایت‌ها از تونل شما می‌روند": "The sites go through your tunnel",
 #"سایت‌ها، HTTPS — لازم": "Sites, HTTPS - needed",
@@ -73063,8 +73130,11 @@ exit 0
 #"وایرگارد هنوز روی هیچ رله‌ای آماده نیست؛ یک دقیقه بعد دوباره امتحان کنید": "WireGuard is not ready on any relay yet; try again in a minute",
 #"وایرگارد هنوز روی هیچ سروری آماده نیست؛ چند دقیقهٔ دیگر دوباره امتحان کنید": "WireGuard is not ready on any server yet; try again in a few minutes",
 #"وایرگارد و OpenVPN خاموش‌اند؛ تا یکی را از تنظیمات روشن نکنید، این لیست کاری نمی‌کند.": "WireGuard and OpenVPN are off; until you turn one on in the settings, this list does nothing.",
+#"وایرگارد و OpenVPN روی تک‌سرور نیستند، پس این لیست اینجا کاری نمی‌کند.": "WireGuard and OpenVPN are not on a single server, so this list does nothing here.",
 #"وایرگارد کاربر": "Customer's WireGuard",
 #"وایرگارد:": "WireGuard:",
+#"وایرگارد، OpenVPN و L2TP روی تک‌سرور کار نمی‌کنند؛ نصب دو سروری لازم دارند": "WireGuard, OpenVPN and L2TP do not work on a single server; they need the two-server install",
+#"وایرگارد، OpenVPN و L2TP روی تک‌سرور کار نمی‌کنند؛ نصب دو سروری لازم دارند.": "WireGuard, OpenVPN and L2TP do not work on a single server; they need the two-server install.",
 #"وایلد ریفت": "Wild Rift",
 #"وب‌سوکت مشترک — رمز ندارد": "Shared WebSocket — no encryption",
 #"وب‌سوکت — رمز ندارد": "WebSocket — no encryption",

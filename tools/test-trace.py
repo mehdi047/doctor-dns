@@ -175,6 +175,31 @@ for k in ("trace:" + R1,):
 panel.record_trace(store, R2, None)
 check("gone after a day", not store.q("SELECT 1 FROM settings WHERE key LIKE 'trace:%'"))
 
+print("a single server, which has no VPN to count in")
+check("with relays only, the tick is there", "name='ips'" in admin.watch_card(lambda t: t))
+store.set_setting("single:" + R1, "1")
+check("one of two is single: the tick stays, and nobody's way is opened on that one",
+      "name='ips'" in admin.watch_card(lambda t: t) and panel.trace_who(store, 1, R1) is None
+      and panel.trace_who(store, 1, R2) is not None)
+store.set_setting("single:" + R2, "1")
+page = admin.watch_card(lambda t: t)
+check("all single: no tick and no ten minutes, the reason in their place, the names as ever",
+      "name='ips'" not in page and "value='600'" not in page and "آی‌پی‌ها روی تک‌سرور دیده نمی‌شوند" in page
+      and "watch-start" in page and page.count("<select") == page.count("</select>") == 1, page[:900])
+went, j2 = act("watch-start", target="ali", seconds="600", ips="1")
+check("  asked for anyway, it says why and starts nothing", "m=!" in went and j2["id"] == j["id"], went)
+went, j2 = act("watch-start", target="ali", seconds="120")
+check("  the names still start", "m=!" not in went and j2["id"] != j["id"] and "uid" not in j2, went)
+for r in (R1, R2):
+    store.set_setting("single:" + r, "")
+lone, admin.one_server = admin.one_server, lambda: True
+page = admin.watch_card(lambda t: t)
+why = page[page.find("<p class='muted'>آی‌پی‌ها روی تک‌سرور"):].split("</p>")[0]
+check("the same on a single server with its own panel", "name='ips'" not in page and why)
+check("  its pages swap the words of two servers, and the reason stays as written",
+      admin.one_server_words(why) == why, admin.one_server_words(why))
+admin.one_server = lone
+
 print("the relay")
 said, sync.is_single = [], lambda: False
 sync.IPWAY = sync.WATCH = __file__
@@ -265,6 +290,12 @@ check("private networks and port 25 leave the chain before anything is let by",
       text.index("ip daddr @private return") < text.index("tcp dport 25 return")
       < text.index("meta mark set meta mark | 0x40000000"))
 check("the addresses have a time limit", "flags timeout" in text)
+# Ubuntu 22.04's kernel (5.15.0-46) takes that look-up in prerouting only, and
+# refused the whole table: no address was ever shown there.
+where = text.index("fib saddr . iif oif missing drop")
+check("L2TP's own-address look-up is in prerouting, where every kernel takes it",
+      text.count("fib ") == 1 and text.rindex("type filter hook ", 0, where)
+      == text.index("type filter hook prerouting"))
 for t in (sync.wg_nft_text(1), sync.ovpn_nft_text(), sync.l2tp_nft_text()):
     lines = t.split("chain forward")[1].splitlines()
     check("each lock: the mark, then the drops", "0x40000000 == 0x40000000 accept" in lines[2]

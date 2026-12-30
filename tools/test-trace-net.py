@@ -173,6 +173,15 @@ try:
     check("a connection that was open is cut too", "ok" in said and said.strip().endswith("cut"), said)
     way("trace", {"addrs": ["10.68.0.2"], "seconds": 60})
     check("another address in its place", tcp(C, GAME) == "203.0.113.1" and not tcp(A, GAME))
+    # Another L2TP line sending as the watched customer: dropped on the way in.
+    sh("ip link add ppp1 type veth peer name eth1 netns %s" % B, R)
+    sh("ip link set ppp1 up", R)
+    sh("ip addr add 10.68.0.2/32 dev eth1; ip link set eth1 up; ip route add 10.68.0.1/32 dev eth1;"
+       " ip route add %s/32 via 10.68.0.1 dev eth1 src 10.68.0.2" % GAME, B)
+    before = sum(r[3] for r in way("traced").get("rows") or [])
+    udp(B, GAME)
+    check("an L2TP line that sends from the watched customer's address is not let out",
+          sum(r[3] for r in way("traced").get("rows") or []) == before)
     check("what was counted is kept", way("traced").get("rows"))
     check("no more than ten minutes, and only a customer's address",
           way("trace", {"addrs": ["10.66.0.2"], "seconds": 601}).get("error")

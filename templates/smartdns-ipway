@@ -811,10 +811,16 @@ def trace_nft(out, ours):
         "    set open {\n        type ipv4_addr\n        flags timeout\n    }\n"
         % ((TRACE_TABLE,) * 3),
         a_set("private", PRIVATE, True), count,
+        # Only from the address L2TP gave them. In prerouting: Ubuntu 22.04's
+        # kernel, 5.15, refuses this look-up in forward, and all of it with it.
+        "    chain given {\n"
+        "        type filter hook prerouting priority -140 ; policy accept ;\n"
+        "        iifname \"ppp*\" ip saddr @open fib saddr . iif oif missing drop\n"
+        "    }\n"
         "    chain forward {\n"
         "        type filter hook forward priority -30 ; policy accept ;\n"
         "        iifname { \"wg0\", \"ovpn-udp\", \"ovpn-tcp\" } ip saddr @open jump leave\n"
-        "        iifname \"ppp*\" ip saddr @open fib saddr . iif oif exists jump leave\n"
+        "        iifname \"ppp*\" ip saddr @open jump leave\n"
         "        ip daddr @open ct state established,related jump back\n",
         "        iifname \"%s\" oifname \"%s\" drop\n" % (out, out) if ours else "",
         "    }\n"

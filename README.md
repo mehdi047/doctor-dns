@@ -790,7 +790,7 @@ config the page gives; L2TP needs "Send All Traffic" on. It is not a way past
 filtering: the traffic leaves from the relay, inside Iran. It closes by itself,
 or at once with **Close it now**, and private networks and port 25 stay shut.
 Tell the customer first: it shows everywhere their device connects, though not
-what it says.
+what it says. A single server has no such tick: it runs none of the three VPNs.
 
 **`d-dns-bot-logs`** (exit) — the Telegram bot's log, its token masked:
 `-f` live, `-e` only what went wrong, `-n 500` more lines. Also on the admin

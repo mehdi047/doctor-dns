@@ -796,7 +796,7 @@ def vpn_plan(name, which, on):
 
 def vpn_relay(name, which, on):
     vpn_named(name)
-    known, f = A.relay_list(), vpn_form(name)
+    known, f = A.relay_list() if name == "console-proxy" else A.vpn_relays(), vpn_form(name)
     picked = known if which == "all" else [server(which, known)]
     vpn_save(name, relay=[r for r in known if (r in picked and on) or
                           (r in f["relay"] and r not in picked)])
@@ -1557,7 +1557,7 @@ def picks(kind, of=""):
     if kind == "vpn_relays":
         f = vpn_form(of) if vpn_named(of) else {}
         return [(r, mark(r in f["relay"], r), A.setting("server_name:" + r) or "")
-                for r in A.relay_list()]
+                for r in (A.relay_list() if of == "console-proxy" else A.vpn_relays())]
     if kind == "vpn_fields":
         f = vpn_form(of) if vpn_named(of) else {}
         return [(k, "%s: %s" % (k, vpn_value(of, k, f)), about)

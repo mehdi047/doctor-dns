@@ -226,6 +226,70 @@ quiet = [l.strip() for l in LOGIC.splitlines()
          if re.match(r"\s*\[ .* \] && .*(2>&1|2>/dev/null)\s*$", l) and "||" not in l]
 check("no other command that is allowed to fail ends the script", not quiet, quiet)
 
+print("no VPN on a single server, and none offered there")
+panel, admin = load("templates/smartdns-panel", "panel_vpn"), load("templates/smartdns-admin", "admin_vpn")
+db = os.path.join(tmp, "vpn.db")
+store = panel.Store(db)
+RELAY, SOLO = "198.51.100.1", "203.0.113.5"
+store.run("INSERT INTO users (username, created_at, status, max_ips, expires_at) VALUES"
+          " ('ali', ?, 'active', 2, '2099-01-01T00:00:00+00:00')", (panel.now(),))
+ali = store.one("SELECT * FROM users")
+for k, v in {"single:" + SOLO: "1", "wg_on": "1", "wg_pub:" + RELAY: "k", "wg_pub:" + SOLO: "k",
+             "ovpn_on": "1", "l2tp_on": "1", "l2tp_ipsec": "0"}.items():
+    store.set_setting(k, v)
+for name, ways in (("WireGuard", panel.wg_relays_for), ("OpenVPN", panel.ovpn_relays_for),
+                   ("L2TP", panel.l2tp_relays_for)):
+    check("%s: the relay has it, the single server joined here does not" % name,
+          ways(store, ali, [RELAY, SOLO]) == [RELAY], ways(store, ali, [RELAY, SOLO]))
+check("with only single servers a customer is offered none", not (
+    panel.wg_offered(store, ali, [SOLO]) or panel.ovpn_offered(store, ali, [SOLO])
+    or panel.l2tp_offered(store, ali, [SOLO])))
+admin.CFG = {"ADMIN_PATH": "p"}
+admin.STORE = admin.Store(db)
+admin.panel_mod = lambda: panel
+admin.relay_list = lambda: [RELAY, SOLO]
+admin.exit_address = lambda: "203.0.113.2"
+admin.one_server = lambda: False
+tabs = (admin.wg_admin_page, admin.ovpn_admin_page, admin.l2tp_admin_page)
+check("the VPN tabs list the relay alone", all(
+    "value='%s'" % RELAY in t("p") and SOLO not in t("p") for t in tabs))
+check("  the console proxy's, both", SOLO in admin.proxy_admin_page("p"))
+check("  as the terminal and the API do", admin.vpn_form("l2tp")["relay"] == [RELAY]
+      and admin.vpn_form("console-proxy")["relay"] == [RELAY, SOLO])
+
+
+def save(rest, on):
+    h, went = object.__new__(admin.Admin), []
+    h.redirect = went.append
+    h.action(rest, {k: v if isinstance(v, list) else [str(v)] for k, v in dict(admin.vpn_form(
+        {"wg-save": "wireguard", "ovpn-save": "openvpn", "l2tp-save": "l2tp"}[rest]), on=on).items()})
+    return went[-1]
+
+
+for rest, key in (("wg-save", "wg_on"), ("ovpn-save", "ovpn_on"), ("l2tp-save", "l2tp_on")):
+    said = save(rest, "1")
+    check("%s: every relay ticked is still all of them" % rest, "?m=!" not in said
+          and not store.setting(key[:-3] + "_relays"), said)
+check("two servers: the card of names that leave from the relay is there, and the proxy's word on Iran",
+      "<textarea" in admin.local_names_card("p") and "در ایران فیلتر است" in admin.proxy_admin_page("p"))
+admin.one_server = lambda: True
+check("a single server's own panel: the tabs, opened by address, say it does not work there",
+      all("تک‌سرور" in t("p") and "<form" not in t("p") for t in tabs))
+for rest, key in (("wg-save", "wg_on"), ("ovpn-save", "ovpn_on"), ("l2tp-save", "l2tp_on")):
+    said = save(rest, "0")
+    check("%s: off goes through" % rest, "?m=!" not in said and store.setting(key) == "0", said)
+    said = save(rest, "1")
+    check("  on is refused, with the reason", "?m=!" in said and store.setting(key) == "0", said)
+check("no card for names that leave from the relay, until there are some", admin.local_names_card("p") == "")
+store.set_setting("local_names", "a.example.com")
+check("  and then it is there, to empty", "a.example.com" in admin.local_names_card("p"))
+check("the proxy's help does not put this server in Iran", "در ایران" not in admin.proxy_admin_page("p"))
+ips = admin.custom_ips_card("p", {}, "")
+check("the addresses' card says at once that it does nothing here",
+      "این لیست اینجا کاری نمی‌کند" in admin.one_server_words(ips))
+for s in (store, admin.STORE):
+    getattr(getattr(s, "db", None), "close", lambda: None)()
+
 shutil.rmtree(tmp, ignore_errors=True)
 print()
 print("%d FAILED: %s" % (len(fails), "; ".join(fails)) if fails else "all checks passed")

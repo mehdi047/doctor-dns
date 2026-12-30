@@ -3626,9 +3626,14 @@ def wg_list(store, key):
     return [str(x) for x in value] if isinstance(value, list) else None
 
 
+def vpn_runs_on(store, relay):
+    """Not on a single server: it is relay and exit both, and runs no VPN."""
+    return store.setting("single:" + relay) != "1"
+
+
 def wg_relay_enabled(store, relay):
     only = wg_list(store, "wg_relays")
-    return only is None or relay in only
+    return (only is None or relay in only) and vpn_runs_on(store, relay)
 
 
 def wg_plan_allows(store, user):
@@ -4118,7 +4123,8 @@ def ovpn_relay_enabled(store, relay):
         only = json.loads(ovpn_setting(store, "ovpn_relays") or "null")
     except ValueError:
         only = None
-    return not isinstance(only, list) or relay in [str(x) for x in only]
+    return ((not isinstance(only, list) or relay in [str(x) for x in only])
+            and vpn_runs_on(store, relay))
 
 
 def ovpn_endpoint_host(store, relay):
@@ -4313,8 +4319,9 @@ def ovpn_offered(store, user, relays):
 
 def ovpn_view(store, user, relays):
     """A customer's OpenVPN, for their page and the bot: whether it is
-    offered, and their profiles - without the keys."""
-    devices = ovpn_devices_of(store, user["id"])
+    offered, and their profiles - without the keys. One made for a single
+    server, by a panel that still offered it there, never works: not shown."""
+    devices = [d for d in ovpn_devices_of(store, user["id"]) if vpn_runs_on(store, d["relay"])]
     recent = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
     cal = calendar_of(store)
     shown = shown_relays(store, user, relays)
@@ -4504,7 +4511,7 @@ def l2tp_on(store):
 
 def l2tp_relay_enabled(store, relay):
     only = wg_list(store, "l2tp_relays")
-    return only is None or relay in only
+    return (only is None or relay in only) and vpn_runs_on(store, relay)
 
 
 def l2tp_plan_allows(store, user):
@@ -7997,7 +8004,10 @@ TRACE_FRESH = 180
 def trace_who(store, uid, relay):
     """Whose way a relay opens for a watch that shows addresses: what this
     customer has there of WireGuard, OpenVPN and L2TP; None when nothing, or
-    their service is not active."""
+    their service is not active - nor on a single server, which has none of
+    the three: what a customer opens by address never comes to it."""
+    if store.setting("single:" + relay) == "1":
+        return None
     user = store.one("SELECT * FROM users WHERE id = ?", (uid,))
     if not user or user["status"] != "active":
         return None
