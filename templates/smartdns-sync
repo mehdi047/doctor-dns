@@ -2665,7 +2665,8 @@ def qlog_reader(proc):
     for line in proc.stdout:
         try:
             d = json.loads(line)
-            qlog_add(str(d["ip"]), str(d["name"])[:253], str(d["v"])[:60], int(d["t"]))
+            # From the console proxy: said so, as DoT is.
+            qlog_add(("proxy:" if d.get("via") == "proxy" else "") + str(d["ip"]), str(d["name"])[:253], str(d["v"])[:60], int(d["t"]))
         except (ValueError, KeyError, TypeError):
             continue
 

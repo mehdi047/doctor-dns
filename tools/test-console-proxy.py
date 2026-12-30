@@ -9,6 +9,7 @@ import os
 import struct
 import sys
 import tempfile
+import time
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -176,6 +177,99 @@ async def main():
     got = await talk(port, b"GET http://example.com/ HTTP/1.1\r\nX: " + b"a" * 70000 + b"\r\n\r\n")
     check("  a head with no end", not opened and b"200" not in got[:20], got[:60])
     px.asyncio.open_connection = real
+
+    print("what a watch is told")
+    told, px.WATCH_DIR = [], os.path.join(tmp, "watch")
+    px.FEED.send = lambda data, path: told.append((json.loads(data), os.path.basename(path)))
+    await talk(port, connect("store.playstation.com:443"), b"hi")
+    check("nobody watching: nothing", not told, told)
+    os.makedirs(px.WATCH_DIR)
+    open(os.path.join(px.WATCH_DIR, "77"), "w").close()
+    NAMES["shut.example.com"] = "10.10.34.36"
+
+    async def seen(what):
+        px.FEED.looked = -9
+        del told[:]
+        px.asyncio.open_connection = spy
+        await talk(port, connect(what))
+        px.asyncio.open_connection = real
+        return [(e["ip"], e["name"], e["v"], e["a"], to) for e, to in told]
+
+    for what, v, a in (("store.playstation.com:443", "via relay", []),
+                       ("example.com:443", "direct 93.184.216.34", ["93.184.216.34"]),
+                       ("example.com:8443", "refused (port 8443)", []),
+                       ("shut.example.com:443", "filtered in Iran", []),
+                       ("nothing.example.com:443", "no address", [])):
+        got = await seen(what)
+        check("  %s: %s" % (what, v), got == [("127.0.0.1", what.split(":")[0], v, a, "77")], got)
+    write(other="block")
+    got = await seen("example.com:443")
+    check("  one outside the template, when those are shut", [g[2] for g in got]
+          == ["refused (not in the template)"], got)
+    write()
+    got = await seen("a b:443")
+    check("  what is no name is not passed on", not got, got)
+    os.unlink(os.path.join(px.WATCH_DIR, "77"))
+    del opened[:]
+
+    print("one side done")
+    px.HALF = 0.4
+
+    async def mute(r, w):
+        await r.read()                          # hears the end, says nothing
+        await asyncio.sleep(30)
+
+    async def slow(r, w):
+        await r.read()
+        for _ in range(6):                      # longer than HALF, never still for it
+            await asyncio.sleep(0.2)
+            w.write(b"x")
+        w.close()
+
+    async def brief(r, w):
+        w.write(b"bye")
+        w.close()
+
+    async def half(handler, ask, eof=True):
+        s = await asyncio.start_server(handler, "127.0.0.1", 0)
+        at = s.sockets[0].getsockname()[1]
+        write(door={"443": at, "80": at})
+        r, w = await real("127.0.0.1", port)
+        w.write(ask)
+        if ask.startswith(b"CONNECT"):
+            await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 5)
+        if eof:
+            w.write_eof()
+        t0 = time.monotonic()
+        try:
+            got = await asyncio.wait_for(r.read(), 5)
+        except ConnectionError:
+            got = b""
+        except asyncio.TimeoutError:
+            got = None
+        for _ in range(40):
+            if not px.OPEN:
+                break
+            await asyncio.sleep(0.05)
+        took, left = time.monotonic() - t0, bool(px.OPEN)
+        w.close()
+        s.close()
+        return got, took, left
+
+    tunnel, plain = connect("store.playstation.com:443"), \
+        b"GET http://store.playstation.com/ HTTP/1.1\r\n\r\n"
+    for name, ask in (("a tunnel", tunnel), ("a plain request", plain)):
+        got, took, left = await half(mute, ask)
+        check("%s whose client is done and whose site is still: shut soon" % name,
+              got == b"" and took < 3 and not left, (got, took, left))
+        got, took, left = await half(slow, tunnel) if ask is tunnel else (b"xxxxxx", 1, False)
+        check("  and an answer still coming is let finish", got == b"xxxxxx" and not left, (got, took, left))
+    got, took, left = await half(brief, tunnel, eof=False)
+    check("a site that is done, and a client that never says so: shut soon too",
+          got == b"bye" and took < 3 and not left, (got, took, left))
+    got, took, left = await half(brief, plain, eof=False)
+    check("  at once for a plain request", got == b"bye" and took < 0.35 and not left, (got, took, left))
+    write()
 
     print("who is let in")
     write(ips={"203.0.113.9": DNS_PORT})

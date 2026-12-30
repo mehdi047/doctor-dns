@@ -652,6 +652,7 @@ sudo d-dns-watch ali             # one customer - by username, by the label
 sudo d-dns-watch                 # everybody, each line naming who asked
 ```
 
+What a console opens through the console proxy shows too, marked `(PROXY)`.
 `via relay` is already routed. `direct` went around the relay: if the service
 refuses Iran, those are the names to add, with `d-dns domains add` or the panel's
 domains page. `filtered in Iran` is Iran's own block, which no routing gets

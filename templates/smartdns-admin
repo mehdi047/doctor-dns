@@ -1496,7 +1496,8 @@ def qlog_card(user):
                    "<td>%d</td><td>%s</td></tr>"
                    % (html.escape(r["name"]), verdict,
                       html.escape(("%s — %s" % (svc, why)) if svc else why),
-                      html.escape({"dns": "DNS", "doh": "DoH", "dot": "DoT"}.get(r["via"], r["via"] or "")),
+                      html.escape({"dns": "DNS", "doh": "DoH", "dot": "DoT",
+                                   "proxy": "پروکسی"}.get(r["via"], r["via"] or "")),
                       r["hits"], r["last_at"][11:16]))
     out.append("</table></div>")
     return "".join(out)
@@ -12477,7 +12478,7 @@ def watch_card(pre):
            "نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت "
            "(اگر سرویس ایران را قبول نمی‌کند، همین دامنه‌ها را در صفحهٔ دامنه‌ها اضافه "
            "کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT و DoQ هم دیده می‌شوند، با علامت "
-           "(DOH)، (DOT) یا (DOQ) جلویشان.</p>"
+           "(DOH)، (DOT) یا (DOQ) جلویشان، و آنچه کنسول از «پروکسی کنسول» باز می‌کند با (PROXY).</p>"
            "<form method='post' action='/%s/watch-start' class='row'>"
            "<input name='target' dir='ltr' placeholder='نام کاربری یا آی‌پی (خالی = همه)'"
            " maxlength='40' style='min-width:220px'>"

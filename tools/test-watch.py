@@ -320,6 +320,29 @@ check("and --json, which keeps the support report, does not ask - the DoH server
       "feed = None if as_json else EncryptedFeed()" in wsrc)
 shutil.rmtree(feed_dir, ignore_errors=True)
 
+print("the console proxy")
+lines5 = []
+w5 = watch.Watcher({RELAY}, {CUSTOMER: "ali"}, {CUSTOMER}, out=lines5.append)
+said = {"ip": CUSTOMER, "name": "store.playstation.com", "v": "via relay", "a": []}
+for e in (said, said, dict(said, ip="203.0.113.77"), dict(said, name="\x1b[2Jx"), dict(said, v="ok\nx"), "x", None):
+    w5.proxied(e)
+check("what a console opens through it is shown once, marked - its own customer's, and nothing odd",
+      len(lines5) == 1 and "store.playstation.com" in lines5[0] and "(PROXY)" in lines5[0], repr(lines5))
+if hasattr(socket, "AF_UNIX") and os.name != "nt":
+    import importlib.util as _u
+    from importlib.machinery import SourceFileLoader as _L
+    spec = _u.spec_from_loader("px", _L("px", os.path.join(HERE, "..", "templates", "smartdns-proxy")))
+    px = _u.module_from_spec(spec)
+    spec.loader.exec_module(px)
+    px.WATCH_DIR = tempfile.mkdtemp()
+    ears = watch.ProxyFeed(px.WATCH_DIR)
+    if ears.sock:
+        px.FEED.note(CUSTOMER, "a.example.com", "via relay")
+        check("it gets from the one to the other", [e["name"] for e in ears.read()] == ["a.example.com"])
+        ears.close()
+        px.FEED.note(CUSTOMER, "a.example.com", "via relay")
+        check("and a watch that has ended leaves nothing", os.listdir(px.WATCH_DIR) == [])
+
 print("the command itself")
 out = []
 watch.print = lambda *a, **k: out.append(" ".join(str(x) for x in a))

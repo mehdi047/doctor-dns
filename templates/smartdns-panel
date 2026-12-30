@@ -5483,7 +5483,7 @@ def qlog_reasoner(store, user, catalogue):
 
 
 def record_qlog(store, report, catalogue):
-    """A relay's report: {ip | "doh:uid" | "dot:ip": [[name, verdict, first,
+    """A relay's report: {ip | "doh:uid" | "dot:ip" | "proxy:ip": [[name, verdict, first,
     last, hits], ...]}. Only for customers who have it on right now."""
     if not isinstance(report, dict):
         return
@@ -5498,6 +5498,8 @@ def record_qlog(store, report, catalogue):
         else:
             if key.startswith("dot:"):
                 via, key = "dot", key[4:]
+            elif key.startswith("proxy:"):
+                via, key = "proxy", key[6:]
             user = store.one("SELECT u.* FROM users u JOIN ips i ON i.user_id = u.id"
                              " WHERE i.ip = ?", (key,))
         if not user or not user["qlog_until"] or user["qlog_until"] <= now():

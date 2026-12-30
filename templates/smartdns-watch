@@ -10,7 +10,9 @@ usage: d-dns-watch               everybody, each line naming who asked
                                     customer's report for support
 
 DoH and DoT are shown too, marked so: the relay's DoH server hands over each
-encrypted question and its answer while a watch is running.
+encrypted question and its answer while a watch is running. What a console
+opens through the console proxy is marked (PROXY): there the relay asks for the
+name itself, and the console's own DNS shows nothing.
 
 For finding what a service needs routed: have the customer open it until it
 fails, and watch. "via relay" is already routed. "direct" went around the
@@ -26,6 +28,8 @@ import collections
 import ipaddress
 import json
 import os
+import re
+import shutil
 import signal
 import socket
 import struct
@@ -41,6 +45,9 @@ ETH_P_IP = 0x0800
 # them - see WATCH_DIR in smartdns-doh.
 WATCH_DIR = "/run/smartdns-watch"
 WATCH_LOG = WATCH_DIR + "/encrypted.log"
+# The console proxy tells what it opens to each socket in here. It runs as
+# "proxy", with no right to write; the sockets are that group's to send to.
+PROXY_DIR = "/run/smartdns-watch-proxy"
 SO_ATTACH_FILTER = 26
 # The address Iran's filtering hands out for a name it blocks.
 FILTERED = "10.10.34."
@@ -227,6 +234,21 @@ class Watcher:
             return
         self.report(client or "u" + key, name, verdict, via=kind.upper())
 
+    def proxied(self, event):
+        """One name the console proxy opened, or would not. That program reads
+        what strangers send, so its word is looked at before it is shown."""
+        if not isinstance(event, dict):
+            return
+        client, name, verdict = (str(event.get(k) or "") for k in ("ip", "name", "v"))
+        if not re.fullmatch(r"[0-9.]{7,15}", client) or not re.fullmatch(r"[a-z0-9._-]{1,253}", name) \
+                or not re.fullmatch(r"[A-Za-z0-9 .()]{1,60}", verdict):
+            return
+        if self.targets is None or client in self.targets:
+            addrs = event.get("a")
+            self.report(client, name, verdict, via="PROXY", addrs=[
+                a for a in (addrs if isinstance(addrs, list) else [])[:3]
+                if re.fullmatch(r"[0-9.]{7,15}", str(a))])
+
     def report(self, client, name, verdict, via="", addrs=()):
         if self.as_json:
             # Every answer, not only the changes: the one keeping the report
@@ -234,6 +256,8 @@ class Watcher:
             line = {"t": int(self.clock()), "ip": client, "name": name, "v": verdict}
             if verdict.startswith("direct"):
                 line["a"] = list(addrs)     # every one, to know an address by its name
+            if via == "PROXY":
+                line["via"] = "proxy"
             self.out(json.dumps(line))
             return
         kind = "direct" if verdict.startswith("direct") else verdict
@@ -406,6 +430,7 @@ def main(argv):
     # The encrypted questions: not for --json, whose DoH and DoT part the
     # DoH server keeps for the report itself.
     feed = None if as_json else EncryptedFeed()
+    proxy = ProxyFeed()
     sock.settimeout(0.5)
     try:
         while True:
@@ -417,13 +442,57 @@ def main(argv):
             if feed:
                 for event in feed.read():
                     w.encrypted(event, users)
+            for event in proxy.read():
+                w.proxied(event)
     except KeyboardInterrupt:
         if not as_json:
             print("\n" + w.summary())
     finally:
         if feed:
             feed.close()
+        proxy.close()
     return 0
+
+
+class ProxyFeed:
+    """Where the console proxy leaves word of what it opens, while we run."""
+
+    def __init__(self, directory=PROXY_DIR):
+        self.path, self.sock = os.path.join(directory, str(os.getpid())), None
+        try:
+            os.makedirs(directory, exist_ok=True)
+            shutil.chown(directory, group="proxy")
+            os.chmod(directory, 0o750)
+            for n in os.listdir(directory):     # a watch that was killed
+                if n == str(os.getpid()) or not os.path.exists("/proc/" + n):
+                    os.unlink(os.path.join(directory, n))
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            sock.bind(self.path)
+            shutil.chown(self.path, group="proxy")
+            os.chmod(self.path, 0o660)
+            sock.setblocking(False)
+            self.sock = sock
+        except (OSError, LookupError, AttributeError):
+            pass                # no such group, no such proxy: nothing to hear
+
+    def read(self):
+        out = []
+        while self.sock and len(out) < 200:
+            try:
+                out.append(json.loads(self.sock.recv(4096)))
+            except OSError:
+                break
+            except ValueError:
+                pass
+        return out
+
+    def close(self):
+        if self.sock:
+            self.sock.close()
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
 
 
 class EncryptedFeed:

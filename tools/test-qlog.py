@@ -129,6 +129,9 @@ sync.qlog_add("203.0.113.5", "store.steampowered.com", "via relay", 1100)
 again = sync.take_qlog()
 check("what was not delivered is sent again, with what came since",
       again["203.0.113.5"] == [["store.steampowered.com", "via relay", 1000, 1100, 3]])
+sync.qlog_reader(type("P", (), {"stdout": ['{"t": 5, "ip": "203.0.113.5", "name": "a.example", "v": "direct 1.1.1.1", "via": "proxy"}']}))
+check("what the console proxy opened is said to be from it",
+      sync.take_qlog().get("proxy:203.0.113.5") == [["a.example", "direct 1.1.1.1", 5, 5, 1]])
 sync.QLOG["unsent"] = {}
 check("and once delivered, nothing is left", sync.take_qlog() == {})
 
@@ -201,6 +204,10 @@ check("with why, from their template",
       and rows["cdn.igamebuy.com"]["reason"].startswith(("bypass:PUBG", "unticked:PUBG"))
       and rows["example.org"]["reason"] == "outside:"
       and rows["x.mygame.example"]["reason"].startswith("routed:"), repr({k: r["reason"] for k, r in rows.items()}))
+panel.record_qlog(store, {"proxy:203.0.113.5": [["console.example", "via relay", T + 90, T + 90, 1]]}, catalogue)
+_px = [r for r in panel.qlog_rows(store, u["id"]) if r["name"] == "console.example"]
+check("what came by the console proxy is kept as that", [r["via"] for r in _px] == ["proxy"], repr(_px))
+store.run("DELETE FROM query_log WHERE name = 'console.example'")
 panel.record_qlog(store, {"doh:%d" % u["id"]: [["store.steampowered.com", "via relay", T + 90, T + 90, 5]]}, catalogue)
 r = [x for x in panel.qlog_rows(store, u["id"]) if x["name"] == "store.steampowered.com"][0]
 check("DoH adds to the same name, and says it came that way", r["hits"] == 7 and r["via"] == "doh")

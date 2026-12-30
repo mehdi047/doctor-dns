@@ -13441,7 +13441,7 @@ exit 0
 #
 #
 #def record_qlog(store, report, catalogue):
-#    """A relay's report: {ip | "doh:uid" | "dot:ip": [[name, verdict, first,
+#    """A relay's report: {ip | "doh:uid" | "dot:ip" | "proxy:ip": [[name, verdict, first,
 #    last, hits], ...]}. Only for customers who have it on right now."""
 #    if not isinstance(report, dict):
 #        return
@@ -13456,6 +13456,8 @@ exit 0
 #        else:
 #            if key.startswith("dot:"):
 #                via, key = "dot", key[4:]
+#            elif key.startswith("proxy:"):
+#                via, key = "proxy", key[6:]
 #            user = store.one("SELECT u.* FROM users u JOIN ips i ON i.user_id = u.id"
 #                             " WHERE i.ip = ?", (key,))
 #        if not user or not user["qlog_until"] or user["qlog_until"] <= now():
@@ -22595,7 +22597,8 @@ exit 0
 #    for line in proc.stdout:
 #        try:
 #            d = json.loads(line)
-#            qlog_add(str(d["ip"]), str(d["name"])[:253], str(d["v"])[:60], int(d["t"]))
+#            # From the console proxy: said so, as DoT is.
+#            qlog_add(("proxy:" if d.get("via") == "proxy" else "") + str(d["ip"]), str(d["name"])[:253], str(d["v"])[:60], int(d["t"]))
 #        except (ValueError, KeyError, TypeError):
 #            continue
 #
@@ -34277,7 +34280,8 @@ exit 0
 #                   "<td>%d</td><td>%s</td></tr>"
 #                   % (html.escape(r["name"]), verdict,
 #                      html.escape(("%s — %s" % (svc, why)) if svc else why),
-#                      html.escape({"dns": "DNS", "doh": "DoH", "dot": "DoT"}.get(r["via"], r["via"] or "")),
+#                      html.escape({"dns": "DNS", "doh": "DoH", "dot": "DoT",
+#                                   "proxy": "پروکسی"}.get(r["via"], r["via"] or "")),
 #                      r["hits"], r["last_at"][11:16]))
 #    out.append("</table></div>")
 #    return "".join(out)
@@ -45258,7 +45262,7 @@ exit 0
 #           "نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت "
 #           "(اگر سرویس ایران را قبول نمی‌کند، همین دامنه‌ها را در صفحهٔ دامنه‌ها اضافه "
 #           "کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT و DoQ هم دیده می‌شوند، با علامت "
-#           "(DOH)، (DOT) یا (DOQ) جلویشان.</p>"
+#           "(DOH)، (DOT) یا (DOQ) جلویشان، و آنچه کنسول از «پروکسی کنسول» باز می‌کند با (PROXY).</p>"
 #           "<form method='post' action='/%s/watch-start' class='row'>"
 #           "<input name='target' dir='ltr' placeholder='نام کاربری یا آی‌پی (خالی = همه)'"
 #           " maxlength='40' style='min-width:220px'>"
@@ -55183,7 +55187,9 @@ exit 0
 #                                    customer's report for support
 #
 #DoH and DoT are shown too, marked so: the relay's DoH server hands over each
-#encrypted question and its answer while a watch is running.
+#encrypted question and its answer while a watch is running. What a console
+#opens through the console proxy is marked (PROXY): there the relay asks for the
+#name itself, and the console's own DNS shows nothing.
 #
 #For finding what a service needs routed: have the customer open it until it
 #fails, and watch. "via relay" is already routed. "direct" went around the
@@ -55199,6 +55205,8 @@ exit 0
 #import ipaddress
 #import json
 #import os
+#import re
+#import shutil
 #import signal
 #import socket
 #import struct
@@ -55214,6 +55222,9 @@ exit 0
 ## them - see WATCH_DIR in smartdns-doh.
 #WATCH_DIR = "/run/smartdns-watch"
 #WATCH_LOG = WATCH_DIR + "/encrypted.log"
+## The console proxy tells what it opens to each socket in here. It runs as
+## "proxy", with no right to write; the sockets are that group's to send to.
+#PROXY_DIR = "/run/smartdns-watch-proxy"
 #SO_ATTACH_FILTER = 26
 ## The address Iran's filtering hands out for a name it blocks.
 #FILTERED = "10.10.34."
@@ -55400,6 +55411,21 @@ exit 0
 #            return
 #        self.report(client or "u" + key, name, verdict, via=kind.upper())
 #
+#    def proxied(self, event):
+#        """One name the console proxy opened, or would not. That program reads
+#        what strangers send, so its word is looked at before it is shown."""
+#        if not isinstance(event, dict):
+#            return
+#        client, name, verdict = (str(event.get(k) or "") for k in ("ip", "name", "v"))
+#        if not re.fullmatch(r"[0-9.]{7,15}", client) or not re.fullmatch(r"[a-z0-9._-]{1,253}", name) \
+#                or not re.fullmatch(r"[A-Za-z0-9 .()]{1,60}", verdict):
+#            return
+#        if self.targets is None or client in self.targets:
+#            addrs = event.get("a")
+#            self.report(client, name, verdict, via="PROXY", addrs=[
+#                a for a in (addrs if isinstance(addrs, list) else [])[:3]
+#                if re.fullmatch(r"[0-9.]{7,15}", str(a))])
+#
 #    def report(self, client, name, verdict, via="", addrs=()):
 #        if self.as_json:
 #            # Every answer, not only the changes: the one keeping the report
@@ -55407,6 +55433,8 @@ exit 0
 #            line = {"t": int(self.clock()), "ip": client, "name": name, "v": verdict}
 #            if verdict.startswith("direct"):
 #                line["a"] = list(addrs)     # every one, to know an address by its name
+#            if via == "PROXY":
+#                line["via"] = "proxy"
 #            self.out(json.dumps(line))
 #            return
 #        kind = "direct" if verdict.startswith("direct") else verdict
@@ -55579,6 +55607,7 @@ exit 0
 #    # The encrypted questions: not for --json, whose DoH and DoT part the
 #    # DoH server keeps for the report itself.
 #    feed = None if as_json else EncryptedFeed()
+#    proxy = ProxyFeed()
 #    sock.settimeout(0.5)
 #    try:
 #        while True:
@@ -55590,13 +55619,57 @@ exit 0
 #            if feed:
 #                for event in feed.read():
 #                    w.encrypted(event, users)
+#            for event in proxy.read():
+#                w.proxied(event)
 #    except KeyboardInterrupt:
 #        if not as_json:
 #            print("\n" + w.summary())
 #    finally:
 #        if feed:
 #            feed.close()
+#        proxy.close()
 #    return 0
+#
+#
+#class ProxyFeed:
+#    """Where the console proxy leaves word of what it opens, while we run."""
+#
+#    def __init__(self, directory=PROXY_DIR):
+#        self.path, self.sock = os.path.join(directory, str(os.getpid())), None
+#        try:
+#            os.makedirs(directory, exist_ok=True)
+#            shutil.chown(directory, group="proxy")
+#            os.chmod(directory, 0o750)
+#            for n in os.listdir(directory):     # a watch that was killed
+#                if n == str(os.getpid()) or not os.path.exists("/proc/" + n):
+#                    os.unlink(os.path.join(directory, n))
+#            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+#            sock.bind(self.path)
+#            shutil.chown(self.path, group="proxy")
+#            os.chmod(self.path, 0o660)
+#            sock.setblocking(False)
+#            self.sock = sock
+#        except (OSError, LookupError, AttributeError):
+#            pass                # no such group, no such proxy: nothing to hear
+#
+#    def read(self):
+#        out = []
+#        while self.sock and len(out) < 200:
+#            try:
+#                out.append(json.loads(self.sock.recv(4096)))
+#            except OSError:
+#                break
+#            except ValueError:
+#                pass
+#        return out
+#
+#    def close(self):
+#        if self.sock:
+#            self.sock.close()
+#        try:
+#            os.unlink(self.path)
+#        except OSError:
+#            pass
 #
 #
 #class EncryptedFeed:
@@ -59523,7 +59596,9 @@ exit 0
 #It carries what a console sends to a proxy: sign-in, the store, downloads.
 #A match is UDP and does not come this way.
 #
-#Nothing is logged about what anybody opened.
+#Nothing is kept about what anybody opened. Only while a smartdns-watch runs -
+#the admin's, or a customer's own report for support - is it told each name and
+#where that went, as it is of their DNS.
 #"""
 #import asyncio
 #import ipaddress
@@ -59531,6 +59606,7 @@ exit 0
 #import os
 #import random
 #import re
+#import socket
 #import struct
 #import sys
 #import time
@@ -59547,6 +59623,9 @@ exit 0
 #DNS_WAIT = 2.5
 #DNS_KEEP = 30
 #IDLE = 600
+## The same once one side has said it is done: long enough for the rest of an
+## answer, and not ten minutes of a console that has gone.
+#HALF = 60
 #CHUNK = 65536
 ## At once: from one address - a household's consoles - and in all.
 #PER_IP = 400
@@ -59557,8 +59636,13 @@ exit 0
 #HOP = {"proxy-connection", "proxy-authorization", "connection", "keep-alive", "te", "upgrade"}
 #
 #
+## smartdns-watch, while it runs, has a socket of its own in here.
+#WATCH_DIR = os.environ.get("SMARTDNS_PROXY_WATCH", "/run/smartdns-watch-proxy")
+#FILTERED = "10.10.34."          # what Iran's filtering answers with
+#
+#
 #class Refused(Exception):
-#    """(status, a word on why) for the client."""
+#    """(status, a word on why) for the client, and what a watch is told."""
 #
 #
 #def say(text):
@@ -59596,6 +59680,39 @@ exit 0
 #        return self
 #
 #
+#class Feed:
+#    """What was opened, to whoever watches; nobody watching, nothing said."""
+#
+#    def __init__(self):
+#        self.looked, self.to, self.sock = -9.0, [], None
+#
+#    def watchers(self):
+#        """Looked for once a second, not at every connection."""
+#        now = time.monotonic()
+#        if now - self.looked >= 1:
+#            self.looked = now
+#            try:
+#                self.to = [os.path.join(WATCH_DIR, n) for n in os.listdir(WATCH_DIR)]
+#            except OSError:
+#                self.to = []
+#        return self.to
+#
+#    def send(self, data, path):
+#        if self.sock is None:
+#            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+#            self.sock.setblocking(False)
+#        self.sock.sendto(data, path)
+#
+#    def note(self, client, name, verdict, ip=""):
+#        for path in self.watchers():
+#            try:
+#                self.send(json.dumps({"ip": client, "name": name, "v": verdict,
+#                                      "a": [ip] if ip else []}).encode(), path)
+#            except OSError:
+#                pass            # gone, or not reading: nothing to wait for
+#
+#
+#FEED = Feed()
 #SET = Settings()
 #OPEN = {}                       # {client address: {its connections' tasks}}
 #
@@ -59670,7 +59787,7 @@ exit 0
 #        finally:
 #            way.close()
 #    if out is None:
-#        raise Refused(504, "the name was not looked up")
+#        raise Refused(504, "the name was not looked up", "no answer")
 #    if len(CACHE) > 5000:
 #        CACHE.clear()
 #    CACHE[(name, port)] = (time.monotonic() + DNS_KEEP, out)
@@ -59685,13 +59802,15 @@ exit 0
 #
 #async def way_to(host, port, client):
 #    """[(address, port, what to say first)] to open for this name."""
-#    if port not in PORTS:
-#        raise Refused(403, "only the web's ports")
 #    try:
 #        ips = [str(ipaddress.IPv4Address(host))]
 #    except ValueError:
+#        ips = None
 #        if not NAME.fullmatch(host):
 #            raise Refused(400, "not a name")
+#    if port not in PORTS:
+#        raise Refused(403, "only the web's ports", "refused (port %d)" % port)
+#    if ips is None:
 #        ips = await lookup(host, SET.ips[client])
 #        if any(ip in SET.self_ips for ip in ips):
 #            # A routed name: nginx here, told who it is for - and where nginx
@@ -59702,22 +59821,34 @@ exit 0
 #            line = "PROXY TCP4 %s %s 40000 %d\r\n" % (client, sorted(SET.self_ips)[0], port)
 #            return [("127.0.0.1", door, line.encode())]
 #    if SET.block:
-#        raise Refused(403, "not one of the service's")
+#        raise Refused(403, "not one of the service's", "refused (not in the template)")
+#    filtered = any(ip.startswith(FILTERED) for ip in ips)
 #    ips = [ip for ip in ips if outside(ip)]
 #    if not ips:
-#        raise Refused(403, "nowhere to go")
+#        raise Refused(403, "nowhere to go", "filtered in Iran" if filtered else "no address")
 #    return [(ip, port, b"") for ip in ips[:3]]
 #
 #
 #async def reach(host, port, client):
-#    for ip, p, first in await way_to(host, port, client):
+#    try:
+#        ways = await way_to(host, port, client)
+#    except Refused as e:
+#        if len(e.args) > 2:
+#            FEED.note(client, host, e.args[2])
+#        raise
+#    for ip, p, first in ways:
 #        try:
 #            r, w = await asyncio.wait_for(asyncio.open_connection(ip, p, limit=CHUNK), CONNECT_WAIT)
 #        except (OSError, asyncio.TimeoutError):
 #            continue
+#        if ip == "127.0.0.1":           # nginx here; nothing else is there
+#            FEED.note(client, host, "via relay")
+#        else:
+#            FEED.note(client, host, "direct " + ip, ip)
 #        if first:
 #            w.write(first)
 #        return r, w
+#    FEED.note(client, host, "no answer")
 #    raise Refused(502, "it did not answer")
 #
 #
@@ -59751,11 +59882,36 @@ exit 0
 #        w.write_eof()
 #
 #
-#async def both(a, b):
-#    """Until both sides are done, or either breaks."""
-#    tasks = [asyncio.ensure_future(a), asyncio.ensure_future(b)]
+#async def gone(r):
+#    """Until this side says no more; what it still sends is for nobody."""
+#    while await r.read(CHUNK):
+#        pass
+#
+#
+#async def asking(r, w, beat, most):
+#    """One request's body, and then the client's going."""
+#    await pour(r, w, beat, most)
+#    await gone(r)
+#
+#
+#async def both(up, down, beat, answer_ends=False):
+#    """Until both sides are done, or either breaks. Once one is, the other
+#    has HALF to go on without a byte; or none, where the answer's end is the
+#    connection's."""
+#    tasks = [asyncio.ensure_future(up), asyncio.ensure_future(down)]
 #    try:
-#        await asyncio.gather(*tasks)
+#        done, left = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+#        for t in done:
+#            t.result()
+#        if answer_ends and tasks[1] in done:
+#            return
+#        beat.at = time.monotonic()
+#        while left:
+#            done, left = await asyncio.wait(left, timeout=HALF / 4)
+#            for t in done:
+#                t.result()
+#            if left and time.monotonic() - beat.at >= HALF:
+#                return
 #    finally:
 #        for t in tasks:
 #            t.cancel()
@@ -59786,7 +59942,7 @@ exit 0
 #        ur, uw = await reach(host, port, client)
 #        try:
 #            w.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-#            await both(pour(r, uw, beat), pour(ur, w, beat))
+#            await both(pour(r, uw, beat), pour(ur, w, beat), beat)
 #        finally:
 #            uw.close()
 #        return
@@ -59822,12 +59978,8 @@ exit 0
 #    ur, uw = await reach(host, port, client)
 #    try:
 #        uw.write(("\r\n".join(send) + "\r\n\r\n").encode("latin-1"))
-#        body = asyncio.ensure_future(pour(r, uw, beat, None if chunked else length))
-#        try:
-#            await pour(ur, w, beat)
-#        finally:
-#            body.cancel()
-#            await asyncio.gather(body, return_exceptions=True)
+#        await both(pour(r, uw, beat) if chunked else asking(r, uw, beat, length),
+#                   pour(ur, w, beat), beat, answer_ends=True)
 #    finally:
 #        uw.close()
 #
@@ -59850,7 +60002,7 @@ exit 0
 #        mine.add(me)
 #        await one(r, w, client)
 #    except Refused as e:
-#        code, why = e.args
+#        code, why = e.args[:2]
 #        text = why.encode()
 #        w.write(("HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n"
 #                 "Connection: close\r\n\r\n" % (code, REASON[code], len(text))).encode() + text)
@@ -71400,7 +71552,7 @@ exit 0
 #"برای همهٔ قالب‌ها مسدود است (": "is blocked for every template (",
 #"برای ورود، فروشگاه و دانلود است؛ خود بازی آنلاین از آن رد نمی‌شود، پس پینگ را کم نمی‌کند. DNS سرویس را هم روی کنسول نگه دارید. مصرفش از حجم شما کم می‌شود.": "It is for sign-in, the store and downloads; online play itself does not go through it, so it does not lower ping. Keep the service's DNS on the console too. What it uses counts toward your volume.",
 #"برای وقتی که این سرور خودش به بیرون راه ندارد، مثلاً پنل فقط روی سرور ایران نصب است و خودتان با تونل دیگری یک SOCKS5 از سرور خارج آورده‌اید. سایت‌ها و بازی‌های مشتری‌ها که از این سرور رد می‌شوند از آن بیرون می‌روند. پروکسی ربات تلگرام و بکاپش جداست، در صفحهٔ «ربات».": "For a server that cannot reach the outside itself: the panel is only on a server in Iran, say, and a tunnel of your own brings it a SOCKS5 proxy from a server abroad. The customers' sites and games that pass through this server go out by it. The Telegram bot and its backup have a proxy of their own, on the Bot page.",
-#"برای پیدا کردن اینکه یک سرویس چه دامنه‌ای لازم دارد: مشتری را انتخاب کنید، دکمه را بزنید و از او بخواهید در همین مدت سرویسی را که کار نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت (اگر سرویس ایران را قبول نمی‌کند، همین دامنه‌ها را در صفحهٔ دامنه‌ها اضافه کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT و DoQ هم دیده می‌شوند، با علامت (DOH)، (DOT) یا (DOQ) جلویشان.": "To find which domain a service needs: pick the customer, press the button and ask them to open the service that does not work during that time. “via relay” means it went through the server, “direct” means it went directly (if the service does not accept Iran, add those domains on the domains page), “filtered” means Iran’s own filter. DoH, DoT and DoQ queries show too, marked (DOH), (DOT) or (DOQ).",
+#"برای پیدا کردن اینکه یک سرویس چه دامنه‌ای لازم دارد: مشتری را انتخاب کنید، دکمه را بزنید و از او بخواهید در همین مدت سرویسی را که کار نمی‌کند باز کند. «via relay» یعنی از سرور رد شد، «direct» یعنی مستقیم رفت (اگر سرویس ایران را قبول نمی‌کند، همین دامنه‌ها را در صفحهٔ دامنه‌ها اضافه کنید)، «filtered» یعنی فیلتر خود ایران است. کوئری‌های DoH و DoT و DoQ هم دیده می‌شوند، با علامت (DOH)، (DOT) یا (DOQ) جلویشان، و آنچه کنسول از «پروکسی کنسول» باز می‌کند با (PROXY).": "To find which domain a service needs: pick the customer, press the button and ask them to open the service that does not work during that time. “via relay” means it went through the server, “direct” means it went directly (if the service does not accept Iran, add those domains on the domains page), “filtered” means Iran’s own filter. DoH, DoT and DoQ queries show too, marked (DOH), (DOT) or (DOQ), and what a console opens through the “Console proxy” is marked (PROXY).",
 #"برای چند کنسول در یک خانه کافی است": "is enough for several consoles in one home",
 #"برای کار کردن، این‌ها هم باید روشن باشند:": "For it to work, these must be on too:",
 #"برای کانال خصوصی، لینک دعوت کانال را هم بنویسید (مثل https://t.me/+AbCd...)": "For a private channel, write its invitation link too (like https://t.me/+AbCd...)",
